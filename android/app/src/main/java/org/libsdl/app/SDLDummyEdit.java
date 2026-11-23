@@ -59,6 +59,10 @@ public class SDLDummyEdit extends View implements View.OnKeyListener
         outAttrs.inputType = input_type;
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI |
                               EditorInfo.IME_FLAG_NO_FULLSCREEN /* API 11 */;
+        /* nfs3hp: the game types Latin letters only (its font has no others), so the keyboard is asked for
+         * a layout that has them, English first. */
+        outAttrs.imeOptions |= EditorInfo.IME_FLAG_FORCE_ASCII;
+        outAttrs.hintLocales = new android.os.LocaleList(java.util.Locale.US);
 
         return ic;
     }

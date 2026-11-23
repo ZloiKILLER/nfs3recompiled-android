@@ -167,6 +167,98 @@ void Input::poll()
     refreshSlots();
 }
 
+/* The pads' two motors, as the PS3/Vita port of the game drives them: each
+ * motor the stronger of the game's force feedback (Gamepad::rumble, mixed in
+ * forcefeedback.cpp) and the race's own effects (Gamepad::raceRumble,
+ * port_rumble.cpp), sent once a frame through SDL, which on Android hands them
+ * to the pad's two vibrators.  While the launcher chose the phone, or nothing,
+ * for force feedback (NFS_PAD_RUMBLE 0) the pads stay still.
+ *
+ * Every send restarts a pad's motors on Android, so a level that only drifts
+ * -- a hit fading, the revs moving -- goes out in steps of 1/64 and at most
+ * every 50 ms; a rise goes at once.  An unchanged level is only renewed in
+ * SDL, which stops the motors a second after the last renewal: a game that
+ * stalls leaves no pad shaking. */
+namespace
+{
+struct Motors
+{
+    float large = 0, small = 0;
+    bool operator==(const Motors& other) const { return large == other.large && small == other.small; }
+};
+constexpr float kMotorStep = 1.0f / 64.0f;
+constexpr Uint64 kMotorSettleMs = 50;
+constexpr Uint32 kMotorHoldMs = 1000;
+std::mutex s_motorMutex;
+Motors s_gameMotors[Gamepad::kSlotCount], s_raceMotors[Gamepad::kSlotCount];
+struct Sent
+{
+    SDL_Joystick* pad = nullptr;
+    Motors motors;
+    Uint64 at = 0;
+};
+Sent s_sent[Gamepad::kSlotCount];
+
+bool padRumbleOn()
+{
+    static const bool on = []() {
+        const char* value = SDL_getenv("NFS_PAD_RUMBLE");
+        return !value || *value != '0';
+    }();
+    return on;
+}
+
+float motorStep(float level)
+{
+    return SDL_clamp(SDL_roundf(level / kMotorStep) * kMotorStep, 0.0f, 1.0f);
+}
+
+void pushRumble()
+{
+    const Uint64 now = SDL_GetTicks();
+    std::lock_guard<std::mutex> lock(s_motorMutex);
+    for (nfs::u32 slot = 0; slot < Gamepad::kSlotCount; ++slot)
+    {
+        Sent& sent = s_sent[slot];
+        SDL_Joystick* pad = s_slots[slot].handle;
+        if (pad != sent.pad)
+            sent = Sent{ pad, Motors(), 0 };
+        if (!pad)
+            continue;
+        Motors want;
+        if (padRumbleOn())
+        {
+            want.large = motorStep(SDL_max(s_gameMotors[slot].large, s_raceMotors[slot].large));
+            want.small = motorStep(SDL_max(s_gameMotors[slot].small, s_raceMotors[slot].small));
+        }
+        if (!(want == sent.motors))
+        {
+            const bool rise = want.large > sent.motors.large || want.small > sent.motors.small;
+            const bool stop = want.large == 0 && want.small == 0;
+            if (!rise && !stop && now - sent.at < kMotorSettleMs)
+                want = sent.motors;
+        }
+        if (want == sent.motors && want.large == 0 && want.small == 0)
+            continue;
+        SDL_RumbleJoystick(pad, Uint16(want.large * 65535.0f), Uint16(want.small * 65535.0f), kMotorHoldMs);
+        if (!(want == sent.motors))
+        {
+            sent.motors = want;
+            sent.at = now;
+        }
+    }
+}
+}
+
+void Gamepad::raceRumble(nfs::u32 slot, float impact, float slip)
+{
+    if (slot >= kSlotCount)
+        return;
+    std::lock_guard<std::mutex> lock(s_motorMutex);
+    s_raceMotors[slot].large = SDL_clamp(impact, 0.0f, 1.0f);
+    s_raceMotors[slot].small = SDL_clamp(slip, 0.0f, 1.0f);
+}
+
 SDL_Joystick* Gamepad::joystick() const
 {
     return m_slot < kSlotCount ? s_slots[m_slot].handle : nullptr;
@@ -202,6 +294,7 @@ void Gamepad::update()
     }
     updateButtonKeys();
     forcefeedback::update();
+    pushRumble();
 }
 
 nfs::u32 Input::getButtonCount() const
@@ -503,11 +596,11 @@ static void blendAxis(GamepadState& state, nfs::u32 axis, int value)
  *
  * A saturation at or inside the dead zone is not applied.  DirectInput would
  * make the axis a switch, but the game's Dead Zone screen cannot ask for one:
- * its two handles always stay a tenth of the travel apart (sub_442ef0).  What
+ * its two handles always stay a tenth of the travel apart (0x442ef0).  What
  * does ask for one is every config.dat written while GetProperty answered
  * nothing: the game saved the stack garbage it read back as "saturation 0"
  * (100 in the file), and the launcher took that for the game's default
- * (ControlProfile).  It sends it again at every start (sub_472b60). */
+ * (ControlProfile).  It sends it again at every start (0x472b60). */
 static int shapeAxis(int value, const Gamepad::AxisResponse& response)
 {
     if (response.deadZone == 0 && (response.saturation >= 10000 || response.saturation == 0))
@@ -953,8 +1046,9 @@ bool nfs::Gamepad::hasForceFeedback() const {
      * Volume at zero as the off switch -- and the game asks this once, at
      * startup: an answer that followed the hardware would leave a pad
      * connected later without force feedback for the whole session.  The
-     * phone's motor keeps its own switch and strength in the launcher, applied
-     * in GameHaptics, and an effect with no motor behind it is dropped there. */
+     * pads' motors go out through SDL (pushRumble), quiet unless the launcher
+     * chose the gamepad; the phone's motor keeps its own switch and strength
+     * in the launcher, applied in GameHaptics. */
     return true;
 #else
     SDL_Joystick* pad=joystick();
@@ -965,15 +1059,17 @@ void nfs::Gamepad::rumble(float strength) {
     rumble(strength,RumbleDetail());
 }
 void nfs::Gamepad::rumble(float strength,const RumbleDetail& detail) {
+    /* The pad's two motors, sent with the race's own on the next frame
+     * (pushRumble). */
+    if(m_slot<kSlotCount) {
+        std::lock_guard<std::mutex> lock(s_motorMutex);
+        s_gameMotors[m_slot].large=detail.large;s_gameMotors[m_slot].small=detail.small;
+    }
 #ifdef __ANDROID__
-    /* Which motors a slot drives is decided in GameHaptics, which owns both
-     * the enable switches and the two strength sliders: slot 0 reaches the
-     * phone and the first pad, slot 1 the second pad. */
-    androidForceFeedback(m_slot,strength,detail);
+    // The phone, player one's alone, picks its own from the rest (GameHaptics).
+    if(m_slot==0)androidForceFeedback(m_slot,strength,detail);
 #else
-    (void)detail;
-    SDL_Joystick* pad=joystick();
-    if(pad)SDL_RumbleJoystick(pad,Uint16(strength*65535),Uint16(strength*65535),100);
+    (void)strength;
 #endif
 }
 void nfs::Gamepad::phoneTick(float turn) {
@@ -990,3 +1086,4 @@ void nfs::Gamepad::phoneTick(float turn) {
     (void)turn;
 #endif
 }
+

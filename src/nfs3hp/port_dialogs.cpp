@@ -1,18 +1,32 @@
 #include "port_dialogs.h"
-#include "port_gamecall.h"
-#include "native_frontend_menua.h"
+#include "game_settings.h"
+#include "port.h"
+#include "menu_handlers.h"
+#include "native_frontend_cars.h"
+#include "native_frontend_connect.h"
+#include "native_frontend_main.h"
+#include "native_frontend_menulists.h"
+#include "native_frontend_menuscreens.h"
+#include "native_frontend_options.h"
+#include "native_frontend_pause.h"
 #include "native_frontend_screen.h"
 #include "native_frontend_dialogs.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "native_graphics.h"
 #include "port_draw2d.h"
+#include "port_loop.h"
 #include "port_shapes.h"
 #include "port_sound_effects.h"
 #include "port_text.h"
+#include "port_thrash.h"
 
+#include <SDL3/SDL.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <optional>
+#include <type_traits>
 
 /* The dialogs over a screen, rewritten (port.h says how): a question and its
  * buttons, a message that goes away by itself, a line to type in, a list to
@@ -39,13 +53,12 @@
  * screens' art; in the menus they are shapes of the front end's own
  * (0x445de0).
  *
- * Each function is a typed core and a thunk under the game's name.  The
- * cores call each other as C++, each given the esp its game's code is entered
- * at; what is not rewritten here -- the layout, the text and the 2D drawing --
- * is called by address.  The game's code leaves ebx, ecx and edx otherwise
- * than it got them in some of these (the scratch of a Watcom function); the
- * thunks give them back as the caller had them, as no caller reads them
- * after (by liveness on nfs3.exe). */
+ * Each function is C++ with its arguments and its result, what it calls --
+ * the layout, the text and the 2D drawing -- called as C++; its locals C++,
+ * the boxes the layout fills in as a list opens host Rects.  The byte the
+ * dialog's callback clears to keep it up is handed to the callback by its
+ * address (menu::Signature<Kind::DialogAnswer>): it lies in the arena while the
+ * dialog's key or pass runs (KeepUp). */
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #else
@@ -181,31 +194,6 @@ constexpr u32 kCursor = 0x538b04;                // "_"
 constexpr u32 kPopu = 0x538b84, kBpop = 0x538b8c, kYpop = 0x538b94, kGlit = 0x538b9c, kRlit = 0x538ba4;
 constexpr u32 kYel1 = 0x538bac;
 
-/* ---- What they call ---- */
-
-// By address: the game's code, or another part's rewrite held on its own.
-constexpr u32 kPlaySound = 0x4181d0;
-constexpr u32 kSetFont = 0x452100;
-constexpr u32 kTextWidth = 0x452020;             // (text, font)
-constexpr u32 kDrawText = 0x452190;              // (text, x, y, font, align, colour)
-constexpr u32 kTextBox = 0x451ff0;
-constexpr u32 kDrawTextWrapped = 0x451fc0;
-constexpr u32 kFillBox = 0x4d8550;
-constexpr u32 kBoxBorder = 0x4d8930;
-constexpr u32 kShadedBox = 0x4d8860;             // (x, y, w, h, four corners' colours)
-constexpr u32 kFieldBox = 0x4d8ac0;
-constexpr u32 kFillRect = 0x4d8910;
-constexpr u32 kDrawQuad = 0x4db000;
-constexpr u32 kDrawShape = 0x4d7160;             // (shape, x, y, colour)
-constexpr u32 kShapeSize = 0x4d66f0;             // (shape, &w, &h): int16 each
-constexpr u32 kFindShape = 0x4d5db0;
-constexpr u32 kSetClip = 0x4bebe0;
-constexpr u32 kMemset = 0x4e0640;
-constexpr u32 kSetMousePosition = 0x49bfc0;
-constexpr u32 kCharAllowed = 0x443810;
-constexpr u32 kTextAllowed = 0x443860;
-constexpr u32 kStrncpy = 0x4e0e30;
-
 /* ---- Small things ---- */
 
 u32 word(App* app, u32 at)
@@ -238,78 +226,36 @@ void setFloat(App* app, u32 at, float value)
     app->getMemory<float>(at) = value;
 }
 
-constexpr u32 entered(u32 at)
-{
-    return at - 4;
-}
-
 int32_t sdword(App* app, u32 at)
 {
     return int32_t(word(app, at));
 }
 
-/* The game's code being run: its calls, and what eax is as the game's code
- * would have it at this point. */
+/* The game's code being run: what it calls, called as C++. */
 struct Game
 {
     App* app;
-    ThreadState& ts;
-    u32 eax;
-    bool call(u32 esp, u32 target, Args a = {}, std::initializer_list<u32> stack = {})
-    {
-        return gameCall(app, ts, esp, target, a, stack, eax);
-    }
-    /* A typed core called as C++ where the game's code calls its address, from `esp`, the registers
-     * loaded as the call by address loads them (`a`) and kept, as the callee keeps them: eax its
-     * result -- for a core that gives none back (the font's), eax as loaded, as its thunk leaves
-     * it; false when the game stopped in it. */
-    template <u32 Address, auto Core, typename... A>
-    bool direct(u32 esp, Args a, A... args)
-    {
-        ts.sp = esp;
-        if constexpr (std::is_void_v<decltype(guest::direct<Address, Core>(app, ts, args...))>)
-        {
-            guest::direct<Address, Core>(app, ts, args...);
-            if (ts.terminate)
-                return false;
-            eax = a.eax;
-        }
-        else
-        {
-            const auto result = guest::direct<Address, Core>(app, ts, args...);
-            if (ts.terminate)
-                return false;
-            eax = valueOf(result);
-        }
-        return true;
-    }
-    static u32 valueOf(u32 value) { return value; }
-    template <class T>
-    static u32 valueOf(const std::optional<T>& value)
-    {
-        return u32(*value);
-    }
 };
 
-/* The same for a typed core, called as C++ (Game::direct). */
-#define GAME_DIRECT(address, core, ...)                        \
-    do                                                         \
-    {                                                          \
-        if (!g.template direct<address, core>(__VA_ARGS__))    \
-            return {};                                         \
-    } while (0)
+/* A string of the game's memory by its host pointer, null for none. */
+const char* textOf(App* app, u32 at)
+{
+    return at != 0 ? &app->getMemory<char>(at) : nullptr;
+}
 
-#define GAME(...)                 \
-    do                            \
-    {                             \
-        if (!g.call(__VA_ARGS__)) \
-            return {};            \
-    } while (0)
+/* The byte the dialog's callback clears to keep the dialog up: 1 from the start (the bytes round it 1
+ * as well), in the arena while it lives, for the callback is handed its address
+ * (menu::Signature<Kind::DialogAnswer>, whose `keepUp` is a place in the game's memory; the callbacks
+ * are the menu_handlers' files'). */
+class KeepUp
+{
+public:
+    KeepUp(App* app) : word_(app, {0x00010101u}) {}
+    u32 at() const { return word_.address(); }
 
-#define NEEDED(variable, expression) \
-    const Result variable = (expression); \
-    if (!variable)                   \
-        return {}
+private:
+    arena::LocalWords word_;
+};
 
 bool inRace(App* app)
 {
@@ -318,15 +264,13 @@ bool inRace(App* app)
 
 /* The x87 as the code uses it: a sum or a product rounded as the control word
  * asks, a comparison as fcom leaves the status word. */
-bool above(ThreadState& ts, const Float& a, const Float& b)
+bool above(const Float& a, const Float& b)
 {
-    NFS2_USE(ts);
     return (fp::compare(a, b) & 0x4100) == 0;
 }
 
-bool below(ThreadState& ts, const Float& a, const Float& b)
+bool below(const Float& a, const Float& b)
 {
-    NFS2_USE(ts);
     return (fp::compare(a, b) & 0x100) != 0;
 }
 
@@ -340,14 +284,14 @@ Float load(App* app, u32 at)
     return Float(floatAt(app, at));
 }
 
-int32_t chop(ThreadState& ts, const Float& value)
+int32_t chop(const Float& value)
 {
-    return chopped<int32_t>(ts, value);
+    return chopped<int32_t>(value);
 }
 
-bool setFont(Game& g, u32 at)
+void setFont(App* app)
 {
-    return g.direct<kSetFont, text::selectFontOf>(at, {kFont}, kFont);
+    text::selectFontOf(app, kFont);
 }
 
 u32 fadeAlpha(App* app)
@@ -388,41 +332,31 @@ constexpr ArtPart kButtonArt{0x3ef80000, 0x3f140000, 0x3f0c0000, 0x3f270000};
 constexpr ArtPart kFocusArt{0x3f0d0000, 0x3f140000, 0x3f1d0000, 0x3f270000};
 
 /* 0x4db000: a part of the pause screens' art, (left, top) to (right, bottom) on the screen. */
-bool drawPauseArt(Game& g, u32 at, int32_t left, int32_t top, int32_t right, int32_t bottom, const ArtPart& part,
+void drawPauseArt(Game& g, int32_t left, int32_t top, int32_t right, int32_t bottom, const ArtPart& part,
                   u32 colour)
 {
     const draw2d::ArtQuad quad{{left, right, right, left}, {top, top, bottom, bottom},
                                {part.left, part.right, part.right, part.left},
                                {part.top, part.top, part.bottom, part.bottom}, kPauseArt(g.app), colour};
-    return g.direct<kDrawQuad, draw2d::texturedQuad>(at, {u32(left), u32(top), u32(right), u32(top)},
-                                                     at - 4 - 4 * 14, quad);
+    draw2d::host::texturedQuad(g.app, quad);
 }
 
 /* 0x4d8860: a box shaded between its corners' colours; a line, one pixel high. */
-bool drawShaded(Game& g, u32 at, int32_t x, int32_t y, int32_t width, int32_t height, u32 c0, u32 c1, u32 c2,
-                u32 c3)
+void drawShaded(Game& g, int32_t x, int32_t y, int32_t width, int32_t height, u32 c0, u32 c1, u32 c2, u32 c3)
 {
     const uint32_t colours[4] = {c0, c1, c2, c3};
-    return g.direct<kShadedBox, draw2d::shadedBox>(at, {u32(x), u32(y), u32(width), u32(height)},
-                                                   at - 4 - 4 * 4, x, y, width, height, colours);
-}
-
-bool playSound(Game& g, u32 at, u32 sound, u32 volume)
-{
-    return g.direct<kPlaySound, playMenuEffectOf>(at, {sound, volume}, entered(at), int32_t(sound), int32_t(volume));
+    draw2d::host::shadedBox(g.app, x, y, width, height, static_cast<const uint32_t*>(colours));
 }
 
 /* ---- The state ---- */
 
 /* 0x445f10's: the dialog closed. */
-Result closeDialogCore(Game& g)
+void closeDialog(App* app)
 {
-    App* app = g.app;
     kCallback.set(app, 0);
     kShown.set(app, 0);
     kKind.set(app, 0);
     kHelpText.set(app, 0);
-    return int32_t(g.eax & ~0xff00u);  // ah cleared on the way
 }
 
 /* ---- Drawing ---- */
@@ -430,15 +364,13 @@ Result closeDialogCore(Game& g)
 /* 0x4438d0's: the dialog's box at `rect`: a frame shaded from corner to
  * corner, fading in with the dialog, and the box's art 14 pixels out to the
  * left and 7 up -- a quad of the pause screens' art in a race. */
-Result drawBoxCore(Game& g, u32 esp, u32 rect)
+void drawBoxCore(Game& g, u32 rect)
 {
     App* app = g.app;
-    ThreadState& ts = g.ts;
-    const u32 at = esp - 24 - 0x20;
-    const int32_t x = chop(ts, load(app, rect + kLeft));
-    const int32_t y = chop(ts, load(app, rect + kTop));
-    const int32_t width = chop(ts, fp::sub(load(app, rect + kRight), load(app, rect + kLeft)));
-    const int32_t height = chop(ts, fp::sub(load(app, rect + kBottom), load(app, rect + kTop)));
+    const int32_t x = chop(load(app, rect + kLeft));
+    const int32_t y = chop(load(app, rect + kTop));
+    const int32_t width = chop(fp::sub(load(app, rect + kRight), load(app, rect + kLeft)));
+    const int32_t height = chop(fp::sub(load(app, rect + kBottom), load(app, rect + kTop)));
     // The corners' alphas, faded in -- one of them never reaches the end of
     // its fade, which jumps from 16 to 160 as the fade completes.
     const int32_t fade = sdword(app, 0x661064);
@@ -452,38 +384,30 @@ Result drawBoxCore(Game& g, u32 esp, u32 rect)
         corners[2] = alpha + 0x20;
         corners[3] = alpha + 0x10;
     }
-    if (!drawShaded(g, at, x, y, width, height, corners[0], corners[1], corners[2], corners[3]))
-        return {};
+    drawShaded(g, x, y, width, height, corners[0], corners[1], corners[2], corners[3]);
     const u32 colour = fadeAlpha(app) + kWhite;
     if (inRace(app))
     {
-        const int32_t bottom = chop(ts, fp::add(integer(y - 7), Float(63.0)));
-        const int32_t right = chop(ts, fp::add(integer(x - 14), Float(127.0)));
+        const int32_t bottom = chop(fp::add(integer(y - 7), Float(63.0)));
+        const int32_t right = chop(fp::add(integer(x - 14), Float(127.0)));
         // The emblem on the art narrowed for a wide screen, for this one draw.
         dialogEmblem(true);
-        const bool drawn = drawPauseArt(g, at, x - 14, y - 7, right, bottom, kBoxArt, colour);
+        drawPauseArt(g, x - 14, y - 7, right, bottom, kBoxArt, colour);
         dialogEmblem(false);
-        if (!drawn)
-            return {};
-        return int32_t(g.eax);
+        return;
     }
-    GAME_DIRECT(kDrawShape, shapes::drawArt, at, {kBoxShape(app), u32(x - 14), u32(y - 7), colour}, entered(at),
-                int32_t(kBoxShape(app)), x - 14, y - 7, colour);
-    return int32_t(g.eax);
+    shapes::host::drawArt(g.app, int32_t(kBoxShape(app)), x - 14, y - 7, colour);
 }
 
 /* 0x443f40's: the dialog's lines, centred, from 19 pixels below the top of its
  * box at `rect`, 30 pixels apart. */
-Result drawLinesCore(Game& g, u32 esp, int32_t count, u32 lines, u32 rect)
+void drawLinesCore(Game& g, int32_t count, u32 lines, u32 rect)
 {
     App* app = g.app;
-    ThreadState& ts = g.ts;
-    const u32 at = esp - 16 - 0x18;
     const Float halfWidth = fp::mul(fp::sub(load(app, rect + kRight), load(app, rect + kLeft)), Float(0.5));
-    const int32_t top = chop(ts, load(app, rect + kTop)) + 19;
-    const int32_t middle = chop(ts, fp::add(halfWidth, load(app, rect + kLeft)));
-    if (!setFont(g, at))
-        return {};
+    const int32_t top = chop(load(app, rect + kTop)) + 19;
+    const int32_t middle = chop(fp::add(halfWidth, load(app, rect + kLeft)));
+    setFont(app);
     for (int32_t i = 0; i < count; ++i)
     {
         const u32 line = word(app, lines + 4 * u32(i));
@@ -493,25 +417,22 @@ Result drawLinesCore(Game& g, u32 esp, int32_t count, u32 lines, u32 rect)
         u32 colour = kTextColour;
         if (inRace(app))
         {
-            x = chop(ts, fp::add(integer(middle), Float(31.75)));
+            // A quarter of the emblem's 127 to the right, past it; on a wide screen the emblem keeps its 4:3
+            // width (drawBoxCore's squeeze), and so does the step past it.
+            x = chop(fp::add(integer(middle), Float(31.75 * double(driver::fourThreeFactor()))));
             colour = kOpaque | kTextColour;
         }
-        GAME_DIRECT(kDrawText, text::menuTextDrawn, at, {line, u32(x), u32(top + 30 * i), kFont}, at - 4 - 4 * 2,
-                    line, x, top + 30 * i, kFont, int32_t(kAlignCentre), colour);
+        text::host::menuTextDrawn(g.app, textOf(app, line), x, top + 30 * i, kFont, int32_t(kAlignCentre), colour);
     }
-    return int32_t(g.eax);
 }
 
 /* 0x444000's: the dialog's buttons in their boxes, the one highlighted in
  * yellow: the button's art 17 pixels to the left of its text, and a line
  * along its top and its bottom. */
-Result drawButtonsCore(Game& g, u32 esp, int32_t focus)
+void drawButtonsCore(Game& g, int32_t focus)
 {
     App* app = g.app;
-    ThreadState& ts = g.ts;
-    const u32 at = esp - 20 - 0x3c;
-    if (!setFont(g, at))
-        return {};
+    setFont(app);
     for (int32_t i = 0; i < sdword(app, 0x558b30); ++i)
     {
         const u32 text = word(app, kButtons(app) + 4 * u32(i));
@@ -526,74 +447,65 @@ Result drawButtonsCore(Game& g, u32 esp, int32_t focus)
         const int32_t artX = b.x - 17, artY = b.y + 1;
         if (inRace(app))
         {
-            const int32_t artBottom = chop(ts, fp::add(integer(artY), Float(19.0)));
-            const int32_t artRight = chop(ts, fp::add(integer(artX), Float(16.0)));
-            if (!drawPauseArt(g, at, artX, artY, artRight, artBottom, focused ? kFocusArt : kButtonArt, white)
-                || !drawShaded(g, at, b.x - 3, b.y + 1, b.width + 8, 1, edge, solid, solid, edge))
-                return {};
-            const int32_t bottom = chop(ts, fp::add(integer(b.y), Float(19.0)));
-            if (!drawShaded(g, at, b.x - 7, bottom, b.width + 8, 1, edge, solid, solid, edge))
-                return {};
+            const int32_t artBottom = chop(fp::add(integer(artY), Float(19.0)));
+            const int32_t artRight = chop(fp::add(integer(artX), Float(16.0)));
+            drawPauseArt(g, artX, artY, artRight, artBottom, focused ? kFocusArt : kButtonArt, white);
+            drawShaded(g, b.x - 3, b.y + 1, b.width + 8, 1, edge, solid, solid, edge);
+            const int32_t bottom = chop(fp::add(integer(b.y), Float(19.0)));
+            drawShaded(g, b.x - 7, bottom, b.width + 8, 1, edge, solid, solid, edge);
         }
         else
         {
             const u32 art = focused ? kFocusShape(app) : kButtonShape(app);
-            if (!g.direct<kDrawShape, shapes::drawArt>(at, {art, u32(artX), u32(artY), white}, entered(at),
-                                                       int32_t(art), int32_t(artX), int32_t(artY), white)
-                || !drawShaded(g, at, b.x - 3, b.y + 1, b.width + 8, 1, edge, solid, solid, edge)
-                || !drawShaded(g, at, b.x - 3, b.y + 16, b.width + 5, 1, edge, solid, solid, edge))
-                return {};
+            shapes::host::drawArt(g.app, int32_t(art), int32_t(artX), int32_t(artY), white);
+            drawShaded(g, b.x - 3, b.y + 1, b.width + 8, 1, edge, solid, solid, edge);
+            drawShaded(g, b.x - 3, b.y + 16, b.width + 5, 1, edge, solid, solid, edge);
         }
         const u32 textColour = focused ? kFocusColour : kTextColour;
-        GAME_DIRECT(kDrawText, text::menuTextDrawn, at, {text, u32(b.x), u32(b.y), kFont}, at - 4 - 4 * 2, text,
+        text::host::menuTextDrawn(g.app, textOf(app, text),
                     int32_t(b.x), int32_t(b.y), kFont, int32_t(kAlignLeft), textColour);
     }
-    return int32_t(g.eax);
 }
 
 /* 0x444350's: the line typed in, centred 90 pixels above the bottom of the
  * dialog's box at `rect`, with a blinking cursor after it: in the menus on a
  * field of its own (once the dialog is faded in), its end shown when it is
  * too long for the field. */
-Result drawEditFieldCore(Game& g, u32 esp, u32 rect)
+void drawEditFieldCore(Game& g, u32 rect)
 {
     App* app = g.app;
-    ThreadState& ts = g.ts;
-    const u32 at = esp - 24 - 0x14;
-    GAME_DIRECT(kTextWidth, text::menuTextWidth, at, {kEditText, kFont}, entered(at), kEditText, kFont);
-    const int32_t width = int32_t(g.eax);
-    const int32_t middle = chop(ts, fp::add(load(app, rect + kLeft), load(app, rect + kRight))) / 2;
-    const int32_t y = chop(ts, fp::add(fp::add(load(app, rect + kBottom), Float(-30.0)), Float(-60.0)));
+    const int32_t typedWidth = text::host::menuTextWidth(g.app, textOf(app, kEditText), kFont);
+    const int32_t width = int32_t(typedWidth);
+    const int32_t middle = chop(fp::add(load(app, rect + kLeft), load(app, rect + kRight))) / 2;
+    const int32_t y = chop(fp::add(fp::add(load(app, rect + kBottom), Float(-30.0)), Float(-60.0)));
     int32_t x = middle - width / 2 - 3;
     if (!inRace(app))
     {
-        const int32_t span = chop(ts, fp::sub(load(app, rect + kRight), load(app, rect + kLeft)));
+        const int32_t span = chop(fp::sub(load(app, rect + kRight), load(app, rect + kLeft)));
         const int32_t fieldWidth = sdword(app, 0x661070);
-        const int32_t fieldX = chop(ts, load(app, rect + kLeft)) + (span - fieldWidth) / 2;
+        const int32_t fieldX = chop(load(app, rect + kLeft)) + (span - fieldWidth) / 2;
         const int32_t fade = sdword(app, 0x661064);
         const u32 colour = (u32(int32_t(u32(fade) * 60) / 255) << 24) + 0x20;
         if (fade >= 255)
         {
             const uint32_t colours[4] = {colour, colour, colour, colour};
-            GAME_DIRECT(kFieldBox, draw2d::drawFieldBoxOf, at, {u32(fieldX), u32(y - 1), u32(fieldWidth), 20},
-                        at - 4 - 4 * 4, fieldX, y - 1, fieldWidth, 20, colours);
+            draw2d::host::drawFieldBox(g.app, fieldX, y - 1, fieldWidth, 20, static_cast<const uint32_t*>(colours));
         }
     }
-    if (!setFont(g, at))
-        return {};
-    GAME_DIRECT(kTextWidth, text::menuTextWidth, at, {kEditText, kFont}, entered(at), kEditText, kFont);
-    const int32_t shownWidth = int32_t(g.eax);
+    setFont(app);
+    const int32_t shownTextWidth = text::host::menuTextWidth(g.app, textOf(app, kEditText), kFont);
+    const int32_t shownWidth = int32_t(shownTextWidth);
     const int32_t fieldWidth = sdword(app, 0x661070);
     if (shownWidth > fieldWidth)
     {
         // Its end in the field, what goes past the field's left edge clipped.
-        const int32_t fieldMiddle = chop(ts, fp::add(load(app, rect + kLeft), load(app, rect + kRight))) / 2;
+        const int32_t fieldMiddle = chop(fp::add(load(app, rect + kLeft), load(app, rect + kRight))) / 2;
         const int32_t clip = fieldMiddle - fieldWidth / 2;
         x = fieldWidth / 2 + fieldMiddle - shownWidth - 7;
         if (!inRace(app))
-            GAME_DIRECT(kSetClip, graphics::clipSet, at, {}, nfs::s32(clip), 0, nfs::s32(640 - clip), 480);
+            graphics::clipSet(g.app, nfs::s32(clip), 0, nfs::s32(640 - clip), 480);
     }
-    GAME_DIRECT(kDrawText, text::menuTextDrawn, at, {kEditText, u32(x), u32(y), kFont}, at - 4 - 4 * 2, kEditText,
+    text::host::menuTextDrawn(g.app, textOf(app, kEditText),
                 x, y, kFont, int32_t(kAlignLeft), kFocusColour);
     const int32_t blink = int32_t(kCursorBlink(app) + 1) % 25;
     kCursorBlink.set(app, u32(blink));
@@ -601,33 +513,28 @@ Result drawEditFieldCore(Game& g, u32 esp, u32 rect)
     {
         const int32_t cursorX = width + x;
         if (inRace(app))
-            GAME_DIRECT(kDrawText, text::menuTextDrawn, at, {kCursor, u32(cursorX), u32(y), kFont}, at - 4 - 4 * 2,
-                        kCursor, cursorX, y, kFont, int32_t(kAlignLeft), kFocusColour);
+        {
+            text::host::menuTextDrawn(g.app, textOf(app, kCursor), cursorX, y, kFont, int32_t(kAlignLeft), kFocusColour);
+        }
         else
         {
             const u32 colour = fadeAlpha(app) + kFocusColour;
-            if (!drawShaded(g, at, cursorX, y + 13, 7, 1, colour, colour, colour, colour))
-                return {};
+            drawShaded(g, cursorX, y + 13, 7, 1, colour, colour, colour, colour);
         }
     }
     if (!inRace(app))
-        GAME_DIRECT(kSetClip, graphics::clipSet, at, {}, 0, 0, 640, 480);
-    return int32_t(g.eax);
+        graphics::clipSet(g.app, 0, 0, 640, 480);
 }
 
 /* 0x445380's: the list's entries, each with its light: green ticked, red not
  * -- in a race a square of colour -- and the name after it, yellow the one
  * highlighted. */
-Result drawListCore(Game& g, u32 esp)
+void drawListCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 24 - 0x14;
-    // The light's size, as the art last said: 10 by 10 until it does.
-    const u32 lightWidth = at + 0x10, lightHeight = at + 0xc;  // [ebp - 4], [ebp - 8]
-    app->getMemory<uint16_t>(lightWidth) = 10;
-    app->getMemory<uint16_t>(lightHeight) = 10;
-    if (!setFont(g, at))
-        return {};
+    // The light's size ([ebp - 4], [ebp - 8]), as the art last said: 10 by 10 until it does.
+    int16_t lightWidth = 10, lightHeight = 10;
+    setFont(app);
     for (int32_t i = 0; i < int32_t(kListCount(app)); ++i)
     {
         const u32 name = word(app, kListNames(app) + 4 * u32(i));
@@ -640,35 +547,31 @@ Result drawListCore(Game& g, u32 esp)
         const u32 tick = word(app, kListTicks(app) + 4 * u32(i));
         if (inRace(app))
         {
-            const int32_t lightW = app->getMemory<int16_t>(lightWidth), lightH = app->getMemory<int16_t>(lightHeight);
-            GAME_DIRECT(kFillRect, draw2d::filled, at, {u32(b.x), u32(b.y), u32(lightW), u32(lightH)},
-                        at - 4 - 4, int32_t(b.x), int32_t(b.y), lightW, lightH,
-                        tick != 0 && word(app, tick) != 0 ? 0x8000u : 0x800000u);
+            const int32_t lightW = lightWidth, lightH = lightHeight;
+            draw2d::host::filled(g.app, int32_t(b.x), int32_t(b.y), lightW, lightH,
+                        tick != 0 && placeAt<u32>(app, tick) != 0 ? 0x8000u : 0x800000u);
         }
         else
         {
             const u32 white = fadeAlpha(app) + kWhite;
-            if (tick != 0 && word(app, tick) != 0)
-                GAME_DIRECT(kDrawShape, shapes::drawArt, at, {kTickedShape(app), u32(b.x - 1), u32(b.y + 3), white},
-                            entered(at), int32_t(kTickedShape(app)), int32_t(b.x - 1), int32_t(b.y + 3), white);
+            if (tick != 0 && placeAt<u32>(app, tick) != 0)
+                shapes::host::drawArt(g.app, int32_t(kTickedShape(app)), int32_t(b.x - 1), int32_t(b.y + 3), white);
             else
-                GAME_DIRECT(kDrawShape, shapes::drawArt, at,
-                            {kUntickedShape(app), u32(b.x), u32(tick != 0 ? b.y + 2 : b.y), white}, entered(at),
-                            int32_t(kUntickedShape(app)), int32_t(b.x), int32_t(tick != 0 ? b.y + 2 : b.y), white);
-            GAME_DIRECT(kShapeSize, shapes::shapeSizeOf, at, {}, int32_t(kTickedShape(app)), lightWidth, lightHeight);
+                shapes::host::drawArt(g.app, int32_t(kUntickedShape(app)), int32_t(b.x), int32_t(tick != 0 ? b.y + 2 : b.y), white);
+            // The light's size, as the art says.
+            shapes::host::shapeSize(app, int32_t(kTickedShape(app)), lightWidth, lightHeight);
         }
-        const int32_t nameX = int32_t(b.x + app->getMemory<int16_t>(lightWidth));
-        GAME_DIRECT(kDrawText, text::menuTextDrawn, at, {name, u32(nameX), u32(b.y), kFont}, at - 4 - 4 * 2, name,
+        const int32_t nameX = int32_t(b.x + lightWidth);
+        text::host::menuTextDrawn(g.app, textOf(app, name),
                     nameX, int32_t(b.y), kFont, int32_t(kAlignLeft), colour);
     }
-    return int32_t(g.eax);
 }
 
 /* ---- The pointer ---- */
 
 /* 0x4445d0's, 0x4451d0's: the button or entry under the pointer, -1 for none.
  * In the menus a box reaches 15 pixels further left and 10 right. */
-Result underMouseCore(Game& g, u32 boxes, int32_t count)
+int32_t underMouseCore(Game& g, u32 boxes, int32_t count)
 {
     App* app = g.app;
     const int32_t x = sdword(app, 0x55e5e4), y = sdword(app, 0x55e5e8);
@@ -683,66 +586,57 @@ Result underMouseCore(Game& g, u32 boxes, int32_t count)
     return -1;
 }
 
-Result buttonUnderMouseCore(Game& g)
+int32_t buttonUnderMouseCore(Game& g)
 {
     return underMouseCore(g, kButtonBoxes, sdword(g.app, 0x558b30));
 }
 
-Result entryUnderMouseCore(Game& g)
+int32_t entryUnderMouseCore(Game& g)
 {
     return underMouseCore(g, kEntryBoxes, int32_t(kListCount(g.app)));
 }
 
 /* 0x445160's: the pointer moved onto the bottom right of an entry's box. */
-Result pointAtEntryCore(Game& g, u32 esp, int32_t index)
+void pointAtEntryCore(Game& g, int32_t index)
 {
     App* app = g.app;
     if (index < 0 || index >= int32_t(kListCount(app)))
-        return index;
+        return;
     const Box b = box(app, kEntryBoxes, index);
     kMouseX.set(app, u32(b.x + b.width - 2));
     kMouseY.set(app, u32(b.y + b.height - 2));
-    GAME_DIRECT(0x49bfc0, frontend::screen::setPointer, esp - 12, {kMouseX(app), kMouseY(app)}, kMouseX(app), kMouseY(app));
-    return int32_t(g.eax);
+    frontend::screen::setPointer(g.app, kMouseX(app), kMouseY(app));
 }
 
 /* The button under the pointer highlighted, with a tick when it changes; none
  * when the pointer is on no button. */
-Result followPointer(Game& g, u32 at)
+void followPointer(Game& g)
 {
     App* app = g.app;
-    NEEDED(found, buttonUnderMouseCore(g));
-    g.eax = u32(*found);
-    const int32_t under = *found;
+    const int32_t under = buttonUnderMouseCore(g);
     if (under < 0 || under >= sdword(app, 0x558b30))
     {
         kFocus.set(app, u32(-1));
-        return 0;
+        return;
     }
     if (under != sdword(app, 0x558b3c))
-        GAME_DIRECT(kPlaySound, playMenuEffectOf, at, {kSoundMove, kVolumeTick}, entered(at), int32_t(kSoundMove), int32_t(kVolumeTick));
+        playMenuEffectOf(g.app, int32_t(kSoundMove), int32_t(kVolumeTick));
     kFocus.set(app, u32(under));
-    return 0;
 }
 
 /* 0x445ac0's: the help box over a dialog, for the button or list entry the
  * pointer has rested on for 100 ticks: its line of help, beside the pointer
  * (kept on the 640x480 screen), wrapped at 330 pixels, fading in and out. */
-Result drawDialogHelpCore(Game& g, u32 esp)
+void drawDialogHelpCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 24 - 8;
     if (kButtonHelp(app) == 0 && kListHelp(app) == 0)
-        return int32_t(g.eax);
-    NEEDED(button, buttonUnderMouseCore(g));
-    g.eax = u32(*button);
-    int32_t under = *button;
+        return;
+    int32_t under = buttonUnderMouseCore(g);
     int32_t over = 0;
     if (under == -1)
     {
-        NEEDED(entry, entryUnderMouseCore(g));
-        g.eax = u32(*entry);
-        under = *entry;
+        under = entryUnderMouseCore(g);
         over = under != -1 ? 1 : -1;
     }
     kHelpOver.set(app, u32(over));
@@ -765,11 +659,13 @@ Result drawDialogHelpCore(Game& g, u32 esp)
             kHelpText.set(app, 0);
             if (help != 0)
                 kHelpText.set(app, word(app, help + 4 * u32(under)));
-            // The box: the text's size, wrapped, and a margin.
-            const u32 width = at, height = at + 4;  // [ebp - 8], [ebp - 4]
-            GAME_DIRECT(kTextBox, text::boxMeasured, at, {}, at - 4 - 4 * 2, kHelpText(app), kFont, int32_t(kHelpWrap),
-                        width, height, 0);
-            const int32_t w = sdword(app, width) + 7, h = sdword(app, height) + 3;
+            // The box: the text's size, wrapped (the original's frame locals; an empty text's width,
+            // which the code reads unset, 0: port_text.h, host::boxMeasured), and a margin.
+            int32_t width = 0, height = 0;
+            text::host::boxMeasured(g.app, textOf(app, kHelpText(app)), kFont, int32_t(kHelpWrap), &width, &height,
+                 static_cast<int32_t*>(nullptr));
+            const int32_t w = width + 7;
+            const int32_t h = height + 3;
             kHelpX.set(app, kMouseX(app));
             kHelpWidth.set(app, u32(w));
             kHelpHeight.set(app, u32(h));
@@ -804,31 +700,31 @@ Result drawDialogHelpCore(Game& g, u32 esp)
         kDrawColour.set(app, alpha);
         const u32 x = kHelpX(app), y = kHelpY(app);
         const u32 w = kHelpWidth(app), h = kHelpHeight(app);
-        GAME_DIRECT(kFillBox, draw2d::gradient, at, {x, y, x + w, y + h}, at - 4 - 4 * 2, int32_t(x), int32_t(y),
+        draw2d::host::gradient(g.app, int32_t(x), int32_t(y),
                     int32_t(x + w), int32_t(y + h), alpha + kHelpDepth, alpha + kHelpBoxColour);
-        GAME_DIRECT(kBoxBorder, draw2d::outline, at, {x, y, w, h}, at - 4 - 4, int32_t(x), int32_t(y), int32_t(w),
+        draw2d::host::outline(g.app, int32_t(x), int32_t(y), int32_t(w),
                     int32_t(h), alpha);
         if (inRace(app))
-            GAME_DIRECT(kDrawText, text::menuTextDrawn, at, {kHelpText(app), x, y, kFont}, at - 4 - 4 * 2,
-                        kHelpText(app), int32_t(x), int32_t(y), kFont, int32_t(kAlignLeft), kHelpTextColour);
+        {
+            text::host::menuTextDrawn(g.app, textOf(app, kHelpText(app)), int32_t(x), int32_t(y), kFont, int32_t(kAlignLeft), kHelpTextColour);
+        }
         else
-            GAME_DIRECT(kDrawTextWrapped, text::wrappedBoxDrawn, at, {}, at - 4 - 4 * 6, kHelpText(app), kFont, 8,
-                        int32_t(x + 7), int32_t(y), int32_t(kHelpWrap), 0, 0, 0, 0);
+            text::host::wrappedBoxDrawn(g.app, textOf(app, kHelpText(app)), kFont, u32(8), int32_t(x + 7), int32_t(y),
+                 int32_t(kHelpWrap), static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr),
+                 static_cast<int32_t*>(nullptr), 0);
         kDrawColour.set(app, kOpaque);
     }
     kHelpAlpha.set(app, kFloatOne);
-    return int32_t(g.eax);
 }
 
 /* ---- A question ---- */
 
 /* 0x444910's: a key for a question: Enter or Escape answers it, the arrows
  * move the highlight round its buttons. */
-Result questionKeyCore(Game& g, u32 esp, uint16_t key)
+int32_t questionKeyCore(Game& g, uint16_t key)
 {
     App* app = g.app;
-    const u32 at = esp - 12;
-    const int32_t last = sdword(app, 0x558b30) - 1;
+    const int32_t lastButton = sdword(app, 0x558b30) - 1;
     int32_t focus = sdword(app, 0x558b3c);
     switch (key)
     {
@@ -840,52 +736,47 @@ Result questionKeyCore(Game& g, u32 esp, uint16_t key)
     case kKeyLeft:
         focus = int32_t(u32(focus) - 1);
         if (focus < 0)
-            focus = last;
+            focus = lastButton;
         break;
     case kKeyDown:
     case kKeyRight:
         focus = int32_t(u32(focus) + 1);
-        if (focus > last)
+        if (focus > lastButton)
             focus = 0;
         break;
     default:
         return 0;
     }
     kFocus.set(app, u32(focus));
-    GAME_DIRECT(0x444570, frontend::dialogs::pointAtButton, at, {}, u32(focus));
+    frontend::dialogs::pointAtButton(g.app, u32(focus));
     return 0;
 }
 
 /* 0x4449d0's: a question's pass: the button under the pointer highlighted,
  * the box, the lines and the buttons drawn. */
-Result questionPassCore(Game& g, u32 esp)
+int32_t questionPassCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 16;
     kListFocus.set(app, u32(-1));
-    NEEDED(followed, followPointer(g, at));
-    NEEDED(box, drawBoxCore(g, entered(at), kRect));
-    g.eax = u32(*box);
-    NEEDED(lines, drawLinesCore(g, entered(at), sdword(app, 0x558b1c), kLines(app), kRect));
-    g.eax = u32(*lines);
-    NEEDED(buttons, drawButtonsCore(g, entered(at), sdword(app, 0x558b3c)));
-    g.eax = u32(*buttons);
+    followPointer(g);
+    drawBoxCore(g, kRect);
+    drawLinesCore(g, sdword(app, 0x558b1c), kLines(app), kRect);
+    drawButtonsCore(g, sdword(app, 0x558b3c));
     return 0;
 }
 
 /* ---- A message ---- */
 
 /* 0x444a60's: the message to go on the next pass. */
-Result endMessageCore(Game& g)
+void endMessage(App* app)
 {
-    kMessageTime.set(g.app, 1);
-    kMessageOpened.set(g.app, 0);
-    return int32_t(g.eax);
+    kMessageTime.set(app, 1);
+    kMessageOpened.set(app, 0);
 }
 
 /* 0x444b20's: a key for a message, when keys answer it: Enter, Escape, or the
  * space bar. */
-Result messageKeyCore(Game& g, uint16_t key)
+int32_t messageKeyCore(Game& g, uint16_t key)
 {
     if (kMessageKeys(g.app) == 0)
         return 0;
@@ -904,15 +795,12 @@ Result messageKeyCore(Game& g, uint16_t key)
 
 /* 0x444b60's: a message's pass: the box and the lines drawn, and the answer
  * kAnswerTimedOut once its time has gone by. */
-Result messagePassCore(Game& g, u32 esp)
+int32_t messagePassCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 16;
     kListFocus.set(app, u32(-1));
-    NEEDED(box, drawBoxCore(g, entered(at), kRect));
-    g.eax = u32(*box);
-    NEEDED(lines, drawLinesCore(g, entered(at), sdword(app, 0x558b1c), kLines(app), kRect));
-    g.eax = u32(*lines);
+    drawBoxCore(g, kRect);
+    drawLinesCore(g, sdword(app, 0x558b1c), kLines(app), kRect);
     const int32_t time = sdword(app, 0x558b48);
     if (time <= 0)
         return 0;
@@ -928,11 +816,10 @@ Result messagePassCore(Game& g, u32 esp)
  * Right move the highlight round the buttons, Backspace takes the last
  * character off and Delete the lot; any other character the mode allows goes
  * on the end while there is room (0x443810). */
-Result editKeyCore(Game& g, u32 esp, u32 key)
+int32_t editKeyCore(Game& g, u32 key)
 {
     App* app = g.app;
-    const u32 at = esp - 24;
-    const int32_t last = sdword(app, 0x558b30) - 1;
+    const int32_t lastButton = sdword(app, 0x558b30) - 1;
     int32_t focus = sdword(app, 0x558b3c);
     switch (uint16_t(key))
     {
@@ -951,19 +838,19 @@ Result editKeyCore(Game& g, u32 esp, u32 key)
     case kKeyLeft:
         focus = int32_t(u32(focus) - 1);
         if (focus < 0)
-            focus = last;
+            focus = lastButton;
         kFocus.set(app, u32(focus));
-        GAME_DIRECT(0x444570, frontend::dialogs::pointAtButton, at, {}, u32(focus));
+        frontend::dialogs::pointAtButton(g.app, u32(focus));
         return 0;
     case kKeyRight:
         focus = int32_t(u32(focus) + 1);
-        if (last < focus)
+        if (lastButton < focus)
             focus = 0;
         kFocus.set(app, u32(focus));
-        GAME_DIRECT(0x444570, frontend::dialogs::pointAtButton, at, {}, u32(focus));
+        frontend::dialogs::pointAtButton(g.app, u32(focus));
         return 0;
     case kKeyDelete:
-        GAME_DIRECT(kMemset, watcom::clib::memset, at, {kEditText, 0, kEditSize}, kEditText, u32(0), u32(kEditSize));
+        crt::memset(g.app, kEditText, u32(0), u32(kEditSize));
         kEditLength.set(app, 0);
         return 0;
     default:
@@ -971,13 +858,13 @@ Result editKeyCore(Game& g, u32 esp, u32 key)
     }
     if (sdword(app, 0x558b54) <= sdword(app, 0x558b50) && kReplaceOnKey(app) == 0)
         return 0;
-    GAME_DIRECT(0x443810, frontend::menua::characterAllowed, at, {key & 0xff, kEditMode(app)}, key & 0xff, kEditMode(app));
-    if ((g.eax & 0xff) == 0)
+    const u32 allowed = frontend::menulists::characterAllowed(g.app, key & 0xff, kEditMode(app));
+    if ((allowed & 0xff) == 0)
         return 0;
     if (kReplaceOnKey(app) != 0)
     {
         kReplaceOnKey.set(app, 0);
-        GAME_DIRECT(kMemset, watcom::clib::memset, at, {kEditText, 0, kEditSize}, kEditText, u32(0), u32(kEditSize));
+        crt::memset(g.app, kEditText, u32(0), u32(kEditSize));
         kEditLength.set(app, 0);
     }
     const u32 length = kEditLength(app) + 1;
@@ -987,20 +874,15 @@ Result editKeyCore(Game& g, u32 esp, u32 key)
 }
 
 /* 0x4450c0's: the pass of a dialog to type in: as a question's, and the field. */
-Result editPassCore(Game& g, u32 esp)
+int32_t editPassCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 16;
     kListFocus.set(app, u32(-1));
-    NEEDED(followed, followPointer(g, at));
-    NEEDED(box, drawBoxCore(g, entered(at), kRect));
-    g.eax = u32(*box);
-    NEEDED(lines, drawLinesCore(g, entered(at), sdword(app, 0x558b1c), kLines(app), kRect));
-    g.eax = u32(*lines);
-    NEEDED(field, drawEditFieldCore(g, entered(at), kRect));
-    g.eax = u32(*field);
-    NEEDED(buttons, drawButtonsCore(g, entered(at), sdword(app, 0x558b3c)));
-    g.eax = u32(*buttons);
+    followPointer(g);
+    drawBoxCore(g, kRect);
+    drawLinesCore(g, sdword(app, 0x558b1c), kLines(app), kRect);
+    drawEditFieldCore(g, kRect);
+    drawButtonsCore(g, sdword(app, 0x558b3c));
     return 0;
 }
 
@@ -1008,12 +890,10 @@ Result editPassCore(Game& g, u32 esp)
 
 /* 0x4452d0's: the list's entries' boxes, from (kListX, kListY) down, 18 pixels
  * each (30 in a race).  Six entries or more get none. */
-Result placeEntriesCore(Game& g, u32 esp, int32_t count, u32 names)
+void placeEntriesCore(Game& g, int32_t count, u32 names)
 {
     App* app = g.app;
-    const u32 at = esp - 16 - 8;
-    if (!setFont(g, at))
-        return {};
+    setFont(app);
     const int32_t x = sdword(app, 0x558c74);
     int32_t y = sdword(app, 0x558c78);
     for (int32_t i = 0; i < count && count < kMaxEntries; ++i)
@@ -1022,8 +902,8 @@ Result placeEntriesCore(Game& g, u32 esp, int32_t count, u32 names)
         int32_t width = 0;
         if (name != 0)
         {
-            GAME_DIRECT(kTextWidth, text::menuTextWidth, at, {name, kFont}, entered(at), name, kFont);
-            width = int32_t(g.eax);
+            const int32_t nameWidth = text::host::menuTextWidth(g.app, textOf(app, name), kFont);
+            width = int32_t(nameWidth);
         }
         setBoxField(app, kEntryBoxes, i, 4, width);
         setBoxField(app, kEntryBoxes, i, 2, x);
@@ -1031,26 +911,25 @@ Result placeEntriesCore(Game& g, u32 esp, int32_t count, u32 names)
         setBoxField(app, kEntryBoxes, i, 6, inRace(app) ? 30 : 18);
         y += box(app, kEntryBoxes, i).height;
     }
-    return int32_t(g.eax);
 }
 
 /* 0x445750's: a list opened: lines, the entries to tick below them, and
  * buttons below those, in a row or, with `column`, one above the other.
  * Nothing without lines, entries, ticks or buttons, with ten buttons or more,
- * or six entries or more. */
-Result openListCore(Game& g, u32 esp, u32 lineCount, u32 lines, int32_t entryCount, u32 names, u32 ticks,
+ * or six entries or more.  The three boxes the layout puts the lines, the
+ * buttons and the entries in ([ebp - 0x68], [ebp - 0x58], [ebp - 0x48] in the
+ * code) are host Rects. */
+int32_t openListCore(Game& g, u32 lineCount, u32 lines, int32_t entryCount, u32 names, u32 ticks,
                     u32 entryHelp, int32_t buttonCount, u32 buttons, u32 buttonHelp, int32_t focus,
                     u32 column, u32 callback)
 {
     App* app = g.app;
-    ThreadState& ts = g.ts;
-    const u32 at = esp - 12 - 0x68;
     kListHelp.set(app, 0);
     kHelpText.set(app, 0);
     kButtonHelp.set(app, 0);
     if (lineCount == 0 || lines == 0 || entryCount == 0 || names == 0 || ticks == 0 || buttonCount == 0 || buttons == 0
         || buttonCount >= kMaxButtons || entryCount >= kMaxEntries)
-        return int32_t(g.eax);
+        return int32_t(lineCount);  // a refused open gives the count back
     kLineCount.set(app, lineCount);
     kKind.set(app, kList);
     kShown.set(app, 1);
@@ -1070,49 +949,50 @@ Result openListCore(Game& g, u32 esp, u32 lineCount, u32 lines, int32_t entryCou
         focus = buttonCount - 1;
     kFocus.set(app, u32(focus));
 
-    const u32 linesRect = at, buttonsRect = at + 0x10;  // [ebp - 0x68], [ebp - 0x58]
-    const u32 listRect = at + 0x20;                     // [ebp - 0x48]
+    frontend::dialogs::Rect linesRect{}, buttonsRect{}, listRect{};
+    using frontend::dialogs::host::buttonRowBox;
+    using frontend::dialogs::host::linesBox;
     if (column != 0)
     {
-        GAME_DIRECT(0x443a90, frontend::dialogs::linesBox, at - 4, {}, kLineCount(app), kLines(app), 0, 0, linesRect);
-        GAME_DIRECT(0x443a90, frontend::dialogs::linesBox, at - 4, {}, kButtonCount(app), kButtons(app), 0, 0, buttonsRect);
+        linesBox(g.app, kLineCount(app), kLines(app), 0u, 0u, linesRect);
+        linesBox(g.app, kButtonCount(app), kButtons(app), 0u, 0u, buttonsRect);
     }
     else
     {
-        GAME_DIRECT(0x443a90, frontend::dialogs::linesBox, at - 4, {}, kLineCount(app), kLines(app), 1, 0, linesRect);
-        GAME_DIRECT(0x443c00, frontend::dialogs::buttonRowBox, at, {}, kButtonCount(app), kButtons(app), buttonsRect);
+        linesBox(g.app, kLineCount(app), kLines(app), 1u, 0u, linesRect);
+        buttonRowBox(g.app, kButtonCount(app), kButtons(app), buttonsRect);
     }
-    GAME_DIRECT(0x443a90, frontend::dialogs::linesBox, at - 4, {}, u32(entryCount), names, 0, 0, listRect);
+    linesBox(g.app, u32(entryCount), names, 0u, 0u, listRect);
 
     // The three boxes put together round the lines' middle, as wide as the
     // widest; the entries 18 pixels each and a margin.
-    const Float linesWidth = fp::sub(load(app, linesRect + kRight), load(app, linesRect + kLeft));
-    const Float linesHeight = fp::sub(load(app, linesRect + kBottom), load(app, linesRect + kTop));
+    const Float linesWidth = fp::sub(Float(linesRect.right), Float(linesRect.left));
+    const Float linesHeight = fp::sub(Float(linesRect.bottom), Float(linesRect.top));
     const float linesWidthF = float(linesWidth);
     const Float halfLinesWidth = fp::mul(linesWidth, Float(0.5));
     const float linesHeightF = float(linesHeight);
     const Float halfLinesHeight = fp::mul(Float(0.5), linesHeight);
-    const float listWidthF = float(fp::sub(load(app, listRect + kRight), load(app, listRect + kLeft)));
-    const float buttonsWidthF = float(fp::sub(load(app, buttonsRect + kRight), load(app, buttonsRect + kLeft)));
-    const float buttonsHeightF = float(fp::sub(load(app, buttonsRect + kBottom), load(app, buttonsRect + kTop)));
-    const float middleXF = float(fp::add(load(app, linesRect + kLeft), halfLinesWidth));
+    const float listWidthF = float(fp::sub(Float(listRect.right), Float(listRect.left)));
+    const float buttonsWidthF = float(fp::sub(Float(buttonsRect.right), Float(buttonsRect.left)));
+    const float buttonsHeightF = float(fp::sub(Float(buttonsRect.bottom), Float(buttonsRect.top)));
+    const float middleXF = float(fp::add(Float(linesRect.left), halfLinesWidth));
     const float listHeightF = float(integer(18 * entryCount + 20));
-    const float middleYF = float(fp::add(load(app, linesRect + kTop), halfLinesHeight));
+    const float middleYF = float(fp::add(Float(linesRect.top), halfLinesHeight));
     float width, height;
     if (column != 0)
     {
         height = float(fp::add(fp::add(fp::add(Float(linesHeightF), Float(buttonsHeightF)), Float(listHeightF)), Float(-15.0)));
-        width = above(ts, Float(buttonsWidthF), Float(linesWidthF)) ? buttonsWidthF : linesWidthF;
-        if (below(ts, Float(width), Float(listWidthF)))
+        width = above(Float(buttonsWidthF), Float(linesWidthF)) ? buttonsWidthF : linesWidthF;
+        if (below(Float(width), Float(listWidthF)))
             width = listWidthF;
-        kButtonsX.set(app, u32(chop(ts, Float(middleXF))));
+        kButtonsX.set(app, u32(chop(Float(middleXF))));
     }
     else
     {
         const Float halfRow = fp::mul(fp::add(Float(buttonsWidthF), Float(-30.0)), Float(0.5));
-        kButtonsX.set(app, u32(chop(ts, fp::sub(Float(middleXF), halfRow))));
-        width = above(ts, Float(buttonsWidthF), Float(linesWidthF)) ? buttonsWidthF : linesWidthF;
-        if (below(ts, Float(width), Float(listWidthF)))
+        kButtonsX.set(app, u32(chop(fp::sub(Float(middleXF), halfRow))));
+        width = above(Float(buttonsWidthF), Float(linesWidthF)) ? buttonsWidthF : linesWidthF;
+        if (below(Float(width), Float(listWidthF)))
             width = listWidthF;
         height = float(fp::add(Float(linesHeightF), Float(listHeightF)));
     }
@@ -1126,25 +1006,23 @@ Result openListCore(Game& g, u32 esp, u32 lineCount, u32 lines, int32_t entryCou
     // The entries: 15 pixels in from the list's own box, 35 below the lines'
     // top and 30 a line.
     const Float listLeft = fp::sub(middleX, halfListWidth);
-    kListX.set(app, u32(chop(ts, fp::add(listLeft, Float(15.0)))));
+    kListX.set(app, u32(chop(fp::add(listLeft, Float(15.0)))));
     const Float top = Float(floatAt(app, kRect + kTop));
-    kListY.set(app, u32(chop(ts, fp::add(integer(30 * int32_t(kLineCount(app))), fp::add(top, Float(35.0))))));
+    kListY.set(app, u32(chop(fp::add(integer(30 * int32_t(kLineCount(app))), fp::add(top, Float(35.0))))));
 
-    NEEDED(placed, placeEntriesCore(g, entered(at), int32_t(byteAt(app, 0x558c64)), kListNames(app)));
-    g.eax = u32(*placed);
-    GAME_DIRECT(0x443d20, frontend::dialogs::placeButtons, at, {}, kButtonCount(app), kButtons(app), column, kRect);
-    GAME_DIRECT(0x444570, frontend::dialogs::pointAtButton, at, {}, kFocus(app));
-    kCallback.set(app, callback);
-    return int32_t(g.eax);
+    placeEntriesCore(g, int32_t(byteAt(app, 0x558c64)), kListNames(app));
+    frontend::dialogs::placeButtons(app, kButtonCount(app), kButtons(app), column, kRect);
+    const u32 pointerSet = frontend::dialogs::pointAtButton(g.app, kFocus(app));
+    kCallback.set(app, callback);  // an ID (menu_handlers.h)
+    return int32_t(pointerSet);
 }
 
 /* 0x445520's: a key for a list: Up and Down move the highlight round its
  * entries, Left and Right round its buttons; Enter ticks the entry
  * highlighted and answers, as Escape does. */
-Result listKeyCore(Game& g, u32 esp, uint16_t key)
+int32_t listKeyCore(Game& g, uint16_t key)
 {
     App* app = g.app;
-    const u32 at = esp - 24;
     const int32_t entries = byteAt(app, 0x558c64);
     const int32_t buttons = sdword(app, 0x558b30);
     int32_t entry = sdword(app, 0x558c60), focus = sdword(app, 0x558b3c);
@@ -1155,7 +1033,7 @@ Result listKeyCore(Game& g, u32 esp, uint16_t key)
         {
             const u32 tick = word(app, kListTicks(app) + 4 * u32(entry));
             if (tick != 0)
-                setWord(app, tick, 1);
+                placeAt<u32>(app, tick) = 1;
         }
         return kAnswerEnter;
     case kKeyEscape:
@@ -1165,36 +1043,28 @@ Result listKeyCore(Game& g, u32 esp, uint16_t key)
         if (entry < 0)
             entry = entries - 1;
         kListFocus.set(app, u32(entry));
-        {
-            g.eax = u32(entry);
-            NEEDED(pointed, pointAtEntryCore(g, entered(at), entry));
-            g.eax = u32(*pointed);
-        }
+        pointAtEntryCore(g, entry);
         return 0;
     case kKeyDown:
         entry = int32_t(u32(entry) + 1);
         if (entries - 1 < entry)
             entry = 0;
         kListFocus.set(app, u32(entry));
-        {
-            g.eax = u32(entry);
-            NEEDED(pointed, pointAtEntryCore(g, entered(at), entry));
-            g.eax = u32(*pointed);
-        }
+        pointAtEntryCore(g, entry);
         return 0;
     case kKeyLeft:
         focus = int32_t(u32(focus) - 1);
         if (focus < 0)
             focus = buttons - 1;
         kFocus.set(app, u32(focus));
-        GAME_DIRECT(0x444570, frontend::dialogs::pointAtButton, at, {}, u32(focus));
+        frontend::dialogs::pointAtButton(g.app, u32(focus));
         return 0;
     case kKeyRight:
         focus = int32_t(u32(focus) + 1);
         if (buttons - 1 < focus)
             focus = 0;
         kFocus.set(app, u32(focus));
-        GAME_DIRECT(0x444570, frontend::dialogs::pointAtButton, at, {}, u32(focus));
+        frontend::dialogs::pointAtButton(g.app, u32(focus));
         return 0;
     default:
         return 0;
@@ -1204,26 +1074,21 @@ Result listKeyCore(Game& g, u32 esp, uint16_t key)
 /* 0x445680's: a list's pass: the button or the entry under the pointer
  * highlighted (the other not), the box, the lines, the entries and the
  * buttons drawn. */
-Result listPassCore(Game& g, u32 esp)
+int32_t listPassCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 24;
-    NEEDED(buttonFound, buttonUnderMouseCore(g));
-    g.eax = u32(*buttonFound);
-    NEEDED(entryFound, entryUnderMouseCore(g));
-    g.eax = u32(*entryFound);
-    const int32_t button = *buttonFound, entry = *entryFound;
+    const int32_t button = buttonUnderMouseCore(g), entry = entryUnderMouseCore(g);
     if (button >= 0 && button < sdword(app, 0x558b30))
     {
         if (button != sdword(app, 0x558b3c))
-            GAME_DIRECT(kPlaySound, playMenuEffectOf, at, {kSoundMove, kVolumeTick}, entered(at), int32_t(kSoundMove), int32_t(kVolumeTick));
+            playMenuEffectOf(g.app, int32_t(kSoundMove), int32_t(kVolumeTick));
         kFocus.set(app, u32(button));
         kListFocus.set(app, u32(-1));
     }
     else if (entry >= 0 && entry < int32_t(byteAt(app, 0x558c64)))
     {
         if (entry != sdword(app, 0x558c60))
-            GAME_DIRECT(kPlaySound, playMenuEffectOf, at, {kSoundMove, kVolumeTick}, entered(at), int32_t(kSoundMove), int32_t(kVolumeTick));
+            playMenuEffectOf(g.app, int32_t(kSoundMove), int32_t(kVolumeTick));
         kListFocus.set(app, u32(entry));
         kFocus.set(app, u32(-1));
     }
@@ -1232,70 +1097,65 @@ Result listPassCore(Game& g, u32 esp)
         kFocus.set(app, u32(-1));
         kListFocus.set(app, u32(-1));
     }
-    NEEDED(box, drawBoxCore(g, entered(at), kRect));
-    g.eax = u32(*box);
-    NEEDED(lines, drawLinesCore(g, entered(at), sdword(app, 0x558b1c), kLines(app), kRect));
-    g.eax = u32(*lines);
-    NEEDED(list, drawListCore(g, entered(at)));
-    g.eax = u32(*list);
-    NEEDED(buttons, drawButtonsCore(g, entered(at), sdword(app, 0x558b3c)));
-    g.eax = u32(*buttons);
+    drawBoxCore(g, kRect);
+    drawLinesCore(g, sdword(app, 0x558b1c), kLines(app), kRect);
+    drawListCore(g);
+    drawButtonsCore(g, sdword(app, 0x558b3c));
     return 0;
 }
 
 /* ---- The dialog up, whatever its kind ---- */
 
 /* 0x445de0's: the dialogs' shapes found among the front end's. */
-Result loadDialogArtCore(Game& g, u32 esp)
+int32_t loadDialogArtCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 4;
-    GAME_DIRECT(kFindShape, shapes::shapeNamed, at, {kPopu}, entered(at), kPopu);
-    kBoxShape.set(app, g.eax);
-    GAME_DIRECT(kFindShape, shapes::shapeNamed, at, {kBpop}, entered(at), kBpop);
-    kButtonShape.set(app, g.eax);
-    GAME_DIRECT(kFindShape, shapes::shapeNamed, at, {kYpop}, entered(at), kYpop);
-    kFocusShape.set(app, g.eax);
-    GAME_DIRECT(kFindShape, shapes::shapeNamed, at, {kGlit}, entered(at), kGlit);
-    kTickedShape.set(app, g.eax);
-    GAME_DIRECT(kFindShape, shapes::shapeNamed, at, {kRlit}, entered(at), kRlit);
-    kUntickedShape.set(app, g.eax);
+    const int32_t boxFound = shapes::host::shapeNamed(g.app, textOf(app, kPopu));
+    kBoxShape.set(app, boxFound);
+    const int32_t buttonFound = shapes::host::shapeNamed(g.app, textOf(app, kBpop));
+    kButtonShape.set(app, buttonFound);
+    const int32_t focusFound = shapes::host::shapeNamed(g.app, textOf(app, kYpop));
+    kFocusShape.set(app, focusFound);
+    const int32_t tickedFound = shapes::host::shapeNamed(g.app, textOf(app, kGlit));
+    kTickedShape.set(app, tickedFound);
+    const int32_t untickedFound = shapes::host::shapeNamed(g.app, textOf(app, kRlit));
+    kUntickedShape.set(app, untickedFound);
+    u32 lastShape = untickedFound;
     if ((kDisplayFlags(app) & kNoTranslucency) == 0)
     {
-        GAME_DIRECT(kFindShape, shapes::shapeNamed, at, {kYel1}, entered(at), kYel1);
-        kYel1Shape.set(app, g.eax);
+        const int32_t yel1Found = shapes::host::shapeNamed(g.app, textOf(app, kYel1));
+        kYel1Shape.set(app, yel1Found);
+        lastShape = yel1Found;
     }
-    return int32_t(g.eax);
+    return int32_t(lastShape);
 }
 
-/* An answer handed to the dialog's callback, with the byte at `keepUp`, 1,
- * that the callback clears to keep the dialog up; what the callback returns
- * is for the menu loop. */
-Result handOn(Game& g, u32 at, u32 answer, u32 keepUp)
+/* An answer handed to the dialog's callback (kCallback), through its ID (menu_handlers.h): what its
+ * opener handed the dialog -- a question's (0x4446d0), a message's (0x444a80, none in the port's), a
+ * line's to type in (0x444c20), a list's (0x445750) -- with the byte at `keepUp`, 1, that the callback
+ * clears to keep the dialog up; what the callback returns is for the menu loop. */
+int32_t handOn(Game& g, u32 answer, u32 keepUp)
 {
     App* app = g.app;
-    u32 result = 0;
+    u32 reply = 0;
     if (answer == 0)
         return 0;
     if (kCallback(app) != 0)
     {
-        GAME(at, kCallback(app), {answer, keepUp});
-        result = g.eax;
+        reply = menu::onDialogAnswer(app, kCallback(app), answer, keepUp);
     }
     if (byteAt(app, keepUp) != 0)
-    {
-        NEEDED(closed, closeDialogCore(g));
-        g.eax = u32(*closed);
-    }
-    return int32_t(result);
+        closeDialog(app);
+    return int32_t(reply);
 }
 
-/* 0x445e60's: a key for the dialog up, once it has faded in (at once in a race). */
-Result dialogKeyCore(Game& g, u32 esp, u32 key)
+/* 0x445e60's: a key for the dialog up, once it has faded in (at once in a race).  The callback is
+ * handed the address of the byte it clears to keep the dialog up (KeepUp). */
+int32_t dialogKeyCore(Game& g, u32 key)
 {
     App* app = g.app;
-    const u32 at = esp - 16 - 4;
-    const u32 keepUp = at;  // [ebp - 4]
+    const KeepUp byte(app);
+    const u32 keepUp = byte.at();
     setByte(app, keepUp, 1);
     if (!inRace(app) && int32_t(kFade(app)) < 255)
         return 0;
@@ -1305,43 +1165,43 @@ Result dialogKeyCore(Game& g, u32 esp, u32 key)
     {
     case kQuestion:
     {
-        NEEDED(r, questionKeyCore(g, entered(at), uint16_t(code)));
-        answer = u32(*r);
+        const int32_t r = questionKeyCore(g, uint16_t(code));
+        answer = u32(r);
         break;
     }
     case kMessage:
     {
-        NEEDED(r, messageKeyCore(g, uint16_t(code)));
-        answer = u32(*r);
+        const int32_t r = messageKeyCore(g, uint16_t(code));
+        answer = u32(r);
         break;
     }
     case kEdit:
     {
-        NEEDED(r, editKeyCore(g, entered(at), code));
-        answer = u32(*r);
+        const int32_t r = editKeyCore(g, code);
+        answer = u32(r);
         break;
     }
     case kList:
     {
-        NEEDED(r, listKeyCore(g, entered(at), uint16_t(code)));
-        answer = u32(*r);
+        const int32_t r = listKeyCore(g, uint16_t(code));
+        answer = u32(r);
         break;
     }
     default:
         break;
     }
-    g.eax = answer;
-    NEEDED(result, handOn(g, at, answer, keepUp));
-    return *result == int32_t(kHandled) ? 0 : *result;
+    const int32_t reply = handOn(g, answer, keepUp);
+    return reply == int32_t(kHandled) ? 0 : reply;
 }
 
 /* 0x445f50's: the dialog up, a pass of it: faded in a step, drawn, its answer
- * if the pass made one, and its help box. */
-Result dialogPassCore(Game& g, u32 esp)
+ * if the pass made one, and its help box.  The callback is handed the address
+ * of the byte it clears to keep the dialog up (KeepUp). */
+int32_t dialogPassCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 24 - 4;
-    const u32 keepUp = at;  // [ebp - 4]
+    const KeepUp byte(app);
+    const u32 keepUp = byte.at();
     setByte(app, keepUp, 1);
     kDepthNear.set(app, 0);
     kDepthFar.set(app, kFloatAlmostOne);
@@ -1355,68 +1215,59 @@ Result dialogPassCore(Game& g, u32 esp)
     {
     case kQuestion:
     {
-        NEEDED(r, questionPassCore(g, entered(at)));
-        answer = u32(*r);
+        const int32_t r = questionPassCore(g);
+        answer = u32(r);
         break;
     }
     case kMessage:
     {
-        NEEDED(r, messagePassCore(g, entered(at)));
-        answer = u32(*r);
+        const int32_t r = messagePassCore(g);
+        answer = u32(r);
         break;
     }
     case kEdit:
     {
-        NEEDED(r, editPassCore(g, entered(at)));
-        answer = u32(*r);
+        const int32_t r = editPassCore(g);
+        answer = u32(r);
         break;
     }
     case kList:
     {
-        NEEDED(r, listPassCore(g, entered(at)));
-        answer = u32(*r);
+        const int32_t r = listPassCore(g);
+        answer = u32(r);
         break;
     }
     default:
         break;
     }
-    g.eax = answer;
-    NEEDED(handed, handOn(g, at, answer, keepUp));
-    u32 result = u32(*handed);
+    const int32_t handed = handOn(g, answer, keepUp);
+    u32 reply = u32(handed);
     if (!inRace(app))
         kDrawColour.set(app, kOpaque);
-    if (result == kHandled)
-        result = 0;
+    if (reply == kHandled)
+        reply = 0;
     kDepthNear.set(app, 0);
     kDepthFar.set(app, kFloatAlmostOne);
-    NEEDED(helped, drawDialogHelpCore(g, entered(at)));
-    g.eax = u32(*helped);
+    drawDialogHelpCore(g);
     kDepthNear.set(app, kFloatAlmostOne);
     kDepthFar.set(app, kFloatTiny);
-    return int32_t(result);
+    return int32_t(reply);
 }
 
 }  // namespace
 
-/* ---- The cores the menus call as C++ (port_dialogs.h): a core above with the Game it runs in
- * made from `eax`, what the game's code has in eax at the call ---- */
+/* ---- What the menus call (port_dialogs.h): a function above with the Game it runs in ---- */
 
 /* 0x4438b0's: whether a dialog is up. */
-u32 dialogShownWith(App* app, u32 eax)
-{
-    return (eax & ~0xffu) | dialogShownOf(app);
-}
-
 uint8_t dialogShownOf(App* app)
 {
     return kShown(app);
 }
 
 /* 0x444a60's. */
-Result endMessageOf(App* app, ThreadState& ts, u32 eax)
+void endMessageOf(App* app)
 {
-    Game g{app, ts, eax};
-    return endMessageCore(g);
+    endMessage(app);
 }
 
 /* 0x445150's: the list entry highlighted. */
@@ -1426,248 +1277,40 @@ u32 listFocusOf(App* app)
 }
 
 /* 0x445750's. */
-Result openListOf(App* app, ThreadState& ts, u32 esp, u32 lineCount, u32 lines, int32_t entryCount, u32 names,
-                  u32 ticks, u32 entryHelp, int32_t buttonCount, u32 buttons, u32 buttonHelp, int32_t focus,
-                  u32 column, u32 callback)
+int32_t openListOf(App* app, u32 lineCount, u32 lines, int32_t entryCount, u32 names, u32 ticks,
+                  u32 entryHelp, int32_t buttonCount, u32 buttons, u32 buttonHelp, int32_t focus, u32 column,
+                  u32 callback)
 {
-    Game g{app, ts, lineCount};
-    return openListCore(g, esp, lineCount, lines, entryCount, names, ticks, entryHelp, buttonCount, buttons,
+    Game g{app};
+    return openListCore(g, lineCount, lines, entryCount, names, ticks, entryHelp, buttonCount, buttons,
                         buttonHelp, focus, column, callback);
 }
 
 /* 0x445e60's. */
-Result dialogKeyOf(App* app, ThreadState& ts, u32 esp, u32 key)
+int32_t dialogKeyOf(App* app, u32 key)
 {
-    Game g{app, ts, key};
-    return dialogKeyCore(g, esp, key);
+    Game g{app};
+    return dialogKeyCore(g, key);
 }
 
 /* 0x445f10's. */
-Result closeDialogOf(App* app, ThreadState& ts, u32 eax)
+void closeDialogOf(App* app)
 {
-    Game g{app, ts, eax};
-    return closeDialogCore(g);
+    closeDialog(app);
+}
+
+/* 0x445de0's. */
+int32_t loadDialogArtOf(App* app)
+{
+    Game g{app};
+    return loadDialogArtCore(g);
 }
 
 /* 0x445f50's. */
-Result dialogPassOf(App* app, ThreadState& ts, u32 esp, u32 eax)
+int32_t dialogPassOf(App* app)
 {
-    Game g{app, ts, eax};
-    return dialogPassCore(g, esp);
-}
-
-/* ---- The thunks ---- */
-
-/* 0x4438b0: whether a dialog is up, in al. */
-nfs::u32 dialogShown(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, (e.eax & ~0xffu) | dialogShownOf(app));
-}
-
-/* 0x4438c0: the kind of dialog up, 0 for none. */
-nfs::u32 dialogKind(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, kKind(app));
-}
-
-/* 0x4438d0: the dialog's box at eax drawn. */
-nfs::u32 drawBox(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, drawBoxCore(g, e.esp, e.eax));
-}
-
-/* 0x443f40: the lines at edx (eax of them) drawn in the box at ebx. */
-nfs::u32 drawLines(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, drawLinesCore(g, e.esp, int32_t(e.eax), e.edx, e.ebx));
-}
-
-/* 0x444000: the buttons drawn, the one edx highlighted. */
-nfs::u32 drawButtons(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, drawButtonsCore(g, e.esp, int32_t(e.edx)));
-}
-
-/* 0x444350: the field typed in, in the box at eax. */
-nfs::u32 drawEditField(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, drawEditFieldCore(g, e.esp, e.eax));
-}
-
-/* 0x4445d0: the button under the pointer. */
-nfs::u32 buttonUnderMouse(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, buttonUnderMouseCore(g));
-}
-
-/* 0x444910: the key eax for a question. */
-nfs::u32 questionKey(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, questionKeyCore(g, e.esp, uint16_t(e.eax)));
-}
-
-/* 0x4449d0: a question's pass. */
-nfs::u32 questionPass(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, questionPassCore(g, e.esp));
-}
-
-/* 0x444a60: the message to go on the next pass. */
-nfs::u32 endMessage(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, endMessageOf(app, ts, e.eax));
-}
-
-/* 0x444b20: the key eax for a message. */
-nfs::u32 messageKey(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, messageKeyCore(g, uint16_t(e.eax)));
-}
-
-/* 0x444b60: a message's pass. */
-nfs::u32 messagePass(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, messagePassCore(g, e.esp));
-}
-
-/* 0x444f50: the key eax for a line typed in. */
-nfs::u32 editKey(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, editKeyCore(g, e.esp, e.eax));
-}
-
-/* 0x4450c0: the pass of a dialog to type in. */
-nfs::u32 editPass(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, editPassCore(g, e.esp));
-}
-
-/* 0x445150: the list entry highlighted. */
-nfs::u32 listFocus(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, listFocusOf(app));
-}
-
-/* 0x445160: the pointer moved onto the bottom right of the entry eax's box. */
-nfs::u32 pointAtEntry(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, pointAtEntryCore(g, e.esp, int32_t(e.eax)));
-}
-
-/* 0x4451d0: the entry under the pointer. */
-nfs::u32 entryUnderMouse(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, entryUnderMouseCore(g));
-}
-
-/* 0x4452d0: eax entries' boxes laid out for the names at edx. */
-nfs::u32 placeEntries(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, placeEntriesCore(g, e.esp, int32_t(e.eax), e.edx));
-}
-
-/* 0x445380: the list's entries drawn. */
-nfs::u32 drawList(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, drawListCore(g, e.esp));
-}
-
-/* 0x445520: the key eax for a list. */
-nfs::u32 listKey(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, listKeyCore(g, e.esp, uint16_t(e.eax)));
-}
-
-/* 0x445680: a list's pass. */
-nfs::u32 listPass(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, listPassCore(g, e.esp));
-}
-
-/* 0x445750 (stdcall 0x20): a list opened. */
-nfs::u32 openList(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             openListOf(app, ts, e.esp, e.eax, e.edx, int32_t(e.ebx), e.ecx, e.arg(app, 0), e.arg(app, 1),
-                        int32_t(e.arg(app, 2)), e.arg(app, 3), e.arg(app, 4), int32_t(e.arg(app, 5)), e.arg(app, 6),
-                        e.arg(app, 7)),
-             0x20);
-}
-
-/* 0x445ac0: the help box over the dialog. */
-nfs::u32 drawDialogHelp(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, drawDialogHelpCore(g, e.esp));
-}
-
-/* 0x445de0: the dialogs' shapes found. */
-nfs::u32 loadDialogArt(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, loadDialogArtCore(g, e.esp));
-}
-
-/* 0x445e60: the key eax for the dialog up. */
-nfs::u32 dialogKey(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, dialogKeyOf(app, ts, e.esp, e.eax));
-}
-
-/* 0x445f10: the dialog closed. */
-nfs::u32 closeDialog(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, closeDialogOf(app, ts, e.eax));
-}
-
-/* 0x445f50: a pass of the dialog up. */
-nfs::u32 dialogPass(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, dialogPassOf(app, ts, e.esp, e.eax));
+    Game g{app};
+    return dialogPassCore(g);
 }
 
 }  // namespace dialogs

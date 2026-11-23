@@ -1,8 +1,11 @@
 #include "os_net.h"
 
-#include <lib/mutex.h>
 #include <SDL3/SDL.h>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <unordered_map>
 #include <vector>
 
 namespace nfs3hp
@@ -26,19 +29,55 @@ Error failWith(Error error)
     return error;
 }
 
-/* The socket `handle` holds, or nullptr (notSocket) when it holds none or it is closed. */
-Socket* find(App* app, Handle handle)
+/* The numbers' range: past the threads' (0x40000001 on), below the files' (0x60000001 on, os_files.cpp). */
+constexpr Handle kFirstNumber = 0x50000001;
+
+/* What follows is never destroyed: the process may end (System.exit) with a game's thread still
+ * waiting on a socket.  A call holds its socket while it runs: a close meanwhile lets the number
+ * go, and the host's socket goes with the last call that holds it. */
+std::mutex& s_heldLock = *new std::mutex;
+std::unordered_map<Handle, std::shared_ptr<Socket>>& s_held = *new std::unordered_map<Handle, std::shared_ptr<Socket>>;
+Handle s_next = kFirstNumber;
+
+Handle hold(Socket* socket)
 {
-    Socket* socket = dynamic_cast<Socket*>(app->getResource(handle));
-    if (!socket || socket->closed())
+    const std::lock_guard<std::mutex> guard(s_heldLock);
+    const Handle number = s_next++;
+    s_held.emplace(number, std::shared_ptr<Socket>(socket));
+    return number;
+}
+
+/* The socket `handle` holds, or nullptr (notSocket) when it holds none. */
+std::shared_ptr<Socket> find(Handle handle)
+{
     {
-        Socket::setLastError(Error::notSocket);
-        return nullptr;
+        const std::lock_guard<std::mutex> guard(s_heldLock);
+        const auto found = s_held.find(handle);
+        if (found != s_held.end())
+            return found->second;
     }
+    Socket::setLastError(Error::notSocket);
+    return nullptr;
+}
+
+/* The socket `handle` holds, its number let go, and closed: every wait on it ends within its
+ * slice.  nullptr when it holds none. */
+std::shared_ptr<Socket> closeNumber(Handle handle)
+{
+    std::shared_ptr<Socket> socket;
+    {
+        const std::lock_guard<std::mutex> guard(s_heldLock);
+        const auto found = s_held.find(handle);
+        if (found == s_held.end())
+            return nullptr;
+        socket = std::move(found->second);
+        s_held.erase(found);
+    }
+    socket->close();
     return socket;
 }
 
-/* A call in progress on a socket: close frees it only once there is none. */
+/* A call in progress on a socket: close returns only once there is none. */
 class Use
 {
 public:
@@ -50,37 +89,31 @@ private:
     Socket* m_socket;
 };
 
-/* The guest lock let go while the calling thread waits on the network, so the
+/* The context let go while the calling thread waits on the network, so the
  * game's other threads run meanwhile. */
 class Unlocked
 {
 public:
-    Unlocked(App* app, nfs::ThreadState& ts)
+    Unlocked(App* app)
         :   m_app(app)
-        ,   m_ts(ts)
-        ,   m_held(static_cast<nfs::Mutex*>(app->getMemory<nfs::Mutex*>(ts.threadBlock + 8)) != nullptr)
     {
-        if (m_held)
-            m_app->unlockContext(m_ts);
+        m_app->unlockContext();
     }
     ~Unlocked()
     {
-        if (m_held)
-            m_app->lockContext(m_ts);
+        m_app->lockContext();
     }
     Unlocked(const Unlocked&) = delete;
     Unlocked& operator=(const Unlocked&) = delete;
 private:
     App* m_app;
-    nfs::ThreadState& m_ts;
-    bool m_held;
 };
 
 /* Waits for any of `events` on a socket: the events it has, or 0 once the
  * socket is closed under the wait. */
-int wait(App* app, nfs::ThreadState& ts, Socket* socket, int events)
+int wait(App* app, Socket* socket, int events)
 {
-    Unlocked unlocked(app, ts);
+    Unlocked unlocked(app);
     for (;;)
     {
         if (socket->closed())
@@ -99,14 +132,14 @@ int wait(App* app, nfs::ThreadState& ts, Socket* socket, int events)
 /* A call on a socket the game left waiting: tried, and if it would block,
  * tried again each time the socket is ready, until it is done or fails. */
 template <typename Call>
-int blocking(App* app, nfs::ThreadState& ts, Socket* socket, int event, Call call)
+int blocking(App* app, Socket* socket, int event, Call call)
 {
     for (;;)
     {
         const int result = call();
         if (result >= 0 || socket->nonBlocking || Socket::lastError() != Error::wouldBlock)
             return result;
-        if (!wait(app, ts, socket, event))
+        if (!wait(app, socket, event))
             return -1;
     }
 }
@@ -179,25 +212,35 @@ void traceData(Socket* socket, const char* what, Handle handle, const void* byte
     SDL_Log("[NET] %s 0x%x %d: %d%s %s", what, unsigned(handle), asked, result, where, shownBytes);
 }
 
+/* An address's first word, its family's, little-endian as the game's memory has it. */
+nfs::u16 firstWord(const nfs::u8* data)
+{
+    return nfs::u16(data[0] | data[1] << 8);
+}
+
+void putFirstWord(nfs::u8* data, nfs::u16 word)
+{
+    data[0] = nfs::u8(word);
+    data[1] = nfs::u8(word >> 8);
+}
+
 }  // namespace
 
 /* ---- Addresses ---- */
 
-Endpoint inetAt(App* app, nfs::u32 at)
+Endpoint inetAt(const nfs::u8* data)
 {
-    const nfs::u8* data = &app->getMemory<nfs::u8>(at);
     Endpoint endpoint;
-    endpoint.family = familyOf(app->getMemory<nfs::u16>(at));
+    endpoint.family = familyOf(firstWord(data));
     endpoint.port = std::uint16_t((data[2] << 8) | data[3]);
     std::memcpy(&endpoint.ip, data + 4, 4);
     return endpoint;
 }
 
-Endpoint ipxAt(App* app, nfs::u32 at)
+Endpoint ipxAt(const nfs::u8* data)
 {
-    const nfs::u8* data = &app->getMemory<nfs::u8>(at);
     Endpoint endpoint;
-    endpoint.family = familyOf(app->getMemory<nfs::u16>(at));
+    endpoint.family = familyOf(firstWord(data));
     endpoint.everyone = true;
     for (int i = 6; i < 12; ++i)
         endpoint.everyone = endpoint.everyone && data[i] == 0xff;
@@ -206,24 +249,42 @@ Endpoint ipxAt(App* app, nfs::u32 at)
     return endpoint;
 }
 
-void putInet(App* app, nfs::u32 at, const Endpoint& endpoint)
+Endpoint inetAt(App* app, nfs::u32 at)
 {
-    nfs::u8* data = &app->getMemory<nfs::u8>(at);
+    return inetAt(&app->getMemory<nfs::u8>(at));
+}
+
+Endpoint ipxAt(App* app, nfs::u32 at)
+{
+    return ipxAt(&app->getMemory<nfs::u8>(at));
+}
+
+void putInet(nfs::u8* data, const Endpoint& endpoint)
+{
     std::memset(data, 0, kInetBytes);
-    app->getMemory<nfs::u16>(at) = kInetWord;
+    putFirstWord(data, kInetWord);
     data[2] = std::uint8_t(endpoint.port >> 8);
     data[3] = std::uint8_t(endpoint.port);
     std::memcpy(data + 4, &endpoint.ip, 4);
 }
 
-void putIpx(App* app, nfs::u32 at, const Endpoint& endpoint)
+void putIpx(nfs::u8* data, const Endpoint& endpoint)
 {
-    nfs::u8* data = &app->getMemory<nfs::u8>(at);
     std::memset(data, 0, kIpxBytes);
-    app->getMemory<nfs::u16>(at) = kIpxWord;
+    putFirstWord(data, kIpxWord);
     std::memcpy(data + 6, &endpoint.ip, 4);
     data[12] = std::uint8_t(endpoint.port >> 8);
     data[13] = std::uint8_t(endpoint.port);
+}
+
+void putInet(App* app, nfs::u32 at, const Endpoint& endpoint)
+{
+    putInet(&app->getMemory<nfs::u8>(at), endpoint);
+}
+
+void putIpx(App* app, nfs::u32 at, const Endpoint& endpoint)
+{
+    putIpx(&app->getMemory<nfs::u8>(at), endpoint);
 }
 
 std::uint32_t localAddress()
@@ -231,7 +292,7 @@ std::uint32_t localAddress()
     return Socket::localAddress();
 }
 
-std::optional<std::uint32_t> resolve(App* app, nfs::ThreadState& ts, const char* name)
+std::optional<std::uint32_t> resolve(App* app, const char* name)
 {
     /* A dotted address, and this machine's name, without letting the other threads run. */
     const std::uint32_t dotted = Socket::parseAddress(name);
@@ -242,7 +303,7 @@ std::optional<std::uint32_t> resolve(App* app, nfs::ThreadState& ts, const char*
     std::uint32_t address = 0;
     bool found = false;
     {
-        Unlocked unlocked(app, ts);
+        Unlocked unlocked(app);
         found = Socket::resolve(name, &address);
     }
     if (!found)
@@ -259,21 +320,11 @@ std::string addressText(std::uint32_t ip)
     return dotted(ip, text);
 }
 
-/* ---- The network ---- */
-
-bool start()
-{
-    return Socket::startup();
-}
-
-void stop()
-{
-}
-
 /* ---- Sockets ---- */
 
 std::optional<Handle> open(App* app, Kind kind)
 {
+    NFS2_USE(app);
     Socket* socket = Socket::open(kind == Kind::tcp ? Socket::Stream : Socket::Datagram);
     if (!socket)
         return std::nullopt;
@@ -282,21 +333,20 @@ std::optional<Handle> open(App* app, Kind kind)
         socket->ipx = true;
         socket->setBroadcast(true);
     }
-    return app->allocateResource(socket);
+    return hold(socket);
 }
 
-Error close(App* app, nfs::ThreadState& ts, Handle handle)
+Error close(App* app, Handle handle)
 {
-    Socket* socket = dynamic_cast<Socket*>(app->getResource(handle));
-    if (!socket || socket->closed())
+    const std::shared_ptr<Socket> socket = closeNumber(handle);
+    if (!socket)
         return failWith(Error::notSocket);
-    socket->close();
     SDL_Log("[NET] closing 0x%x%s", unsigned(handle), socket->users.load() > 0 ? ", a thread still waits on it" : "");
     if (socket->users.load() > 0)
     {
         /* A thread still waits on it -- the IPX receive thread, whose socket
          * the game closes to stop it: it wakes within a wait's slice. */
-        Unlocked unlocked(app, ts);
+        Unlocked unlocked(app);
         const Uint64 start = SDL_GetTicks();
         bool said = false;
         while (socket->users.load() > 0)
@@ -309,13 +359,14 @@ Error close(App* app, nfs::ThreadState& ts, Handle handle)
             }
         }
     }
-    app->freeResource(handle);
     return Error::none;
 }
 
 Error bind(App* app, Handle handle, const Endpoint& own)
 {
-    Socket* socket = find(app, handle);
+    NFS2_USE(app);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Error::notSocket;
     if (!fitting(socket, own))
@@ -338,7 +389,9 @@ Error bind(App* app, Handle handle, const Endpoint& own)
 
 std::optional<Endpoint> localName(App* app, Handle handle)
 {
-    Socket* socket = find(app, handle);
+    NFS2_USE(app);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return std::nullopt;
     std::uint32_t ip = 0;
@@ -352,7 +405,9 @@ std::optional<Endpoint> localName(App* app, Handle handle)
 
 Error listen(App* app, Handle handle, int backlog)
 {
-    Socket* socket = find(app, handle);
+    NFS2_USE(app);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Error::notSocket;
     std::uint16_t port = 0;
@@ -364,16 +419,17 @@ Error listen(App* app, Handle handle, int backlog)
     return errorOf(result);
 }
 
-std::optional<Accepted> accept(App* app, nfs::ThreadState& ts, Handle handle)
+std::optional<Accepted> accept(App* app, Handle handle)
 {
-    Socket* listening = find(app, handle);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* listening = held.get();
     if (!listening)
         return std::nullopt;
     Use use(listening);
     Socket* accepted = nullptr;
     std::uint32_t ip = 0;
     std::uint16_t port = 0;
-    const int result = blocking(app, ts, listening, Socket::Readable, [&]() {
+    const int result = blocking(app, listening, Socket::Readable, [&]() {
         accepted = listening->accept(&ip, &port);
         return accepted ? 0 : -1;
     });
@@ -381,12 +437,13 @@ std::optional<Accepted> accept(App* app, nfs::ThreadState& ts, Handle handle)
         return std::nullopt;
     char text[16];
     SDL_Log("[NET] %s:%u joined", dotted(ip, text), unsigned(port));
-    return Accepted{app->allocateResource(accepted), Endpoint::inet(ip, port)};
+    return Accepted{hold(accepted), Endpoint::inet(ip, port)};
 }
 
-Error connect(App* app, nfs::ThreadState& ts, Handle handle, const Endpoint& to)
+Error connect(App* app, Handle handle, const Endpoint& to)
 {
-    Socket* socket = find(app, handle);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Error::notSocket;
     if (socket->ipx)
@@ -400,7 +457,7 @@ Error connect(App* app, nfs::ThreadState& ts, Handle handle, const Endpoint& to)
     if (result >= 0 || socket->nonBlocking || Socket::lastError() != Error::wouldBlock)
         return errorOf(result);
     /* A connection on a socket that waits: until it is made or refused. */
-    const int outcome = wait(app, ts, socket, Socket::Writable | Socket::Failed);
+    const int outcome = wait(app, socket, Socket::Writable | Socket::Failed);
     if (!outcome)
         return Socket::lastError();
     if (outcome & Socket::Failed)
@@ -410,41 +467,46 @@ Error connect(App* app, nfs::ThreadState& ts, Handle handle, const Endpoint& to)
 
 Error shutdown(App* app, Handle handle)
 {
-    Socket* socket = find(app, handle);
+    NFS2_USE(app);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Error::notSocket;
     return errorOf(socket->shutdown());
 }
 
-Result send(App* app, nfs::ThreadState& ts, Handle handle, const void* data, nfs::u32 size)
+Result send(App* app, Handle handle, const void* data, nfs::u32 size)
 {
-    Socket* socket = find(app, handle);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Result::failed(Error::notSocket);
     Use use(socket);
-    const int sent = blocking(app, ts, socket, Socket::Writable, [&]() {
+    const int sent = blocking(app, socket, Socket::Writable, [&]() {
         return socket->send(data, int(size));
     });
     traceData(socket, "send", handle, data, int(size), sent);
     return resultOf(sent);
 }
 
-Result receive(App* app, nfs::ThreadState& ts, Handle handle, void* data, nfs::u32 size, bool peek)
+Result receive(App* app, Handle handle, void* data, nfs::u32 size, bool peek)
 {
-    Socket* socket = find(app, handle);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Result::failed(Error::notSocket);
     Use use(socket);
-    const int got = blocking(app, ts, socket, Socket::Readable, [&]() {
+    const int got = blocking(app, socket, Socket::Readable, [&]() {
         return socket->recv(data, int(size), peek);
     });
     traceData(socket, peek ? "peek" : "recv", handle, data, int(size), got);
     return resultOf(got);
 }
 
-Result sendTo(App* app, nfs::ThreadState& ts, Handle handle, const void* data, nfs::u32 size, const Endpoint& to)
+Result sendTo(App* app, Handle handle, const void* data, nfs::u32 size, const Endpoint& to)
 {
-    Socket* socket = find(app, handle);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Result::failed(Error::notSocket);
     Use use(socket);
@@ -461,22 +523,23 @@ Result sendTo(App* app, nfs::ThreadState& ts, Handle handle, const void* data, n
         }
         return resultOf(sent);
     }
-    const int sent = blocking(app, ts, socket, Socket::Writable, [&]() {
+    const int sent = blocking(app, socket, Socket::Writable, [&]() {
         return socket->sendTo(data, int(size), to.ip, to.port);
     });
     traceData(socket, "sendto", handle, data, int(size), sent, to.ip, to.port);
     return resultOf(sent);
 }
 
-Result receiveFrom(App* app, nfs::ThreadState& ts, Handle handle, void* data, nfs::u32 size, Endpoint& from)
+Result receiveFrom(App* app, Handle handle, void* data, nfs::u32 size, Endpoint& from)
 {
-    Socket* socket = find(app, handle);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Result::failed(Error::notSocket);
     Use use(socket);
     std::uint32_t ip = 0;
     std::uint16_t port = 0;
-    const int got = blocking(app, ts, socket, Socket::Readable, [&]() {
+    const int got = blocking(app, socket, Socket::Readable, [&]() {
         return socket->recvFrom(data, int(size), &ip, &port);
     });
     traceData(socket, "recvfrom", handle, data, int(size), got, ip, port);
@@ -487,7 +550,9 @@ Result receiveFrom(App* app, nfs::ThreadState& ts, Handle handle, void* data, nf
 
 Error setWaits(App* app, Handle handle, bool waits)
 {
-    Socket* socket = find(app, handle);
+    NFS2_USE(app);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Error::notSocket;
     socket->nonBlocking = !waits;
@@ -496,7 +561,9 @@ Error setWaits(App* app, Handle handle, bool waits)
 
 Result waiting(App* app, Handle handle)
 {
-    Socket* socket = find(app, handle);
+    NFS2_USE(app);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Result::failed(Error::notSocket);
     return resultOf(socket->pending());
@@ -504,7 +571,9 @@ Result waiting(App* app, Handle handle)
 
 Error setBroadcast(App* app, Handle handle, bool on)
 {
-    Socket* socket = find(app, handle);
+    NFS2_USE(app);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Error::notSocket;
     return errorOf(socket->setBroadcast(on));
@@ -512,7 +581,9 @@ Error setBroadcast(App* app, Handle handle, bool on)
 
 Error setNoDelay(App* app, Handle handle, bool on)
 {
-    Socket* socket = find(app, handle);
+    NFS2_USE(app);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
     if (!socket)
         return Error::notSocket;
     return errorOf(socket->setNoDelay(on));
@@ -529,9 +600,10 @@ bool contains(const SocketSet& set, Handle socket)
     return false;
 }
 
-Result select(App* app, nfs::ThreadState& ts, SocketSet* reading, SocketSet* writing, SocketSet* failing,
+Result select(App* app, SocketSet* reading, SocketSet* writing, SocketSet* failing,
               std::optional<nfs::u32> milliseconds)
 {
+    std::vector<std::shared_ptr<Socket>> held;
     std::vector<Socket*> sockets;
     std::vector<Handle> handles;
     std::vector<int> want;
@@ -547,7 +619,7 @@ Result select(App* app, nfs::ThreadState& ts, SocketSet* reading, SocketSet* wri
                 ++at;
             if (at == handles.size())
             {
-                Socket* socket = find(app, handle);
+                std::shared_ptr<Socket> socket = find(handle);
                 if (!socket)
                 {
                     static unsigned s_reported = 0;
@@ -555,7 +627,8 @@ Result select(App* app, nfs::ThreadState& ts, SocketSet* reading, SocketSet* wri
                         SDL_Log("[NET] select: 0x%x is no socket", unsigned(handle));
                     return false;
                 }
-                sockets.push_back(socket);
+                sockets.push_back(socket.get());
+                held.push_back(std::move(socket));
                 handles.push_back(handle);
                 want.push_back(0);
             }
@@ -595,11 +668,11 @@ Result select(App* app, nfs::ThreadState& ts, SocketSet* reading, SocketSet* wri
     int ready = 0;
     if (!milliseconds || *milliseconds > 0)
     {
-        /* Waited out with the guest lock let go, a little at a time, so a
+        /* Waited out with the arena lock let go, a little at a time, so a
          * socket closed meanwhile is let go of soon. */
         const Uint64 start = SDL_GetTicks();
         const Uint64 limit = milliseconds ? Uint64(*milliseconds) : ~Uint64(0);
-        Unlocked unlocked(app, ts);
+        Unlocked unlocked(app);
         for (;;)
         {
             const Uint64 spent = SDL_GetTicks() - start;

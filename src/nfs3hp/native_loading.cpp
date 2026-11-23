@@ -1,7 +1,7 @@
 #include <nfs3hp.h>
 #include "native_ea_memory.h"
 #include "native_ea_support.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "native_load_track.h"
 #include "native_loading.h"
 #include "native_thrash.h"
@@ -17,24 +17,20 @@
 /* Native functions for the loading of the game's data, as the vertex loops
  * are (native_vertices.cpp):
  *
- *   - EA's RefPack decoder (sub_5102a4), behind every .qfs and every packed
+ *   - EA's RefPack decoder (0x5102a4), behind every .qfs and every packed
  *     file the game reads: the track's textures, the sky, the HUD, the menus.
  *     The game's code moves each byte of its output as a loop of its own
  *     (rep movsb, one step per byte);
- *   - an FCE model turned into the game's polygon records (sub_49cfa0);
- *   - a track's FRD file read into its blocks (sub_419c20 with its readers
- *     sub_419bf0, sub_419bc0, sub_4198e0 and sub_419ab0).
+ *   - an FCE model turned into the game's polygon records (0x49cfa0);
+ *   - a track's FRD file read into its blocks (0x419c20 with its readers
+ *     0x419bf0, 0x419bc0, 0x4198e0 and 0x419ab0).
  *
  * The formats are the ones OpenNFS reads (FRD, FCE, FSH/QFS); the layouts in
  * memory are the game's own, which nothing but the game reads, so each of
  * these does what the game's function does, in the same order, to the same
- * bytes.  Memory, registers and flags come out as the game's code leaves
- * them -- the flags it computes, which are not PF and AF, and only where an
- * instruction's flags may be read (an xor before a ret leaves the cmp's
- * before it) -- and only the stack
- * below the returned esp is not written.  The calls the game's code makes
- * to the rest of the game (the file opened, the game's heap) are made the same
- * way, through a pointer (app->callAddress).
+ * bytes; what the game's code keeps in its frame is C++ locals.  The calls the
+ * game's code makes to the rest of the game (the file opened, the game's heap)
+ * are those functions' typed cores, called as C++.
  */
 namespace nfs3hp
 {
@@ -70,19 +66,6 @@ inline void write32(nfs::u8* m, nfs::u32 at, nfs::u32 value)
 {
     std::memcpy(m + at, &value, sizeof value);
 }
-
-/* ret: the return address popped. */
-inline void ret(nfs::ThreadState& ts, nfs::u32 pop = 0)
-{
-    ts.sp += 4 + pop;
-}
-
-/* The registers a function pushes as it starts and pops as it returns, esp
- * with them. */
-struct Saved
-{
-    nfs::u32 ebx, ecx, edx, esi, edi, ebp, esp;
-};
 
 /* rep movsb forward: the same as memmove unless the destination starts inside
  * the source, where each byte read may be one just written (a run repeated). */
@@ -121,39 +104,31 @@ inline void moveDwords(nfs::u8* m, nfs::u32 to, nfs::u32 from, nfs::u32 count)
  * RefPack
  * ------------------------------------------------------------------------ */
 
-/* sub_5102a4: EA's RefPack (QFS) decoder, as OpenNFS has it.
- *   eax  the packed data, 0x10fb (0x11fb with the packed size after it);
- *   edx  where to;  ebx  0 for the size alone.
- * Returns the unpacked size from the header in eax.  ebx is left on the stop
- * code (or after the header), edx holds the doubleword read there; ecx, esi,
- * edi and ebp are the caller's again. */
-nfs::u32 refpackNative(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* What 0x5102a4 leaves: the unpacked size (eax), where its reading stopped (ebx), and the
+ * doubleword read there (edx; where nothing was unpacked, edx as it came: `to`). */
+struct Unpacked
+{
+    nfs::u32 size, at, word;
+};
+
+/* 0x5102a4: EA's RefPack (QFS) decoder, as OpenNFS has it: the packed data at
+ * `source` (0x10fb, 0x11fb with the packed size after it) to `to`, or the size
+ * alone where `whole` is 0.  The unpacked size from the header; ebx on the stop
+ * code (or after the header), edx the doubleword read there. */
+Unpacked refpackOf(nfs::App* app, nfs::u32 source, nfs::u32 to, nfs::u32 whole)
 {
     nfs::u8* m = memoryOf(app);
-    const nfs::u32 source = args.eax;
     if (source == 0)
-    {
-        // or ebx, ebx; je
-        args.eax = 0;
-        args.ebx = 0;
-        ret(ts);
-        return args.eax;
-    }
+        return {0, 0, to};  // or ebx, ebx; je
     nfs::u32 at = source + 2;
     if (m[source] & 1)
         at += 3;
     const nfs::u32 size = nfs::u32(m[at]) << 16 | nfs::u32(m[at + 1]) << 8 | m[at + 2];
     at += 3;
-    if (args.ebx == 0)
-    {
-        // cmp ecx, 0; je
-        args.eax = size;
-        args.ebx = at;
-        ret(ts);
-        return args.eax;
-    }
+    if (whole == 0)
+        return {size, at, to};  // cmp ecx, 0; je
 
-    nfs::u32 out = args.edx;
+    nfs::u32 out = to;
     for (;;)
     {
         const nfs::u32 b0 = m[at];
@@ -215,18 +190,14 @@ nfs::u32 refpackNative(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             break;
         }
     }
-    args.eax = size;
-    args.ebx = at;
-    args.edx = read32(m, at);
-    ret(ts);
-    return args.eax;
+    return {size, at, read32(m, at)};
 }
 
 /* ------------------------------------------------------------------------
  * FCE
  * ------------------------------------------------------------------------ */
 
-/* sub_49cfa0: an NFS3 FCE in memory at eax turned into the game's polygon
+/* 0x49cfa0: an NFS3 FCE in memory at eax turned into the game's polygon
  * records.  The header is OpenNFS's FCE::NFS3::HEADER, 0x1f04 bytes:
  *   +0x04 triangles, +0x08 vertices, +0x18 the triangle table, +0x1c the
  *   first reserve table (0x20 bytes a vertex, the game's vertex records),
@@ -234,26 +205,16 @@ nfs::u32 refpackNative(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
  *   +0x5fc/+0x6fc its first triangle and triangle count.
  * A triangle is 0x38 bytes: texture page, three vertex indices, the flags at
  * +0x1c, U at +0x20 and V at +0x2c.  A record is 0x84 bytes; the records
- * and a word a vertex come from the game's heap (sub_4e1620), and their
+ * and a word a vertex come from the game's heap (0x4e1620), and their
  * address goes over the header's first doubleword.  Returns the FCE in eax. */
-std::optional<nfs::u32> modelReadyOf(nfs::App* app, nfs::ThreadState& ts, nfs::u32 fce)
+nfs::u32 modelReadyOf(nfs::App* app, nfs::u32 fce)
 {
     nfs::u8* m = memoryOf(app);
-    const nfs::u32 savedEsp = ts.sp;
-    const nfs::u32 entryEsp = ts.sp;
     const nfs::u32 data = fce + 0x1f04;
-    const nfs::u32 frame = entryEsp - 0x18;  // the frame after six pushes
     const nfs::u32 size = read32(m, fce + 4) * 0x84 + read32(m, fce + 8) * 4;
 
-    write32(m, frame - 0x10, data);
-    ts.sp = frame - 0x14;
-    const std::optional<nfs::u32> reserved = guest::direct<0x4e1620, ea::reserved>(app, ts, 0x53c60cu, size, 0u);
-    if (!reserved || ts.terminate)
-    {
-        ts.sp = savedEsp;
-        return std::nullopt;
-    }
-    const nfs::u32 records = *reserved;
+    const nfs::u32 reserved = ea::reserved(app, 0x53c60cu, size, 0u);
+    const nfs::u32 records = reserved;
     m = memoryOf(app);
     write32(m, fce, records);
 
@@ -293,26 +254,14 @@ std::optional<nfs::u32> modelReadyOf(nfs::App* app, nfs::ThreadState& ts, nfs::u
             record += 0x84;
         }
     }
-    ts.sp = savedEsp;
     return fce;
-}
-
-/* sub_49cfa0 as a call through a pointer reaches it: the FCE at eax. */
-nfs::u32 fceRecordsNative(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<nfs::u32> model = modelReadyOf(app, ts, args.eax);
-    if (!model)
-        return args.eax;
-    args.eax = *model;
-    ret(ts);
-    return args.eax;
 }
 
 /* ------------------------------------------------------------------------
  * FRD
  * ------------------------------------------------------------------------ */
 
-/* The reading of a track's FRD (sub_419c20): the file whole in memory at
+/* The reading of a track's FRD (0x419c20): the file whole in memory at
  * [0x5dd078] read from front to back into the 0x5c0-byte blocks at 0x571370
  * (OpenNFS's TRKBLOCK with its polygon blocks and objects), and what each
  * points at taken from an arena of 0x310000 bytes at [0x552dfc], [0x552e00]
@@ -323,7 +272,7 @@ struct FrdReader
     nfs::u8* m;
     nfs::u32 word(nfs::u32 at) const { return read32(m, at); }
 
-    /* sub_419bf0: `count` bytes from the file to `to`, through sub_4ea4f0 (a
+    /* 0x419bf0: `count` bytes from the file to `to`, through 0x4ea4f0 (a
      * memmove of src eax, dst edx, ebx bytes). */
     void read(nfs::u32 to, nfs::u32 count)
     {
@@ -332,7 +281,23 @@ struct FrdReader
         write32(m, 0x5dd078, from + count);
     }
 
-    /* sub_419bc0: `size` bytes of the arena, 0 when it is full. */
+    /* The same to the reader's own `to` (its locals). */
+    void read(void* to, nfs::u32 count)
+    {
+        const nfs::u32 from = word(0x5dd078);
+        std::memcpy(to, m + from, count);
+        write32(m, 0x5dd078, from + count);
+    }
+
+    /* A doubleword from the file. */
+    nfs::u32 readWord()
+    {
+        nfs::u32 value;
+        read(&value, 4);
+        return value;
+    }
+
+    /* 0x419bc0: `size` bytes of the arena, 0 when it is full. */
     nfs::u32 allocate(nfs::u32 size)
     {
         const nfs::u32 used = word(0x552e00);
@@ -351,7 +316,7 @@ struct FrdReader
         return at;
     }
 
-    /* sub_4198e0: a list of objects at `list` -- the count, then 0x34 bytes
+    /* 0x4198e0: a list of objects at `list` -- the count, then 0x34 bytes
      * each with the arrays they point at: their extra data, vertices (12
      * bytes), colours (4) and polygons (14). */
     void objects(nfs::u32 list)
@@ -387,53 +352,42 @@ struct FrdReader
         }
     }
 
-    /* sub_419ab0: the lights and sound sources, 0x2f bytes each, each given
+    /* 0x419ab0: the lights and sound sources, 0x2f bytes each, each given
      * the record of its kind -- from the table at 0x8b41a0 or the one at
-     * [0x5dd858].  Returns its eax. */
-    nfs::u32 lights()
+     * [0x5dd858]. */
+    void lights()
     {
         read(0x552df8, 4);
-        nfs::u32 eax = allocate(word(0x552df8) * 0x2f);
-        write32(m, 0x552df4, eax);
+        write32(m, 0x552df4, allocate(word(0x552df8) * 0x2f));
         for (nfs::u32 i = 0; nfs::s32(i) < nfs::s32(word(0x552df8)); ++i)
         {
             const nfs::u32 light = word(0x552df4) + i * 0x2f;
             read(light, 0x2f);
             const nfs::u32 kind = nfs::u32(nfs::s32(word(light + 0x2b)) >> 16);
             if (m[light + 0x2c] != 0)
-                eax = word(word(kind * 4 + 0x8b41a0) + 4);
+                write32(m, light + 4, word(word(kind * 4 + 0x8b41a0) + 4));
             else
-                eax = word(kind * 0x2c + word(0x5dd858) + 4);
-            write32(m, light + 4, eax);
+                write32(m, light + 4, word(kind * 0x2c + word(0x5dd858) + 4));
         }
-        return eax;
     }
 };
 
-nfs::u32 frdNative(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x419c20's reading: the .frd loaded and read into the blocks, the file freed. */
+void readFrd(nfs::App* app)
 {
-    const Saved saved{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp, ts.sp};
-    const nfs::u32 frame = ts.sp - 0x18;  // ebp after six pushes
-    args.ebp = frame;
-    ts.sp = frame - 0x24;
-
-    // The file's name (sub_41d8a0, "%s...%s.frd"), and the file (sub_4e0ec0).
-    const std::optional<nfs::u32> name = guest::direct<0x41d8a0, load::trackFile>(app, ts, 0x536c64u);
-    if (!name || ts.terminate)
-        return args.eax;
-    const std::optional<nfs::u32> loaded = guest::direct<0x4e0ec0, ea::loadWhole>(app, ts, *name, 0x10u);
-    if (!loaded || ts.terminate)
-        return args.eax;
-    args.eax = *loaded;
+    // The file's name (0x41d8a0, "%s...%s.frd"), and the file (0x4e0ec0).
+    const nfs::u32 name = load::trackFile(app, 0x536c64u);
+    const nfs::u32 loaded = ea::loadWhole(app, name, 0x10u);
     FrdReader r{app, memoryOf(app)};
-    write32(r.m, 0x5dd078, args.eax);
-    write32(r.m, 0x5dd07c, args.eax);
+    write32(r.m, 0x5dd078, loaded);
+    write32(r.m, 0x5dd07c, loaded);
 
     // The header: 28 bytes the game has no use for, then the last block's number.
-    r.read(frame - 0x18, 4);
-    r.read(frame - 0x24, 8);
-    r.read(frame - 0x24, 8);
-    r.read(frame - 0x24, 8);
+    nfs::u8 unused[8];
+    r.read(unused, 4);
+    r.read(unused, 8);
+    r.read(unused, 8);
+    r.read(unused, 8);
     r.read(0x5dd83c, 4);
 
     // Each block: its points, extents and vertices, its neighbours, and the
@@ -460,54 +414,50 @@ nfs::u32 frdNative(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         for (const auto& list : lists)
             r.read(r.word(b + list[0] + 4), r.word(b + list[0]) * list[1]);
     }
-    nfs::u32 edi = block;
 
     // Each block's polygons at its eleven levels of detail: a count, then
     // that many 14-byte polygons -- in pieces for the last four.
-    nfs::u32 piece = 0;
-    for (piece = 0; nfs::s32(piece) <= nfs::s32(r.word(0x5dd83c)); ++piece)
+    for (nfs::u32 piece = 0; nfs::s32(piece) <= nfs::s32(r.word(0x5dd83c)); ++piece)
     {
         const nfs::u32 b = 0x571370 + piece * 0x5c0;
-        write32(r.m, frame - 4, b);
         write32(r.m, 0x5dd080, 0);
         for (nfs::u32 level = 0; level < 0xb; ++level)
         {
-            edi = level * 4;
-            r.read(b + edi, 4);
-            const nfs::u32 count = r.word(b + edi);
+            const nfs::u32 slot = level * 4;
+            r.read(b + slot, 4);
+            const nfs::u32 count = r.word(b + slot);
             if (count == 0)
             {
-                write32(r.m, b + 0x2c + edi, 0);
+                write32(r.m, b + 0x2c + slot, 0);
                 continue;
             }
             nfs::u32 to = r.allocate(count * 14);
-            write32(r.m, b + 0x2c + edi, to);
-            to = r.word(b + 0x2c + edi);
+            write32(r.m, b + 0x2c + slot, to);
+            to = r.word(b + 0x2c + slot);
             if (level < 6)
             {
-                r.read(frame - 0x14, 4);
-                r.read(to, r.word(frame - 0x14) * 14);
+                const nfs::u32 polygons = r.readWord();
+                r.read(to, polygons * 14);
             }
             else if (level == 6)
             {
-                r.read(frame - 0x10, 4);
-                r.read(to, r.word(frame - 0x10) * 14);
+                const nfs::u32 polygons = r.readWord();
+                r.read(to, polygons * 14);
             }
             else
             {
-                r.read(frame - 0x1c, 4);
+                nfs::u32 pieces = r.readWord();
                 for (;;)
                 {
-                    edi = r.word(frame - 0x1c) - 1;
-                    write32(r.m, frame - 0x1c, edi);
-                    if (edi == 0xffffffff)
+                    --pieces;
+                    if (pieces == 0xffffffff)
                         break;
-                    r.read(frame - 0xc, 4);
-                    if (r.word(frame - 0xc) != 1)
+                    const nfs::u32 kept = r.readWord();
+                    if (kept != 1)
                         continue;
-                    r.read(frame - 8, 4);
-                    r.read(to, r.word(frame - 8) * 14);
-                    to += r.word(frame - 8) * 14;
+                    const nfs::u32 polygons = r.readWord();
+                    r.read(to, polygons * 14);
+                    to += polygons * 14;
                 }
             }
         }
@@ -515,41 +465,21 @@ nfs::u32 frdNative(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
 
     // The objects of each block at four distances, the track's own, and the
     // lights.
-    nfs::u32 last = 0;
     for (block = 0; nfs::s32(block) <= nfs::s32(r.word(0x5dd83c)); ++block)
     {
-        last = 0x571370 + block * 0x5c0;
+        const nfs::u32 last = 0x571370 + block * 0x5c0;
         r.objects(last + 0x564);
         r.objects(last + 0x56c);
         r.objects(last + 0x574);
         r.objects(last + 0x57c);
     }
     r.objects(0x5dd070);
-    args.eax = r.lights();
+    r.lights();
 
-    // The file freed (sub_4e1890).
+    // The file freed (0x4e1890).
     const nfs::u32 file = r.word(0x5dd07c);
-    args.ebx = file;
     if (file != 0)
-    {
-        args.eax = file;
-        args.ecx = last;
-        args.edx = block;
-        args.esi = piece;
-        args.edi = edi;
-        ts.sp = frame - 0x24;
-        const std::optional<nfs::u32> purged = guest::direct<0x4e1890, ea::purgeBlock>(app, ts, file);
-        if (!purged || ts.terminate)
-            return args.eax;
-        args.eax = *purged;
-    }
-    else
-    {
-    }
-    args.ebp = saved.ebp;
-    ts.sp = saved.esp;
-    ret(ts);
-    return args.eax;
+        ea::purgeBlock(app, file);
 }
 
 }
@@ -557,26 +487,17 @@ nfs::u32 frdNative(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
 namespace loader
 {
 
-/* sub_5102a4: EA's RefPack decoder. */
-nfs::u32 refpack(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+nfs::u32 refpackUnpacked(nfs::App* app, nfs::u32 data, nfs::u32 to, nfs::u32 whole)
 {
-    refpackNative(app, ts, args);
-    return args.eax;
-}
-
-/* sub_49cfa0: an FCE model turned into the game's polygon records. */
-nfs::u32 fceRecords(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    fceRecordsNative(app, ts, args);
-    return args.eax;
+    return refpackOf(app, data, to, whole).size;
 }
 
 }
 
 /* Port: each block's list of the blocks seen from it made longer.  The track
- * draws only what the list of the block the view is in names (sub_41cdc0, 300
+ * draws only what the list of the block the view is in names (0x41cdc0, 300
  * entries at +0xb4: the block's number, then its detail -- 0 to 2, or -1 for
- * sub_41aa60 to pick by the distance), however far the view reaches.  The
+ * 0x41aa60 to pick by the distance), however far the view reaches.  The
  * lists were made for a 4:3 picture, so on a wide screen blocks came into view
  * at its sides.  Every block whose centre (+0x78 x, +0x80 z) is within reach
  * of the block's is added, the nearest first, its detail by the distance; the
@@ -656,18 +577,16 @@ void extendNeighbours(nfs::App* app)
 namespace loader
 {
 
-std::optional<nfs::u32> fceModelReady(nfs::App* app, nfs::ThreadState& ts, nfs::u32 fce)
+nfs::u32 fceModelReady(nfs::App* app, nfs::u32 fce)
 {
-    return modelReadyOf(app, ts, fce);
+    return modelReadyOf(app, fce);
 }
 
-/* sub_419c20: a track's FRD read into its blocks, the lists of what each block sees made longer. */
-nfs::u32 frd(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x419c20: a track's FRD read into its blocks, the lists of what each block sees made longer. */
+void frdLoaded(nfs::App* app)
 {
-    frdNative(app, ts, args);
-    if (!ts.terminate)
-        extendNeighbours(app);
-    return args.eax;
+    readFrd(app);
+    extendNeighbours(app);
 }
 
 }

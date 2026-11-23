@@ -130,10 +130,14 @@ MemMap::MemMap(nfs::u32 size)
     }
     std::fill(s_blocks + m_block, s_blocks + m_block + m_blockCount, 1);
     s_lock->unlock();
+    if (s_noted)
+        s_noted(getBlockStart(), getBlockSize(), true);
 }
 
 MemMap::~MemMap()
 {
+    if (s_noted)
+        s_noted(getBlockStart(), getBlockSize(), false);
     protect(s_memory + s_sectionSize + s_blockSize + m_block * granularity(), m_blockCount * granularity(), false, false);
     s_lock->lock();
     for (std::vector<MemMap*>::iterator it = s_memMaps.begin(); it != s_memMaps.end(); ++it)

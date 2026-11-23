@@ -1,20 +1,24 @@
 #include "port_snd_mixer.h"
+#include "native_mix.h"
+#include "port_snd_stream_calls.h"
+
+#include <SDL3/SDL.h>
 
 #include <cstdint>
 #include <cstring>
 
 /* The game's sound mixer, rewritten (port_snd.h says how): everything
- * sub_500864 does with a sample on its way from a sound's data to the output
+ * 0x500864 does with a sample on its way from a sound's data to the output
  * buffer the caller hands it (native_sound.cpp's serve hands that to SDL's
  * audio stream; nothing here touches SDL).
  *
  * EA's SND library keeps 16 channels at 0x9fbcb4, 0xde4 bytes each, and mixes
- * them 256 frames at a time (sub_5006f8): each channel's volume ramped a frame
- * at a time towards its target (sub_5004c8), then its data decoded into
+ * them 256 frames at a time (0x5006f8): each channel's volume ramped a frame
+ * at a time towards its target (0x5004c8), then its data decoded into
  * [0x9fbcac]+0x10, resampled to the output's rate into [0x9fbcb0] and added,
  * at its volume and pan, to the 16-bit accumulator [0x9fbca8], which is then
  * doubled with saturation into the output and cleared.  Each step goes through
- * a function the channel was given when its sound started (sub_5000b8,
+ * a function the channel was given when its sound started (0x5000b8,
  * iSNDmixstart):
  *
  *   +0xda8 decoder, register call (state, frames, buffer): looped, one-shot and
@@ -36,12 +40,15 @@
  * memory, so the game's half of SND (starting, stopping, volumes, banks,
  * streams) sees no difference.  The functions the channels are given are set
  * up by port_snd_mixsetup.cpp; what is left of the game's mixer code never
- * runs (native_snd_dead.inc) and stops the game if called.  What this calls of the
- * game's half, all of it native too: a stream's next chunk ([0x5678b4],
- * sub_5118fc, sub_511998) and a channel's end ([0x9f6b1c]), a few times a
- * second.
+ * runs.  The rest of the
+ * MMX set -- its 8-bit volumes, adds and resamplers, the decoders it has no
+ * own way for, the outputs for other formats -- is called by the ID its
+ * slot holds (Mix, port_snd_mixer.h), as C++ (native_mix.cpp,
+ * port_snd_mixfuncs.cpp).  What this calls of the game's half, all of it
+ * native too: a stream's next chunk (stream::refillChunk, 0x5118fc,
+ * 0x511998) and a channel's end (freeVoice), a few times a second.
  *
- * sub_500864 (the mix) and sub_5004c8 (a channel's ramp, which iSNDmixstop
+ * 0x500864 (the mix) and 0x5004c8 (a channel's ramp, which iSNDmixstop
  * runs) are this file's entries, mixerServe and mixerRamp. */
 
 namespace nfs3hp
@@ -69,19 +76,15 @@ constexpr u32 kBuffersStart = 0x9f6b28;   // where the three buffers lie
 constexpr u32 kShift = 0x9f6a5a;          // the accumulator's frame shift (0 here)
 constexpr u32 kBlockBytes = 0x9f6a58;     // a 256-frame block's output, in bytes
 constexpr u32 kOutput = 0x9f6b20;         // cdecl (frames, accumulator, output)
-constexpr u32 kAfterChannel = 0x9f6a64;
-constexpr u32 kBeforeOutput = 0x9f6a68;
-constexpr u32 kEndedAt = 0x9f6b1c;        // the game's: register call (channel)
-constexpr u32 kNextChunk = 0x5678b4;      // the game's stream refill: (state, length)
+constexpr u32 kAfterChannel = 0x9f6a64;   // non-0 once the reverb's set-up has set its send
+constexpr u32 kBeforeOutput = 0x9f6a68;   // non-0 once it has set its end
 constexpr u32 kCoefficients1 = 0x56ad70;  // XA predictors, two words each
 constexpr u32 kCoefficients2 = 0x56ad80;
 constexpr u32 kNibbles = 0xa0bea0;        // XA: (shift * 16 + nibble) -> the nibble scaled, << 8
 
 /* The race's reverb: each channel sent at its second volume into kSend
- * (sub_5230dc), which before the output goes through four allpass delays and
- * two low passes, in float, and back into the accumulator (sub_523118). */
-constexpr u32 kSendChannel = 0x5230dc;
-constexpr u32 kReverb = 0x523118;
+ * (0x5230dc), which before the output goes through four allpass delays and
+ * two low passes, in float, and back into the accumulator (0x523118). */
 constexpr u32 kSend = 0xa0caa0;           // 16-bit stereo, a block of it
 constexpr u32 kReverbBuffer = 0xa0c6a0;   // float, one a frame
 constexpr u32 kReverbIdle = 0xa0d2a0;     // blocks since a channel last sent; the tail stops at 500
@@ -120,9 +123,7 @@ i16 mulHigh(i16 a, i16 b)
 struct Mixer
 {
     App* app;
-    ThreadState& ts;
     u8* m;
-    u32 esp;  // the game's stack where the mix was called: its calls and scratch lie below it
 
     u32 r32(u32 a) const { u32 v; std::memcpy(&v, m + a, 4); return v; }
     i32 s32(u32 a) const { return i32(r32(a)); }
@@ -148,23 +149,20 @@ struct Mixer
         }
     }
 
-    /* sub_4e0640: memset, the byte in dl, the length in ebx. */
+    /* 0x4e0640: memset of `bytes` bytes at `to` to `value`. */
     void fill(u32 to, u8 value, u32 bytes) { std::memset(m + to, value, bytes); }
 
-    /* A call into the game, in Watcom's registers and with cdecl arguments on
-     * the stack, made from the stack at `esp`; the result is its eax.  The
-     * game stopping in it ends nothing here: the mix runs on to its end, as
-     * it did, and the thunk leaves the registers as they were. */
-    u32 guest(u32 address, u32 eax, u32 edx, u32 ebx, u32 ecx, std::initializer_list<u32> stack = {})
+    /* A streamed sound's refill (`data` where the chunk goes, `frames` where its
+     * frames go): the streamer's, as C++ (stream::refillChunk): its result. */
+    u32 refill(u32 data, u32 frames)
     {
-        u32 result = 0;
-        pointerGame(app, ts, esp, address, {eax, edx, ebx, ecx}, stack, result);
-        return result;
+        const int32_t r = stream::refillChunk(app, data, frames);
+        return u32(r);
     }
 
     // ---------------------------------------------------------------- volume
 
-    /* sub_51f874: a stereo source's volume, left and right as words, twice. */
+    /* 0x51f874: a stereo source's volume, left and right as words, twice. */
     void volumeStereo(u32 state, i32 left, i32 right)
     {
         const u32 v = (u32(right) << 24) | ((u32(left) << 8) & 0xffff);
@@ -172,7 +170,7 @@ struct Mixer
         w32(state + 4, v);
     }
 
-    /* sub_51f774: a mono source's, left four times, then right four times. */
+    /* 0x51f774: a mono source's, left four times, then right four times. */
     void volumeMono(u32 state, i32 left, i32 right)
     {
         const u32 l = (u32(left) << 24) | ((u32(left) << 8) & 0xffff);
@@ -187,13 +185,14 @@ struct Mixer
     {
         switch (function)
         {
-        case 0x51f874: volumeStereo(state, left, right); return;
-        case 0x51f774: volumeMono(state, left, right); return;
-        default: guest(function, 0, 0, 0, 0, {state, u32(left), u32(right)}); return;
+        case u32(Mix::LevelsStereo): volumeStereo(state, left, right); return;
+        case u32(Mix::LevelsMono): volumeMono(state, left, right); return;
+        // The 8-bit set's (port_snd_mixsetup.cpp's switch).
+        default: volumeLevelsSet(app, function, state, u32(left), u32(right)); return;
         }
     }
 
-    /* sub_51f897: a stereo block at its volume, saturating, into the
+    /* 0x51f897: a stereo block at its volume, saturating, into the
      * accumulator -- eight frames at a time, then one at a time. */
     void addStereo(u32 state, i32 count, u32 source, u32 target)
     {
@@ -230,7 +229,7 @@ struct Mixer
         }
     }
 
-    /* sub_51f7ad: a mono block to both sides, four frames at a time. */
+    /* 0x51f7ad: a mono block to both sides, four frames at a time. */
     void addMono(u32 state, i32 count, u32 source, u32 target)
     {
         i16 l[4], r[4];
@@ -276,9 +275,11 @@ struct Mixer
     {
         switch (function)
         {
-        case 0x51f897: addStereo(state, count, source, target); return;
-        case 0x51f7ad: addMono(state, count, source, target); return;
-        default: guest(function, 0, 0, 0, 0, {state, u32(count), source, target}); return;
+        case u32(Mix::AddStereo): addStereo(state, count, source, target); return;
+        case u32(Mix::AddMono): addMono(state, count, source, target); return;
+        case u32(Mix::Add8Stereo): mix::stereo8Added(app, state, u32(count), source, target); return;
+        case u32(Mix::Add8Mono): mix::mono8Added(app, state, u32(count), source, target); return;
+        default: return;
         }
     }
 
@@ -289,23 +290,25 @@ struct Mixer
     {
         switch (function)
         {
-        case 0x520438:
-        case 0x5200b8:
+        case u32(Mix::NeededStereoSame):
+        case u32(Mix::NeededMonoSame):
+        case u32(Mix::NeededStereo8Same):
+        case u32(Mix::NeededMono8Same):
             return frames;
-        case 0x520440:  // stereo
-        case 0x5200c0:  // mono
+        case u32(Mix::NeededStereoUnder):  // stereo
+        case u32(Mix::NeededMonoUnder):  // mono
         {
-            const u32 flags = function == 0x520440 ? 0x14 : 0x10;
+            const u32 flags = function == u32(Mix::NeededStereoUnder) ? 0x14 : 0x10;
             u32 n = ((frames - 1) * r32(state + 8) + r32(state + 4)) >> 16;
             ++n;
             if (r8(state + flags + 1) == 0)
                 ++n;
             return n - u32(i32(s8(state + flags)));
         }
-        case 0x520070:  // mono, with what it leaves over
-        case 0x5203f0:  // stereo, the same
+        case u32(Mix::NeededMonoOver):  // mono, with what it leaves over
+        case u32(Mix::NeededStereoOver):  // stereo, the same
         {
-            const u32 flags = function == 0x5203f0 ? 0x15 : 0x11;
+            const u32 flags = function == u32(Mix::NeededStereoOver) ? 0x15 : 0x11;
             const u32 step = r32(state + 8);
             const u32 base = (((frames - 1) * step + r32(state + 4)) >> 16) + 1;
             u32 n = base + u32(i32(s8(state + flags + 1)));
@@ -315,8 +318,12 @@ struct Mixer
             w8(state + flags + 1, u8(end - base));
             return n;
         }
+        case u32(Mix::NeededMono8Down): return mono8NeededDown(app, state, frames);
+        case u32(Mix::NeededMono8Up): return mono8NeededUp(app, state, frames);
+        case u32(Mix::NeededStereo8Down): return stereo8NeededDown(app, state, frames);
+        case u32(Mix::NeededStereo8Up): return stereo8NeededUp(app, state, frames);
         default:
-            return guest(function, 0, 0, 0, 0, {state, frames});
+            return 0;
         }
     }
 
@@ -329,7 +336,7 @@ struct Mixer
         w1 = u16(d >> 16);
     }
 
-    /* sub_527290: stereo frames interpolated, all but the last of a block. */
+    /* 0x527290: stereo frames interpolated, all but the last of a block. */
     void interpolateStereo(i32 count, u32 source, u32 target, u32& index, u32& fraction, u32 stepWhole,
                            u32 stepFraction)
     {
@@ -358,7 +365,7 @@ struct Mixer
         fraction = frac;
     }
 
-    /* sub_527210: the same for mono, truncated rather than saturated. */
+    /* 0x527210: the same for mono, truncated rather than saturated. */
     void interpolateMono(i32 count, u32 source, u32 target, u32& index, u32& fraction, u32 stepWhole,
                          u32 stepFraction)
     {
@@ -393,7 +400,7 @@ struct Mixer
         return u16(i32(i16(first)) + i32(second));
     }
 
-    /* sub_5205bc: stereo, the frames kept from the last block put in front. */
+    /* 0x5205bc: stereo, the frames kept from the last block put in front. */
     u32 resampleStereo(u32 b, u32 frames, u32 source, u32 target)
     {
         u32 s = source;
@@ -440,7 +447,7 @@ struct Mixer
     }
 
     /* A stereo block's last frame, the next frame kept and the position moved
-     * on, as sub_5205bc and sub_52046c both end. */
+     * on, as 0x5205bc and 0x52046c both end. */
     void stereoLast(u32 b, u32 s, u32 target, u32 last)
     {
         const u32 index = r32(b);
@@ -455,7 +462,7 @@ struct Mixer
         w32(b, index + (next >> 16));
     }
 
-    /* sub_52046c: stereo, going on from where the last block left off. */
+    /* 0x52046c: stereo, going on from where the last block left off. */
     u32 resampleStereoOn(u32 b, u32 frames, u32 source, u32 target)
     {
         u32 s = source;
@@ -482,7 +489,7 @@ struct Mixer
         return target;
     }
 
-    /* sub_5201e4: mono. */
+    /* 0x5201e4: mono. */
     u32 resampleMono(u32 b, u32 frames, u32 source, u32 target)
     {
         u32 s = source;
@@ -523,7 +530,7 @@ struct Mixer
     }
 
     /* A mono block's last frame, the next sample kept and the position moved
-     * on, as sub_5201e4 and sub_5200ec both end. */
+     * on, as 0x5201e4 and 0x5200ec both end. */
     void monoLast(u32 b, u32 s, u32 target, u32 last)
     {
         const u32 index = r32(b);
@@ -536,7 +543,7 @@ struct Mixer
         w32(b, index + (next >> 16));
     }
 
-    /* sub_5200ec: mono, going on from where the last block left off. */
+    /* 0x5200ec: mono, going on from where the last block left off. */
     u32 resampleMonoOn(u32 b, u32 frames, u32 source, u32 target)
     {
         u32 s = source;
@@ -566,26 +573,28 @@ struct Mixer
     {
         switch (function)
         {
-        case 0x5205b0:
-        case 0x5201d8:
+        case u32(Mix::ResampleStereoSame):
+        case u32(Mix::ResampleMonoSame):
+        case u32(Mix::ResampleStereo8Same):
+        case u32(Mix::ResampleMono8Same):
             return source;
-        case 0x5205bc: return resampleStereo(state, frames, source, target);
-        case 0x5201e4: return resampleMono(state, frames, source, target);
-        case 0x5200ec: return resampleMonoOn(state, frames, source, target);
-        case 0x52046c: return resampleStereoOn(state, frames, source, target);
+        case u32(Mix::ResampleStereoUnder): return resampleStereo(state, frames, source, target);
+        case u32(Mix::ResampleMonoUnder): return resampleMono(state, frames, source, target);
+        case u32(Mix::ResampleMonoOver): return resampleMonoOn(state, frames, source, target);
+        case u32(Mix::ResampleStereoOver): return resampleStereoOn(state, frames, source, target);
+        // The 8-bit set's: the block where it was told to go.
+        case u32(Mix::ResampleMono8Down): mono8ResampledDown(app, state, frames, source, target); return target;
+        case u32(Mix::ResampleMono8Up): mono8ResampledUp(app, state, frames, source, target); return target;
+        case u32(Mix::ResampleStereo8Down): stereo8ResampledDown(app, state, frames, source, target); return target;
+        case u32(Mix::ResampleStereo8Up): stereo8ResampledUp(app, state, frames, source, target); return target;
         default:
-        {
-            const u32 slot = esp - 0x40;
-            w32(slot, target);
-            guest(function, 0, 0, 0, 0, {state, frames, source, slot});
-            return r32(slot);
-        }
+            return target;
         }
     }
 
     // -------------------------------------------------------------- decoding
 
-    /* sub_52c9d0: PCM, looped between [+8] and [+0xc]. */
+    /* 0x52c9d0: PCM, looped between [+8] and [+0xc]. */
     i32 decodeLooped(u32 st, i32 frames, u32 target)
     {
         i32 n = frames;
@@ -605,7 +614,7 @@ struct Mixer
         return 1;
     }
 
-    /* sub_52c8f4: PCM played once, silence after its end. */
+    /* 0x52c8f4: PCM played once, silence after its end. */
     i32 decodeOnce(u32 st, i32 frames, u32 target)
     {
         const u32 position = r32(st + 4), end = r32(st + 8);
@@ -625,7 +634,7 @@ struct Mixer
         return 1;
     }
 
-    /* sub_52ca80: PCM streamed a chunk at a time from the game. */
+    /* 0x52ca80: PCM streamed a chunk at a time from the game. */
     i32 decodeStreamed(u32 st, i32 frames, u32 target)
     {
         if (r32(st) == 0)
@@ -635,7 +644,7 @@ struct Mixer
         {
             if (s32(st + 8) >= s32(st + 4))
             {
-                const u32 result = guest(r32(kNextChunk), st, st + 4, 0, 0);
+                const u32 result = refill(st, st + 4);
                 if (result == 0 && r32(st) != 0)
                 {
                     w32(st + 8, 0);
@@ -661,7 +670,7 @@ struct Mixer
 
     i32 nibble(u32 shift, u32 value) const { return s32(kNibbles + shift + value * 4); }
 
-    /* sub_52d1a0: mono XA, [+0] samples (whole blocks of 28, 15 bytes each)
+    /* 0x52d1a0: mono XA, [+0] samples (whole blocks of 28, 15 bytes each)
      * from [+8] to [+0xc], the last two samples kept at +4. */
     void xaMono(u32 st)
     {
@@ -695,7 +704,7 @@ struct Mixer
         w32(st + 0xc, target);
     }
 
-    /* sub_52d250: stereo XA, 30-byte blocks of 28 frames, from [+0xc] to
+    /* 0x52d250: stereo XA, 30-byte blocks of 28 frames, from [+0xc] to
      * [+0x10], the last two of each side kept at +4 and +8. */
     void xaStereo(u32 st)
     {
@@ -740,7 +749,7 @@ struct Mixer
         w32(st + 0x10, target);
     }
 
-    /* sub_529140 / sub_529c80: decoded frames kept over from the last call
+    /* 0x529140 / 0x529c80: decoded frames kept over from the last call
      * copied out, what is left moved down; how many were copied. */
     i32 leftOver(i32 count, u32 buffer, i32 wanted, u32 targetSlot, u32 frameBytes)
     {
@@ -760,7 +769,7 @@ struct Mixer
 
     static i32 blockOffset(u32 position, u32 bytes) { return i32(position * bytes) / 28; }
 
-    /* sub_528f74: mono XA played once. */
+    /* 0x528f74: mono XA played once. */
     i32 xaOnce(u32 st, i32 frames, u32 target)
     {
         const i32 position = s32(st + 0x18);
@@ -827,7 +836,7 @@ struct Mixer
         return 1;
     }
 
-    /* sub_5291a8: mono XA looping from [+0x1c] to [+0x20]. */
+    /* 0x5291a8: mono XA looping from [+0x1c] to [+0x20]. */
     i32 xaLoop(u32 st, i32 frames, u32 target)
     {
         w32(st + 0xc, target);
@@ -873,7 +882,11 @@ struct Mixer
                         w32(st, 28);
                         const i32 offset2 = blockOffset(r32(st + 0x18), 15);
                         w32(st + 8, r32(st + 0x10) + u32(offset2));
-                        const u32 scratch = (esp - 0x100) & ~3u;
+                        // Its 28 samples in the arena: the decoder is
+                        // pointed at them in the state.  A loop starting below
+                        // 0 takes one more, from below them: what lay there.
+                        const arena::Locals locals(app, 0x38);
+                        const u32 scratch = locals.address();
                         w32(st + 0xc, scratch);
                         xaMono(st);
                         const u32 position = r32(st + 0x18) + 28;
@@ -900,8 +913,8 @@ struct Mixer
         return 1;
     }
 
-    /* sub_529384: a looped mono XA's intro, which hands the channel over to
-     * its loop (sub_5291a8) once it is played. */
+    /* 0x529384: a looped mono XA's intro, which hands the channel over to
+     * its loop (0x5291a8) once it is played. */
     i32 xaIntro(u32 st, i32 frames, u32 target)
     {
         w32(st + 0xc, target);
@@ -957,7 +970,7 @@ struct Mixer
         {
             w16(st + 0x94, r16(st + 6));
             w16(st + 0x96, r16(st + 4));
-            w32(r32(st + 0x98), 0x5291a8);
+            w32(r32(st + 0x98), u32(Mix::DecodeXaLoop));
             if (rest > 0)
                 xaLoop(st, rest, r32(st + 0xc));
         }
@@ -975,7 +988,7 @@ struct Mixer
         w32(st + 0x14, chunk + 8);
     }
 
-    /* sub_52a1a0: stereo XA streamed in chunks the game hands over. */
+    /* 0x52a1a0: stereo XA streamed in chunks the game hands over. */
     i32 xaStereoStream(u32 st, i32 frames, u32 target)
     {
         if (r32(st + 0x14) == 0)
@@ -1015,7 +1028,7 @@ struct Mixer
                     w32(st + 0x10, r32(st + 0x10) - u32(over) * 4);
                     n -= 28 - over;
                 }
-                guest(r32(kNextChunk), st + 0x14, st + 0x18, 0, 0);
+                refill(st + 0x14, st + 0x18);
                 const u32 chunk = r32(st + 0x14);
                 if (chunk != 0)
                 {
@@ -1045,18 +1058,18 @@ struct Mixer
         return 1;
     }
 
-    /* sub_52a3a0: stereo XA streamed from a file; how many frames it gave. */
+    /* 0x52a3a0: stereo XA streamed from a file; how many frames it gave. */
     i32 xaStereoFile(u32 st, i32 frames, u32 target)
     {
         w32(st + 0x10, target);
         i32 n = frames;
         if (r32(st + 0x28) != 0)
         {
-            /* The frames the last call gave, told to the stream (sub_511998:
+            /* The frames the last call gave, told to the stream (0x511998:
              * `sub [stream+0x14], edx`), which is how the game knows how far
-             * the sound has played and when it is done -- edx is the count the
-             * original leaves there from its test of it. */
-            guest(0x511998, r32(st + 0x24), r32(st + 0x28), 0, 0);
+             * the sound has played and when it is done -- the original passes
+             * the count in edx, left there from its test of it. */
+            stream::packetFramesPlayedOf(app, int32_t(r32(st + 0x24)), r32(st + 0x28));
             w32(st + 0x28, 0);
         }
         while (n > 0)
@@ -1094,7 +1107,8 @@ struct Mixer
                 w32(st + 0x10, r32(st + 0x10) - u32(over) * 4);
                 w32(st + 0x28, r32(st + 0x28) + u32(valid));
             }
-            const u32 chunk = guest(0x5118fc, r32(st + 0x24), st + 0x18, 0, 0);
+            const u32 chunk =
+                u32(stream::packetTaken(app, int32_t(r32(st + 0x24)), record<u32>(app, st + 0x18)));
             w32(st + 0x14, chunk);
             if (chunk != 0)
             {
@@ -1124,25 +1138,34 @@ struct Mixer
         const i32 n = i32(frames);
         switch (function)
         {
-        case 0x52c9d0: return decodeLooped(st, n, target);
-        case 0x52c8f4: return decodeOnce(st, n, target);
-        case 0x52ca80: return decodeStreamed(st, n, target);
-        case 0x528f74: return xaOnce(st, n, target);
-        case 0x5291a8: return xaLoop(st, n, target);
-        case 0x529384: return xaIntro(st, n, target);
-        case 0x52a1a0: return xaStereoStream(st, n, target);
-        case 0x52a3a0: return xaStereoFile(st, n, target);
-        default: return i32(guest(function, st, frames, target, 0));
+        case u32(Mix::DecodePcmLooped): return decodeLooped(st, n, target);
+        case u32(Mix::DecodePcmOnce): return decodeOnce(st, n, target);
+        case u32(Mix::DecodePcmStreamed): return decodeStreamed(st, n, target);
+        case u32(Mix::DecodeXaOnce): return xaOnce(st, n, target);
+        case u32(Mix::DecodeXaLoop): return xaLoop(st, n, target);
+        case u32(Mix::DecodeXaIntro): return xaIntro(st, n, target);
+        case u32(Mix::DecodeXaStereoStream): return xaStereoStream(st, n, target);
+        case u32(Mix::DecodeXaStereoFile): return xaStereoFile(st, n, target);
+        case u32(Mix::DecodePcmFile): return pcmFileDecoded(app, st, n, target);
+        case u32(Mix::DecodeXaStream): return i32(xaStreamDecoded(app, st, n, target));
+        case u32(Mix::DecodeXaPackets): return xaPacketsDecoded(app, st, n, target);
+        case u32(Mix::DecodeXaStereoOnce): return xaStereoOnceDecoded(app, st, n, target);
+        case u32(Mix::DecodeXaStereoLoop): return xaStereoLoopDecoded(app, st, n, target);
+        case u32(Mix::DecodeXaStereoIntro): return xaStereoIntroDecoded(app, st, n, target);
+        case u32(Mix::DecodeCoded): return codedDecoded(app, st, n, target);
+        case u32(Mix::DecodeCodedStream): return i32(codedStreamDecoded(app, st, n, target));
+        case u32(Mix::DecodeCodedPackets): return codedPacketsDecoded(app, st, n, target);
+        default:
+            return 0;
         }
     }
-
 
     // ---------------------------------------------------------------- reverb
 
     double loadFloat(u32 a) const { float v; std::memcpy(&v, m + a, 4); return double(v); }
     void storeFloat(u32 a, double v) { const float x = float(v); std::memcpy(m + a, &x, 4); }
 
-    /* sub_5230dc: a channel's block sent into the reverb at its second volume. */
+    /* 0x5230dc: a channel's block sent into the reverb at its second volume. */
     void send(u32 ch, u32 frames, u32 source, u32 ramped)
     {
         if (r8(ch + 8) == 0)
@@ -1152,7 +1175,7 @@ struct Mixer
         w32(kReverbIdle, 0);
     }
 
-    /* One allpass delay of sub_52b300: the line's pointers moved on, wrapping
+    /* One allpass delay of 0x52b300: the line's pointers moved on, wrapping
      * at its end; the input plus the state written to the line; the state the
      * delayed sample times k; out the delayed sample less the written one
      * times k -- in that order, the line read again after it is written. */
@@ -1176,7 +1199,7 @@ struct Mixer
         return loadFloat(r) - ak;
     }
 
-    /* A low pass of sub_52b300: state * c + input * c', the state kept. */
+    /* A low pass of 0x52b300: state * c + input * c', the state kept. */
     double lowPass(u32 state, u32 c0, u32 c1, double input)
     {
         const double a = loadFloat(state) * loadFloat(c0);
@@ -1186,7 +1209,7 @@ struct Mixer
         return out;
     }
 
-    /* sub_52b300: the float buffer through the reverb, in place. */
+    /* 0x52b300: the float buffer through the reverb, in place. */
     void reverbFilter(i32 count, u32 buffer)
     {
         do
@@ -1202,7 +1225,7 @@ struct Mixer
         } while (--count > 0);
     }
 
-    /* sub_522fd4: the reverb added to both sides of the accumulator, each
+    /* 0x522fd4: the reverb added to both sides of the accumulator, each
      * rounded to an integer through 1.5 * 2^23 and clamped by its bits. */
     static u16 clampRounded(float rounded)
     {
@@ -1230,16 +1253,16 @@ struct Mixer
         }
     }
 
-    /* sub_5209a0, the MMX set's clear. */
+    /* 0x5209a0, the MMX set's clear. */
     void clearAccumulator(u32 at, u32 dwords)
     {
         if (i32(dwords) > 0)
             fill(at, 0, dwords * 4);
     }
 
-    /* sub_523118: the send to float (sub_522f90, left plus right), the send
+    /* 0x523118: the send to float (0x522f90, left plus right), the send
      * cleared, the reverb, and back into the accumulator.  The emms that
-     * sub_522f90 and sub_522fd4 start with (sub_520a00) is nothing here. */
+     * 0x522f90 and 0x522fd4 start with (0x520a00) is nothing here. */
     void reverb(u32 frames, u32 accumulator)
     {
         const u32 idle = r32(kReverbIdle) + 1;
@@ -1254,29 +1277,24 @@ struct Mixer
         reverbBack(frames, kReverbBuffer, accumulator);
     }
 
+    /* The effect's hooks: what the reverb's set-up puts there (port_snd_fx.cpp), or 0. */
     void afterChannel(u32 ch, u32 frames, u32 source, u32 ramped)
     {
-        const u32 hook = r32(kAfterChannel);
-        if (hook == kSendChannel)
+        if (r32(kAfterChannel) != 0)
             send(ch, frames, source, ramped);
-        else if (hook != 0)
-            guest(hook, ch, frames, source, ramped);
     }
 
     void beforeOutput(u32 frames, u32 accumulator)
     {
-        const u32 hook = r32(kBeforeOutput);
-        if (hook == kReverb)
+        if (r32(kBeforeOutput) != 0)
             reverb(frames, accumulator);
-        else if (hook != 0)
-            guest(hook, frames, accumulator, 0, 0);
     }
 
     // ---------------------------------------------------------------- mixing
 
     u32 channel(u32 i) const { return kChannelsAt + i * kChannelBytes; }
 
-    /* sub_5004c8: the volume ramped a step a frame towards its target, each
+    /* 0x5004c8: the volume ramped a step a frame towards its target, each
      * frame mixed by itself; how many frames that took. */
     u32 ramp(u32 ch, u32 frames)
     {
@@ -1305,7 +1323,7 @@ struct Mixer
         }
     }
 
-    /* sub_500654: the second volume, from the target and the channel's own. */
+    /* 0x500654: the second volume, from the target and the channel's own. */
     void secondVolume(u32 ch)
     {
         if (r8(ch + 3) == 0)
@@ -1318,12 +1336,12 @@ struct Mixer
         setVolume(r32(ch + 0xddc), ch + 0xdc4, s8(ch + 8), s8(ch + 8));
     }
 
-    /* sub_500604: a channel whose sound ran out faded to nothing, freed, and
-     * the game told (its emms, sub_520a00, is nothing here). */
+    /* 0x500604: a channel whose sound ran out faded to nothing, freed, and
+     * the game told (its emms, 0x520a00, is nothing here). */
     void ended(u32 i)
     {
         const u32 ch = channel(i);
-        // sub_5006a4: targets 0 and 0.
+        // 0x5006a4: targets 0 and 0.
         w8(ch + 4, 0);
         w8(ch + 5, 0);
         w8(ch + 6, s8(ch + 1) < 0 ? 1 : 0xff);
@@ -1331,10 +1349,11 @@ struct Mixer
         secondVolume(ch);
         ramp(ch, 0x100);
         w8(ch, 0);
-        guest(r32(kEndedAt), i, 0, 0, 0);
+        // The channel's voice freed (iSNDfreechan), as C++.
+        freeVoice(app, int32_t(i));
     }
 
-    /* sub_520920: the accumulator doubled with saturation into the output,
+    /* 0x520920: the accumulator doubled with saturation into the output,
      * 16 frames at a time from the end. */
     void output(u32 frames, u32 accumulator, u32 target)
     {
@@ -1347,7 +1366,7 @@ struct Mixer
         } while (at > 0);
     }
 
-    /* sub_5006f8: one block of at most 256 frames. */
+    /* 0x5006f8: one block of at most 256 frames. */
     void block(u32 target, u32 frames)
     {
         for (u32 i = 0; i < kChannelTotal; ++i)
@@ -1372,14 +1391,19 @@ struct Mixer
         }
         const u32 accumulator = r32(kAccumulator);
         beforeOutput(frames, accumulator);
-        if (r32(kOutput) == 0x520920)
-            output(frames, accumulator, target);
-        else
-            guest(r32(kOutput), 0, 0, 0, 0, {frames, accumulator, target});
+        // The output for the card's format (port_snd_fx.cpp's setMixerOutput).
+        switch (r32(kOutput))
+        {
+        case u32(Mix::OutputStereo16): output(frames, accumulator, target); break;
+        case u32(Mix::OutputMono8): mix::mono8Output(app, frames, accumulator, target); break;
+        case u32(Mix::OutputStereo8): mix::stereo8Output(app, frames, accumulator, target); break;
+        case u32(Mix::OutputMono16): mix::mono16Output(app, frames, accumulator, target); break;
+        default: break;
+        }
         clearAccumulator(accumulator, frames * 2);
     }
 
-    /* sub_500864: the output, `frames` of it, a block at a time. */
+    /* 0x500864: the output, `frames` of it, a block at a time. */
     void mix(u32 target, i32 frames)
     {
         while (frames > 0)
@@ -1394,40 +1418,24 @@ struct Mixer
 
 }  // namespace
 
-/* sub_500864's: `frames` frames mixed into the output at `target`, a block at
- * a time.  The code's eax at the end: the bytes of the last block, or `eax`
- * as it was where there was none. */
-u32 mixFrames(App* app, ThreadState& ts, u32 esp, u32 target, int32_t frames, u32 eax)
+/* 0x500864's: `frames` frames mixed into the output at `target`, a block at
+ * a time. */
+void mixFrames(App* app, u32 target, int32_t frames)
 {
-    Mixer mixer{app, ts, &app->getMemory<uint8_t>(0), esp};
-    if (frames > 0)
-        eax = u32(app->getMemory<uint16_t>(kBlockBytes));
+    Mixer mixer{app, &app->getMemory<uint8_t>(0)};
     mixer.mix(target, frames);
-    return eax;
 }
 
-/* sub_5004c8's: channel `channel`'s volume ramped towards its target over at
+/* 0x5004c8's: channel `channel`'s volume ramped towards its target over at
  * most `frames` frames, each mixed by itself.  The frames it took. */
-u32 rampChannel(App* app, ThreadState& ts, u32 esp, u32 channel, u32 frames)
+u32 rampChannel(App* app, u32 channel, u32 frames)
 {
-    Mixer mixer{app, ts, &app->getMemory<uint8_t>(0), esp};
+    Mixer mixer{app, &app->getMemory<uint8_t>(0)};
     return mixer.ramp(channel, frames);
 }
 
-/* The game's entries: the mix (0x500864, eax the output, edx the frames) and a
- * channel's ramp (0x5004c8, eax the channel, edx the frames). */
-
-nfs::u32 mixerServe(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, mixFrames(app, ts, e.esp, e.eax, int32_t(e.edx), e.eax));
-}
-
-nfs::u32 mixerRamp(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, rampChannel(app, ts, e.esp, e.eax, e.edx));
-}
+/* The game's entries: the mix (0x500864: the output, the frames) and a
+ * channel's ramp (0x5004c8: the channel, the frames). */
 
 }  // namespace port
 }  // namespace nfs3hp

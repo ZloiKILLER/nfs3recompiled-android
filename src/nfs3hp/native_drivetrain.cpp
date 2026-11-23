@@ -2,12 +2,12 @@
 #include "native_aiplan.h"
 #include "native_controls_race.h"
 #include "native_drivetrain.h"
-#include "native_frontend_sima.h"
-#include "native_guest.h"
+#include "native_frontend_simopponents.h"
+#include "native_arena.h"
 #include "port_sound_calls.h"
 #include "native_racestart.h"
 #include "native_vertices.h"
-#include "native_watcom.h"
+#include "crt.h"
 
 #include <cmath>
 #include <cstdint>
@@ -53,10 +53,9 @@
  * speed, +0x250 the engine's braking, +0x29c its kind, +0x2a4..+0x2b8 the
  * computer's speed by the bend.
  *
- * Each is a typed function under a name of its own, with a thunk under the game's name for the
- * callers still on registers and for the calls by address: it leaves eax, the x87's stack and its status word as
- * the game's code does.  Other typed files' functions are called as C++ (guest::direct); every other
- * function of the game's by address, its registers kept (EspKept); the game's constants
+ * Each is a typed function under a name of its own: it gives back what the game's code leaves in eax
+ * and on the x87's stack, and its status word.  Other typed files' functions are called as C++
+ *; the game's constants
  * (floats and doubles in its data, 0x53dc90 to 0x53dd48) are read where the code reads them, and
  * the revs' drop by gear among its own code (0x4a78b6) read there too.  The x87's operations are
  * fp's, in the game's order, a float kept where the game stores one. */
@@ -68,15 +67,14 @@ namespace drivetrain
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 using i32 = std::int32_t;
 using i16 = std::int16_t;
 
@@ -88,14 +86,10 @@ constexpr u32 kSliceCount = 0x5dd940;
 constexpr u32 kComputerBend = 0x55ed84;
 // The surfaces' grip, by what wheelSurface gives.
 constexpr u32 kSurfaceGrip = 0x55ed30;
-// The revs' drop by gear when the limiter cuts in: 8 dwords among the code.
-constexpr u32 kRevsDrop = 0x4a78b6;
-// The game's functions called by address.  A vector's length and vectors scaled (0x4e06a0,
-// 0x4e0050), the computer's speed at a slice (0x40e080), what a wheel is on (0x429b40) and the force
-// feedback's kick (0x4714f0) are other files' (their headers), called as C++ (guest::direct).
-constexpr u32 kChop = 0x4dfd56;           // __CHP: st(0) to an integer, towards 0
-constexpr u32 kFloor = 0x4f1c30;          // floor of the double on the stack
-constexpr u32 kCarKnock = 0x416d90;       // snd::carKnock: the gear's clunk
+// The revs' drop by gear when the limiter cuts in (nfs3.exe 0x4a78b6).
+constexpr i32 kRevsDrop[8] = {0x32, 0x32, 0x0a, 0x14, 0x32, 0x32, 0x32, 0x32};
+// A vector's length and vectors scaled (0x4e06a0, 0x4e0050), the computer's speed at a slice (0x40e080), what a
+// wheel is on (0x429b40) and the force feedback's kick (0x4714f0) are other files' (their headers), called as C++.
 
 // A car's fields and its handling record's: see above.  The torque curve (kHandlingTorque): a float
 // each 256 revs, 41 points.
@@ -134,7 +128,7 @@ constexpr u32 kNearlyIdle = 0x32;
 constexpr i32 kStandingSpeedBits = 0x3f000000;
 // What the automatic box compares as bits: 0.9, 0.1 and 0.05 as floats.
 constexpr i32 kThrottleNearlyFullBits = 0x3f666666, kSlipSomeBits = 0x3dcccccd, kSlipSmallBits = 0x3d4ccccd;
-constexpr u32 kSlipSmallDouble = 0x53dcac;  // a double: 0.05
+constexpr double kSlipSmallDouble = 0.05;  // [0x53dcac]
 
 u16 half(App* app, u32 a) { return app->getMemory<u16>(a); }
 void putHalf(App* app, u32 a, u16 v) { app->getMemory<u16>(a) = v; }
@@ -183,90 +177,40 @@ u32 magnitude(u32 value)
 
 void putFloat(App* app, u32 a, float f) { app->getMemory<float>(a) = f; }
 
-/* The length of the vector at `vector` (vertices', 0x4e06a0); nullopt when the game stopped. */
-std::optional<nfs::Float> vectorLength(App* app, ThreadState& ts, u32 vector)
+/* The length of the vector at `vector` (vertices', 0x4e06a0). */
+nfs::Float vectorLength(App* app, u32 vector)
 {
-    const double length = guest::direct<0x4e06a0, vertices::vectorLength>(app, ts, vector);
-    if (ts.terminate)
-        return std::nullopt;
+    const double length = vertices::vectorLength(app, vector);
     return nfs::Float(length);
 }
 
-/* __CHP: the value to an integer, towards 0, as a whole value; never nullopt (the optional is the
- * callers' stop signal). */
-std::optional<nfs::Float> chop(App* app, ThreadState& ts, const nfs::Float& value)
+/* __CHP: the value to an integer, towards 0, as a whole value. */
+nfs::Float chop(App* app, const nfs::Float& value)
 {
-    return nfs::Float(guest::direct<kChop, watcom::clib::chop>(app, ts, double(value)));
+    return nfs::Float(crt::chop(app, double(value)));
 }
 
-/* A native_frontend_* file's typed core called as C++ (guest::direct): nothing (false) when the
- * game stopped in it (its calls into the game throw fe::Terminated), every register but eax kept.  A u32 result is the eax the function leaves: eax set to it. */
-template <u32 Address, auto Core, typename... Args>
-auto feCore(App* app, ThreadState& ts, Args... args)
+/* The track's heading at the slice (simopponents's, 0x49fee0). */
+u32 sliceHeading(App* app, u32 slice)
 {
-    const auto run = [&] {
-        return guest::direct<Address, Core>(app, ts, args...);
-    };
-    using Result = decltype(run());
-    const auto spoil = [&] {};
-    if constexpr (std::is_void_v<Result>)
-    {
-        try
-        {
-            run();
-        }
-        catch (const fe::Terminated&)
-        {
-            return false;
-        }
-        spoil();
-        return !ts.terminate;
-    }
-    else
-    {
-        try
-        {
-            const Result result = run();
-            if constexpr (std::is_same_v<Result, nfs::u32>)
-                (void)result;  // a menu core's result: the eax it leaves is no longer set (no caller reads it)
-            else
-                spoil();
-            return ts.terminate ? std::optional<Result>() : std::optional<Result>(result);
-        }
-        catch (const fe::Terminated&)
-        {
-            return std::optional<Result>();
-        }
-    }
+    return frontend::simopponents::sliceHeading(app, slice);
 }
 
-/* The track's heading at the slice (sima's, 0x49fee0); nullopt when the game stopped. */
-std::optional<u32> sliceHeading(App* app, ThreadState& ts, u32 slice)
+/* The computer's speed at the slice (aiplan's, 0x40e080). */
+nfs::Float sliceSpeed(App* app, u32 slice)
 {
-    return feCore<0x49fee0, frontend::sima::sliceHeading>(app, ts, slice);
-}
-
-/* The computer's speed at the slice (aiplan's, 0x40e080); nullopt when the game stopped. */
-std::optional<nfs::Float> sliceSpeed(App* app, ThreadState& ts, u32 slice)
-{
-    const float speed = guest::direct<0x40e080, aiplan::targetSpeed>(app, ts, slice);
-    if (ts.terminate)
-        return std::nullopt;
+    const float speed = aiplan::targetSpeed(app, slice);
     return nfs::Float(speed);
 }
 
 /* Whether the car's velocity's length, as its sign has it, is under 0.5, as bits: a NaN's sign
- * decides.  The vector's length asked twice as the game's code does; nullopt when the game stopped. */
-std::optional<bool> isStanding(App* app, ThreadState& ts, u32 car)
+ * decides.  The vector's length asked twice as the game's code does. */
+bool isStanding(App* app, u32 car)
 {
-    const std::optional<nfs::Float> first = vectorLength(app, ts, car + kCarVelocity);
-    if (!first)
-        return std::nullopt;
-    const bool negative = compareAbove(0.0, *first);
-    const std::optional<nfs::Float> second = vectorLength(app, ts, car + kCarVelocity);
-    if (!second)
-        return std::nullopt;
-    return i32(floatBits(float(negative ? -*second : *second))) < kStandingSpeedBits;
+    const nfs::Float first = vectorLength(app, car + kCarVelocity);
+    const bool negative = compareAbove(0.0, first);
+    const nfs::Float second = vectorLength(app, car + kCarVelocity);
+    return i32(floatBits(float(negative ? -second : second))) < kStandingSpeedBits;
 }
 
 /* Whether the car is not a player's that finished. */
@@ -281,21 +225,19 @@ bool hasAutomaticBox(App* app, u32 car)
     return gameSettings(app).entryAt(at(app, car + kCarPlayer) * 0x6c).transmission == 1;
 }
 
-/* 0x4e0050 (vertices') on one vector, in place: scaled by the float of those bits.  False when the
- * game stopped. */
-bool scaleVector(App* app, ThreadState& ts, u32 vector, u32 factorBits)
+/* 0x4e0050 (vertices') on one vector, in place: scaled by the float of those bits. */
+void scaleVector(App* app, u32 vector, u32 factorBits)
 {
     float factor;
     std::memcpy(&factor, &factorBits, sizeof factor);
-    guest::direct<0x4e0050, vertices::scaleVectorsBy>(app, ts, 1, vector, factor, vector);
-    return !ts.terminate;
+    vertices::scaleVectorsBy(app, 1, vector, factor, vector);
 }
 
 /* snd::carKnock, the gear's clunk: the pan (split screen's sides) and 0 on the stack, ecx and ebx
  * 0, kind 0xd, slot -1.  Every register but eax kept, as the callers' frames do. */
-std::optional<u32> knockGear(App* app, ThreadState& ts, u32 pan)
+u32 knockGear(App* app, u32 pan)
 {
-    return guest::direct<0x416d90, port::sources::knockPlayed>(app, ts, ts.sp - 4 - 2 * 4, -1, 0xd, 0, 0, 0, pan);
+    return u32(port::sources::knockPlayed(app, -1, 0xd, 0, 0, 0, pan));
 }
 
 }  // namespace
@@ -307,15 +249,17 @@ std::optional<u32> knockGear(App* app, ThreadState& ts, u32 pan)
  * slices on or back (0x49fee0) less the car's, eased with +0x214 seven to one, against the
  * handling's +0x2a4, +0x2a8, +0x2ac.  The pedal [+0x520] (0x100 the middle) pushed towards the
  * speed, held at the revs the speed gives in between; to the throttle (+0x508) over 0xff, else to
- * the brake (+0x509).  False when the game stopped.  The speed's gap compares as bits as the game's
+ * the brake (+0x509).  The speed's gap compares as bits as the game's
  * does, a NaN's sign deciding; the x87's status word left as its compare leaves it. */
-bool driveByComputer(App* app, ThreadState& ts, u32 car)
+void driveByComputer(App* app, u32 car)
 {
     constexpr i32 kLookAhead = 7, kBendLookAhead = 10;
     constexpr i32 kOneBits = 0x3f800000;
     constexpr i32 kFullTurn = 0x400, kHalfTurn = 0x200, kQuarterTurn = 0x100;
     constexpr i32 kPedalMiddle = 0x100, kSteeringStep = 0x20;
-    constexpr u32 kUnderSpeedScale = 0x53dc90, kOverSpeedScale = 0x53dc94, kHeldScale = 0x53dc98;
+    constexpr float kUnderSpeedScale = 0.5f;  // [0x53dc90]
+    constexpr float kOverSpeedScale = 0.67f;  // [0x53dc94]
+    constexpr float kHeldScale = 256.0f;  // [0x53dc98]
     const u32 handling = at(app, car + kCarHandling);
     const i32 slices = i32(at(app, kSliceCount));
     const i32 slice = i32(at(app, car + kCarSlice));
@@ -345,12 +289,10 @@ bool driveByComputer(App* app, ThreadState& ts, u32 car)
         if (headingSlice >= slices)
             headingSlice = i32(u32(headingSlice) - u32(slices));
     }
-    const std::optional<u32> trackHeading = sliceHeading(app, ts, u32(headingSlice));
-    if (!trackHeading)
-        return false;
+    const u32 trackHeading = sliceHeading(app, u32(headingSlice));
 
     // The bend, half a turn either way, eased.
-    i32 bend = i32(*trackHeading - heading);
+    i32 bend = i32(trackHeading - heading);
     if (bend > kHalfTurn)
         bend = i32(u32(bend) - kFullTurn);
     else if (bend < -kHalfTurn)
@@ -383,10 +325,7 @@ bool driveByComputer(App* app, ThreadState& ts, u32 car)
     {
         speedSlice = i32(u32(slices) + u32(speedSlice));
     }
-    const std::optional<nfs::Float> sliceTarget = sliceSpeed(app, ts, u32(speedSlice));
-    if (!sliceTarget)
-        return false;
-    float target = float(*sliceTarget);
+    float target = float(sliceSpeed(app, u32(speedSlice)));
     target = float(fp::mul(nfs::Float(target), floatAt(scale)));
     const float gap = float(fp::sub(nfs::Float(target), f32(app, car + kCarVelocityAhead)));
     const i32 gapBits = i32(floatBits(gap));
@@ -423,12 +362,12 @@ bool driveByComputer(App* app, ThreadState& ts, u32 car)
     i32 step = 0;
     if (gapBits > kOneBits)
     {
-        const i32 pushed = i32(u32(fp::toInteger<i32>(fp::mul(nfs::Float(gap), f32(app, kUnderSpeedScale)))) + 4);
+        const i32 pushed = i32(u32(fp::toInteger<i32>(fp::mul(nfs::Float(gap), nfs::Float(kUnderSpeedScale)))) + 4);
         step = pushed > 0x10 ? 0x10 : pushed;
     }
     else if (overSpeed)
     {
-        const i32 eased = i32(u32(fp::toInteger<i32>(fp::mul(nfs::Float(gap), f32(app, kOverSpeedScale)))) - 8);
+        const i32 eased = i32(u32(fp::toInteger<i32>(fp::mul(nfs::Float(gap), nfs::Float(kOverSpeedScale)))) - 8);
         step = eased > -0x18 ? eased : -0x18;
     }
     else
@@ -444,7 +383,7 @@ bool driveByComputer(App* app, ThreadState& ts, u32 car)
             held = float(nfs::Float(i32(std::int64_t(over) / range)));
         }
         put(app, car + kCarComputerPedal,
-            u32(fp::toInteger<i32>(fp::mul(nfs::Float(held), f32(app, kHeldScale)))) + kPedalMiddle);
+            u32(fp::toInteger<i32>(fp::mul(nfs::Float(held), nfs::Float(kHeldScale)))) + kPedalMiddle);
     }
 
     // The step taken (none held), as far as the steering asked lets it, 0 at least.
@@ -467,21 +406,9 @@ bool driveByComputer(App* app, ThreadState& ts, u32 car)
         putByte(app, car + kCarThrottle, 0);
         putByte(app, car + kCarBrake, u8(0xff - pedal));
     }
-    return true;
 }
 
-/* 0x4a83d3: driveByComputer for car eax, the car left in eax. */
-nfs::u32 computerDriver(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 car = args.eax;
-    if (!driveByComputer(app, ts, car))
-        return args.eax;
-    args.eax = car;
-    ts.sp += 4;
-    return args.eax;
-}
-
-constexpr u32 kRevsToCurve = 0x53dc9c;  // a float: a curve point per rev
+constexpr float kRevsToCurve = 0.00390625f;  // [0x53dc9c]; a curve point per rev
 constexpr float kLastCurvePoint = 40.0f;
 
 /* The engine's torque at `revs`: the curve between the two points either side, or the point
@@ -489,7 +416,7 @@ constexpr float kLastCurvePoint = 40.0f;
  * as the game does: this is not the same number as the two points' mix, in the last bits. */
 float torqueAt(App* app, u32 car, i32 revs)
 {
-    float position = float(fp::mul(nfs::Float(revs), f32(app, kRevsToCurve)));
+    float position = float(fp::mul(nfs::Float(revs), nfs::Float(kRevsToCurve)));
     if (position > kLastCurvePoint)
         position = kLastCurvePoint;
     else if (position < 0.0f)
@@ -506,20 +433,6 @@ float torqueAt(App* app, u32 car, i32 revs)
     return float(fp::add(fp::mul(nfs::Float(slope), nfs::Float(position)), nfs::Float(start)));
 }
 
-/* 0x4a8a99: torqueAt for car eax at revs edx, onto the x87's stack, for the callers still on
- * registers; eax and edx as the game's code leaves them. */
-nfs::u32 engineTorque(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 car = args.eax;
-    const float torque = torqueAt(app, car, i32(args.edx));
-    std::memcpy(&args.eax, &torque, sizeof torque);
-    args.edx = at(app, car + kCarHandling);
-    args.floatSet = true;
-    args.floatResult = double(nfs::Float(torque));
-    ts.sp += 4;
-    return args.eax;
-}
-
 /* The automatic box of car, in a forward gear: up a gear (+0x50c cleared) past seven eighths of
  * the top revs while the gear above is not the last but one (the last too, when the top gear's
  * revs at the handling's +0x1c8 are over the top), down two or one (+0x50c set) below half the
@@ -529,7 +442,7 @@ nfs::u32 engineTorque(App* app, nfs::ThreadState& ts, nfs::Args& args)
  * car on split screen).  Returns what the game's code leaves in eax, which nothing reads.
  * The x87's status word left as its compares leave it.  The slip and the throttle compare as bits
  * as the game's do, a NaN's sign deciding. */
-u32 shiftAutomatically(App* app, ThreadState& ts, u32 car)
+u32 shiftAutomatically(App* app, u32 car)
 {
     const u32 handling = at(app, car + kCarHandling);
     const i32 top = i32(at(app, handling + kHandlingTopRevs));
@@ -581,8 +494,7 @@ u32 shiftAutomatically(App* app, ThreadState& ts, u32 car)
             if (player != gameSettings(app).localPlayer)
                 return player;
         }
-        const std::optional<u32> eax = knockGear(app, ts, pan);
-        return eax.value_or(0);  // (nullopt: the game stopped)
+        return knockGear(app, pan);
     };
 
     const u32 revsAbove = revs < 0 ? 0u - u32(revs) : u32(revs);
@@ -606,18 +518,10 @@ u32 shiftAutomatically(App* app, ThreadState& ts, u32 car)
         return change(twoDown, 1);
     // Down one.  A NaN's slip counts as below 0.05 in the first compare, as bits in the second.
     const bool toFirst = halfTop > revsOneDown && oneDown == kFirstGear
-                         && compareBelow(floatAt(slip), f64(app, kSlipSmallDouble));
+                         && compareBelow(floatAt(slip), nfs::Float(kSlipSmallDouble));
     if (!toFirst && !(revsOneDown < fiveSixths && oneDown > kFirstGear && slipSmall))
         return u32(revsOneDown);
     return gear == oneDown ? gear : change(oneDown, 1);
-}
-
-/* 0x4a90a0: shiftAutomatically for car eax. */
-nfs::u32 automaticGears(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = shiftAutomatically(app, ts, args.eax);
-    ts.sp += 4;
-    return args.eax;
 }
 
 /* What gearLimit's bar compares with the car's speed: the top revs in the first forward gear's ratio. */
@@ -638,22 +542,9 @@ void barTopGears(App* app, u32 car)
     }
 }
 
-/* 0x4a9769: barTopGears for car eax; the compare's status word in the x87 and in ax, overwritten
- * by the car in eax when it says "above". */
-nfs::u32 gearLimit(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 car = args.eax;
-    args.eax = (args.eax & 0xffff0000u) | u32(fp::compare(firstGearTopSpeed(app, car), f32(app, car + kCarVelocityAhead)));
-    if (((args.eax >> 8) & 0x41) == 0)
-        args.eax = car;
-    barTopGears(app, car);
-    ts.sp += 4;
-    return args.eax;
-}
-
 /* The car's gear asked, when it all but stands (its velocity's length under 0.5), as its driver's
- * pedals say.  False when the game stopped. */
-bool askGearStanding(App* app, ThreadState& ts, u32 car)
+ * pedals say. */
+void askGearStanding(App* app, u32 car)
 {
     const auto asked = [&](u8 gear) {
         putByte(app, car + kCarGearAsked, gear);
@@ -664,40 +555,34 @@ bool askGearStanding(App* app, ThreadState& ts, u32 car)
     const bool throttleOff = byte(app, car + kCarThrottle) == 0;
 
     // The brake held, the throttle off, in first or neutral: into reverse.
-    std::optional<bool> standing = isStanding(app, ts, car);
-    if (!standing)
-        return false;
-    if (*standing && byte(app, car + kCarBrakeAsked) > 0x80 && throttleOff && (gear == kFirstGear || gear == kNeutral)
+    bool standing = isStanding(app, car);
+    if (standing && byte(app, car + kCarBrakeAsked) > 0x80 && throttleOff && (gear == kFirstGear || gear == kNeutral)
         && notFinished(app, car) && byte(app, car + kCarReversing) == 0)
     {
         putByte(app, car + kCarGearAsked, kReverse);
         putByte(app, car + kCarReversing, 1);
-        return true;
+        return;
     }
     // The throttle in reverse (its brake's pedal, swapped) or in neutral: into first.
-    standing = isStanding(app, ts, car);
-    if (!standing)
-        return false;
-    if (*standing && ((throttleAsked > 0x80 && gear == kReverse) || (throttleAsked != 0 && gear == kNeutral))
+    standing = isStanding(app, car);
+    if (standing && ((throttleAsked > 0x80 && gear == kReverse) || (throttleAsked != 0 && gear == kNeutral))
         && throttleOff
         && ((gear == kReverse && byte(app, car + kCarReversing) != 0)
             || (gear == kNeutral && byte(app, car + kCarReversing) == 0)))
     {
         asked(u8(kFirstGear));
-        return true;
+        return;
     }
     // The throttle in neutral with the automatic box: into first.
     if (throttleAsked != 0 && gear == kNeutral && throttleOff && hasAutomaticBox(app, car))
     {
         asked(u8(kFirstGear));
-        return true;
+        return;
     }
     // Off both in reverse or first, at idle: into neutral, at rest.
-    standing = isStanding(app, ts, car);
-    if (!standing)
-        return false;
+    standing = isStanding(app, car);
     const u32 handling = at(app, car + kCarHandling);
-    if (*standing && throttleOff && byte(app, car + kCarReversing) == 0 && throttleAsked < 8
+    if (standing && throttleOff && byte(app, car + kCarReversing) == 0 && throttleAsked < 8
         && (gear == kReverse || gear == kFirstGear)
         && i32(at(app, handling + kHandlingIdleRevs) + kNearlyIdle) > i32(at(app, car + kCarRevs)))
     {
@@ -707,14 +592,13 @@ bool askGearStanding(App* app, ThreadState& ts, u32 car)
         put(app, car + kCarVelocity + 4, 0);
         put(app, car + kCarVelocity + 8, 0);
     }
-    return true;
 }
 
 /* Car put into reverse, and out of it, as its driver's pedals say when it all but stands: a
  * player's car with the automatic box, once the race is under way and the countdown over -- else
  * nothing (+0x507 cleared).  Reversing on its own, its pedals swapped.  Gives +0x507.  The x87's
  * status word left as its compares leave it. */
-u32 reverseOnItsOwn(App* app, ThreadState& ts, u32 car)
+u32 reverseOnItsOwn(App* app, u32 car)
 {
     if (!hasAutomaticBox(app, car) || !notFinished(app, car) || at(app, kRaceUnderWay) == 0
         || i32(at(app, kRaceFrames)) < kCountdownFrames)
@@ -726,8 +610,8 @@ u32 reverseOnItsOwn(App* app, ThreadState& ts, u32 car)
         putByte(app, car + kCarReversing, 0);
     if (byte(app, car + kCarGearAsked) != byte(app, car + kCarGear))
         putByte(app, car + kCarReversing, 0);
-    else if (!askGearStanding(app, ts, car))
-        return 0;
+    else
+        askGearStanding(app, car);
     // Reversing on its own: the throttle's pedal brakes, the brake's drives.
     if (byte(app, car + kCarReversing) != 0 && byte(app, car + kCarGear) == kReverse)
     {
@@ -736,17 +620,6 @@ u32 reverseOnItsOwn(App* app, ThreadState& ts, u32 car)
         putByte(app, car + kCarThrottleAsked, brakeAsked);
     }
     return byte(app, car + kCarReversing);
-}
-
-/* 0x4a97cb: reverseOnItsOwn for car eax, its answer in eax. */
-nfs::u32 autoReverse(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 reversing = reverseOnItsOwn(app, ts, args.eax);
-    if (ts.terminate)
-        return args.eax;
-    args.eax = reversing;
-    ts.sp += 4;
-    return args.eax;
 }
 
 /* A number moved towards a target: by the difference at most `step`, the sign of the difference.
@@ -767,20 +640,21 @@ void easePedals(App* app, u32 car)
 {
     constexpr i32 kThrottleStep = 0x10;
     constexpr i32 kSkillOneBits = 0x3f800000;
-    constexpr u32 kSkillAdd = 0x53dcb4, kSkillScale = 0x53dcb8;
+    constexpr float kSkillAdd = -1.0f;  // [0x53dcb4]
+    constexpr float kSkillScale = 6e+01f;  // [0x53dcb8]
     const u32 driver = at(app, car + kCarDriver);
     i32 throttleDown = kThrottleStep;
-    if (i32(at(app, driver + kDriverSkill)) > kSkillOneBits && i32(gameSettings(app).playMode) <= 1
+    if (i32(placeAt<u32>(app, driver + kDriverSkill)) > kSkillOneBits && i32(gameSettings(app).playMode) <= 1
         && gameSettings(app).raceType != 1 && gameSettings(app).raceType != 2)
     {
-        const i32 more = fp::toInteger<i32>(fp::mul(fp::add(f32(app, driver + kDriverSkill), f32(app, kSkillAdd)), f32(app, kSkillScale)));
+        const i32 more = fp::toInteger<i32>(fp::mul(fp::add(nfs::Float(placeAt<float>(app, driver + kDriverSkill)), nfs::Float(kSkillAdd)), nfs::Float(kSkillScale)));
         throttleDown = u8(u32(kThrottleStep) + u32(more));
     }
     const u8 throttle = byte(app, car + kCarThrottle);
     putByte(app, car + kCarThrottle,
             u8(throttle + stepTowards(i32(byte(app, car + kCarThrottleAsked)) - i32(throttle), kThrottleStep, throttleDown)));
 
-    if (at(app, driver + kDriverBrakeEased) == 0)
+    if (placeAt<u32>(app, driver + kDriverBrakeEased) == 0)
     {
         putByte(app, car + kCarBrake, byte(app, car + kCarBrakeAsked));
         return;
@@ -795,8 +669,8 @@ void easePedals(App* app, u32 car)
 /* The gear asked (+0x506; first until the countdown is over, with the automatic box) put in: by
  * the automatic box, into reverse or neutral as asked, or forward into the gear the speed gives --
  * the clunk played, +0x50c whether it went down, the force feedback's kick (0x4714f0) with a
- * manual one.  False when the game stopped. */
-bool putGearIn(App* app, ThreadState& ts, u32 car, u32 pan)
+ * manual one. */
+void putGearIn(App* app, u32 car, u32 pan)
 {
     const bool automatic = hasAutomaticBox(app, car);
     if (automatic && i32(at(app, kRaceFrames)) < kCountdownFrames)
@@ -804,31 +678,29 @@ bool putGearIn(App* app, ThreadState& ts, u32 car, u32 pan)
     const u8 asked = byte(app, car + kCarGearAsked);
     const u8 gear = byte(app, car + kCarGear);
     if (asked == gear)
-        return true;
+        return;
     const u32 handling = at(app, car + kCarHandling);
     // The clunk for the player at this machine, or each on split screen.
     const auto knock = [&] {
         if (at(app, car + kCarPlayer) == gameSettings(app).localPlayer || gameSettings(app).playMode == 1)
-            return knockGear(app, ts, pan).has_value();
-        return true;
+            knockGear(app, pan);
     };
     const auto changeFrames = [&] { putHalf(app, car + kCarGearChangeFrames, half(app, handling + kHandlingChangeFrames)); };
     if (!automatic)
     {
         // The manual box: the gear asked, down or up, and the wheel's kick.
-        if (!knock())
-            return false;
+        knock();
         putByte(app, car + kCarShiftingDown, gear > asked && asked > kNeutral ? 1 : 0);
         putByte(app, car + kCarLastGear, gear);
         putByte(app, car + kCarGear, asked);
         changeFrames();
-        return guest::direct<0x4714f0, controls::gearKick>(app, ts, car).has_value();
+        controls::gearKick(app, car);
+        return;
     }
     if (asked < kFirstGear)
     {
         // Into reverse or neutral, as asked.
-        if (!knock())
-            return false;
+        knock();
         putByte(app, car + kCarShiftingDown, 0);
         putByte(app, car + kCarLastGear, gear);
         putByte(app, car + kCarGear, asked);
@@ -837,8 +709,7 @@ bool putGearIn(App* app, ThreadState& ts, u32 car, u32 pan)
     else if (asked == kFirstGear && gear < kFirstGear)
     {
         // Out of reverse or neutral: into the highest gear whose revs at the top are past the speed.
-        if (!knock())
-            return false;
+        knock();
         putByte(app, car + kCarLastGear, gear);
         u32 chosen = kFirstGear;
         for (u32 inGear = kFirstGear; i32(inGear) < i32(at(app, handling + kHandlingGears)); ++inGear)
@@ -852,7 +723,6 @@ bool putGearIn(App* app, ThreadState& ts, u32 car, u32 pan)
         putByte(app, car + kCarGear, u8(chosen));
         changeFrames();
     }
-    return true;
 }
 
 /* The steering (+0x51c) eased towards what is asked (+0x518) by the handling's steps (+0x240 away,
@@ -861,7 +731,7 @@ void easeSteering(App* app, u32 car)
 {
     const u32 asked = at(app, car + kCarSteeringAsked);
     const u32 steering = at(app, car + kCarSteering);
-    if (at(app, at(app, car + kCarDriver) + kDriverSteeringEased) == 0)
+    if (placeAt<u32>(app, at(app, car + kCarDriver) + kDriverSteeringEased) == 0)
     {
         put(app, car + kCarSteering, asked);
         return;
@@ -874,10 +744,10 @@ void easeSteering(App* app, u32 car)
 }
 
 /* A pedal's byte by 255, 1 at most, to its field.  The x87's status word left as the compare does. */
-void pedalRatio(App* app, ThreadState& ts, u32 car, u32 pedal, u32 ratio)
+void pedalRatio(App* app, u32 car, u32 pedal, u32 ratio)
 {
-    constexpr u32 kPedalScale = 0x53dcbc;
-    const nfs::Float value = fp::div(nfs::Float(byte(app, car + pedal)), f32(app, kPedalScale));
+    constexpr float kPedalScale = 255.0f;  // [0x53dcbc]
+    const nfs::Float value = fp::div(nfs::Float(byte(app, car + pedal)), nfs::Float(kPedalScale));
     putFloat(app, car + ratio, float(compareAbove(1.0, value) ? value : nfs::Float(1.0)));
 }
 
@@ -885,15 +755,13 @@ void pedalRatio(App* app, ThreadState& ts, u32 car, u32 pedal, u32 ratio)
  * that finished: let go, in neutral, slowing (its speed and spin by 0.98, 0x4e0050) while racing.
  * The computer's car, or the player's driven for him: computerDriver.  Else its pedals eased; a
  * gear change's frames counted down; the gear asked put in; the steering eased.  The throttle,
- * brake and steering to 0..1 at +0x5f0, +0x5ec and +0x5e8.  False when the game stopped. */
-bool readInputs(App* app, ThreadState& ts, u32 car)
+ * brake and steering to 0..1 at +0x5f0, +0x5ec and +0x5e8. */
+void readInputs(App* app, u32 car)
 {
     constexpr u32 kSlowing = 0x3f7ae148;  // 0.98, as bits
-    constexpr u32 kSteeringScale = 0x53dcc0;
+    constexpr float kSteeringScale = 0.0078125f;  // [0x53dcc0]
     const u32 pan = gameSettings(app).playMode == 1 ? (at(app, car + kCarPlayer) != 0 ? 0xc000 : 0x3fff) : 0;
-    reverseOnItsOwn(app, ts, car);
-    if (ts.terminate)
-        return false;
+    reverseOnItsOwn(app, car);
     if (!notFinished(app, car))
     {
         // Finished: let go, in neutral, slowing.
@@ -907,15 +775,13 @@ bool readInputs(App* app, ThreadState& ts, u32 car)
         putByte(app, car + kCarBrake, 0xff);
         if (half(app, car + kCarRaceStage) == 0)
             for (const u32 vector : {kCarSpeedVector, kCarSpinVector})
-                if (!scaleVector(app, ts, car + vector, kSlowing))
-                    return false;
+                scaleVector(app, car + vector, kSlowing);
     }
     else
     {
         if (gameSettings(app).raceOptionComputerDrives != 0 || gameSettings(app).raceOptionLaneVotes != 0)
         {
-            if (!driveByComputer(app, ts, car))
-                return false;
+            driveByComputer(app, car);
         }
         else
         {
@@ -924,8 +790,8 @@ bool readInputs(App* app, ThreadState& ts, u32 car)
         // A gear change's frames counted down.
         if (i16(half(app, car + kCarGearChangeFrames)) > 0)
             putHalf(app, car + kCarGearChangeFrames, u16(half(app, car + kCarGearChangeFrames) - 1));
-        if (at(app, kRaceUnderWay) != 0 && !putGearIn(app, ts, car, pan))
-            return false;
+        if (at(app, kRaceUnderWay) != 0)
+            putGearIn(app, car, pan);
         easeSteering(app, car);
     }
     // Before the race the brake held; out of a state 2 no throttle.
@@ -933,38 +799,29 @@ bool readInputs(App* app, ThreadState& ts, u32 car)
         putByte(app, car + kCarBrake, 0xff);
     if (at(app, car + kCarThrottleOffState) == 2)
         putByte(app, car + kCarThrottle, 0);
-    pedalRatio(app, ts, car, kCarThrottle, kCarThrottleEased);
-    pedalRatio(app, ts, car, kCarBrake, kCarBrakeEased);
+    pedalRatio(app, car, kCarThrottle, kCarThrottleEased);
+    pedalRatio(app, car, kCarBrake, kCarBrakeEased);
     // The steering's, by 128 (the steering one more).
     const u32 steering = at(app, car + kCarSteering) + 1;
     const u32 size = i32(steering) < 0 ? 0u - steering : steering;
-    putFloat(app, car + kCarSteeringEased, float(fp::mul(nfs::Float(i32(size)), f32(app, kSteeringScale))));
-    return true;
-}
-
-/* 0x4a9bc4: readInputs for car eax, the car left in eax. */
-nfs::u32 driverInputs(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 car = args.eax;
-    if (!readInputs(app, ts, car))
-        return args.eax;
-    args.eax = car;
-    ts.sp += 4;
-    return args.eax;
+    putFloat(app, car + kCarSteeringEased, float(fp::mul(nfs::Float(i32(size)), nfs::Float(kSteeringScale))));
 }
 
 /* The grip of car's wheels: its scale (+0x134, 0.75 to 1) at each, by the surface each is on
  * (wheelSurface, kSurfaceGrip's) as the track's kind (+0x160) has it, 1.41 times as a simulation's;
  * and the grip growing with the speed past 10 (+0x5c8..+0x5d4, the handling's +0x24c, 1.41 times
- * as a simulation's, the back wheels' 1.5 times), else as the handling has it.  False when the
- * game stopped.  The x87's status word left as its compare leaves it.  The scale and the speed
+ * as a simulation's, the back wheels' 1.5 times), else as the handling has it.  The x87's status word left as its compare leaves it.  The scale and the speed
  * compare as bits as the game's do, a NaN's sign deciding. */
-bool setWheelGrip(App* app, ThreadState& ts, u32 car)
+void setWheelGrip(App* app, u32 car)
 {
     constexpr u32 kOne = 0x3f800000, kThreeQuarters = 0x3f400000, kTen = 0x41200000;
     constexpr u32 kDoubleKind2First = 0x53dcd4, kDoubleKind2Second = 0x53dcdc, kDoubleKind1First = 0x53dce4,
-                    kDoubleKind1Second = 0x53dcec, kKindOtherScale = 0x53dcf4, kSimulationGrip = 0x53dcf8,
-                    kSimulationGrowth = 0x53dcfc, kBackWheelsGrowth = 0x53dd00, kSimulationBaseGrowth = 0x53dd04;
+                  kDoubleKind1Second = 0x53dcec;
+    constexpr float kKindOtherScale = 0.25f;  // [0x53dcf4]
+    constexpr float kSimulationGrip = 1.41f;  // [0x53dcf8]
+    constexpr float kSimulationGrowth = 1.41f;  // [0x53dcfc]
+    constexpr float kBackWheelsGrowth = 1.5f;  // [0x53dd00]
+    constexpr float kSimulationBaseGrowth = 1.41f;  // [0x53dd04]
     u32 scale = at(app, car + kCarGripScale);
     if (i32(scale) > i32(kOne))
         scale = kOne;
@@ -976,10 +833,8 @@ bool setWheelGrip(App* app, ThreadState& ts, u32 car)
     // Each wheel by its surface.
     for (u32 wheel = 0; wheel < 4; ++wheel)
     {
-        const std::optional<u32> surface = guest::direct<0x429b40, racestart::wheelSurfaceOf>(app, ts, car, wheel);
-        if (!surface)
-            return false;
-        const u32 surfaceGrip = *surface * 4 + kSurfaceGrip;
+        const u32 surface = racestart::wheelSurfaceOf(app, car, wheel);
+        const u32 surfaceGrip = surface * 4 + kSurfaceGrip;
         const u32 grip = wheel * 4 + car + kCarWheelGrip;
         const u32 kind = at(app, car + kCarTrackKind);
         if (kind == 2 || kind == 1)
@@ -992,12 +847,12 @@ bool setWheelGrip(App* app, ThreadState& ts, u32 car)
         }
         else
         {
-            const nfs::Float scaled = fp::mul(fp::mul(f32(app, surfaceGrip), floatAt(scale)), f32(app, kKindOtherScale));
+            const nfs::Float scaled = fp::mul(fp::mul(f32(app, surfaceGrip), floatAt(scale)), nfs::Float(kKindOtherScale));
             putFloat(app, grip, float(fp::add(scaled, f32(app, grip))));
         }
         putFloat(app, grip, float(fp::mul(f32(app, surfaceGrip), f32(app, grip))));
         if (gameSettings(app).raceOptionSimulation != 0 || (std::uint8_t(gameSettings(app).raceFlags) & 1) != 0)
-            putFloat(app, grip, float(fp::mul(f32(app, grip), f32(app, kSimulationGrip))));
+            putFloat(app, grip, float(fp::mul(f32(app, grip), nfs::Float(kSimulationGrip))));
     }
 
     // The grip with the speed, either way.  Only a value under 0 is negated: never a NaN.
@@ -1020,17 +875,17 @@ bool setWheelGrip(App* app, ThreadState& ts, u32 car)
     {
         float growth = app->getMemory<float>(handling + kHandlingGripGrowth);
         if (gameSettings(app).raceOptionSimulation != 0)
-            growth = float(fp::mul(nfs::Float(growth), f32(app, kSimulationGrowth)));
+            growth = float(fp::mul(nfs::Float(growth), nfs::Float(kSimulationGrowth)));
         grow(kCarGripGrowth, growth);
         grow(kCarGripGrowth + 4, growth);
-        growth = float(fp::mul(f32(app, handling + kHandlingGripGrowth), f32(app, kBackWheelsGrowth)));
+        growth = float(fp::mul(f32(app, handling + kHandlingGripGrowth), nfs::Float(kBackWheelsGrowth)));
         grow(kCarGripGrowth + 0xc, growth);
         grow(kCarGripGrowth + 8, growth);
     }
     else if (gameSettings(app).raceOptionSimulation != 0)
     {
         putFloat(app, car + kCarGripGrowth,
-                 float(fp::add(fp::mul(f32(app, handling + kHandlingGripGrowth), f32(app, kSimulationBaseGrowth)), 1.0)));
+                 float(fp::add(fp::mul(f32(app, handling + kHandlingGripGrowth), nfs::Float(kSimulationBaseGrowth)), 1.0)));
         sameAllRound();
     }
     else
@@ -1038,18 +893,6 @@ bool setWheelGrip(App* app, ThreadState& ts, u32 car)
         putFloat(app, car + kCarGripGrowth, float(fp::add(f32(app, handling + kHandlingGripGrowth), 1.0)));
         sameAllRound();
     }
-    return true;
-}
-
-/* 0x4aab41: setWheelGrip for car eax, the car left in eax. */
-nfs::u32 wheelGrip(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 car = args.eax;
-    if (!setWheelGrip(app, ts, car))
-        return args.eax;
-    args.eax = car;
-    ts.sp += 4;
-    return args.eax;
 }
 
 /* The drag: the air's by the speed cubed (past the handling's +0x1c8 harder) by the car's +0x58c
@@ -1057,14 +900,16 @@ nfs::u32 wheelGrip(App* app, nfs::ThreadState& ts, nfs::Args& args)
 float engineDrag(App* app, u32 car)
 {
     constexpr u32 kRaceDragBits = 0x3e7aedcb;
-    constexpr u32 kDriverDragDivisor = 0x53dd08, kDriverDragScale = 0x53dd0c, kHarderDrag = 0x53dd10;
+    constexpr float kDriverDragDivisor = 3.0f;  // [0x53dd08]
+    constexpr float kDriverDragScale = 0.3675716f;  // [0x53dd0c]
+    constexpr float kHarderDrag = 0.01f;  // [0x53dd10]
     const u32 handling = at(app, car + kCarHandling);
     const GameSettings& settings = gameSettings(app);
     nfs::Float scale = floatAt(kRaceDragBits);
     if (!(i32(settings.playMode) > 1 || settings.raceType == 1 || settings.raceType == 2))
     {
-        const nfs::Float driver = f32(app, at(app, car + kCarDriver) + kDriverDrag);
-        scale = nfs::Float(float(fp::mul(fp::div(fp::add(1.0, driver), f32(app, kDriverDragDivisor)), f32(app, kDriverDragScale))));
+        const nfs::Float driver = nfs::Float(placeAt<float>(app, at(app, car + kCarDriver) + kDriverDrag));
+        scale = nfs::Float(float(fp::mul(fp::div(fp::add(1.0, driver), nfs::Float(kDriverDragDivisor)), nfs::Float(kDriverDragScale))));
     }
     const nfs::Float ahead = f32(app, car + kCarVelocityAhead);
     float drag = float(fp::mul(fp::mul(fp::mul(fp::mul(f32(app, car + kCarDrag), ahead), ahead), ahead), scale));
@@ -1073,25 +918,23 @@ float engineDrag(App* app, u32 car)
     {
         float past = float(fp::sub(nfs::Float(speed), f32(app, handling + kHandlingDragSpeed)));
         past = float(fp::mul(nfs::Float(past), nfs::Float(past)));
-        past = float(fp::mul(nfs::Float(past), f32(app, kHarderDrag)));
+        past = float(fp::mul(nfs::Float(past), nfs::Float(kHarderDrag)));
         drag = float(fp::add(nfs::Float(drag), nfs::Float(past)));
     }
     return drag;
 }
 
-/* The revs aimed at: the top by the throttle, the idle at least, the top at most; nullopt when the
- * game stopped.  "Below" in the game's compare is so for a NaN too. */
-std::optional<i32> revsAimedAt(App* app, ThreadState& ts, u32 car)
+/* The revs aimed at: the top by the throttle, the idle at least, the top at most.  "Below" in the
+ * game's compare is so for a NaN too. */
+i32 revsAimedAt(App* app, u32 car)
 {
     const u32 handling = at(app, car + kCarHandling);
     const i32 top = i32(at(app, handling + kHandlingTopRevs));
     const nfs::Float byThrottle = fp::mul(nfs::Float(top), f32(app, car + kCarThrottleEased));
     const nfs::Float idle = i32At(app, handling + kHandlingIdleRevs);
     const float aim = float(idle >= byThrottle ? idle : byThrottle);
-    const std::optional<nfs::Float> chopped = chop(app, ts, nfs::Float(aim));
-    if (!chopped)
-        return std::nullopt;
-    const i32 revs = fp::toInteger<i32>(*chopped);
+    const nfs::Float chopped = chop(app, nfs::Float(aim));
+    const i32 revs = fp::toInteger<i32>(chopped);
     return top > revs ? revs : top;
 }
 
@@ -1168,11 +1011,12 @@ float gearTorque(App* app, u32 car, u32 gear, i32 revs)
 }
 
 /* Over the aim: the engine braking, the revs down to the wheels' -- the clutch slipping (+0x514
- * counting the wheelspin) where they would fall too low.  Gives the torque; nullopt when the game
- * stopped.  "Below" in the game's compare is so for a NaN too. */
-std::optional<float> engineBraking(App* app, ThreadState& ts, u32 car, u32 gear, float torque, i32 aim, i32 fromEngine, bool overTop)
+ * counting the wheelspin) where they would fall too low.  Gives the torque.  "Below" in the game's compare is so for a NaN too. */
+float engineBraking(App* app, u32 car, u32 gear, float torque, i32 aim, i32 fromEngine, bool overTop)
 {
-    constexpr u32 kBrakingFirst = 0x53dd24, kBrakingSecond = 0x53dd28, kSlippingScale = 0x53dd2c;
+    constexpr float kBrakingFirst = 8.0f;  // [0x53dd24]
+    constexpr float kBrakingSecond = 1.024e+04f;  // [0x53dd28]
+    constexpr float kSlippingScale = 1.15f;  // [0x53dd2c]
     constexpr i32 kWheelspinMost = 0x180;
     const u32 handling = at(app, car + kCarHandling);
     const i32 top = i32(at(app, handling + kHandlingTopRevs));
@@ -1184,11 +1028,9 @@ std::optional<float> engineBraking(App* app, ThreadState& ts, u32 car, u32 gear,
         torque = sizeOf(torque);
     else if (gear < kNeutral && !(0.0 >= ahead))
         torque = float(-nfs::Float(sizeOf(torque)));
-    const std::optional<nfs::Float> chopped =
-        chop(app, ts, fp::mul(fp::mul(f32(app, ratio), f32(app, kBrakingFirst)), f32(app, kBrakingSecond)));
-    if (!chopped)
-        return std::nullopt;
-    const i32 most = fp::toInteger<i32>(*chopped);
+    const nfs::Float chopped =
+        chop(app, fp::mul(fp::mul(f32(app, ratio), nfs::Float(kBrakingFirst)), nfs::Float(kBrakingSecond)));
+    const i32 most = fp::toInteger<i32>(chopped);
     const i32 toWheels = i32(0u - u32(fromEngine));
     const i32 revs = i32(at(app, car + kCarRevs) + u32(toWheels > most ? most : toWheels));
     if (overTop)
@@ -1199,7 +1041,7 @@ std::optional<float> engineBraking(App* app, ThreadState& ts, u32 car, u32 gear,
         put(app, car + kCarRevs, u32(aimed > idle ? aimed : idle));
     }
     // The top revs at the speed in the gear, by 1.15: the clutch slipping under them.
-    const float slipping = float(fp::mul(fp::mul(nfs::Float(top), f32(app, ratio)), f32(app, kSlippingScale)));
+    const float slipping = float(fp::mul(fp::mul(nfs::Float(top), f32(app, ratio)), nfs::Float(kSlippingScale)));
     const float speed = sizeOf(app->getMemory<float>(car + kCarVelocityAhead));
     if (nfs::Float(speed) > nfs::Float(slipping) && gear > kNeutral)
     {
@@ -1223,11 +1065,13 @@ std::optional<float> engineBraking(App* app, ThreadState& ts, u32 car, u32 gear,
  * the limiter cutting the revs by gear (kRevsDrop) past a sixth over the wheels' in a low gear, or
  * when the wheels spin backwards; the engine braking over the aim; the revs following the wheels'
  * within 200 and the force by the throttle and the slip under it.  Below the idle the idle's torque.
- * Gives the torque; nullopt when the game stopped. */
-std::optional<float> engineInGear(App* app, ThreadState& ts, u32 car, const float drag, i32 aim, i32 sixth, bool overTop)
+ * Gives the torque. */
+float engineInGear(App* app, u32 car, const float drag, i32 aim, i32 sixth, bool overTop)
 {
-    constexpr u32 kReverseTorque = 0x53dd14, kIdleReverseTorque = 0x53dd3c, kWheelsStopped = 0x53dd1c, kSlipScale = 0x53dd30,
-                    kSlipMost = 0x53dd34;
+    constexpr u32 kReverseTorque = 0x53dd14, kIdleReverseTorque = 0x53dd3c;
+    constexpr double kWheelsStopped = -0.3;  // [0x53dd1c]
+    constexpr float kSlipScale = 0.6f;  // [0x53dd30]
+    constexpr float kSlipMost = 1.5f;  // [0x53dd34]
     constexpr i32 kReverseSpinBits = 0x3e99999a;
     constexpr i32 kNearAim = 0x7d, kNearTop = 0x12c, kLowAim = 0x7d0, kLowAimDrop = 0xc8, kFollow = 0xc8, kFollowOverBy = -300;
     const u32 handling = at(app, car + kCarHandling);
@@ -1256,22 +1100,19 @@ std::optional<float> engineInGear(App* app, ThreadState& ts, u32 car, const floa
     bool limit = false;
     if (fromEngine > sixth && half(app, car + kCarGearChangeFrames) == 0 && gear <= 4)
         limit = true;
-    else if (gear > kNeutral && !(f32(app, car + kCarWheelSpeed) >= f64(app, kWheelsStopped)) && throttleOn)
+    else if (gear > kNeutral && !(f32(app, car + kCarWheelSpeed) >= nfs::Float(kWheelsStopped)) && throttleOn)
         limit = true;
     else if (gear == kReverse && i32(at(app, car + kCarWheelSpeed)) > kReverseSpinBits)
         limit = throttleOn;
     if (limit)
     {
         put(app, car + kCarLimiterOn, 1);
-        const i32 drop = aim < kLowAim ? kLowAimDrop : i32(at(app, gear * 4 + kRevsDrop));
+        const i32 drop = aim < kLowAim ? kLowAimDrop : kRevsDrop[gear];
         put(app, car + kCarRevs, at(app, car + kCarRevs) - u32(fromEngine > drop ? drop : fromEngine));
     }
     else if (fromAim < 0)
     {
-        const std::optional<float> braking = engineBraking(app, ts, car, gear, torque, aim, fromEngine, overTop);
-        if (!braking)
-            return std::nullopt;
-        torque = *braking;
+        torque = engineBraking(app, car, gear, torque, aim, fromEngine, overTop);
     }
     else if (fromAim == 0)
     {
@@ -1294,8 +1135,8 @@ std::optional<float> engineInGear(App* app, ThreadState& ts, u32 car, const floa
         put(app, car + kCarRevs, u32(held > idle ? held : idle));
         torque = float(fp::mul(nfs::Float(torque), f32(app, car + kCarThrottleEased)));
         const float slip = sizeOf(app->getMemory<float>(car + kCarSlip));
-        const float scale = float(fp::add(fp::mul(nfs::Float(slip), f32(app, kSlipScale)), 1.0));
-        const float most = f32(app, kSlipMost) > nfs::Float(scale) ? scale : 1.5f;
+        const float scale = float(fp::add(fp::mul(nfs::Float(slip), nfs::Float(kSlipScale)), 1.0));
+        const float most = nfs::Float(kSlipMost) > nfs::Float(scale) ? scale : 1.5f;
         torque = float(fp::mul(nfs::Float(torque), nfs::Float(most)));
     }
 
@@ -1310,16 +1151,17 @@ std::optional<float> engineInGear(App* app, ThreadState& ts, u32 car, const floa
     return torque;
 }
 
-/* Car's engine for the frame, and its force at the wheels; nullopt when the game stopped.  The
+/* Car's engine for the frame, and its force at the wheels.  The
  * revs held to the top (+0x50d, the clutch slipping, past a third over); the drag, the revs aimed
  * at; in neutral, changing gear or before the start the engine runs free with no force but the
  * drag, in gear (the automatic box's change first, shiftAutomatically, or barTopGears)
  * engineInGear.  The force: the torque, less the drag the way the car goes (half of it backwards
  * before the start).  The compares before the last are plain: the last one leaves the x87's
  * status word, whatever the others left; each answers as the game's does for a NaN. */
-std::optional<float> forceAtWheels(App* app, ThreadState& ts, u32 car)
+float forceAtWheels(App* app, u32 car)
 {
-    constexpr u32 kStartReverseDrag = 0x53dd44, kHalfDrag = 0x53dd48;
+    constexpr u32 kHalfDrag = 0x53dd48;
+    constexpr float kStartReverseDrag = 0.5f;  // [0x53dd44]
     const u32 handling = at(app, car + kCarHandling);
     const i32 top = i32(at(app, handling + kHandlingTopRevs));
     const i32 sixth = top / 6;
@@ -1332,54 +1174,34 @@ std::optional<float> forceAtWheels(App* app, ThreadState& ts, u32 car)
         put(app, car + kCarRevs, u32(top));
     }
     const float drag = engineDrag(app, car);
-    const std::optional<i32> aim = revsAimedAt(app, ts, car);
-    if (!aim)
-        return std::nullopt;
+    const i32 aim = revsAimedAt(app, car);
 
     float torque = 0.0f;
     if (byte(app, car + kCarGear) == kNeutral || i16(half(app, car + kCarGearChangeFrames)) > 0
         || half(app, car + kCarRaceStage) != 0)
     {
-        engineRunsFree(app, car, *aim, overTop);
+        engineRunsFree(app, car, aim, overTop);
     }
     else
     {
         if (hasAutomaticBox(app, car))
         {
-            shiftAutomatically(app, ts, car);
-            if (ts.terminate)
-                return std::nullopt;
+            shiftAutomatically(app, car);
         }
         else
         {
             barTopGears(app, car);
         }
-        const std::optional<float> inGear = engineInGear(app, ts, car, drag, *aim, sixth, overTop);
-        if (!inGear)
-            return std::nullopt;
-        torque = *inGear;
+        torque = engineInGear(app, car, drag, aim, sixth, overTop);
     }
 
     // The force: the torque less the drag the way the car goes.
     const bool backwards = compareAbove(0.0, f32(app, car + kCarVelocityAhead));
     if (half(app, car + kCarRaceStage) != 0)
-        return backwards ? drag : float(fp::mul(-nfs::Float(drag), f32(app, kStartReverseDrag)));
+        return backwards ? drag : float(fp::mul(-nfs::Float(drag), nfs::Float(kStartReverseDrag)));
     if (backwards)
         return float(fp::add(fp::mul(nfs::Float(drag), f32(app, kHalfDrag)), nfs::Float(torque)));
     return float(fp::sub(nfs::Float(torque), nfs::Float(drag)));
-}
-
-/* 0x4aaed1: forceAtWheels for car eax, onto the x87's stack and its bits in eax. */
-nfs::u32 engineForce(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<float> force = forceAtWheels(app, ts, args.eax);
-    if (!force)
-        return args.eax;
-    args.eax = floatBits(*force);
-    args.floatSet = true;
-    args.floatResult = double(nfs::Float(*force));
-    ts.sp += 4;
-    return args.eax;
 }
 
 }  // namespace drivetrain

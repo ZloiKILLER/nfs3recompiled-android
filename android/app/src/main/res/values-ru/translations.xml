@@ -62,10 +62,8 @@
  <string name="orientation_auto">Автоповорот — обе стороны ландшафта</string>
  <string name="orientation_landscape">Фиксированно — ландшафт</string>
  <string name="orientation_landscape_reverse">Фиксированно — ландшафт наоборот</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Частота кадров</string>
- <string name="fps_error">Введите целое число от 1 до 240</string>
+ <string name="fps_normal">Обычная</string>
  <string name="save">Сохранить</string>
  <string name="settings_saved">Настройки сохранены</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Попробуйте управление</string>
  <string name="touch_dim_label">Автоскрытие кнопок</string>
  <string name="touch_edge_label">Отступ от краёв</string>
+ <string name="touch_notch_safe">Безопасная зона выреза</string>
+ <string name="touch_notch_safe_note">Кнопки не заходят на вырез камеры. Выключено: их можно ставить к самому краю экрана. Действует со следующего запуска игры.</string>
  <string name="touch_dim_note">Начинается после того, как все пальцы убраны. Скрытые кнопки срабатывают сразу при касании.</string>
  <string name="editor_drag_title">Перетаскивайте кнопки</string>
  <string name="editor_resize_hint">Выберите, чтобы изменить размер</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">«Геймпад 1» передаёт эффекты игры как есть. Их силу задаёт сама игра: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Привязка к сетке</string>
  <string name="fps_unlimited">Без ограничения</string>
+ <string name="game_running_title">Игра запущена</string>
+ <string name="game_running_text">Сохраняет гонку, пока игра свёрнута.</string>
 </resources>

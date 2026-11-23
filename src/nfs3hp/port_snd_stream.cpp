@@ -1,9 +1,14 @@
 #include "port_snd_stream.h"
 #include "port_snd_stream_calls.h"
 #include "native_ea_threads.h"
-#include "native_watcom.h"
+#include "native_frontend.h"
+#include "native_frontend_connect.h"
+#include "native_frontend_appfiles.h"
+#include "native_frontend_appwindow.h"
+#include "native_graphics.h"
+#include "crt.h"
 
-#include <lib/thread.h>
+#include <SDL3/SDL.h>
 
 #include <cstdint>
 
@@ -23,15 +28,9 @@
  * interrupted), the voice's chunk count, the playing chunk's state, the
  * loops' ring and the file's name.
  *
- * Each function is here twice: as a core -- arguments and a result, esp the
- * game's code has at its return address -- which the rest of the streams call
- * as C++, and as the game's entry, by the name the game's code knows,
- * a thunk around the
- * core.  The game's callers read of what the code leaves only eax and
- * the registers Watcom keeps; every other register goes back as it came.
- * The game's code the streamer calls that is not rewritten (threads, events,
- * files, the sound library's parts) is called as the game's code calls it,
- * from the stack where the original has it. */
+ * Each function is C++ with arguments and a result, its locals C++ ones.  The
+ * system tasks, which the tasks' table holds by address, are called as C++ by
+ * the address there (runDueTasks). */
 namespace nfs3hp
 {
 namespace port
@@ -39,23 +38,22 @@ namespace port
 namespace stream
 {
 
-void safepoint(App* app, ThreadState& ts)
+void safepoint(App* app)
 {
-    if (app->contextWanted())
-        app->yieldContext(ts);
+    app->safepoint();
 }
 
-void giveWay(App* app, ThreadState& ts)
+void giveWay(App* app)
 {
-    app->unlockContext(ts);
-    nfs::Thread::sleep(0);
-    app->lockContext(ts);
+    app->unlockContext();
+    SDL_Delay(0);
+    app->lockContext();
 }
 
 // What comes further on in this file.
-Result purgeStreamer(App* app, ThreadState& ts, u32 esp);
-Result dropQueued(App* app, ThreadState& ts, u32 esp);
-Result startStreamVoice(App* app, ThreadState& ts, u32 esp, u32 ebp);
+int32_t purgeStreamer(App* app);
+void dropQueued(App* app);
+int32_t startStreamVoice(App* app, u32 sampleIfUnset);
 
 namespace
 {
@@ -64,7 +62,7 @@ namespace
 // A system task: the function, its period and next tick, whether it runs.
 struct Task
 {
-    u32 function;
+    SystemTask id;
     int32_t period;
     int32_t next;
     uint32_t running;
@@ -112,12 +110,7 @@ constexpr Table<uint8_t> kOldFormat{0x564774}, kNewFormat{0x564780};
 constexpr u32 kStreamName = 0x56478c;        // the file's name, up to 0x80 bytes
 constexpr Var<uint8_t> kStreamNameEnd{0x56480b};
 constexpr Var<u32> kEndsSeen{0x564678};
-constexpr Var<u32> kNextChunk{0x5678b4};     // what the mixer calls for the next chunk
 constexpr Var<u32> kStreamerRestore{0xa09b30};
-constexpr u32 kStreamService = 0x4e85a8;
-
-// The game's functions the streams call.
-constexpr u32 kStrncpy = 0x4e0e30, kStrncmp = 0x4eb390;
 
 // The sources of the errors, and their functions.
 constexpr u32 kStreamFile = 0x54ac34, kTaskFile = 0x54abf8;
@@ -128,34 +121,25 @@ constexpr Table<u32> kWhere{0x552190};
 int32_t quotientOf(int32_t a, int32_t b) { return b == 0 ? 0 : idiv(a, b); }
 
 /* The time the tasks' timing goes by: what the game's code has on a machine with
- * no timestamp counter, what is in eax. */
+ * no timestamp counter, the fallback it is handed. */
 u32 timestamp(u32 fallback) { return fallback; }
 
 }  // namespace
 
-/* 0x4dfb20's call with eax as the game's code has it (port_snd_stream.h). */
-std::optional<u32> eventPostedWith(App* app, ThreadState& ts, u32 posted, u32 event)
+/* 0x4e7520 (addsystemtask): `which` run every `period` ticks, the first
+ * `delay` ticks from now; in the first free slot past as many as the tasks
+ * are nested.  The tick it runs first. */
+int32_t scheduleTask(App* app, SystemTask which, int32_t period, u32 delay)
 {
-    NFS2_USE(posted);
-    return ea::eventPosted(app, ts, event);
-}
-
-/* 0x4e7520 (addsystemtask): function `function` run every `period` ticks, the
- * first `delay` ticks from now; in the first free slot past as many as the
- * tasks are nested.  The tick it runs first. */
-Result scheduleTask(App* app, ThreadState& ts, u32 esp, u32 function, int32_t period, u32 delay)
-{
-    const u32 frame = esp - 4 * 4 - 4;
     u32 skip = kTaskDepth(app);
-    store<u32>(app, frame, delay);
     kTaskDepth.set(app, skip + 1);
     int32_t slot = -1;
     for (int32_t i = 0; i < kTaskCount; ++i)
     {
-        const u32 f = kTasks(app, i).function;
-        if (f == function)
+        const SystemTask f = kTasks(app, i).id;
+        if (f == which)
             slot = i;
-        else if (f == 0 && slot == -1)
+        else if (f == SystemTask::None && slot == -1)
         {
             if (skip == 0)
                 slot = i;
@@ -165,14 +149,12 @@ Result scheduleTask(App* app, ThreadState& ts, u32 esp, u32 function, int32_t pe
     }
     if (slot == -1)
     {
-        const Result r = fail(app, ts, frame, Where{kTaskFile, 0x54ac08}, 0x60, {0x54ac18}, function);
-        if (!r)
-            return {};
+        const int32_t r = fail(app, Where{kTaskFile, 0x54ac08}, 0x60, {0x54ac18}, u32(which));
         kTaskDepth.set(app, kTaskDepth(app) - 1);
         return r;
     }
     Task& task = kTasks(app, slot);
-    task.function = function;
+    task.id = which;
     task.period = period;
     const u32 first = u32(kClock(app)) + delay;
     task.running = 0;
@@ -181,37 +163,60 @@ Result scheduleTask(App* app, ThreadState& ts, u32 esp, u32 function, int32_t pe
     return int32_t(first);
 }
 
-/* 0x4e75e0: `function` no longer a task.  Its slot's offset, 0x100 for none. */
-u32 unscheduleTask(App* app, u32 function)
+/* 0x4e75e0: `which` no longer a task.  Its slot's offset, 0x100 for none. */
+u32 unscheduleTask(App* app, SystemTask which)
 {
     u32 offset = 0;
     int32_t index = 0;
-    while (function != kTasks(app, index).function)
+    while (which != kTasks(app, index).id)
     {
         offset += 0x10;
         ++index;
         if (offset >= 0x100)
             break;
     }
-    if (index < kTaskCount && kTasks(app, index).function == function)
-        kTasks(app, index).function = 0;
+    if (index < kTaskCount && kTasks(app, index).id == which)
+        kTasks(app, index).id = SystemTask::None;
     return offset;
 }
 
-/* 0x4e7630: the tasks due by the clock run, once a tick: each with `argument`
- * and the ticks it was late, not while it runs already.  What they gave back,
- * or-ed.  A task (a Watcom function, through its pointer) is handed eax, edx,
- * ebx and ecx as the code has them; the code's own esi, edi and ebp (the
- * result, the argument, the start) no task reads. */
-Result runDueTasks(App* app, ThreadState& ts, u32 esp, u32 argument)
+namespace
 {
-    const u32 frame = esp - 6 * 4;
+
+/* System task `which` run (SystemTask says whose each is).  None reads the
+ * argument, the ticks it is late or where it is in the table, which the code
+ * hands it.  What it gives back. */
+int32_t runTask(App* app, SystemTask which)
+{
+    switch (which)
+    {
+    case SystemTask::StreamService: return serviceStreamer(app);
+    case SystemTask::Pathfinder: return pathfinderTask(app);
+    case SystemTask::Streams: return streamsTask(app);
+    case SystemTask::ListingRedraw: return int32_t(frontend::connect::listingRedraw(app));
+    case SystemTask::AsyncFiles: return int32_t(frontend::appfiles::asyncRunCallbacks(app));
+    case SystemTask::NoWindow: return int32_t(frontend::appwindow::noWindowTask(app));
+    case SystemTask::DriverIdle:
+        graphics::driverIdled(app);
+        return 0;
+    case SystemTask::None:
+        break;
+    }
+    return 0;
+}
+
+}  // namespace
+
+/* 0x4e7630: the tasks due by the clock run, once a tick, not while one runs
+ * already (runTask).  What they gave back, or-ed. */
+int32_t runDueTasks(App* app, u32 argument)
+{
     u32 result = 0;
     const bool timing = kTaskTiming(app) != 0;
     const u32 started = timing ? timestamp(argument) : 0;
     // The code's safepoint before the tick's test (0x4e7648), on every call.
-    safepoint(app, ts);
-    // eax as the loop leaves it: the clock, 0 after a task ran.
+    safepoint(app);
+    // What the loop leaves: the clock, 0 after a task ran.
     u32 left = u32(kClock(app));
     if (kTaskTick(app) != u32(kClock(app)))
     {
@@ -220,22 +225,19 @@ Result runDueTasks(App* app, ThreadState& ts, u32 esp, u32 argument)
         {
             // The loop's safepoint, as the code's: the frame wait polls the
             // clock through here, and the timer's thread advances it only
-            // with the guest's context handed over.
-            safepoint(app, ts);
+            // with the arena's context handed over.
+            safepoint(app);
             Task& task = kTasks(app, i);
-            const u32 function = task.function;
-            if (function == 0)
+            const SystemTask which = task.id;
+            if (which == SystemTask::None)
                 continue;
             left = u32(kClock(app));
             if (kClock(app) < task.next || task.running != 0)
                 continue;
             left = 0;
             task.running = 1;
-            u32 gave;
-            if (!pointerGame(app, ts, frame, function,
-                          {argument, u32(kClock(app)) - u32(task.next), function, u32(i) * 0x10}, {}, gave))
-                return {};
-            result |= gave;
+            const int32_t gave = runTask(app, which);
+            result |= u32(gave);
             kTasks(app, i).next = int32_t(u32(kClock(app)) + u32(kTasks(app, i).period));
             kTasks(app, i).running = 0;
         }
@@ -247,19 +249,16 @@ Result runDueTasks(App* app, ThreadState& ts, u32 esp, u32 argument)
 
 /* 0x4e7720: the tasks run until `ticks` of the timer have passed or one gave
  * something back -- what it gave.  A busy wait the timer's thread ends. */
-Result runTasksFor(App* app, ThreadState& ts, u32 esp, u32 ticks)
+int32_t runTasksFor(App* app, u32 ticks)
 {
-    const u32 frame = esp - 2 * 4;
     const int32_t until = int32_t(ticks + u32(kTimer(app)));
     u32 result = 0;
     while (kTimer(app) < until && result == 0)
     {
-        safepoint(app, ts);
-        giveWay(app, ts);
-        const Result r = runDueTasks(app, ts, frame - 4, 0);
-        if (!r)
-            return {};
-        result = u32(*r);
+        safepoint(app);
+        giveWay(app);
+        const int32_t r = runDueTasks(app, 0);
+        result = u32(r);
     }
     return int32_t(result);
 }
@@ -269,12 +268,11 @@ int32_t platformHolds(int32_t) { return 0; }
 
 /* 0x5016c0 (iSNDclearchunk): `frames` frames of silence at `buffer` in voice
  * `voice`'s format: XA's 8-byte header and 15 bytes a 28 frames, or PCM's
- * zeros.  eax as the code leaves it. */
-Result clearChunk(App* app, ThreadState& ts, u32 esp, u32 buffer, int32_t frames, int32_t voice)
+ * zeros. */
+void clearChunk(App* app, u32 buffer, int32_t frames, int32_t voice)
 {
     const PlatformVoice& p = kPlatform(app, voice);
     const u32 compression = p.compression;
-    u32 eax = (buffer & 0xffff00ff) | compression << 8;
     if (compression == 7)
     {
         const int32_t blocks = quotientOf(int32_t(u32(frames) + 0x1b), 0x1c);
@@ -283,37 +281,31 @@ Result clearChunk(App* app, ThreadState& ts, u32 esp, u32 buffer, int32_t frames
         int32_t bytes = imul(blocks, 15);
         if (p.channels == 2)
             bytes = int32_t(u32(bytes) + u32(bytes));
-        eax = 0;
         for (int32_t i = 0; i < bytes; ++i)
-            app->getMemory<uint8_t>(buffer + 8 + u32(i)) = 0, eax = u32(i + 1);
-        return int32_t(eax);
+            app->getMemory<uint8_t>(buffer + 8 + u32(i)) = 0;
+        return;
     }
     if (compression == 9)
-        return int32_t(eax);
+        return;
     if (compression == 0)
     {
         if (p.channels == 2)
             frames = int32_t(u32(frames) + u32(frames));
         const u32 bits = p.bits;
-        eax = (buffer & 0xffff00ff) | bits << 8;
         if (bits == 0x10)
         {
-            eax = 0;
             for (int32_t i = 0; i < frames; ++i)
-                store<uint16_t>(app, buffer + 2 * u32(i), 0), eax = u32(i + 1);
+                store<uint16_t>(app, buffer + 2 * u32(i), 0);
         }
         else if (bits == 8 && frames > 0)
         {
             for (int32_t i = 0; i < frames; ++i)
                 app->getMemory<uint8_t>(buffer + u32(i)) = 0;
-            eax = buffer + u32(frames);
         }
-        return int32_t(eax);
+        return;
     }
-    // Error with eax as the code has it.
-    return fail(app, ts, esp - 2 * 4, Where{0x54e5e8, 0x54e5f8}, 0x4a, {0x54e608}, eax);
+    fail(app, Where{0x54e5e8, 0x54e5f8}, 0x4a, {0x54e608}, 0);
 }
-
 
 namespace
 {
@@ -330,41 +322,33 @@ u32 cdStreamAt(App* app) { return kCdStreamOf(app); }
 
 /* 0x4e7470 (SNDstreamautovol): the stream's voice to volume `volume` over
  * `ticks`. */
-Result fadeStream(App* app, ThreadState& ts, u32 esp, int32_t ticks, int32_t volume)
+int32_t fadeStream(App* app, int32_t ticks, int32_t volume)
 {
-    const u32 frame = esp - 2 * 4;
     if (kInited(app) == 0)
         return kNotStarted;
     if (volume > 0x7f || volume < 0)
     {
-        if (!fail(app, ts, esp - 3 * 4, Where{0x54ab74, 0x54ab84}, 0x7c, {0x54ab98, u32(volume)}, u32(ticks)))
-            return {};
+        fail(app, Where{0x54ab74, 0x54ab84}, 0x7c, {0x54ab98, u32(volume)}, u32(ticks));
         return -8;
     }
     kStreamVolume.set(app, uint8_t(volume));
-    if (!fadeSound(app, ts, frame - 4, u32(kStreamHandle(app)), ticks, volume))
-        return {};
+    fadeSound(app, u32(kStreamHandle(app)), ticks, volume);
     return 0;
 }
 
 /* 0x4e74f0: the stream's volume: its voice's, or what it was set to. */
-Result streamVolume(App* app, ThreadState& ts, u32 esp)
+int32_t streamVolume(App* app)
 {
     if (kInited(app) == 0)
         return kNotStarted;
-    const Result volume = playingLevel(app, ts, esp - 1 * 4 - 4, u32(kStreamHandle(app)));
-    if (!volume)
-        return {};
-    return *volume < 0 ? int32_t(int8_t(kStreamVolume(app))) : *volume;
+    const int32_t volume = playingLevel(app, u32(kStreamHandle(app)));
+    return volume < 0 ? int32_t(int8_t(kStreamVolume(app))) : volume;
 }
 
-/* 0x4e8944: the streamer reset: nothing queued, no voice, the mixer's refill
- * its, and its service among the tasks. */
-Result resetStreamerState(App* app, ThreadState& ts, u32 esp)
+/* 0x4e8944: the streamer reset: nothing queued, no voice, and its service among the tasks. */
+int32_t resetStreamerState(App* app)
 {
-    const u32 frame = esp - 3 * 4;
-    kNextChunk.set(app, 0x4e8328);
-    kStreamerRestore.set(app, 0x4e784c);
+    kStreamerRestore.set(app, u32(Restore::Streamer));
     kHeadersSeen.set(app, 0);
     kChunksPlayed.set(app, 0);
     kChunksQueued.set(app, 0);
@@ -380,44 +364,37 @@ Result resetStreamerState(App* app, ThreadState& ts, u32 esp)
     kChunkState.set(app, 0);
     if (kServiceAdded(app) == 0)
     {
-        if (!scheduleTask(app, ts, frame - 4, kStreamService, 0, 1))
-            return {};
+        scheduleTask(app, SystemTask::StreamService, 0, 1);
         kServiceAdded.set(app, 1);
     }
     return 0;
 }
 
 /* 0x4e7750 (SNDstreamsetup): the streamer set up on CD stream `stream`, the
- * play's options at `options`. */
-Result setUpStreamer(App* app, ThreadState& ts, u32 esp, u32 stream, u32 options)
+ * play's options `options` (its volume, pan, bend and effect level). */
+int32_t setUpStreamerWith(App* app, u32 stream, const PlayOptions& options)
 {
-    const u32 frame = esp - 3 * 4;
     if (kInited(app) == 0)
         return kNotStarted;
     if (kStreamerRestore(app) != 0)
     {
-        if (!fail(app, ts, frame, Where{kStreamFile, 0x54ac44}, 0xb1, {0x54ac54}, stream))
-            return {};
+        fail(app, Where{kStreamFile, 0x54ac44}, 0xb1, {0x54ac54}, stream);
         return kNotPlaying;
     }
-    const Result entered = enterAudio(app, ts, frame - 4);
-    if (!entered)
-        return {};
-    const int32_t result = platformHolds(*entered);
+    enterAudio(app);
+    const int32_t result = platformHolds(0);
     if (result < 0)
     {
-        if (!leaveAudio(app, ts, frame - 4, u32(result)))
-            return {};
+        leaveAudio(app);
         return result;
     }
-    const u32 inner = esp - 4 * 4;
     app->getMemory<uint8_t>(kStreamName) = 0;
     kFirstHeader.set(app, 1);
     Var<u32>{0x56468c}.set(app, 0);
-    kStreamVolume.set(app, app->getMemory<uint8_t>(options + 8));
-    kStreamPan.set(app, app->getMemory<uint8_t>(options + 7));
-    kStreamBend.set(app, app->getMemory<uint8_t>(options + 9));
-    kStreamEffect.set(app, app->getMemory<uint8_t>(options + 0xa));
+    kStreamVolume.set(app, uint8_t(options.volume));
+    kStreamPan.set(app, uint8_t(options.pan));
+    kStreamBend.set(app, uint8_t(options.bend));
+    kStreamEffect.set(app, uint8_t(options.effectLevel));
     kCdStreamOf.set(app, stream);
     kPatchSet.set(app, 0);
     kFilesQueued.set(app, 0);
@@ -425,24 +402,21 @@ Result setUpStreamer(App* app, ThreadState& ts, u32 esp, u32 stream, u32 options
     kHeadersWanted.set(app, 0xf);
     kSkipHeaders.set(app, -1);
     kFormatKnown.set(app, 0);
-    const Result reset = resetStreamerState(app, ts, inner - 4);
-    if (!reset || !leaveAudio(app, ts, inner - 4, u32(*reset)))
-        return {};
+    resetStreamerState(app);
+    leaveAudio(app);
     return result;
 }
 
 /* 0x4e784c (SNDstreamrestore): the streamer done with: its stream purged,
  * its service gone. */
-Result restoreStreamer(App* app, ThreadState& ts, u32 esp)
+int32_t restoreStreamer(App* app)
 {
-    const u32 frame = esp - 1 * 4;
     if (kInited(app) == 0 || kStreamerRestore(app) == 0)
         return kNotStarted;
-    if (!purgeStreamer(app, ts, frame - 4))
-        return {};
+    purgeStreamer(app);
     if (kServiceAdded(app) != 0)
     {
-        unscheduleTask(app, kStreamService);
+        unscheduleTask(app, SystemTask::StreamService);
         kServiceAdded.set(app, 0);
     }
     kStreamerRestore.set(app, 0);
@@ -452,68 +426,53 @@ Result restoreStreamer(App* app, ThreadState& ts, u32 esp)
 /* 0x4e78a0 (SNDstreamqueue): file `name` queued to play, from `offset`: the
  * first starts the stream; another is read on as the stream needs it, but for
  * at most 19 files at once.  0, -13 for no room, -14 before the setup. */
-Result queueStreamFile(App* app, ThreadState& ts, u32 esp, u32 name, u32 offset)
+int32_t queueStreamFile(App* app, u32 name, u32 offset)
 {
-    const u32 frame = esp - 3 * 4;
     if (kInited(app) == 0)
         return kNotStarted;
     if (kStreamerRestore(app) == 0)
     {
-        if (!fail(app, ts, frame, Where{kStreamFile, 0x54aca4}, 0x1c5, {0x54acb4}, name))
-            return {};
+        fail(app, Where{kStreamFile, 0x54aca4}, 0x1c5, {0x54acb4}, name);
         return kNotStarted;
     }
-    u32 eax = name;
     if (kStreamState(app) == 0)
     {
         if (offset != 0)
         {
-            if (!purgeNamed(app, ts, frame - 4, cdStreamAt(app), name, Command::Restart, true)
-                || !queueArgument(app, ts, frame - 4, cdStreamAt(app), offset, Command::ReadOn, false, true))
-                return {};
+            purgeNamed(app, cdStreamAt(app), name, Command::Restart, true);
+            queueArgument(app, cdStreamAt(app), offset, Command::ReadOn, false, true);
         }
-        else if (!purgeNamed(app, ts, frame - 4, cdStreamAt(app), name, Command::Continue, true))
-            return {};
-        Result r = enterAudio(app, ts, frame - 4);
-        if (!r || !(r = resetStreamerState(app, ts, frame - 4)))
-            return {};
+        else
+            purgeNamed(app, cdStreamAt(app), name, Command::Continue, true);
+        enterAudio(app);
+        resetStreamerState(app);
         kStreamState.set(app, 1);
-        if (!leaveAudio(app, ts, frame - 4, u32(*r)))
-            return {};
+        leaveAudio(app);
     }
     else
     {
-        Result r = enterAudio(app, ts, frame - 4);
-        if (!r)
-            return {};
+        enterAudio(app);
         const bool full = int32_t(kFilesQueued(app)) + int32_t(kFilesStarted(app)) >= 0x13;
-        if (!(r = leaveAudio(app, ts, frame - 4, u32(*r))))
-            return {};
+        leaveAudio(app);
         if (full)
             return kNoRoom;
-        if (!(r = commandBlocksAvailable(app, ts, frame - 4, offset == 0 ? 1 : 2)))
-            return {};
-        if (*r == 0)
+        const int32_t available = commandBlocksAvailable(app, offset == 0 ? 1 : 2);
+        if (available == 0)
             return kNoRoom;
         if (offset == 0)
         {
-            if (!queueNamed(app, ts, frame - 4, cdStreamAt(app), name, Command::OpenNext, false, true))
-                return {};
+            queueNamed(app, cdStreamAt(app), name, Command::OpenNext, false, true);
         }
         else
         {
-            if (!took(ts, directFrom<kStrncmp, watcom::clib::strncmp>(app, ts, frame, kStreamName, name, 0x80u), eax))
-                return {};
-            if (eax != 0
-                && !queueNamed(app, ts, frame - 4, cdStreamAt(app), name, Command::QueueFile, false, true))
-                return {};
-            if (!queueArgument(app, ts, frame - 4, cdStreamAt(app), offset, Command::ReadOn, false, true))
-                return {};
+            const u32 differs = crt::strncmp(app, kStreamName, name, 0x80u);
+            if (differs != 0)
+                queueNamed(app, cdStreamAt(app), name, Command::QueueFile, false, true);
+            queueArgument(app, cdStreamAt(app), offset, Command::ReadOn, false, true);
         }
     }
     kFilesQueued.set(app, int8_t(kFilesQueued(app) + 1));
-    if (!took(ts, directFrom<kStrncpy, watcom::clib::strncpy>(app, ts, frame, kStreamName, name, 0x80u), eax))
-        return {};
+    crt::strncpy(app, kStreamName, name, 0x80u);
     kStreamNameEnd.set(app, 0);
     return 0;
 }
@@ -521,27 +480,22 @@ Result queueStreamFile(App* app, ThreadState& ts, u32 esp, u32 name, u32 offset)
 /* 0x4e7a14 (SNDstreaminterrupt): the stream cut to file `name` at `offset`:
  * what the reader holds past the voice's chunks dropped.  0; -18 while
  * already interrupted, -16 when not playing. */
-Result interruptStream(App* app, ThreadState& ts, u32 esp, u32 name, u32 offset)
+int32_t interruptStream(App* app, u32 name, u32 offset)
 {
-    const u32 frame = esp - 3 * 4;
     if (kInited(app) == 0)
         return kNotStarted;
     if (kStreamerRestore(app) == 0)
     {
-        if (!fail(app, ts, frame, Where{kStreamFile, 0x54ace0}, 0x21b, {0x54acf4}, name))
-            return {};
+        fail(app, Where{kStreamFile, 0x54ace0}, 0x21b, {0x54acf4}, name);
         return kNotStarted;
     }
     if (kStreamState(app) == 4)
         return kInterrupted;
     if (kStreamState(app) != 2)
         return kNotPlaying;
-    if (!purgeNamed(app, ts, frame - 4, cdStreamAt(app), name, Command::Switch, true)
-        || !queueArgument(app, ts, frame - 4, cdStreamAt(app), offset, Command::ReadOn, false, true))
-        return {};
-    Result r = enterAudio(app, ts, frame - 4);
-    if (!r)
-        return {};
+    purgeNamed(app, cdStreamAt(app), name, Command::Switch, true);
+    queueArgument(app, cdStreamAt(app), offset, Command::ReadOn, false, true);
+    enterAudio(app);
     u32 c = kQueueHead(app);
     for (u32 i = 0; int32_t(i) < int32_t(u32(kVoiceChunks(app)) * 3) && c != kQueueTail(app); ++i)
         c = queued(app, c).next;
@@ -551,53 +505,41 @@ Result interruptStream(App* app, ThreadState& ts, u32 esp, u32 name, u32 offset)
     {
         const u32 chunk = c;
         c = queued(app, c).next;
-        if (!(r = giveBackChunk(app, ts, frame - 4, cdStreamAt(app), chunk)))
-            return {};
+        giveBackChunk(app, cdStreamAt(app), chunk);
         kChunksQueued.set(app, kChunksQueued(app) - 1);
     }
-    if (!leaveAudio(app, ts, frame - 4, u32(*r)))
-        return {};
+    leaveAudio(app);
     kStreamState.set(app, 4);
-    directFrom<kStrncpy, watcom::clib::strncpy>(app, ts, frame, kStreamName, name, 0x80u);
-    if (ts.terminate)
-        return {};
+    crt::strncpy(app, kStreamName, name, 0x80u);
     kStreamNameEnd.set(app, 0);
     return 0;
 }
 
 /* 0x4e7b28 (SNDstreampurge): the stream stopped -- its voice, waited for --
  * and everything it held dropped. */
-Result purgeStreamer(App* app, ThreadState& ts, u32 esp)
+int32_t purgeStreamer(App* app)
 {
-    const u32 frame = esp - 3 * 4;
     if (kInited(app) == 0)
         return kNotStarted;
     if (kStreamerRestore(app) == 0)
     {
-        if (!fail(app, ts, esp - 5 * 4, Where{kStreamFile, 0x54ad24}, 0x2b3, {0x54ad34}, 0))
-            return {};
+        fail(app, Where{kStreamFile, 0x54ad24}, 0x2b3, {0x54ad34}, 0);
         return kNotStarted;
     }
-    if (!stopSound(app, ts, frame - 4, u32(kStreamHandle(app))))
-        return {};
+    stopSound(app, u32(kStreamHandle(app)));
     const u32 deadline = kTicks(app) + 0xc8;
     for (;;)
     {
-        const Result stopped = soundStatus(app, ts, frame - 4, u32(kStreamHandle(app)));
-        if (!stopped)
-            return {};
-        if (*stopped != 0)
+        const int32_t stopped = soundStatus(app, u32(kStreamHandle(app)));
+        if (stopped != 0)
             break;
-        safepoint(app, ts);
-        if (deadline < kTicks(app)
-            && !fail(app, ts, frame, Where{kStreamFile, 0x54ad24}, 0x2c6, {0x54ad60}, u32(*stopped)))
-            return {};
-        if (!runDueTasks(app, ts, frame - 4, 0))
-            return {};
+        safepoint(app);
+        if (deadline < kTicks(app))
+            fail(app, Where{kStreamFile, 0x54ad24}, 0x2c6, {0x54ad60}, u32(stopped));
+        runDueTasks(app, 0);
     }
-    Result r = enterAudio(app, ts, frame - 4);
-    if (!r || !(r = dropQueued(app, ts, frame - 4)))
-        return {};
+    enterAudio(app);
+    dropQueued(app);
     kSkipHeaders.set(app, -1);
     kFormatKnown.set(app, 0);
     kFilesQueued.set(app, 0);
@@ -605,103 +547,81 @@ Result purgeStreamer(App* app, ThreadState& ts, u32 esp)
     kStreamState.set(app, 0);
     app->getMemory<uint8_t>(kStreamName) = 0;
     kPatchSet.set(app, 0);
-    u32 eax = 0;
     if (kServiceAdded(app) != 0)
     {
-        eax = unscheduleTask(app, kStreamService);
+        unscheduleTask(app, SystemTask::StreamService);
         kServiceAdded.set(app, 0);
     }
-    if (!leaveAudio(app, ts, frame - 4, eax))
-        return {};
+    leaveAudio(app);
     return 0;
 }
 
 /* 0x4e7c58 (SNDstreamchunksleft): the chunks queued to play. */
-Result chunksLeft(App* app, ThreadState& ts, u32 esp)
+int32_t chunksLeft(App* app)
 {
-    const u32 frame = esp - 1 * 4;
     int32_t result = kNotStarted;
     if (kInited(app) == 0)
         return result;
     if (kStreamerRestore(app) == 0)
     {
-        if (!fail(app, ts, esp - 4 * 4, Where{kStreamFile, 0x54ada4}, 0x34b, {0x54adb8}, 0))
-            return {};
+        fail(app, Where{kStreamFile, 0x54ada4}, 0x34b, {0x54adb8}, 0);
         return result;
     }
-    Result r = enterAudio(app, ts, frame - 4);
-    if (!r)
-        return {};
+    enterAudio(app);
     if (kStreamState(app) != 0)
     {
         result = kChunksQueued(app) + platformHolds(kVoiceChunks(app));
         if (kChunkState(app) == 2)
             --result;
     }
-    if (!leaveAudio(app, ts, frame - 4, u32(*r)))
-        return {};
+    leaveAudio(app);
     return result;
 }
 
 /* 0x4e7ce0 (SNDstreambuftime): the stream's buffered time in ms: its chunks
  * left times 1000 over the voice's chunks a second. */
-Result bufferedTime(App* app, ThreadState& ts, u32 esp)
+int32_t bufferedTime(App* app)
 {
     if (kInited(app) == 0)
         return kNotStarted;
     if (kStreamerRestore(app) == 0)
     {
-        if (!fail(app, ts, esp - 2 * 4, Where{kStreamFile, 0x54adec}, 0x3c2, {0x54ae00}, 0))
-            return {};
+        fail(app, Where{kStreamFile, 0x54adec}, 0x3c2, {0x54ae00}, 0);
         return kNotStarted;
     }
-    u32 base = esp - 3 * 4;
-    Result r = enterAudio(app, ts, base - 4);
-    if (!r)
-        return {};
+    enterAudio(app);
     int32_t result = kNotStarted;
     if (kStreamState(app) != 0 && kStreamState(app) != 1)
     {
-        base = esp - 4 * 4;
-        if (kVoiceChunks(app) == 0
-            && !fail(app, ts, esp - 6 * 4, Where{kStreamFile, 0x54adec}, 0x3d3, {0x54ae30}, 0))
-            return {};
-        const Result left = chunksLeft(app, ts, base - 4);
-        if (!left)
-            return {};
-        result = quotientOf(imul(*left, 1000), int32_t(kVoiceChunks(app)));
-        r = left;
+        if (kVoiceChunks(app) == 0)
+            fail(app, Where{kStreamFile, 0x54adec}, 0x3d3, {0x54ae30}, 0);
+        const int32_t left = chunksLeft(app);
+        result = quotientOf(imul(left, 1000), int32_t(kVoiceChunks(app)));
     }
-    if (!leaveAudio(app, ts, base - 4, u32(*r)))
-        return {};
+    leaveAudio(app);
     return result;
 }
 
 /* 0x4e7ff8: the chunks queued and playing given back to the reader. */
-Result dropQueued(App* app, ThreadState& ts, u32 esp)
+void dropQueued(App* app)
 {
-    const u32 frame = esp - 2 * 4;
-    Result r = enterAudio(app, ts, frame - 4);
-    if (!r)
-        return {};
+    enterAudio(app);
     if (kQueueHead(app) != 0)
     {
         while (kQueueHead(app) != kQueueTail(app))
         {
             const u32 chunk = kQueueHead(app);
             kQueueHead.set(app, queued(app, chunk).next);
-            if (!(r = giveBackChunk(app, ts, frame - 4, cdStreamAt(app), chunk)))
-                return {};
+            giveBackChunk(app, cdStreamAt(app), chunk);
         }
-        if (!(r = giveBackChunk(app, ts, frame - 4, cdStreamAt(app), kQueueHead(app))))
-            return {};
-        if (kPlaying(app) != 0 && !(r = giveBackChunk(app, ts, frame - 4, cdStreamAt(app), kPlaying(app))))
-            return {};
+        giveBackChunk(app, cdStreamAt(app), kQueueHead(app));
+        if (kPlaying(app) != 0)
+            giveBackChunk(app, cdStreamAt(app), kPlaying(app));
     }
     kQueueHead.set(app, 0);
     kQueueTail.set(app, 0);
     kPlaying.set(app, 0);
-    return leaveAudio(app, ts, frame - 4, u32(*r));
+    leaveAudio(app);
 }
 
 /* 0x4e8078: a data chunk ('SCDl') queued to play.  3. */
@@ -728,28 +648,21 @@ int32_t queueData(App* app, u32 chunk)
 /* 0x4e80cc (iSNDparseheader): a header chunk ('SCHl'): its patch copied to
  * the stream's and resolved -- a later file's started again when its format
  * differs.  1. */
-Result takeHeader(App* app, ThreadState& ts, u32 esp, u32 chunk)
+int32_t takeHeader(App* app, u32 chunk)
 {
-    const u32 frame = esp - 6 * 4 - 0x10;
     if (kSkipHeaders(app) > 0)
         kSkipHeaders.set(app, int8_t(kSkipHeaders(app) - 1));
     const u32 size = queued(app, chunk).size - 8;
     const u32 header = chunk + 8;
-    store<u32>(app, frame + 0xc, header);
-    u32 eax = chunk;
-    if ((int32_t(size) <= 0 || int32_t(size) > 0x5c)
-        && !fail(app, ts, frame, Where{kStreamFile, 0x54af34}, 0x4aa, {0x54af44, 0x5c, size}, eax))
-        return {};
+    if ((int32_t(size) <= 0 || int32_t(size) > 0x5c))
+        fail(app, Where{kStreamFile, 0x54af34}, 0x4aa, {0x54af44, 0x5c, size}, chunk);
     if (kFirstHeader(app) != 0)
     {
         kFilesStarted.set(app, int8_t(kFilesStarted(app) + 1));
         kFilesQueued.set(app, int8_t(kFilesQueued(app) - 1));
         for (int32_t i = 0; i < 12; ++i)
             kOldFormat.set(app, i, kNewFormat(app, i));
-        const Result info = sampleInfo(app, ts, frame - 4, header, 0x564780);
-        if (!info)
-            return {};
-        eax = u32(*info);
+        sampleInfo(app, header, 0x564780);
         if (kFormatKnown(app) != 0)
         {
             bool differs = false;
@@ -759,14 +672,10 @@ Result takeHeader(App* app, ThreadState& ts, u32 esp, u32 chunk)
             {
                 if (kStreamState(app) != 2 && kStreamState(app) != 3)
                 {
-                    // ebp: the chunk, where the code keeps it.
-                    const Result started = startStreamVoice(app, ts, frame - 4, chunk);
-                    if (!started)
-                        return {};
-                    eax = u32(*started);
-                    if (int32_t(eax) < 0
-                        && !fail(app, ts, frame, Where{kStreamFile, 0x54af34}, 0x4c7, {0x54afbc}, eax))
-                        return {};
+                    // The sample the play reads unset: the chunk, where the code keeps it.
+                    const int32_t started = startStreamVoice(app, chunk);
+                    if (started < 0)
+                        fail(app, Where{kStreamFile, 0x54af34}, 0x4c7, {0x54afbc}, u32(started));
                 }
                 kStreamState.set(app, 3);
             }
@@ -775,90 +684,68 @@ Result takeHeader(App* app, ThreadState& ts, u32 esp, u32 chunk)
     }
     for (u32 i = 0; i < size; ++i)
         app->getMemory<uint8_t>(kStreamPatch + i) = app->getMemory<uint8_t>(header + i);
-    store<u32>(app, frame, 0xffffffff);
-    if (!resolvePatch(app, ts, frame - 4, kStreamPatch, 0))
-        return {};
+    resolvePatch(app, kStreamPatch, 0);
     kPatchSet.set(app, 1);
-    if (!giveBackChunk(app, ts, frame - 4, cdStreamAt(app), chunk))
-        return {};
+    giveBackChunk(app, cdStreamAt(app), chunk);
     return 1;
 }
 
 /* 0x4e8258: a loop chunk ('SCCl'): its count into the loops' ring.  2. */
-Result queueLoop(App* app, ThreadState& ts, u32 esp, u32 chunk)
+int32_t queueLoop(App* app, u32 chunk)
 {
-    const u32 frame = esp - 2 * 4;
     if (kLoopNow(app) != kLoopLast(app) || kLoops(app, kLoopNow(app)) > 0)
         kLoopLast.set(app, int8_t(kLoopLast(app) + 1));
     if (kLoopLast(app) >= 0x14)
         kLoopLast.set(app, 0);
     kLoops.set(app, kLoopLast(app), int32_t(queued(app, chunk).frames));
-    if (!giveBackChunk(app, ts, frame - 4, cdStreamAt(app), chunk))
-        return {};
+    giveBackChunk(app, cdStreamAt(app), chunk);
     return 2;
 }
 
 /* 0x4e82c4: a seek chunk ('SCLl'): the reader sent back to its offset.  4. */
-Result takeSeek(App* app, ThreadState& ts, u32 esp, u32 chunk)
+int32_t takeSeek(App* app, u32 chunk)
 {
-    const u32 frame = esp - 2 * 4;
-    if (!queueArgument(app, ts, frame - 4, cdStreamAt(app), queued(app, chunk).frames, Command::Seek, true, true)
-        || !giveBackChunk(app, ts, frame - 4, cdStreamAt(app), chunk))
-        return {};
+    queueArgument(app, cdStreamAt(app), queued(app, chunk).frames, Command::Seek, true, true);
+    giveBackChunk(app, cdStreamAt(app), chunk);
     return 4;
 }
 
 /* 0x4e82ec: an end chunk ('SCEl'): counted, the queue's last marked the end
  * unless the stream goes on.  5. */
-Result takeEnd(App* app, ThreadState& ts, u32 esp, u32 chunk)
+int32_t takeEnd(App* app, u32 chunk)
 {
-    const u32 frame = esp - 2 * 4;
     kEndsSeen.set(app, kEndsSeen(app) + 1);
     if (kNoEnd(app) == 0)
         queued(app, kQueueTail(app)).next = 0xffffffff;
-    if (!giveBackChunk(app, ts, frame - 4, cdStreamAt(app), chunk))
-        return {};
+    giveBackChunk(app, cdStreamAt(app), chunk);
     return 5;
 }
 
 /* 0x4e7f30: a chunk the reader read handed on by its id: data, a header, a
  * loop, a seek, an end; another given back.  -15 for it, -14 before SNDinit. */
-Result handOnChunk(App* app, ThreadState& ts, u32 esp, u32 chunk)
+int32_t handOnChunk(App* app, u32 chunk)
 {
     if (kInited(app) == 0)
         return kNotStarted;
-    const u32 frame = esp - 3 * 4;
-    const Result entered = enterAudio(app, ts, frame - 4);
-    if (!entered)
-        return {};
+    enterAudio(app);
     int32_t result = kBadChunk;
-    u32 eax = u32(*entered);
     const u32 id = record<ChunkHeader>(app, chunk).id;
     if (id == 0x6c444353)
     {
         result = queueData(app, chunk);
-        eax = u32(result);
     }
     else if (id == 0x6c484353 || id == 0x6c434353 || id == 0x6c4c4353 || id == 0x6c454353)
     {
-        const Result h = id == 0x6c484353   ? takeHeader(app, ts, frame - 4, chunk)
-                         : id == 0x6c434353 ? queueLoop(app, ts, frame - 4, chunk)
-                         : id == 0x6c4c4353 ? takeSeek(app, ts, frame - 4, chunk)
-                                            : takeEnd(app, ts, frame - 4, chunk);
-        if (!h)
-            return {};
-        result = *h;
-        eax = u32(result);
+        result = id == 0x6c484353   ? takeHeader(app, chunk)
+                 : id == 0x6c434353 ? queueLoop(app, chunk)
+                 : id == 0x6c4c4353 ? takeSeek(app, chunk)
+                                    : takeEnd(app, chunk);
     }
     else
     {
-        const Result g = giveBackChunk(app, ts, frame - 4, cdStreamAt(app), chunk);
-        if (!g)
-            return {};
-        eax = u32(*g);
+        giveBackChunk(app, cdStreamAt(app), chunk);
     }
-    if (!leaveAudio(app, ts, frame - 4, eax))
-        return {};
+    leaveAudio(app);
     return result;
 }
 
@@ -869,17 +756,16 @@ u32 endsSeen(App* app) { return kEndsSeen(app); }
  * frames into [frames] -- the one playing given back first, the loops counted
  * down; a chunk's first pass silenced.  1 once the chunk plays, 0 before; at
  * the stream's end none. */
-Result refillChunk(App* app, ThreadState& ts, u32 esp, u32 data, u32 frames)
+int32_t refillChunk(App* app, u32 data, u32 frames)
 {
-    const u32 frame = esp - 5 * 4;
     int32_t result = 0;
     // The chunk taken off the queue: the one playing given back, the counts
     // moved on, the loops' ring stepped when this loop ran out.
     const auto take = [&](u32 chunk) {
         kQueueHead.set(app, queued(app, chunk).next);
         const u32 bytes = queued(app, chunk).size;
-        if (kPlaying(app) != 0 && !giveBackChunk(app, ts, frame - 4, cdStreamAt(app), kPlaying(app)))
-            return false;
+        if (kPlaying(app) != 0)
+            giveBackChunk(app, cdStreamAt(app), kPlaying(app));
         kPlaying.set(app, chunk);
         kChunksQueued.set(app, kChunksQueued(app) - 1);
         kBytesQueued.set(app, kBytesQueued(app) - bytes);
@@ -895,13 +781,11 @@ Result refillChunk(App* app, ThreadState& ts, u32 esp, u32 data, u32 frames)
                     kLoopNow.set(app, 0);
             }
         }
-        return true;
     };
     const uint8_t state = kChunkState(app);
     if ((state == 2 || state == 1) && kQueueHead(app) != kQueueTail(app))
     {
-        if (!take(kQueueHead(app)))
-            return {};
+        take(kQueueHead(app));
         kChunkState.set(app, 0);
     }
     if (kQueueHead(app) != kQueueTail(app))
@@ -909,14 +793,12 @@ Result refillChunk(App* app, ThreadState& ts, u32 esp, u32 data, u32 frames)
         const u32 chunk = kQueueHead(app);
         store<u32>(app, data, chunk + 0xc);
         store<u32>(app, frames, queued(app, chunk).frames);
-        if (!take(chunk))
-            return {};
+        take(chunk);
         return result;
     }
     if (queued(app, kQueueHead(app)).next == 0xffffffff)
     {
-        if (!giveBackChunk(app, ts, frame - 4, cdStreamAt(app), kQueueHead(app)))
-            return {};
+        giveBackChunk(app, cdStreamAt(app), kQueueHead(app));
         store<u32>(app, data, 0);
         store<u32>(app, frames, 0);
         return result;
@@ -925,9 +807,7 @@ Result refillChunk(App* app, ThreadState& ts, u32 esp, u32 data, u32 frames)
     store<u32>(app, frames, queued(app, kQueueHead(app)).frames);
     if (kChunkState(app) == 1)
     {
-        if (!clearChunk(app, ts, frame - 4, load<u32>(app, data), int32_t(load<u32>(app, frames)),
-                        kStreamVoice(app)))
-            return {};
+        clearChunk(app, load<u32>(app, data), int32_t(load<u32>(app, frames)), kStreamVoice(app));
         kChunkState.set(app, 2);
     }
     if (kChunkState(app) == 0)
@@ -940,35 +820,29 @@ Result refillChunk(App* app, ThreadState& ts, u32 esp, u32 data, u32 frames)
 /* 0x4e89f8 (iSNDstreamstart): the stream's voice started on its patch, with
  * the stream's volume, pan, bend and effect level: its handle, its voice, its
  * chunks.  The handle; -1 while the last
- * still plays.  `ebp` is the caller's, which the code does not touch and the
- * patch's play reads unset (playPatchFrom). */
-Result startStreamVoice(App* app, ThreadState& ts, u32 esp, u32 ebp)
+ * still plays.  The patch's play reads a sample the code never set:
+ * `sampleIfUnset` (playPatchFrom). */
+int32_t startStreamVoice(App* app, u32 sampleIfUnset)
 {
-    const u32 frame = esp - 1 * 4 - 0x10;
-    const Result stopped = soundStatus(app, ts, frame - 4, u32(kStreamHandle(app)));
-    if (!stopped)
-        return {};
-    if (*stopped == 0)
+    const int32_t stopped = soundStatus(app, u32(kStreamHandle(app)));
+    if (stopped == 0)
         return -1;
-    if (kPatchSet(app) == 0
-        && !fail(app, ts, frame - 0x10, Where{kStreamFile, 0x54b040}, 0x714, {0x54b050}, u32(*stopped)))
-        return {};
-    PlayOptions& options = record<PlayOptions>(app, frame);
+    if (kPatchSet(app) == 0)
+        fail(app, Where{kStreamFile, 0x54b040}, 0x714, {0x54b050}, u32(stopped));
+    // The play's options, every field set by default first.
+    PlayOptions options;
     playDefaults(options);
     options.volume = int8_t(kStreamVolume(app));
     options.pan = int8_t(kStreamPan(app));
     options.bend = int8_t(kStreamBend(app));
     options.effectLevel = int8_t(kStreamEffect(app));
-    const Result handle = playPatchFrom(app, ts, frame - 0xc - 4, kStreamPatch, options, ebp);
-    if (!handle)
-        return {};
-    kStreamHandle.set(app, *handle);
+    const int32_t handle = playPatchFrom(app, kStreamPatch, options, sampleIfUnset);
+    kStreamHandle.set(app, handle);
     if (kStreamHandle(app) < 0)
     {
         kStartTries.set(app, uint16_t(kStartTries(app) + 1));
-        if (kStartTries(app) > 0x2710
-            && !fail(app, ts, frame - 0xc, Where{kStreamFile, 0x54b040}, 0x737, {0x54b074}, u32(*handle)))
-            return {};
+        if (kStartTries(app) > 0x2710)
+            fail(app, Where{kStreamFile, 0x54b040}, 0x737, {0x54b074}, u32(handle));
         return kStreamHandle(app);
     }
     kStreamVoice.set(app, int8_t(voiceOfHandle(app, u32(kStreamHandle(app)))));
@@ -979,22 +853,18 @@ Result startStreamVoice(App* app, ThreadState& ts, u32 esp, u32 ebp)
     return kStreamHandle(app);
 }
 
-/* 0x4e8b60 (SNDstreamvol): the stream's volume to `volume`.  `ebp` the
- * caller's, which the code does not touch, for SNDvol (setVolumeFrom). */
-Result setStreamVolume(App* app, ThreadState& ts, u32 esp, int32_t volume, u32 ebp)
+/* 0x4e8b60 (SNDstreamvol): the stream's volume to `volume`. */
+int32_t setStreamVolume(App* app, int32_t volume)
 {
-    const u32 frame = esp - 2 * 4;
     if (kInited(app) == 0)
         return kNotStarted;
     if (volume > 0x7f || volume < 0)
     {
-        if (!fail(app, ts, esp - 3 * 4, Where{0x54b0c0, 0x54b0cc}, 0x74, {0x54b0dc, u32(volume)}, u32(volume)))
-            return {};
+        fail(app, Where{0x54b0c0, 0x54b0cc}, 0x74, {0x54b0dc, u32(volume)}, u32(volume));
         return -8;
     }
     kStreamVolume.set(app, uint8_t(volume));
-    if (!setVolumeFrom(app, ts, frame - 4, u32(kStreamHandle(app)), volume, ebp))
-        return {};
+    setVolume(app, u32(kStreamHandle(app)), volume);
     return 0;
 }
 
@@ -1011,23 +881,18 @@ struct Chunk
     bool error;
 };
 
-bool readChunk(App* app, ThreadState& ts, u32 frame, Chunk& c)
+void readChunk(App* app, Chunk& c)
 {
-    const Result r = nextChunkToPlay(app, ts, frame - 4, cdStreamAt(app));
-    if (!r)
-        return false;
-    c.chunk = u32(*r);
+    const int32_t r = nextChunkToPlay(app, cdStreamAt(app));
+    c.chunk = u32(r);
     c.parsed = -1;
     c.error = false;
     if (int32_t(c.chunk) > 0 || int32_t(c.chunk) <= -10)
     {
-        const Result p = handOnChunk(app, ts, frame - 4, c.chunk);
-        if (!p)
-            return false;
-        c.parsed = *p;
+        const int32_t p = handOnChunk(app, c.chunk);
+        c.parsed = p;
         c.error = c.parsed < 0;
     }
-    return true;
 }
 
 /* Whether the reader has enough of the headers to skip: false when the
@@ -1050,23 +915,16 @@ bool readerReady(App* app)
  * filling (the chunks parsed until the headers wanted are in, then the voice
  * started), playing (chunks parsed), ending (the voice
  * stopped when the chunks run out), interrupted (the queue dropped and the
- * new file's chunks parsed).  `ebp` is what the task finds there (the system
- * tasks' caller's), which the code does not touch, for the voice's start. */
-Result serviceStreamer(App* app, ThreadState& ts, u32 esp, u32 ebp)
+ * new file's chunks parsed). */
+int32_t serviceStreamer(App* app)
 {
-    u32 eax;
-    if (!took(ts, directFrom<kSurface, ea::surfaceIsLocked>(app, ts, esp) ? 1u : 0u, eax))
-        return {};
-    if (eax != 0)
+    const u32 locked = ea::surfaceIsLocked(app) ? 1u : 0u;
+    if (locked != 0)
         return 0;
-    const u32 frame = esp - 3 * 4;
-    const Result entered = enterAudio(app, ts, frame - 4);
-    if (!entered)
-        return {};
+    enterAudio(app);
     // Done: the lock left.
-    const auto done = [&]() -> Result {
-        if (!leaveAudio(app, ts, frame - 4, eax))
-            return {};
+    const auto done = [&]() -> int32_t {
+        leaveAudio(app);
         return 0;
     };
     const uint8_t state = kStreamState(app);
@@ -1074,32 +932,25 @@ Result serviceStreamer(App* app, ThreadState& ts, u32 esp, u32 ebp)
     {
         for (;;)
         {
-            safepoint(app, ts);
+            safepoint(app);
             if (kFirstHeader(app) == 0 && kHeadersSeen(app) >= kHeadersWanted(app))
                 return done();
             if (!readerReady(app))
                 return done();
             Chunk c;
-            if (!readChunk(app, ts, frame, c))
-                return {};
-            eax = c.chunk;
+            readChunk(app, c);
             if (int32_t(c.chunk) <= 0 && int32_t(c.chunk) > -10 && c.chunk != 0)
             {
                 if (kHeadersSeen(app) == 0 || kFirstHeader(app) == 0)
                     return done();
-                if (!startStreamVoice(app, ts, frame - 4, ebp))
-                    return {};
+                startStreamVoice(app, 0);
                 return done();
             }
             if (c.chunk != 0)
             {
                 if (c.error)
                 {
-                    const Result r = fail(app, ts, frame, Where{kStreamFile, 0x54b000}, 0x61c, {0x54b014},
-                                          u32(c.parsed));
-                    if (!r)
-                        return {};
-                    eax = u32(*r);
+                    fail(app, Where{kStreamFile, 0x54b000}, 0x61c, {0x54b014}, u32(c.parsed));
                 }
                 else if (c.parsed == 3)
                     kHeadersSeen.set(app, kHeadersSeen(app) + 1);
@@ -1120,8 +971,7 @@ Result serviceStreamer(App* app, ThreadState& ts, u32 esp, u32 ebp)
                 if (!readerIsIdle(app))
                     return done();
             }
-            if (!startStreamVoice(app, ts, frame - 4, ebp))
-                return {};
+            startStreamVoice(app, 0);
             return done();
         }
     }
@@ -1129,12 +979,11 @@ Result serviceStreamer(App* app, ThreadState& ts, u32 esp, u32 ebp)
     {
         for (;;)
         {
-            safepoint(app, ts);
+            safepoint(app);
             if (!readerReady(app))
                 return done();
             Chunk c;
-            if (!readChunk(app, ts, frame, c))
-                return {};
+            readChunk(app, c);
             if (c.parsed == 1 || !(int32_t(c.chunk) > 0 || int32_t(c.chunk) <= -10))
                 break;
         }
@@ -1142,21 +991,16 @@ Result serviceStreamer(App* app, ThreadState& ts, u32 esp, u32 ebp)
     }
     if (state == 3)
     {
-        const Result left = chunksLeft(app, ts, frame - 4);
-        if (!left)
-            return {};
-        if (*left > 0)
+        const int32_t left = chunksLeft(app);
+        if (left > 0)
             return done();
-        if (!stopSound(app, ts, frame - 4, u32(kStreamHandle(app))))
-            return {};
-        const Result stopped = soundStatus(app, ts, frame - 4, u32(kStreamHandle(app)));
-        if (!stopped)
-            return {};
-        if (*stopped == 0)
+        stopSound(app, u32(kStreamHandle(app)));
+        const int32_t stopped = soundStatus(app, u32(kStreamHandle(app)));
+        if (stopped == 0)
             return done();
         kFilesStarted.set(app, int8_t(kFilesStarted(app) - 1));
-        if (!dropQueued(app, ts, frame - 4) || !resetStreamerState(app, ts, frame - 4))
-            return {};
+        dropQueued(app);
+        resetStreamerState(app);
         kStreamState.set(app, 1);
         return done();
     }
@@ -1170,11 +1014,10 @@ Result serviceStreamer(App* app, ThreadState& ts, u32 esp, u32 ebp)
             {
                 const u32 chunk = kQueueHead(app);
                 kQueueHead.set(app, queued(app, chunk).next);
-                if (chunk != kPlaying(app) && !giveBackChunk(app, ts, frame - 4, cdStreamAt(app), chunk))
-                    return {};
+                if (chunk != kPlaying(app))
+                    giveBackChunk(app, cdStreamAt(app), chunk);
             }
-            if (!giveBackChunk(app, ts, frame - 4, cdStreamAt(app), kQueueHead(app)))
-                return {};
+            giveBackChunk(app, cdStreamAt(app), kQueueHead(app));
         }
         kQueueHead.set(app, 0);
         kQueueTail.set(app, 0);
@@ -1190,14 +1033,11 @@ Result serviceStreamer(App* app, ThreadState& ts, u32 esp, u32 ebp)
         kChunkState.set(app, 0);
         for (;;)
         {
-            safepoint(app, ts);
-            const Result chunk = nextChunkToPlay(app, ts, frame - 4, cdStreamAt(app));
-            if (!chunk)
-                return {};
-            if (*chunk > 0 || *chunk <= -10)
+            safepoint(app);
+            const int32_t chunk = nextChunkToPlay(app, cdStreamAt(app));
+            if (chunk > 0 || chunk <= -10)
             {
-                if (!handOnChunk(app, ts, frame - 4, u32(*chunk)))
-                    return {};
+                handOnChunk(app, u32(chunk));
                 continue;
             }
             break;
@@ -1209,176 +1049,5 @@ Result serviceStreamer(App* app, ThreadState& ts, u32 esp, u32 ebp)
 }
 
 }  // namespace stream
-
-/* The game's entries. */
-
-nfs::u32 addSystemTask(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::scheduleTask(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-
-nfs::u32 removeSystemTask(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, stream::unscheduleTask(app, e.eax));
-}
-
-nfs::u32 runSystemTasks(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::runDueTasks(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 waitSystemTasks(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::runTasksFor(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 platformChunks(App*, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, u32(stream::platformHolds(int32_t(e.eax))));
-}
-
-nfs::u32 iSNDclearchunk(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::clearChunk(app, ts, e.esp, e.eax, int32_t(e.edx), int32_t(e.ebx)));
-}
-
-nfs::u32 SNDstreamautovol(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::fadeStream(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx)));
-}
-
-nfs::u32 SNDstreamgetvol(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::streamVolume(app, ts, e.esp));
-}
-
-nfs::u32 SNDstreamsetup(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::setUpStreamer(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 SNDstreamrestore(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::restoreStreamer(app, ts, e.esp));
-}
-
-nfs::u32 SNDstreamqueue(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::queueStreamFile(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 SNDstreaminterrupt(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::interruptStream(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 SNDstreampurge(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::purgeStreamer(app, ts, e.esp));
-}
-
-nfs::u32 SNDstreamchunksleft(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::chunksLeft(app, ts, e.esp));
-}
-
-nfs::u32 SNDstreambuftime(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::bufferedTime(app, ts, e.esp));
-}
-
-nfs::u32 parseStreamChunk(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::handOnChunk(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 dropQueuedChunks(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::dropQueued(app, ts, e.esp));
-}
-
-nfs::u32 queueDataChunk(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, u32(stream::queueData(app, e.eax)));
-}
-
-nfs::u32 iSNDparseheader(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::takeHeader(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 queueLoopChunk(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::queueLoop(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 streamSeekChunk(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::takeSeek(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 streamEndChunk(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::takeEnd(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 streamEndsSeen(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, stream::endsSeen(app));
-}
-
-nfs::u32 nextStreamChunk(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::refillChunk(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 iSNDstreamservice(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::serviceStreamer(app, ts, e.esp, e.ebp));
-}
-
-nfs::u32 resetStreamer(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::resetStreamerState(app, ts, e.esp));
-}
-
-nfs::u32 iSNDstreamstart(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::startStreamVoice(app, ts, e.esp, e.ebp));
-}
-
-nfs::u32 SNDstreamvol(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::setStreamVolume(app, ts, e.esp, int32_t(e.eax), e.ebp));
-}
-
 }  // namespace port
 }  // namespace nfs3hp

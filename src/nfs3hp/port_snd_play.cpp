@@ -1,6 +1,7 @@
 #include "port_snd.h"
 #include "port_snd_play.h"
 #include "port_snd_calls.h"
+#include "port_snd_mixer.h"
 #include "isnd_calls.h"
 #include "native_ea_memory.h"
 
@@ -57,11 +58,11 @@ u32 wordAt(App* app, u32 at) { return app->getMemory<u32>(at); }
 /* A patch's tags: past its 4-byte header, or 8 when bit 1 of byte 3 says. */
 u32 patchTags(App* app, u32 patch) { return patch + ((byteAt(app, patch + 3) & 2) ? 8 : 4); }
 
-/* A tag reader whose words are on the game's stack at `at`, as the code
- * finds them there, reading from `place`. */
-Tag readerAt(App* app, u32 at, u32 place)
+/* A tag reader reading from `place`: its number and data are 0 (what the code's frame held)
+ * until a tag of at most 4 bytes sets them. */
+Tag readerAt(u32 place)
 {
-    Tag t = load<Tag>(app, at);
+    Tag t{};
     t.place = place;
     return t;
 }
@@ -168,30 +169,30 @@ void addDataPlaces(Timbre& t, const Places& places)
  * its data's places, at `key` and `velocity`, `pitchOffset` added: voices
  * taken, set up from the timbre and the sample started on them.  The handle,
  * or what failed. */
-Result playTimbre(App* app, ThreadState& ts, u32 esp, Timbre& t, u32 sample, const PlayOptions& options,
+int32_t playTimbre(App* app, Timbre& t, u32 sample, const PlayOptions& options,
                   const Places& places, int32_t key, int32_t velocity, int32_t pitchOffset)
 {
-    const u32 frame = esp - 0xc - 0x1c;
     int32_t pan = options.pan;
     const int32_t volume = options.volume, bend = options.bend, effect = options.effectLevel;
     addDataPlaces(t, places);
-    if ((volume < 0 || volume > 0x7f) && !fail(app, ts, frame, kTimbreError, 0x9e, {0x54e660, u32(volume)}))
-        return {};
-    if ((pan < 0 || pan > 0x7f) && !fail(app, ts, frame, kTimbreError, 0xa6, {0x54e694, u32(pan)}))
-        return {};
-    if ((effect < 0 || effect > 0x7f) && !fail(app, ts, frame, kTimbreError, 0xad, {0x54e6c4, u32(effect)}))
-        return {};
+    if ((volume < 0 || volume > 0x7f))
+        fail(app, kTimbreError, 0x9e, {0x54e660, u32(volume)});
+    if ((pan < 0 || pan > 0x7f))
+        fail(app, kTimbreError, 0xa6, {0x54e694, u32(pan)});
+    if ((effect < 0 || effect > 0x7f))
+        fail(app, kTimbreError, 0xad, {0x54e6c4, u32(effect)});
     int32_t patchPan = t.pan;
     if (t.panRandom != 0)
         patchPan += randomWithin(app, t.panRandom);
     patchPan = patchPan > 0x7f ? 0x7f : patchPan < 0 ? 0 : patchPan;
-    if ((bend < 0 || bend > 0x7f) && !fail(app, ts, frame, kTimbreError, 0xc3, {0x54e6f8, u32(bend)}))
-        return {};
-    u32 handle = wordAt(app, frame);
-    const Result taken = allocVoices(app, ts, frame - 4, t.voiceMask, t.voices, uint8_t(t.priority), handle);
-    if (!taken || *taken < 0)
+    if ((bend < 0 || bend > 0x7f))
+        fail(app, kTimbreError, 0xc3, {0x54e6f8, u32(bend)});
+    // allocVoices' out-value: it writes the handle on every way that gives a voice, the only ways it is read.
+    u32 handle = 0;
+    const int32_t taken = allocVoices(app, t.voiceMask, t.voices, uint8_t(t.priority), handle);
+    if (taken < 0)
         return taken;
-    const int32_t index = *taken;
+    const int32_t index = taken;
     Voice& v = kVoices(app, index);
     v.spread = int8_t(t.spread);
     v.pitch = int16_t(t.pitch);
@@ -250,13 +251,10 @@ Result playTimbre(App* app, ThreadState& ts, u32 esp, Timbre& t, u32 sample, con
     refreshVolume(app, index);
     SamplePlay play{v.mixLevel, v.playedPitch, idiv(imul(v.send, imul(v.timbreSend, kBusLevel(app))), 0x3f01),
                     options.position, options.elevation, options.placed == 0 ? 1 : 0};
-    const Result r = playSample(app, ts, frame - 0x18 - 4, sample, t.mode, index, pan, play);
-    if (!r)
-        return {};
-    if (*r < 0)
+    const int32_t r = playSample(app, sample, t.mode, index, pan, play);
+    if (r < 0)
     {
-        if (!freeVoice(app, ts, frame - 4, index))
-            return {};
+        freeVoice(app, index);
         return r;
     }
     return int32_t(handle);
@@ -266,48 +264,44 @@ Result playTimbre(App* app, ThreadState& ts, u32 esp, Timbre& t, u32 sample, con
  * timbres read from its tags, each played whose ranges hold the play's key
  * and velocity; several voices made a group, ended by the last.  The last
  * handle, or what failed (each timbre played stopped again).  A timbre before
- * any sample plays from where the code never set it: `ebp`, the caller's. */
-Result playPatchFrom(App* app, ThreadState& ts, u32 esp, u32 patch, const PlayOptions& options, u32 ebp)
+ * any sample plays from where the code never set it: `sampleIfUnset`. */
+int32_t playPatchFrom(App* app, u32 patch, const PlayOptions& options, u32 sampleIfUnset)
 {
-    const u32 f = esp - 0x14 - 0x1a4;
     if (patch == 0)
         return kNoSound;
     const int32_t velocity = options.velocity, key = options.key;
-    if ((velocity < 0 || velocity > 0x7f) && !fail(app, ts, f, kPatchError, 0x1a8, {0x54e744, u32(velocity)}))
-        return {};
-    if ((key < 0 || key > 0x7f) && !fail(app, ts, f, kPatchError, 0x1b0, {0x54e778, u32(key)}))
-        return {};
-    // The code's frame: the timbre, its places, the handles, the reader.
-    Timbre timbre = load<Timbre>(app, f);
-    Places places = load<Places>(app, f + 0x98);
+    if ((velocity < 0 || velocity > 0x7f))
+        fail(app, kPatchError, 0x1a8, {0x54e744, u32(velocity)});
+    if ((key < 0 || key > 0x7f))
+        fail(app, kPatchError, 0x1b0, {0x54e778, u32(key)});
+    // The timbre and its places: what clearTimbre and timbrePatchDefaults leave unset (tags 0x14, 0x16, 0x18
+    // and 0x1a's numbers) no play reads.  The reader's words start as 0.
+    Timbre timbre{};
+    Places places{};
     std::array<u32, 16> handles;
-    Tag tag = readerAt(app, f + 0x170, patchTags(app, patch));
+    Tag tag = readerAt(patchTags(app, patch));
     timbrePatchDefaults(timbre);
     clearTimbre(timbre, places);
-    if (!enterAudio(app, ts, f - 4))
-        return {};
+    enterAudio(app);
     const uint8_t group = nextGroup(app);
     int32_t result = kNoVoices, count = 0, pitchOffset = 0;
-    u32 sample = ebp;
+    u32 sample = sampleIfUnset;
     bool failed = false;
     const auto inRange = [&] {
         return velocity >= timbre.lowVelocity && velocity <= timbre.highVelocity && key >= timbre.lowKey
             && key <= timbre.highKey;
     };
-    // A timbre played: its handle kept; false when the game stopped.
+    // A timbre played: its handle kept.
     const auto play = [&] {
-        const Result r = playTimbre(app, ts, f - 0x10 - 4, timbre, sample, options, places, key, velocity,
+        const int32_t r = playTimbre(app, timbre, sample, options, places, key, velocity,
                                     pitchOffset);
-        if (!r)
-            return false;
-        result = *r;
+        result = r;
         if (result < 0)
             failed = true;
         else if (count < int32_t(handles.size()))
             handles[count] = u32(result);
         else
             tooManyTimbres(patch);
-        return true;
     };
     for (;;)
     {
@@ -320,8 +314,7 @@ Result playPatchFrom(App* app, ThreadState& ts, u32 esp, u32 patch, const PlayOp
         {
             if (inRange())
             {
-                if (!play())
-                    return {};
+                play();
                 if (failed)
                     break;
                 ++count;
@@ -338,18 +331,15 @@ Result playPatchFrom(App* app, ThreadState& ts, u32 esp, u32 patch, const PlayOp
     }
     if (!failed && inRange())
     {
-        if (!play())
-            return {};
+        play();
         if (!failed)
             ++count;
     }
     if (failed || count == 0)
     {
-        if (!leaveAudio(app, ts, f - 4))
-            return {};
+        leaveAudio(app);
         for (int32_t i = 0; i < count; ++i)
-            if (!stopSound(app, ts, f - 4, handles[i]))
-                return {};
+            stopSound(app, handles[i]);
         return result;
     }
     if (count == 1)
@@ -376,40 +366,36 @@ Result playPatchFrom(App* app, ThreadState& ts, u32 esp, u32 patch, const PlayOp
         }
         record<Voice>(app, last).endsGroup = 1;
     }
-    if (!leaveAudio(app, ts, f - 4))
-        return {};
+    leaveAudio(app);
     return result;
 }
 
 /* playPatchFrom for the rewrites that play a patch as C++ (playByOptions,
- * port_snd_stream.cpp): the caller's ebp as ts has it, until those pass
- * their own. */
-Result playPatch(App* app, ThreadState& ts, u32 esp, u32 patch, const PlayOptions& options)
+ * port_snd_stream.cpp): with no sample held. */
+int32_t playPatch(App* app, u32 patch, const PlayOptions& options)
 {
-    return playPatchFrom(app, ts, esp, patch, options, heldEbp());
+    return playPatchFrom(app, patch, options, 0);
 }
 
 /* 0x5021ac's (iSNDresolvetaggedpatch): `patch`'s samples made addresses in the
  * bank at `base`, each 0xfd's tags through resolveSample; the patch marked
  * resolved.  The last one's result, -1 for none. */
-Result resolvePatch(App* app, ThreadState& ts, u32 esp, u32 patch, u32 base)
+int32_t resolvePatch(App* app, u32 patch, u32 base)
 {
-    const u32 f = esp - 0x10 - 0x14;
     int32_t result = -1;
-    if (app->getMemory<uint16_t>(patch) != kPatchId && !fail(app, ts, f, kResolveError, 0x254, {0x54e7c4}))
-        return {};
-    if (byteAt(app, patch + 2) != 0 && !fail(app, ts, f, kResolveError, 0x267, {0x54e7f4}))
-        return {};
-    if ((byteAt(app, patch + 3) & 1) && !fail(app, ts, f, kResolveError, 0x26f, {0x54e82c}))
-        return {};
-    Tag tag = readerAt(app, f, patchTags(app, patch));
+    if (app->getMemory<uint16_t>(patch) != kPatchId)
+        fail(app, kResolveError, 0x254, {0x54e7c4});
+    if (byteAt(app, patch + 2) != 0)
+        fail(app, kResolveError, 0x267, {0x54e7f4});
+    if ((byteAt(app, patch + 3) & 1))
+        fail(app, kResolveError, 0x26f, {0x54e82c});
+    // Only the tags and the place are read: the reader's number and data are not.
+    Tag tag{patchTags(app, patch), 0, 0, 0};
     while (readTag(app, tag))
         if (tag.tag == 0xfd)
         {
-            const Result r = resolveSample(app, ts, f - 4, tag.place, base);
-            if (!r)
-                return {};
-            result = *r;
+            const int32_t r = resolveSample(app, tag.place, base);
+            result = r;
         }
     if (result >= 0)
         app->getMemory<uint8_t>(patch + 3) |= 1;
@@ -417,15 +403,14 @@ Result resolvePatch(App* app, ThreadState& ts, u32 esp, u32 patch, u32 base)
 }
 
 /* 0x5022d0's: `patch`'s samples let go of -- eacsnd's 3D buffers among them
- * -- and the patch no longer resolved.  0.  `esi` and `ebp` the caller's, for
- * unresolveSample. */
-Result unresolvePatch(App* app, ThreadState& ts, u32 esp, u32 patch, u32 esi, u32 ebp)
+ * -- and the patch no longer resolved.  0. */
+int32_t unresolvePatch(App* app, u32 patch)
 {
-    const u32 f = esp - 0x10 - 0x10;
-    Tag tag = readerAt(app, f, patchTags(app, patch));
+    // Only the tags and the place are read: the reader's number and data are not.
+    Tag tag{patchTags(app, patch), 0, 0, 0};
     while (readTag(app, tag))
-        if (tag.tag == 0xfd && !unresolveSample(app, ts, f - 4, tag.place, esi, ebp))
-            return {};
+        if (tag.tag == 0xfd)
+            unresolveSample(app, tag.place);
     app->getMemory<uint8_t>(patch + 3) &= 0xfe;
     return 0;
 }
@@ -433,14 +418,13 @@ Result unresolvePatch(App* app, ThreadState& ts, u32 esp, u32 patch, u32 esi, u3
 /* 0x502330's (iSNDextracthdrinfo): what `patch`'s tags say of its sample,
  * into `info`: +0 tag 0x13, +1 0x1b (0xf), +2 bits, +3 compression, +4 the
  * rate (22050), +6 channels, +8 its length.  0. */
-Result sampleInfo(App* app, ThreadState& ts, u32 esp, u32 patch, u32 info)
+int32_t sampleInfo(App* app, u32 patch, u32 info)
 {
-    const u32 f = esp - 0x10 - 0x10;
-    if (patch == 0 && !fail(app, ts, f - 4, kInfoError, 0x11, {0x54e8b4}))
-        return {};
-    if (app->getMemory<uint16_t>(patch) != kPatchId && !fail(app, ts, f, kInfoError, 0x17, {0x54e8e4}))
-        return {};
-    Tag tag = readerAt(app, f, patchTags(app, patch));
+    if (patch == 0)
+        fail(app, kInfoError, 0x11, {0x54e8b4});
+    if (app->getMemory<uint16_t>(patch) != kPatchId)
+        fail(app, kInfoError, 0x17, {0x54e8e4});
+    Tag tag = readerAt(patchTags(app, patch));
     app->getMemory<u32>(info + 8) = 0;
     app->getMemory<uint8_t>(info) = 0;
     app->getMemory<uint8_t>(info + 1) = 0xf;
@@ -473,46 +457,41 @@ int32_t bankState(App* app, int32_t bank)
 }
 
 /* 0x5024a0's (iSNDbankremovepat): patch `index` of bank `bank` let go of and
- * gone from the bank.  0, -8 for none.  `esi` and `ebp` the caller's. */
-Result removePatch(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t index, u32 esi, u32 ebp)
+ * gone from the bank.  0, -8 for none. */
+int32_t removePatch(App* app, int32_t bank, int32_t index)
 {
-    const u32 frame = esp - 0x10;
     const u32 b = kBanks(app, bank).bank;
     if (bankState(app, bank) != 0 || index < 0 || index >= int32_t(record<BankHeader>(app, b).patches))
         return kNoSound;
     const u32 patch = wordAt(app, patchSlot(app, b, index));
     if (patch == 0)
         return kNoSound;
-    if (app->getMemory<uint16_t>(patch) != kPatchId && !fail(app, ts, frame, kRemovePatError, 0x25, {0x54e934}))
-        return {};
-    if (!unresolvePatch(app, ts, frame - 4, patch, esi, ebp))
-        return {};
+    if (app->getMemory<uint16_t>(patch) != kPatchId)
+        fail(app, kRemovePatError, 0x25, {0x54e934});
+    unresolvePatch(app, patch);
     app->getMemory<u32>(patchSlot(app, b, index)) = 0;
     return 0;
 }
 
 /* 0x5025b0's (iSNDbankalloc): the first free bank handle; -9 for none. */
-Result freeBankHandle(App* app, ThreadState& ts, u32 esp)
+int32_t freeBankHandle(App* app)
 {
     for (int32_t i = 0; i < kBankCount; ++i)
         if (kBanks(app, i).bank == 0)
             return i;
-    if (!fail(app, ts, esp - 0x14, kBankAllocError, 0x10, {0x54e980}))
-        return {};
+    fail(app, kBankAllocError, 0x10, {0x54e980});
     return kNoVoices;
 }
 
 /* 0x502620's (iSNDdownloadbank): `bank`'s patches made addresses (their
  * offsets from the bank's table) and resolved against `base`.  7, or 8 when
  * a patch was resolved (the code takes a resolved one's 8 for a failure). */
-Result downloadBank(App* app, ThreadState& ts, u32 esp, u32 bank, u32 base)
+int32_t downloadBank(App* app, u32 bank, u32 base)
 {
-    const u32 f = esp - 0x14 - 0xc10;
     int32_t result = 7;
     const BankHeader& header = record<BankHeader>(app, bank);
-    if (header.version != 4 && header.version != 2
-        && !fail(app, ts, f, kDownloadError, 0x1b, {0x54e9d8, header.version}))
-        return {};
+    if (header.version != 4 && header.version != 2)
+        fail(app, kDownloadError, 0x1b, {0x54e9d8, header.version});
     for (int32_t i = 0; i < int32_t(header.patches); ++i)
     {
         const u32 slot = patchSlot(app, bank, i);
@@ -521,10 +500,8 @@ Result downloadBank(App* app, ThreadState& ts, u32 esp, u32 bank, u32 base)
             continue;
         const u32 patch = slot + offset;
         app->getMemory<u32>(slot) = patch;
-        const Result r = resolvePatch(app, ts, f - 4, patch, base);
-        if (!r)
-            return {};
-        if (*r != 7)
+        const int32_t r = resolvePatch(app, patch, base);
+        if (r != 7)
             result = 8;
     }
     return result;
@@ -533,16 +510,14 @@ Result downloadBank(App* app, ThreadState& ts, u32 esp, u32 bank, u32 base)
 /* 0x522a80's (iSNDplatformresolve): a sample's tags at `tags` read; its place
  * in the bank at `base` made an address where tag 0x8a's data is; a 3D
  * sample's buffer made by eacsnd.  8. */
-Result resolveSample(App* app, ThreadState& ts, u32 esp, u32 tags, u32 base)
+int32_t resolveSample(App* app, u32 tags, u32 base)
 {
-    const u32 f = esp - 0x10 - 0x3c;
     u32 bits = 0x10, compression = 0, buffer = 0, offset = 0, samplePlace = 0, method = 0, length = 0;
     u32 rate = 0x5622, channels = 1, loopStart = 0xffffffff, loopEnd = 0xffffffff;
-    u32 methodPlace = wordAt(app, f + 0x18);
-    // The format where the code keeps it: past an error that came back, the
-    // last sample's that was resolved there.
-    u32& format = record<u32>(app, f + 0x14);
-    Tag tag = readerAt(app, f, tags);
+    u32 methodPlace = 0;
+    // The format, 0 where nothing sets it.
+    u32 format = 0;
+    Tag tag = readerAt(tags);
     while (readTag(app, tag))
     {
         if (tag.tag == 0x88)
@@ -576,8 +551,8 @@ Result resolveSample(App* app, ThreadState& ts, u32 esp, u32 tags, u32 base)
     app->getMemory<u32>(samplePlace) = base + offset;
     if (method != 2)
         return 8;
-    if (buffer == 0 && !fail(app, ts, f, kPlatformResolveError, 0x4e, {0x551a34}))
-        return {};
+    if (buffer == 0)
+        fail(app, kPlatformResolveError, 0x4e, {0x551a34});
     if (compression == 7)
         format = 3;
     else if (compression == 9)
@@ -588,32 +563,27 @@ Result resolveSample(App* app, ThreadState& ts, u32 esp, u32 tags, u32 base)
             format = 0;
         else if (bits == 8)
             format = 2;
-        else if (!fail(app, ts, f, kPlatformResolveError, 0x65, {0x551a90, bits}))
-            return {};
+        else
+            fail(app, kPlatformResolveError, 0x65, {0x551a90, bits});
     }
-    else if (!fail(app, ts, f, kPlatformResolveError, 0x6d, {0x551ac4, compression}))
-        return {};
-    const std::optional<u32> made = guest::soundFrom<isnd::kDirectCreate3dBuf, &eacsnd::create3d>(
-        app, ts, f, length, channels, format, rate, length, loopStart, loopEnd, wordAt(app, samplePlace));
-    if (!made)
-        return {};
-    app->getMemory<u32>(buffer) = *made;
-    if (*made != 0)
+    else
+        fail(app, kPlatformResolveError, 0x6d, {0x551ac4, compression});
+    const u32 made = arena::sound<isnd::kDirectCreate3dBuf, &eacsnd::create3d>(
+        app, channels, format, rate, length, loopStart, loopEnd, wordAt(app, samplePlace));
+    app->getMemory<u32>(buffer) = made;
+    if (made != 0)
         app->getMemory<uint8_t>(methodPlace) = 3;
     return 8;
 }
 
 /* 0x522d08's: a sample's tags at `tags`: its 3D buffer, if eacsnd made one,
  * let go of.  0, or eacsnd's answer.  With no such tags the code takes the
- * buffer and its place from where it never set them: esi and ebp, the
- * caller's. */
-Result unresolveSample(App* app, ThreadState& ts, u32 esp, u32 tags, u32 esi, u32 ebp)
+ * buffer and its place from where it never set them: 0. */
+int32_t unresolveSample(App* app, u32 tags)
 {
-    const u32 f = esp - 0x14 - 0x10;
-    u32 buffer = esi, method = 0, place = ebp;
-    Tag tag = readerAt(app, f, tags);
-    bool more;
-    while ((more = readTag(app, tag)))
+    u32 buffer = 0, method = 0, place = 0;
+    Tag tag = readerAt(tags);
+    while (readTag(app, tag))
     {
         if (tag.tag == 0x93)
             buffer = tag.data;
@@ -628,12 +598,9 @@ Result unresolveSample(App* app, ThreadState& ts, u32 esp, u32 tags, u32 esi, u3
     if (method != 3)
         return 0;
     app->getMemory<uint8_t>(place) = 2;
-    // eax the reader's last answer, which eacsnd's answer is when it gives none.
-    const std::optional<u32> removed =
-        guest::soundFrom<isnd::kDirectRemoveBuf, &eacsnd::remove3d>(app, ts, f, more ? 1u : 0u, wordAt(app, buffer));
-    if (!removed)
-        return {};
-    return int32_t(*removed);
+    const u32 removed =
+        arena::sound<isnd::kDirectRemoveBuf, &eacsnd::remove3d>(app, wordAt(app, buffer));
+    return int32_t(removed);
 }
 
 /* 0x5000b8's (iSNDmixstart): channel `index` started on a sample: `format` its
@@ -642,15 +609,16 @@ Result unresolveSample(App* app, ThreadState& ts, u32 esp, u32 tags, u32 esi, u3
  * `start` the rest.  Each of the channel's functions picked from the mixer's
  * tables for the format, its state set up.  0.  Past an error that came back,
  * the code takes the decoder and the resampler from where it never set them:
- * `edi` and `ebp`, the caller's, and the volume functions from its stack. */
-Result startChannel(App* app, ThreadState& ts, u32 esp, int32_t index, u32 format, u32 compression, u32 mode,
-                    ChannelStart& start, u32 edi, u32 ebp)
+ * `decoderIfUnset` and `resamplerIfUnset`, and the volume functions from its stack.
+ * What it calls through the tables and the slots is called as C++ where it is
+ * the MMX set's (port_snd_mixer.h), as all the tables' entries are. */
+int32_t startChannel(App* app, int32_t index, u32 format, u32 compression, u32 mode,
+                    ChannelStart& start, u32 decoderIfUnset, u32 resamplerIfUnset)
 {
-    const u32 f = esp - 0xc - 8;
     const u32 c = kChannels.address(index);
     const bool better = start.priority > 0x19;
     const Table<u32>& resamplers = better ? kBetterResamplerInits : kResamplerInits;
-    u32 decoder = edi, resampler = ebp, volumes = wordAt(app, f + 4);
+    u32 decoder = decoderIfUnset, resampler = resamplerIfUnset, volumes = 0;
     if (format & 4)
     {
         volumes = kVolumeInits(app, 2);
@@ -675,26 +643,26 @@ Result startChannel(App* app, ThreadState& ts, u32 esp, int32_t index, u32 forma
         volumes = kVolumeInits(app, 1);
         resampler = resamplers(app, 1);
     }
-    else if (!fail(app, ts, f, kMixStartError, 0x105, {0x54e1dc}))
-        return {};
+    else
+        fail(app, kMixStartError, 0x105, {0x54e1dc});
     if (compression == 7)
     {
         if (format & 4)
             decoder = 0x10;
         else if (format & 8)
             decoder = 0x14;
-        else if (!fail(app, ts, f, kMixStartError, 0x11d, {0x54e208}))
-            return {};
+        else
+            fail(app, kMixStartError, 0x11d, {0x54e208});
     }
     else if (compression == 9)
     {
         if (format & 4)
             decoder = 0x18;
-        else if (!fail(app, ts, f, kMixStartError, 0x12b, {0x54e208}))
-            return {};
+        else
+            fail(app, kMixStartError, 0x12b, {0x54e208});
     }
-    else if (compression != 0 && !fail(app, ts, f, kMixStartError, 0x142, {0x54e22c}))
-        return {};
+    else if (compression != 0)
+        fail(app, kMixStartError, 0x142, {0x54e22c});
     if (mode == 1)
     {
         if (start.loopEnd > 0)
@@ -704,47 +672,45 @@ Result startChannel(App* app, ThreadState& ts, u32 esp, int32_t index, u32 forma
         decoder += 2;
     else if (mode == 0)
         decoder += 3;
-    else if (!fail(app, ts, f, kMixStartError, 0x15a, {0x54e25c}))
-        return {};
+    else
+        fail(app, kMixStartError, 0x15a, {0x54e25c});
     const u32 init = kDecoderInits(app, int32_t(decoder));
     if (init == 0)
     {
-        if (!fail(app, ts, f, kMixStartError, 0x178, {0x54e284}))
-            return {};
+        fail(app, kMixStartError, 0x178, {0x54e284});
     }
-    else if (!pointerGame(app, ts, f, init, {u32(index), c + kChannelDecoder, start.sample, u32(start.length)},
-                       {u32(start.loopStart), u32(start.loopEnd), c + kChannelDa8, c + kChannelDac}))
-        return {};
+    else
+        decoderSetUp(app, init,
+                     DecoderStart{u32(index), c + kChannelDecoder, start.sample, u32(start.length),
+                                  u32(start.loopStart), u32(start.loopEnd), c + kChannelDa8, c + kChannelDac});
     if (volumes == 0)
     {
-        if (!fail(app, ts, f, kMixStartError, 0x18a, {0x54e2a8}))
-            return {};
+        fail(app, kMixStartError, 0x18a, {0x54e2a8});
     }
-    else if (!pointerGame(app, ts, f, volumes, {}, {c + kChannelVolumes, c + kChannelDc0, c + kChannelSetVolume})
-             || !pointerGame(app, ts, f, volumes, {}, {c + kChannelSend, c + kChannelDe0, c + kChannelSetSend}))
-        return {};
+    else
+    {
+        volumeSetUp(app, volumes, c + kChannelVolumes, c + kChannelDc0, c + kChannelSetVolume);
+        volumeSetUp(app, volumes, c + kChannelSend, c + kChannelDe0, c + kChannelSetSend);
+    }
     if (resampler == 0)
     {
-        if (!fail(app, ts, f, kMixStartError, 0x197, {0x54e2d4}))
-            return {};
+        fail(app, kMixStartError, 0x197, {0x54e2d4});
     }
-    else if (!pointerGame(app, ts, f, resampler, {},
-                       {c + kChannelResampler, c + kChannelSetStep, c + kChannelDb4, c + kChannelDb8}))
-        return {};
+    else
+        resamplerSetUp(app, resampler, c + kChannelResampler, c + kChannelSetStep, c + kChannelDb4,
+                       c + kChannelDb8);
     if (start.step > 0x80000)
         start.step = 0x80000;
-    if (!pointerGame(app, ts, f, wordAt(app, c + kChannelSetStep), {}, {c + kChannelResampler, start.step}))
-        return {};
+    resamplerStepSet(app, wordAt(app, c + kChannelSetStep), c + kChannelResampler, start.step);
     Channel& ch = kChannels(app, index);
     ch.left = int8_t(start.left);
     ch.right = int8_t(start.right);
     ch.leftTarget = int8_t(start.left);
     ch.rightTarget = int8_t(start.right);
     ch.sendLevel = int8_t(start.send);
-    if (!sendVolume(app, ts, f - 4, c)
-        || !pointerGame(app, ts, f, wordAt(app, c + kChannelSetVolume), {},
-                     {c + kChannelVolumes, u32(start.left), u32(start.right)}))
-        return {};
+    sendVolume(app, c);
+    volumeLevelsSet(app, wordAt(app, c + kChannelSetVolume), c + kChannelVolumes, u32(start.left),
+                    u32(start.right));
     ch.playing = 1;
     return 0;
 }
@@ -755,18 +721,17 @@ Result startChannel(App* app, ThreadState& ts, u32 esp, int32_t index, u32 forma
  * eacsnd's 3D buffer for a 3D sample, else on the mixer: startChannel's
  * result.  Past an error that came back, the sides and the frame's size are
  * what the code finds on its stack. */
-Result playSample(App* app, ThreadState& ts, u32 esp, u32 tags, int32_t mode, int32_t index, int32_t pan,
+int32_t playSample(App* app, u32 tags, int32_t mode, int32_t index, int32_t pan,
                   SamplePlay& play)
 {
-    const u32 f = esp - 0xc - 0x5c;
     u32 loopStart = 0xffffffff, loopEnd = 0xffffffff, priority = 0, samplePlace = 0, bufferPlace = 0;
     u32 length = 0, rate = 0x5622, channels = 1, compression = 0, method = 0, bits = 0x10, looped = 0;
-    Sides s{int32_t(wordAt(app, f + 0x14)), int32_t(wordAt(app, f + 0x1c))};
-    u32 frameBytes = wordAt(app, f + 0x28);
+    Sides s{0, 0};
+    u32 frameBytes = 0;
     PlatformVoice& p = kPlatform(app, index);
     p.panSet = uint8_t(play.byPan);
     p.position = uint16_t(play.position);
-    Tag tag{tags, wordAt(app, f + 0x58), wordAt(app, f + 0xc), wordAt(app, f + 0x10)};
+    Tag tag{tags, 0, 0, 0};
     while (readTag(app, tag))
     {
         if (tag.tag == 0x8a)
@@ -818,8 +783,8 @@ Result playSample(App* app, ThreadState& ts, u32 esp, u32 tags, int32_t mode, in
     bool mixer = true;
     if (method == 1)
     {
-        if (channels != 1 && !fail(app, ts, f, kPlayPlatformError, 0x7c, {0x551970}))
-            return {};
+        if (channels != 1)
+            fail(app, kPlayPlatformError, 0x7c, {0x551970});
         if (play.byPan != 0)
             play.position = u32(pan - 0x40) << 8;
         s = panSurroundAt(app, play.position, u32(play.volume), p.surroundLeft, p.surroundRight);
@@ -834,17 +799,13 @@ Result playSample(App* app, ThreadState& ts, u32 esp, u32 tags, int32_t mode, in
             play.position = u32(pan - 0x40) << 8;
             play.elevation = 0;
         }
-        const nfs::Float scaled = fp::mul(pitchScale(app, ts, play.pitch), nfs::Float(int32_t(p.rate)));
-        const int64_t frames = chopped<int64_t>(ts, scaled);
-        // eax as the pitch's power leaves it: its size.
-        const u32 eax = u32(play.pitch <= 0 ? imul(play.pitch, -1) : play.pitch);
-        // esi the code's: the sample's priority (tag 0x91).
-        const std::optional<u32> played =
-            guest::soundPlay3d(app, ts, f, eax, priority, wordAt(app, bufferPlace), u32(index), looped,
-                               u32(frames), u32(play.volume), play.position, u32(play.elevation));
-        if (!played)
-            return {};
-        if (int32_t(*played) >= 0)
+        const nfs::Float scaled = fp::mul(pitchScale(app, play.pitch), nfs::Float(int32_t(p.rate)));
+        const int64_t frames = chopped<int64_t>(scaled);
+        // The stray buffer pointer the code has there: the sample's priority (tag 0x91).
+        const u32 played =
+            arena::soundPlay3d(app, priority, wordAt(app, bufferPlace), u32(index), looped, u32(frames),
+                               u32(play.volume), play.position, u32(play.elevation));
+        if (int32_t(played) >= 0)
         {
             p.method = uint8_t(method);
             return 0;
@@ -853,24 +814,23 @@ Result playSample(App* app, ThreadState& ts, u32 esp, u32 tags, int32_t mode, in
     }
     else if (method != 0 && method != 2)
     {
-        if (!fail(app, ts, f, kPlayPlatformError, 0xad, {0x5519ac}))
-            return {};
+        fail(app, kPlayPlatformError, 0xad, {0x5519ac});
         mixer = false;
     }
     if (mixer)
         s = play.byPan == 0 ? panAtPositive(app, play.position, u32(play.volume)) : splitPan(pan, play.volume);
     if (const u32 bytes = frameFormat(bits, channels); bytes != 0)
         frameBytes = bytes;
-    else if (!fail(app, ts, f, kPlayPlatformError, 0xbe, {0x5519e0}))
-        return {};
-    const int32_t step = stepFor(app, ts, int32_t(rate), kMixRate(app), play.pitch);
+    else
+        fail(app, kPlayPlatformError, 0xbe, {0x5519e0});
+    const int32_t step = stepFor(app, int32_t(rate), kMixRate(app), play.pitch);
     int32_t level = int32_t(priority) + kPriorityOffset(app);
     level = level > 0x64 ? 0x64 : level < 0 ? 0 : level;
     p.method = uint8_t(method);
     ChannelStart start{wordAt(app, samplePlace), int32_t(length), int32_t(loopStart), int32_t(loopEnd), s.left,
                        s.right, uint32_t(step), level, play.send};
-    // edi and ebp the code's at the call: the sample's length and the sample.
-    return startChannel(app, ts, f - 0x24 - 4, index, frameBytes, compression, u32(mode), start, start.length,
+    // The stray decoder and resampler the code has at the call: the sample's length and the sample.
+    return startChannel(app, index, frameBytes, compression, u32(mode), start, start.length,
                         start.sample);
 }
 
@@ -878,10 +838,9 @@ Result playSample(App* app, ThreadState& ts, u32 esp, u32 tags, int32_t mode, in
  * stream's), described by `sample` (its rate, its representation), at `pan`,
  * `volume`, `pitch`, `send` and `priority`.  startChannel's result, -15 for a
  * representation it has none for, -7 for a frame. */
-Result playPackets(App* app, ThreadState& ts, u32 esp, int32_t index, int32_t pan, int32_t volume, int32_t pitch,
+int32_t playPackets(App* app, int32_t index, int32_t pan, int32_t volume, int32_t pitch,
                    int32_t send, int32_t priority, u32 sample)
 {
-    const u32 f = esp - 0xc - 0xc;
     PlatformVoice& p = kPlatform(app, index);
     p.panSet = 1;
     p.position = 0;
@@ -911,37 +870,34 @@ Result playPackets(App* app, ThreadState& ts, u32 esp, int32_t index, int32_t pa
     }
     else
     {
-        if (!fail(app, ts, f, kPacketError, 0x44, {0x551bd8}))
-            return {};
+        fail(app, kPacketError, 0x44, {0x551bd8});
         return -15;
     }
     const Sides s = splitPan(pan, volume);
     const u32 frameBytes = frameFormat(p.bits, p.channels);
     if (frameBytes == 0)
     {
-        if (!fail(app, ts, f, kPacketError, 0x59, {0x551c18}))
-            return {};
+        fail(app, kPacketError, 0x59, {0x551c18});
         return kNoMethod;
     }
-    const int32_t step = stepFor(app, ts, p.rate, kMixRate(app), pitch);
+    const int32_t step = stepFor(app, p.rate, kMixRate(app), pitch);
     priority += kPriorityOffset(app);
     priority = priority > 0x64 ? 0x64 : priority < 0 ? 0 : priority;
     p.method = 0;
     ChannelStart start{0, 0, -1, -1, s.left, s.right, uint32_t(step), priority, send};
-    // edi and ebp the code's at the call: the priority and the frame's bytes.
-    return startChannel(app, ts, f - 0x24 - 4, index, frameBytes, u32(int32_t(int8_t(p.compression))), 0, start,
+    // The stray decoder and resampler the code has at the call: the priority and the frame's bytes.
+    return startChannel(app, index, frameBytes, u32(int32_t(int8_t(p.compression))), 0, start,
                         u32(priority), frameBytes);
 }
 
 /* 0x523f90's (iSNDcheckplayopts): a play's options checked: key, velocity,
  * volume, bend, effect level, then the elevation of a 3D one or the pan, each
- * an error when out of range.  The last error's eax, or the options' address
+ * an error when out of range.  The last error's result, or the options' address
  * `at` with none. */
-Result checkPlayOptions(App* app, ThreadState& ts, u32 esp, u32 at)
+int32_t checkPlayOptions(App* app, u32 at)
 {
-    const u32 f = esp - 0x18;
     const PlayOptions& o = record<PlayOptions>(app, at);
-    Result eax = int32_t(at);
+    int32_t failed = int32_t(at);
     const struct
     {
         int8_t value;
@@ -949,125 +905,105 @@ Result checkPlayOptions(App* app, ThreadState& ts, u32 esp, u32 at)
     } checks[] = {{o.key, 0xa, 0x551c74}, {o.velocity, 0xd, 0x551cac}, {o.volume, 0x10, 0x551ce8},
                   {o.bend, 0x13, 0x551d1c}, {o.effectLevel, 0x16, 0x551d54}};
     const auto check = [&](u32 line, u32 text, int32_t value) {
-        return bool(eax = fail(app, ts, f, kCheckError, line, {text, u32(value)}, u32(*eax)));
+        failed = fail(app, kCheckError, line, {text, u32(value)}, u32(failed));
     };
     for (const auto& c : checks)
-        if (c.value < 0 && !check(c.line, c.text, c.value))
-            return {};
+        if (c.value < 0)
+            check(c.line, c.text, c.value);
     if (o.placed != 0)
     {
-        if ((o.elevation < -0x4000 || o.elevation > 0x3fff) && !check(0x20, 0x551dc4, o.elevation))
-            return {};
+        if (o.elevation < -0x4000 || o.elevation > 0x3fff)
+            check(0x20, 0x551dc4, o.elevation);
     }
-    else if (o.pan < 0 && !check(0x1b, 0x551d90, o.pan))
-        return {};
-    return eax;
+    else if (o.pan < 0)
+        check(0x1b, 0x551d90, o.pan);
+    return failed;
 }
 
-/* 0x4e8bd0's: the first `count` patches of bank `bank` let go of.  0.  `esi`
- * and `ebp` the caller's. */
-Result removePatches(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t count, u32 esi, u32 ebp)
+/* 0x4e8bd0's: the first `count` patches of bank `bank` let go of.  0. */
+int32_t removePatches(App* app, int32_t bank, int32_t count)
 {
-    const u32 f = esp - 0x10 - 0xc00;
     for (int32_t i = 0; i < count; ++i)
-        if (!removePatch(app, ts, f - 4, bank, i, esi, ebp))
-            return {};
+        removePatch(app, bank, i);
     return 0;
 }
 
 /* 0x4e8c28's (SNDbankremove): bank `bank` gone (every bank for -1): its sounds
  * stopped, its patches let go of, its handle free.  0, -8 for no such bank,
- * -10 before SNDinit.  `esi` and `ebp` the caller's. */
-Result removeBank(App* app, ThreadState& ts, u32 esp, int32_t bank, u32 esi, u32 ebp)
+ * -10 before SNDinit. */
+int32_t removeBank(App* app, int32_t bank)
 {
     if (kInited(app) == 0)
         return kNotStarted;
-    const u32 frame = esp - 0xc;
     if (bank == -1)
     {
         for (int32_t i = 0; i < kBankCount; ++i)
-            if (!removeBank(app, ts, frame - 4, i, esi, ebp))
-                return {};
+            removeBank(app, i);
         return 0;
     }
-    if (kBanks(app, bank).loading != 0 && !fail(app, ts, frame, kRemoveError, 0x6f, {0x54b12c}))
-        return {};
+    if (kBanks(app, bank).loading != 0)
+        fail(app, kRemoveError, 0x6f, {0x54b12c});
     if (bankState(app, bank) != 0)
         return kNoSound;
     const u32 b = kBanks(app, bank).bank;
     for (int32_t i = 0; i < kVoiceCount; ++i)
-        if (int32_t(int8_t(kVoices(app, i).bank)) == bank
-            && !stopSound(app, ts, frame - 4, u32(kVoices(app, i).handle)))
-            return {};
-    if (!removePatches(app, ts, frame - 8, bank, record<BankHeader>(app, b).patches, esi, ebp))
-        return {};
+        if (int32_t(int8_t(kVoices(app, i).bank)) == bank)
+            stopSound(app, u32(kVoices(app, i).handle));
+    removePatches(app, bank, record<BankHeader>(app, b).patches);
     kBanks(app, bank).bank = 0;
     kBanks(app, bank).loading = 0;
     return 0;
 }
 
 /* 0x4e8c1c's: SNDbankremove of `bank` -- what SNDbankadd leaves SNDrestore to
- * call for the banks; `esi` and `ebp` the caller's. */
-Result removeEveryBankFrom(App* app, ThreadState& ts, u32 esp, int32_t bank, u32 esi, u32 ebp)
+ * call for the banks; also what the rewrites call as C++ (port_sound_*.cpp). */
+int32_t removeEveryBank(App* app, int32_t bank)
 {
-    return removeBank(app, ts, esp - 8, bank, esi, ebp);
-}
-
-/* removeEveryBankFrom for the rewrites that call it as C++ (port_sound_*.cpp):
- * with the ebp the game's caller held (heldEbp), until the rewrites pass their own. */
-Result removeEveryBank(App* app, ThreadState& ts, u32 esp, int32_t bank)
-{
-    return removeEveryBankFrom(app, ts, esp, bank, 0, heldEbp());
+    return removeBank(app, bank);
 }
 
 /* 0x4e8d20's (SNDbankadd): the bank at `bank` added: its handle into
  * `handle`, its patches made addresses.  downloadBank's result, -10 before
  * SNDinit. */
-Result addBank(App* app, ThreadState& ts, u32 esp, u32 bank, u32& handle)
+int32_t addBank(App* app, u32 bank, u32& handle)
 {
     if (kInited(app) == 0)
         return kNotStarted;
-    const u32 frame = esp - 0xc;
-    if (wordAt(app, bank) != kBankId && !fail(app, ts, esp - 0x14, kAddError, 0x5b, {0x54b1b0}))
-        return {};
-    const Result free = freeBankHandle(app, ts, frame - 4);
-    if (!free)
-        return {};
-    handle = u32(*free);
-    kBanks(app, *free).bank = bank;
-    kBanks(app, *free).loaded = bank;
-    kBankHook.set(app, kRemoveAllBanks);
-    return downloadBank(app, ts, frame - 4, bank, bank);
+    if (wordAt(app, bank) != kBankId)
+        fail(app, kAddError, 0x5b, {0x54b1b0});
+    const int32_t free = freeBankHandle(app);
+    handle = u32(free);
+    kBanks(app, free).bank = bank;
+    kBanks(app, free).loaded = bank;
+    kBankHook.set(app, 1);
+    return downloadBank(app, bank, bank);
 }
 
 /* 0x4e8db0's (SNDbankheadersize): the size of bank `bank`'s header; an error
  * for no such bank, -10 before SNDinit. */
-Result bankHeaderSize(App* app, ThreadState& ts, u32 esp, int32_t bank)
+int32_t bankHeaderSize(App* app, int32_t bank)
 {
     if (kInited(app) == 0)
         return kNotStarted;
-    if (bankState(app, bank) != 0 && !fail(app, ts, esp - 0x10, kHeaderSizeError, 0x47, {0x54b1f4}))
-        return {};
+    if (bankState(app, bank) != 0)
+        fail(app, kHeaderSizeError, 0x47, {0x54b1f4});
     return int32_t(record<BankHeader>(app, kBanks(app, bank).bank).headerSize);
 }
 
 /* 0x4e8e20's (SNDbankheadercopy): bank `bank`'s header copied to `to`, which
  * the bank is then: its patches' addresses moved with it.  0, the header
  * size's error, -10 before SNDinit. */
-Result copyBankHeader(App* app, ThreadState& ts, u32 esp, u32 to, int32_t bank)
+int32_t copyBankHeader(App* app, u32 to, int32_t bank)
 {
-    const u32 f = esp - 0x10 - 0xc;
     if (kInited(app) == 0)
         return kNotStarted;
-    if (to == 0 && !fail(app, ts, f, kHeaderCopyError, 0x4c, {0x54b24c}))
-        return {};
-    const Result size = bankHeaderSize(app, ts, f - 4, bank);
-    if (!size || *size < 0)
+    if (to == 0)
+        fail(app, kHeaderCopyError, 0x4c, {0x54b24c});
+    const int32_t size = bankHeaderSize(app, bank);
+    if (size < 0)
         return size;
-    // EA's memmove: eax from, edx to, ebx bytes.
-    ts.sp = f - 4;
-    if (!guest::direct<kMoveMemory, ea::moveMemory>(app, ts, to, kBanks(app, bank).bank, u32(*size)))
-        return {};
+    // EA's memmove (0x4ea4f0).
+    ea::moveMemory(app, to, kBanks(app, bank).bank, u32(size));
     const u32 from = kBanks(app, bank).bank;
     for (int32_t i = 0; i < int32_t(record<BankHeader>(app, from).patches); ++i)
     {
@@ -1083,36 +1019,34 @@ Result copyBankHeader(App* app, ThreadState& ts, u32 esp, u32 to, int32_t bank)
 /* 0x4fb1e0's (SNDbankpatpresent): whether bank `bank` has patch `patch`: 1 or
  * 0; -8 when the bank the code checks is none -- bank 0, or 1 for a bank
  * below 0, whichever was asked -- -10 before SNDinit. */
-Result bankHasPatch(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t patch)
+int32_t bankHasPatch(App* app, int32_t bank, int32_t patch)
 {
     if (kInited(app) == 0)
         return kNotStarted;
-    const u32 frame = esp - 0x14;
     if (bankState(app, bank < 0 ? 1 : 0) != 0)
         return kNoSound;
     const u32 b = kBanks(app, bank).bank;
-    if (patch < 0 && !fail(app, ts, frame, kPatPresentError, 0x3b, {0x54dc48, u32(patch)}))
-        return {};
+    if (patch < 0)
+        fail(app, kPatPresentError, 0x3b, {0x54dc48, u32(patch)});
     if (patch >= int32_t(record<BankHeader>(app, b).patches))
         return 0;
     const uint8_t version = record<BankHeader>(app, b).version;
-    if (version != 2 && version != 4 && !fail(app, ts, frame, kPatPresentError, 0x47, {0x54dc78, version}))
-        return {};
+    if (version != 2 && version != 4)
+        fail(app, kPatPresentError, 0x47, {0x54dc78, version});
     return wordAt(app, patchSlot(app, b, patch)) != 0 ? 1 : 0;
 }
 
 /* 0x4e73d0's (SNDmastervol): the master volume to `volume` (0..127), every
- * playing voice's set again (`ebp` the caller's, for iSNDvol).  0, -10 before
+ * playing voice's set again; a voice with no pan set takes `unsetAngle`, what
+ * the caller's frame leaves where the code never set the angle.  0, -10 before
  * SNDinit. */
-Result masterVolumeFrom(App* app, ThreadState& ts, u32 esp, int32_t volume, u32 ebp)
+int32_t setMasterVolumeWith(App* app, int32_t volume, u32 unsetAngle)
 {
     if (kInited(app) == 0)
         return kNotStarted;
-    const u32 frame = esp - 0xc;
-    if ((volume < 0 || volume > 0x7f) && !fail(app, ts, esp - 0x10, kMasterError, 0x51, {0x54ab48, u32(volume)}))
-        return {};
-    if (!enterAudio(app, ts, frame - 4))
-        return {};
+    if ((volume < 0 || volume > 0x7f))
+        fail(app, kMasterError, 0x51, {0x54ab48, u32(volume)});
+    enterAudio(app);
     kMasterVolume.set(app, uint8_t(volume));
     for (int32_t i = 0; i < kVoiceCount; ++i)
     {
@@ -1120,218 +1054,23 @@ Result masterVolumeFrom(App* app, ThreadState& ts, u32 esp, int32_t volume, u32 
         if (v.state != 1 || v.handle < 0)
             continue;
         refreshVolume(app, i);
-        if (!voiceVolume(app, ts, frame - 4, i, v.mixLevel, ebp))
-            return {};
+        voiceVolume(app, i, v.mixLevel, unsetAngle);
     }
-    if (!leaveAudio(app, ts, frame - 4))
-        return {};
+    leaveAudio(app);
     return 0;
 }
 
-/* masterVolumeFrom for the rewrites that call SNDmastervol as C++
- * (port_sound_effects.cpp, guest::direct): the caller's ebp as ts has it,
- * until those pass their own. */
-Result setMasterVolume(App* app, ThreadState& ts, u32 esp, int32_t volume)
+/* setMasterVolumeWith for the rewrites that call SNDmastervol as C++ (port_sound_effects.cpp):
+ * their frames leave 0 for the unset angle. */
+int32_t setMasterVolume(App* app, int32_t volume)
 {
-    return masterVolumeFrom(app, ts, esp, volume, heldEbp());
+    return setMasterVolumeWith(app, volume, 0);
 }
 
-/* 0x4e8d20's (SNDbankadd) as the game calls it: the handle into the word at
- * `handleAt`, the bank at `bank`. */
-Result bankAdded(App* app, ThreadState& ts, u32 esp, u32 handleAt, u32 bank)
+/* 0x4e8d20's (SNDbankadd) as the game calls it: the handle into `handle`, the bank at `bank`. */
+int32_t bankAdded(App* app, u32& handle, u32 bank)
 {
-    u32 handle = wordAt(app, handleAt);
-    const Result r = addBank(app, ts, esp, bank, handle);
-    app->getMemory<u32>(handleAt) = handle;
-    return r;
-}
-
-/* The game's entries: each its thunk -- the game's registers and stack in,
- * the result in eax out -- around what it does. */
-
-nfs::u32 timbreDefaults(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    timbrePatchDefaults(record<Timbre>(app, e.eax));
-    return e.back(ts, args, e.eax);
-}
-
-/* The timbre at eax, its places at edx; eax past the places. */
-nfs::u32 resetTimbre(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    clearTimbre(record<Timbre>(app, e.eax), record<Places>(app, e.edx));
-    return e.back(ts, args, e.edx + 0x98);
-}
-
-nfs::u32 addTimbreDeltas(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    addDataPlaces(record<Timbre>(app, e.eax), record<Places>(app, e.edx));
-    return e.back(ts, args, e.eax);
-}
-
-/* stdcall 0x10: the timbre at ecx, its sample's tags edx, the options at ebx;
- * on the stack its places, the key, the velocity and the pitch's offset. */
-nfs::u32 iSNDplaytaggedtimbre(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             playTimbre(app, ts, e.esp, record<Timbre>(app, e.ecx), e.edx, record<PlayOptions>(app, e.ebx),
-                        record<Places>(app, e.arg(app, 0)), int32_t(e.arg(app, 1)), int32_t(e.arg(app, 2)),
-                        int32_t(e.arg(app, 3))),
-             0x10);
-    return args.eax;
-}
-
-nfs::u32 iSNDplaytaggedpatch(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playPatchFrom(app, ts, e.esp, e.eax, record<PlayOptions>(app, e.edx), e.ebp));
-}
-
-nfs::u32 iSNDresolvetaggedpatch(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resolvePatch(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 unresolveTaggedPatch(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, unresolvePatch(app, ts, e.esp, e.eax, e.esi, e.ebp));
-}
-
-nfs::u32 iSNDextracthdrinfo(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, sampleInfo(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 bankUsable(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, u32(bankState(app, int32_t(e.eax))));
-}
-
-nfs::u32 iSNDbankremovepat(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, removePatch(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), e.esi, e.ebp));
-}
-
-nfs::u32 iSNDbankalloc(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, freeBankHandle(app, ts, e.esp));
-}
-
-nfs::u32 iSNDdownloadbank(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, downloadBank(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 iSNDplatformresolve(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resolveSample(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 platformUnresolve(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, unresolveSample(app, ts, e.esp, e.eax, e.esi, e.ebp));
-}
-
-/* stdcall 0x24: the start's nine words on the stack, its step there kept to
- * 0x80000 as the code keeps it. */
-nfs::u32 iSNDmixstart(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    ChannelStart start = load<ChannelStart>(app, e.esp + 4);
-    const Result r = startChannel(app, ts, e.esp, int32_t(e.eax), e.edx, e.ebx, e.ecx, start, e.edi, e.ebp);
-    store(app, e.esp + 4, start);
-    return e.finish(ts, args, r, 0x24);
-}
-
-/* stdcall 0x18: the tags at eax, the mode edx, the voice ebx, the pan ecx; the
- * play's six words on the stack, its position and elevation changed there as
- * the code changes them. */
-nfs::u32 iSNDplatformplay(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    SamplePlay play = load<SamplePlay>(app, e.esp + 4);
-    const Result r = playSample(app, ts, e.esp, e.eax, int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx), play);
-    store(app, e.esp + 4, play);
-    return e.finish(ts, args, r, 0x18);
-}
-
-/* stdcall 0x10: the voice edx, the pan ebx, the volume ecx; the pitch, the
- * send, the priority and the sample's description on the stack. */
-nfs::u32 iSNDplatformpacketplay(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             playPackets(app, ts, e.esp, int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx), int32_t(e.arg(app, 0)),
-                         int32_t(e.arg(app, 1)), int32_t(e.arg(app, 2)), e.arg(app, 3)),
-             0x10);
-    return args.eax;
-}
-
-nfs::u32 iSNDcheckplayopts(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, checkPlayOptions(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 removeBankPatches(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, removePatches(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), e.esi, e.ebp));
-}
-
-nfs::u32 SNDbankremove(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, removeBank(app, ts, e.esp, int32_t(e.eax), e.esi, e.ebp));
-}
-
-nfs::u32 removeAllBanks(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, removeEveryBankFrom(app, ts, e.esp, int32_t(e.eax), e.esi, e.ebp));
-}
-
-/* The handle into [eax], the bank at edx. */
-nfs::u32 SNDbankadd(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, bankAdded(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 SNDbankheadersize(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, bankHeaderSize(app, ts, e.esp, int32_t(e.eax)));
-}
-
-nfs::u32 SNDbankheadercopy(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, copyBankHeader(app, ts, e.esp, e.eax, int32_t(e.edx)));
-}
-
-nfs::u32 SNDbankpatpresent(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, bankHasPatch(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx)));
-}
-
-nfs::u32 SNDmastervol(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, masterVolumeFrom(app, ts, e.esp, int32_t(e.eax), e.ebp));
+    return addBank(app, bank, handle);
 }
 
 }  // namespace port

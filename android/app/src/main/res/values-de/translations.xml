@@ -64,10 +64,8 @@
  <string name="orientation_auto">Autodrehung — beide Querrichtungen</string>
  <string name="orientation_landscape">Fest — Querformat</string>
  <string name="orientation_landscape_reverse">Fest — Querformat, gedreht</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Bildrate</string>
- <string name="fps_error">Gib eine ganze Zahl von 1 bis 240 ein</string>
+ <string name="fps_normal">Normal</string>
  <string name="save">Speichern</string>
  <string name="settings_saved">Einstellungen gespeichert</string>
 
@@ -75,6 +73,8 @@
  <string name="touch_preview_hint">Steuerung ausprobieren</string>
  <string name="touch_dim_label">Tasten automatisch ausblenden</string>
  <string name="touch_edge_label">Abstand zu den Rändern</string>
+ <string name="touch_notch_safe">Sicherheitszone für die Notch</string>
+ <string name="touch_notch_safe_note">Hält die Tasten von der Kameraaussparung fern. Aus: Sie können bis an den Bildschirmrand reichen. Gilt ab dem nächsten Spielstart.</string>
  <string name="touch_dim_note">Beginnt, sobald alle Finger abgehoben sind. Ausgeblendete Tasten reagieren sofort.</string>
  <string name="editor_drag_title">Elemente ziehen</string>
  <string name="editor_resize_hint">Auswählen zum Ändern der Größe</string>
@@ -188,4 +188,6 @@
  <string name="force_feedback_gamepad_note">Gamepad 1 spielt die Effekte des Spiels, wie sie sind. Ihre Stärke stellst du im Spiel ein: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Am Raster ausrichten</string>
  <string name="fps_unlimited">Unbegrenzt</string>
+ <string name="game_running_title">Spiel läuft</string>
+ <string name="game_running_text">Hält das Rennen am Leben, während das Spiel im Hintergrund ist.</string>
 </resources>

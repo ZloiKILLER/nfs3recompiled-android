@@ -8,10 +8,15 @@
 
 #include <cstdint>
 
+namespace nfs
+{
+class Window;
+}
+
 /* The port's window, as the game's code needs it: one window, the whole screen, made for the
  * game's window thread, and what reaches that thread -- the keys, what is typed, the game's own
  * messages to itself, the window let go, the word to stop -- as the port's events, which the
- * game's thread hands to its own message table (native_frontend_wina.cpp).  Plain C++ on SDL and
+ * game's thread hands to its own message table (native_frontend_appwindow.cpp).  Plain C++ on SDL and
  * src/lib's Window. */
 namespace nfs3hp
 {
@@ -42,7 +47,18 @@ Area clientArea(Handle window);
 /* A window, titled `title`, `width` by `height`: its handle. */
 Handle open(App* app, const char* title, std::int32_t width, std::int32_t height);
 
-/* The window let go, once its thread has taken the events before (Event::Kind::closed). */
+/* The window `window` made by open; none (null) for any other number. */
+nfs::Window* get(Handle window);
+
+/* The window `window` let go (the game's destroy message has come): true, or false for a number
+ * that is no window made by open. */
+bool destroy(Handle window);
+
+/* Every window still held let go, when the game ends. */
+void shutdown();
+
+/* The window's thread told the window is let go (Event::Kind::closed), once it has taken the
+ * events before. */
 void close(Handle window);
 
 /* What the window's thread is told, the next in turn. */
@@ -70,9 +86,10 @@ struct Event
     nfs::u32 second = 0;
 };
 
-/* The next event, waited for: the guest context let go while it waits.  An event the thread
- * is not the one for (another thread woken to stop) is passed over. */
-Event wait(App* app, nfs::ThreadState& ts);
+/* The next event, waited for: the arena context let go while it waits.  An event the thread
+ * is not the one for (another thread woken to stop) is passed over; asked to stop, the thread
+ * throws nfs::Stopped. */
+Event wait(App* app);
 
 /* The game's message `message`, with its two words, to the thread of the window `window`. */
 void post(Handle window, nfs::u32 message, nfs::u32 first, nfs::u32 second);

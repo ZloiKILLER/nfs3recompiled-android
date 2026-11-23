@@ -1,4 +1,7 @@
+#include "menu_handlers.h"
+#include "menu_records.h"
 #include "native_frontend.h"
+#include "port.h"
 #include <nfs3hp.h>
 
 #include <lib/renderer.h>
@@ -19,7 +22,8 @@
  * graphics, psgraph, had them too until the user took them off (2026-11-13).
  *
  * The game's handlers of that screen are left as they are.  What these sliders need runs after each of them, put
- * in their place in the table of methods as the application is built: as the
+ * in their place in the menus' handlers (menu::replace, menu_handlers.h) as the application is built, each
+ * running the game's first: as the
  * screen opens the sliders are found and set, on each pass of the menu loop what
  * they show goes to the final blit, so the picture follows the finger, and as it
  * closes Cancel puts back what was there and anything else keeps it.
@@ -34,7 +38,6 @@ namespace
 {
 
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 using nfs::u32;
 
 /* Percentages, as in the launcher's preferences; in step with ScreenAdjustment.java.
@@ -51,8 +54,6 @@ constexpr Range kRanges[kAdjustments] = {
     { "DISPLAY_CONTRAST", 50, 200 },
 };
 
-constexpr u32 kSliderValue = 0x54;  // float, 0 to 1
-constexpr u32 kButton = 5;
 
 u32 s_sliders[kAdjustments];   // of the screen open, 0 where there is none
 int s_percent[kAdjustments];     // as the sliders show them
@@ -77,24 +78,38 @@ bool holds(App* app, u32 string, const char* text)
     return string != 0 && std::strcmp(&app->getMemory<char>(string), text) == 0;
 }
 
-u32 itemAt(App* app, u32 menu, std::int32_t index)
+u32 itemAt(App* app, u32 screen, std::int32_t index)
 {
-    const std::int32_t first = app->getMemory<std::int16_t>(menu + fe::menu::kFirstItem);
-    return fe::item::kTable + fe::item::kSize * u32(first + index);
+    const std::int32_t first = port::record<menu::Screen>(app, screen).firstItem;
+    return menu::kItems + menu::kItemSize * u32(first + index);
 }
 
 /* The screen's item with this codelink, 0 without one.  Read directly and not
- * through the game's lookup, so nothing here touches the guest's registers. */
-u32 findSlider(App* app, u32 menu, const char* codelink)
+ * through the game's lookup (the whole codelink, not one of its names). */
+u32 findSlider(App* app, u32 screen, const char* codelink)
 {
     for (std::int32_t i = 0;; ++i)
     {
-        const u32 item = itemAt(app, menu, i);
-        if (app->getMemory<u32>(item + fe::item::kType) == 0)
+        const u32 item = itemAt(app, screen, i);
+        const menu::Item& it = port::record<menu::Item>(app, item);
+        if (it.type == menu::kEnd)
             return 0;
-        if (holds(app, app->getMemory<u32>(item + fe::item::kCodelink), codelink))
+        if (holds(app, it.codelink, codelink))
             return item;
     }
+}
+
+/* A slider's value, 0 to 1 (its first end's, SliderItem::values[0]: a float's bits). */
+float sliderValue(App* app, u32 slider)
+{
+    float value;
+    std::memcpy(&value, &port::record<menu::SliderItem>(app, slider).values[0], sizeof value);
+    return value;
+}
+
+void setSliderValue(App* app, u32 slider, float value)
+{
+    std::memcpy(&port::record<menu::SliderItem>(app, slider).values[0], &value, sizeof value);
 }
 
 void opened(App* app, u32 menu)
@@ -106,8 +121,9 @@ void opened(App* app, u32 menu)
         s_percent[i] = s_kept[i];
         s_sliders[i] = findSlider(app, menu, range.codelink);
         if (s_sliders[i] != 0)
-            app->getMemory<float>(s_sliders[i] + kSliderValue) =
-                float(std::clamp(s_kept[i], range.least, range.most) - range.least) / float(range.most - range.least);
+            setSliderValue(app, s_sliders[i],
+                           float(std::clamp(s_kept[i], range.least, range.most) - range.least)
+                               / float(range.most - range.least));
     }
 }
 
@@ -119,7 +135,7 @@ void followSliders(App* app)
         if (s_sliders[i] == 0)
             continue;
         const Range& range = kRanges[i];
-        const float value = app->getMemory<float>(s_sliders[i] + kSliderValue);
+        const float value = sliderValue(app, s_sliders[i]);
         const int percent = range.least + int(std::lround(value * float(range.most - range.least)));
         changed = changed || percent != s_percent[i];
         s_percent[i] = percent;
@@ -152,11 +168,10 @@ void remember(const int (&percent)[kAdjustments])
 
 /* The button the screen is left by is the selected item, as for the game's own
  * handlers of Cancel. */
-bool leftByCancel(App* app, u32 menu, const char* cancel)
+bool leftByCancel(App* app, u32 screen, const char* cancel)
 {
-    const u32 item = itemAt(app, menu, app->getMemory<std::int16_t>(menu + fe::menu::kSelected));
-    return app->getMemory<u32>(item + fe::item::kType) == kButton
-        && holds(app, app->getMemory<u32>(item + fe::item::kCodelink), cancel);
+    const menu::Item& it = port::record<menu::Item>(app, itemAt(app, screen, port::record<menu::Screen>(app, screen).selected));
+    return it.type == menu::kButton && holds(app, it.codelink, cancel);
 }
 
 void closed(App* app, u32 menu, const char* cancel)
@@ -170,36 +185,40 @@ void closed(App* app, u32 menu, const char* cancel)
     std::fill(std::begin(s_sliders), std::end(s_sliders), 0);
 }
 
-nfs::u32 advancedEnter(App* app, ThreadState& ts, nfs::Args& args)
+// The game's handlers of advgrph, which these run first.
+menu::Fn<menu::Kind::ScreenEnter> s_gameEnter;
+menu::Fn<menu::Kind::ScreenFrame> s_gameFrame;
+menu::Fn<menu::Kind::ScreenExit> s_gameExit;
+
+u32 advancedEnter(App* app, u32 menu)
 {
-    const u32 menu = args.eax;
-    frontend::advancedOnEnter(app, ts, args);
+    const u32 result = s_gameEnter != nullptr ? s_gameEnter(app, menu) : 0;
     opened(app, menu);
-    return args.eax;
+    return result;
 }
 
-nfs::u32 advancedFrame(App* app, ThreadState& ts, nfs::Args& args)
+u32 advancedFrame(App* app, u32 menu)
 {
-    frontend::advancedOnFrame(app, ts, args);
+    const u32 result = s_gameFrame != nullptr ? s_gameFrame(app, menu) : 0;
     followSliders(app);
-    return args.eax;
+    return result;
 }
 
-nfs::u32 advancedExit(App* app, ThreadState& ts, nfs::Args& args)
+u32 advancedExit(App* app, u32 menu, u32 action)
 {
-    const u32 menu = args.eax;
-    frontend::advancedOnExit(app, ts, args);
+    const u32 result = s_gameExit != nullptr ? s_gameExit(app, menu, action) : 0;
     closed(app, menu, "CANCEL_ADVGRAPHICS_OPTIONS");
-    return args.eax;
+    return result;
 }
 
 }
 
 void installDisplaySliders(App* app)
 {
-    app->replaceMethod(0x448610, { "<nfs3hp>port::display::advancedEnter", &advancedEnter });
-    app->replaceMethod(0x4485a0, { "<nfs3hp>port::display::advancedFrame", &advancedFrame });
-    app->replaceMethod(0x448770, { "<nfs3hp>port::display::advancedExit", &advancedExit });
+    (void)app;
+    s_gameEnter = menu::replace(menu::id::advgrphEnter, &advancedEnter);
+    s_gameFrame = menu::replace(menu::id::advgrphFrame, &advancedFrame);
+    s_gameExit = menu::replace(menu::id::advgrphExit, &advancedExit);
 }
 
 }

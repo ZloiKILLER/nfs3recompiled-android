@@ -1,11 +1,11 @@
 #include "native_ea_memory.h"
 #include "native_ea_net.h"
 #include "native_ea_support.h"
-#include "native_frontend_eaa.h"
-#include "native_frontend_loada.h"
+#include "native_frontend_eadisplay.h"
+#include "native_frontend_raceloading.h"
 #include "native_frontend_text.h"
 #include "native_graphics.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "native_load_cardb.h"
 #include "native_load_carmodels.h"
 #include "native_load_saves.h"
@@ -13,13 +13,14 @@
 #include "port_menus.h"
 #include "native_vertices.h"
 #include "port_thrash.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "os_system.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -56,16 +57,11 @@
  * the default).  The file is the table whole; one not of this machine
  * (0x472940, by the game's module's name) is deleted and made anew.
  *
- * Each is a typed function (its core) under a name of its own, with a thunk under the game's
- * name for the callers still on registers and for the calls by address: it leaves eax, ebx, ecx, edx and the
- * x87's stack as the game's code does -- these functions keep few of them, and what a callee
- * leaves there is passed back up.  A core calls
+ * Each is a typed function (its core) under a name of its own.  A core calls
  * another of this file's as C++, and the other typed files' their headers declare as C++ too
- * (guest::direct) -- but where the code passes on what such a callee leaves in a register
- * beyond its answer; every other function of the game's, and Windows' through its imports, is
- * called by address with the registers the code hands it, and Watcom's callers' registers
- * kept.  A frame whose addresses a callee is handed stays on the guest's stack at the
- * code's depth (GuestFrame), and so do the frames the colour functions read before writing.
+ *; every other function of the game's, and Windows' through its imports, is
+ * called directly.  A frame whose addresses a callee is handed is in the arena at the
+ * code's depth (arena::Locals), and so do the frames the colour functions read before writing.
  * Strings are copied a byte after another, blocks a dword then a byte at a time (Watcom's
  * inlined strcpy, strcat and memcpy).  The x87's operations are fp's, in the game's order, a float
  * kept where the game stores one; chopping is the game's own (0x4dfd56). */
@@ -77,18 +73,16 @@ namespace load
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
 
-using guest::EspKept;
-using ThreadState = nfs::ThreadState;
 using i32 = std::int32_t;
 
 // The network's carp.txt: the data path, the file it is written to, the
@@ -99,15 +93,14 @@ constexpr u32 kNextBytes = 0x12c, kSendViv = 0x79f978, kTransferTitle = 0x79f5e0
 // Its strings: "wb", "Carp.txt", "car.viv", "\carp.txt", "car.VIV".
 constexpr u32 kWriteMode = 0x53c590, kCarpName = 0x53c584, kCarVivName = 0x53c594, kCarpPath = 0x53c59c;
 constexpr u32 kCarVivPath = 0x53c5a8;
-// The models': an empty name (the blocks' tag), "%s.viv", "car.fce", the
-// trace's file and format, "%s.fce", "%s00.tga", "%s.art"; the .viv's ones.
-constexpr u32 kNoName = 0x53c60c, kVivFormat = 0x53c62c, kFceName = 0x53c634, kTraceFile = 0x53c63c;
-constexpr u32 kTraceFormat = 0x53c658, kFceFormat = 0x53c670, kTgaFormat = 0x53c678, kArtFormat = 0x53c684;
-constexpr u32 kVivFceFormat = 0x53ff70, kVivNoName = 0x53ff78, kVivTgaFormat = 0x53ff7c;
+// The models': an empty name (the blocks' tag), "%s.viv", "car.fce", "%s.fce",
+// "%s00.tga", "%s.art"; the .viv's ones.
+constexpr u32 kNoName = 0x53c60c, kFceName = 0x53c634;
+constexpr u32 kVivNoName = 0x53ff78;
 // Their numbers: 6 (a double, the hue's sixths), 255 (a double); the two
 // records of zeros nfs3.exe keeps among its code (0x4b7a10, 0x4b7a20).
-constexpr u32 kSix = 0x53c660, kFull = 0x53c668;
-constexpr u32 kZeros = 0x4b7a10, kMoreZeros = 0x4b7a20;
+constexpr u32 kFull = 0x53c668;
+constexpr double kSix = 6.0;  // [0x53c660]
 // Whether a pixel all black but its top bit is drawn as 0x8001.
 constexpr u32 kBlackVisible = 0x7a3a6c;
 // The specs: the players' tables, their names, the default spec; the path
@@ -119,12 +112,10 @@ constexpr u32 kSpecPath = 0x564188, kSpecFolder = 0x7a2fb4, kSpecsFolder = 0x549
 // fopen, fclose, fwrite, mkdir, strrchr; sprintf; a file found in a .viv; fseek, fread; memmove; a
 // model made ready; a texture allocated, its pixels given; vectors less another; __CHP; memset; a
 // player's name valid; unlink, a file's size, access, chmod.  All typed,
-// called as C++ (guest::direct); the constants are the host's and the vectors'.
-constexpr u32 kSubtract = 0x4e0000;
-constexpr u32 kChop = 0x4dfd56;
+// called as C++; the constant is __CHP's.
 // The rest are the other typed files' (native_load_cardb.h, native_load_saves.h,
 // native_ea_support.h, native_ea_memory.h, native_ea_net.h, native_graphics.h,
-// native_vertices.h), called as C++ (guest::direct): the car's folder marked, a car's record, id,
+// native_vertices.h), called as C++: the car's folder marked, a car's record, id,
 // folder's name, name, its index by id, the cars' data, a file put into a .viv, the transfer's
 // state; a .viv opened, a file found in it, closed; a packet sent; the game's trace; the game's
 // memory, memmove; a file loaded, there, loaded quietly; a texture allocated; a vector's length;
@@ -145,179 +136,56 @@ nfs::Float f64(nfs::App* app, u32 address)
     return nfs::Float(app->getMemory<double>(address));
 }
 
-void putF32(nfs::App* app, u32 address, const nfs::Float& value)
-{
-    app->getMemory<float>(address) = float(value);
-}
-
 /* Which table of specs player's is: the first's, the second's, or none. */
 u32 specsOf(u32 player)
 {
     return player == 0 ? kFirstSpecs : player == 1 ? kSecondSpecs : 0;
 }
 
-/* Room on the guest's stack for what a callee is handed the address of: the game's frame
- * (`pushed` bytes of registers under esp on entry, then `bytes`), esp under it while the core
- * runs and back after. */
-class GuestFrame
-{
-public:
-    GuestFrame(ThreadState& ts, u32 pushed, u32 bytes) : ts(ts), esp(ts.sp), base(ts.sp - pushed)
-    {
-        ts.sp = base - bytes;
-    }
-    ~GuestFrame() { ts.sp = esp; }
-    u32 operator-(u32 offset) const { return base - offset; }
-
-private:
-    ThreadState& ts;
-    const u32 esp;
-    const u32 base;
-};
-
 // A spec's fields: in use (a byte), its car's id (16 bytes), its car's spec (0x1c bytes).
 constexpr u32 kSpecInUse = 0, kSpecCarId = 4, kSpecCar = 0x14, kCarIdBytes = 0x10, kCarSpecBytes = 0x1c;
-// The return address's slot on the guest's stack.
-constexpr u32 kReturnSlot = 4;
 
-// A runtime's core's result, nothing when the game stopped in it.
-std::optional<u32> unlessStopped(ThreadState& ts, u32 result)
+/* 0x4529a0 (port::menus'): the path ended with a backslash. */
+void endPath(App* app, u32 path)
 {
-    if (ts.terminate)
-        return std::nullopt;
-    return result;
+    port::menus::backslashEnded(app, path);
 }
 
-/* A native_frontend_* file's typed core called as C++ (guest::direct): nothing (false) when the
- * game stopped in it (its calls into the game throw fe::Terminated), every register but eax kept.  A u32 result is the eax the function leaves: eax set to it. */
-template <u32 Address, auto Core, typename... Args>
-auto feCore(App* app, ThreadState& ts, Args... args)
+/* 0x49cfa0: the FCE at `fce` made ready; the FCE. */
+u32 modelReady(App* app, u32 fce)
 {
-    using Result = decltype(guest::direct<Address, Core>(app, ts, args...));
-    if constexpr (std::is_void_v<Result>)
-    {
-        try
-        {
-            guest::direct<Address, Core>(app, ts, args...);
-        }
-        catch (const fe::Terminated&)
-        {
-            return false;
-        }
-        return !ts.terminate;
-    }
-    else
-    {
-        try
-        {
-            const Result result = guest::direct<Address, Core>(app, ts, args...);
-            return ts.terminate ? std::optional<Result>() : std::optional<Result>(result);
-        }
-        catch (const fe::Terminated&)
-        {
-            return std::optional<Result>();
-        }
-    }
+    return loader::fceModelReady(app, fce);
 }
 
-/* 0x4e0640: memset of `count` bytes at `to` to 0 (it gives `to` back); false when the game stopped. */
-bool clearBytes(App* app, ThreadState& ts, u32 to, u32 count)
+/* 0x49c620: `texture` given the pixels. */
+void textureGiven(App* app, u32 texture, u32 pixels, u32 width, u32 height)
 {
-    return unlessStopped(ts, guest::direct<0x4e0640, watcom::clib::memset>(app, ts, to, 0u, count)).has_value();
+    graphics::textureUpdated(app, texture, pixels, width, height);
 }
 
-/* The runtime's fopen, fclose, strrchr, mkdir, fseek and fread (native_watcom.h); nothing when the
- * game stopped. */
-std::optional<u32> openFile(App* app, ThreadState& ts, u32 name, u32 mode)
+/* 0x4721f0 (native_frontend_text's): whether `name` will do for a player's, 1 or 0. */
+u32 nameWillDo(App* app, u32 name)
 {
-    return unlessStopped(ts, guest::direct<0x4edfe8, watcom::clib::fopen>(app, ts, name, mode));
+    return frontend::text::nameValid(app, name);
 }
 
-std::optional<u32> closeFile(App* app, ThreadState& ts, u32 stream)
+/* The menus' 0x452a00 (raceloading's): the file `from` copied to `to`. */
+u32 copyFile(App* app, u32 to, u32 from)
 {
-    return unlessStopped(ts, guest::direct<0x4ee100, watcom::clib::fclose>(app, ts, stream));
-}
-
-std::optional<u32> lastOf(App* app, ThreadState& ts, u32 string, u32 c)
-{
-    return unlessStopped(ts, guest::direct<0x4ee2f0, watcom::clib::strrchr>(app, ts, string, c));
-}
-
-std::optional<u32> makeFolder(App* app, ThreadState& ts, u32 path)
-{
-    return unlessStopped(ts, guest::direct<0x4eb1d0, watcom::clib::mkdir>(app, ts, path));
-}
-
-std::optional<u32> seekFile(App* app, ThreadState& ts, u32 stream, u32 offset, u32 whence)
-{
-    return unlessStopped(ts, guest::direct<0x4e9088, watcom::clib::fseek>(app, ts, stream, offset, whence));
-}
-
-std::optional<u32> readFile(App* app, ThreadState& ts, u32 buffer, u32 size, u32 count, u32 stream)
-{
-    return unlessStopped(ts, guest::direct<0x4e9200, watcom::clib::fread>(app, ts, buffer, size, count, stream));
-}
-
-/* The runtime's access, chmod and unlink on a path; nothing when the game stopped. */
-std::optional<u32> accessFile(App* app, ThreadState& ts, u32 path, u32 mode)
-{
-    return unlessStopped(ts, guest::direct<0x4f05f0, watcom::clib::access>(app, ts, path, mode));
-}
-
-std::optional<u32> chmodFile(App* app, ThreadState& ts, u32 path, u32 mode)
-{
-    return unlessStopped(ts, guest::direct<0x4ee3c0, watcom::clib::chmod>(app, ts, path, mode));
-}
-
-std::optional<u32> unlinkFile(App* app, ThreadState& ts, u32 path)
-{
-    return unlessStopped(ts, guest::direct<0x4e28a0, watcom::clib::unlink>(app, ts, path));
-}
-
-/* 0x4529a0 (port::menus'): the path ended with a backslash; false when the game stopped. */
-bool endPath(App* app, ThreadState& ts, u32 path)
-{
-    return unlessStopped(ts, guest::direct<0x4529a0, port::menus::backslashEnded>(app, ts, path)).has_value();
-}
-
-/* 0x49cfa0: the FCE at `fce` made ready; the FCE, nothing when the game stopped. */
-std::optional<u32> modelReady(App* app, ThreadState& ts, u32 fce)
-{
-    return guest::direct<0x49cfa0, loader::fceModelReady>(app, ts, fce);
-}
-
-/* 0x49c620: `texture` given the pixels; false when the game stopped. */
-bool textureGiven(App* app, ThreadState& ts, u32 texture, u32 pixels, u32 width, u32 height)
-{
-    return guest::direct<0x49c620, graphics::textureUpdated>(app, ts, texture, pixels, width, height) && !ts.terminate;
-}
-
-/* 0x4721f0 (native_frontend_text's): whether `name` will do for a player's, 1 or 0; nothing when
- * the game stopped. */
-std::optional<u32> nameWillDo(App* app, ThreadState& ts, u32 name)
-{
-    return unlessStopped(ts, guest::direct<0x4721f0, frontend::text::nameValid>(app, ts, name));
-}
-
-/* The menus' 0x452a00 (loada's): the file `from` copied to `to`; nothing when the game stopped. */
-std::optional<u32> copyFile(App* app, ThreadState& ts, u32 to, u32 from)
-{
-    return feCore<0x452a00, frontend::loada::copyFile>(app, ts, to, from);
+    return frontend::raceloading::copyFile(app, to, from);
 }
 
 /* 0x439a50: car `car`'s record, or 0 past the last. */
-std::optional<u32> carRecord(App* app, ThreadState& ts, i32 car)
+u32 carRecord(App* app, i32 car)
 {
-    const u32 record = guest::direct<0x439a50, recordAt>(app, ts, u32(car));
-    if (ts.terminate)
-        return std::nullopt;
+    const u32 record = recordAt(app, u32(car));
     return record;
 }
 
 /* 0x439520: car `car`'s id, or 0. */
-std::optional<u32> carId(App* app, ThreadState& ts, i32 car)
+u32 carId(App* app, i32 car)
 {
-    return guest::direct<0x439520, idOf>(app, ts, u32(car));
+    return idOf(app, u32(car));
 }
 
 /* rep movsd, then rep movsb: `count` bytes from `from` to `to`, a dword at a time and the last
@@ -352,34 +220,6 @@ void appendText(App* app, u32 to, u32 from)
 
 }  // namespace
 
-nfs::u32 beginCarpReceive(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 receiveCarpChunk(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 beginCarpSend(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 readCarColors(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 rgbToHsv(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 hsvToRgb(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 tintPixel(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 scaleTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 fitTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 loadArtTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 nearestModelColor(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 loadTgaTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 loadCarModel(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 loadVivCarModel(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 copyVivCarModel(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 setSpecUsed(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 specUsed(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 specCarName(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 findSpec(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 freeSpecSlot(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 setSpec(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 defaultSpecs(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 refreshSpecs(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 specPath(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 readSpecs(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 loadPlayerSpecs(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 savePlayerSpecs(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-
 namespace
 {
 
@@ -388,8 +228,8 @@ constexpr u32 kReceiverDone = 0, kReceiverSize = 4, kReceiverBuffer = 8, kReceiv
 
 /* 0x49b540's core: the receiver's record made ready for `bytes` bytes: into `buffer`, or with
  * none into the data path's Carp.txt, opened to write (0x4edfe8).  0, or -1 when it would not
- * open; nullopt when the game stopped. */
-std::optional<u32> beginReceive(App* app, ThreadState& ts, u32 record, u32 bytes, u32 buffer)
+ * open. */
+u32 beginReceive(App* app, u32 record, u32 bytes, u32 buffer)
 {
     put(app, record + kReceiverIn, 0);
     put(app, record + kReceiverDone, 0);
@@ -401,14 +241,11 @@ std::optional<u32> beginReceive(App* app, ThreadState& ts, u32 record, u32 bytes
         return 0;
     }
     copyText(app, kCarpFile, kDataPath);
-    if (!endPath(app, ts, kCarpFile))
-        return std::nullopt;
+    endPath(app, kCarpFile);
     appendText(app, kCarpFile, kCarpName);
-    const std::optional<u32> file = openFile(app, ts, kCarpFile, kWriteMode);
-    if (!file)
-        return std::nullopt;
-    put(app, record + kReceiverFile, *file);
-    return *file == 0 ? 0xffffffff : 0;
+    const u32 file = crt::fopen(app, kCarpFile, kWriteMode);
+    put(app, record + kReceiverFile, file);
+    return file == 0 ? 0xffffffff : 0;
 }
 
 // receiveCarpChunk's frame: four registers pushed, then 0x260 bytes -- the car's folder at -0x134
@@ -421,23 +258,20 @@ constexpr u32 kBackslash = 0x5c;
  * buffer.  All in, the file closed and the receiver made ready for the next 0x12c bytes, into
  * the transfer's name; or, from the buffer, the record done and the car put together in its
  * folder (the data path's, made): its carp.txt copied in, car.viv made of it and the others, the
- * cars' data and the transfer's state brought up to date.  0; nullopt when the game stopped. */
-std::optional<u32> receiveChunk(App* app, ThreadState& ts, u32 record, u32 data, u32 count)
+ * cars' data and the transfer's state brought up to date.  0. */
+u32 receiveChunk(App* app, u32 record, u32 data, u32 count)
 {
     if (at(app, record + kReceiverDone) != 0)
         return 0;
-    const GuestFrame frame(ts, kChunkPushed, kChunkFrame);
+    const arena::Locals frame(app, kChunkFrame, kChunkPushed);
     const u32 folder = frame - kChunkFolder, carp = frame - kChunkCarp;
     const u32 file = at(app, record + kReceiverFile);
     if (file != 0)
     {
-        const u32 written = guest::direct<0x4eebd0, watcom::clib::fwrite>(app, ts, data, count, 1u, file);
-        if (ts.terminate)
-            return std::nullopt;
+        const u32 written = crt::fwrite(app, data, count, 1u, file);
         if (written == 0)
         {
-            if (!closeFile(app, ts, at(app, record + kReceiverFile)))
-                return std::nullopt;
+            crt::fclose(app, at(app, record + kReceiverFile));
             put(app, record + kReceiverFile, 0);
             put(app, record + kReceiverDone, 1);
             return 0xffffffff;
@@ -452,186 +286,98 @@ std::optional<u32> receiveChunk(App* app, ThreadState& ts, u32 record, u32 data,
     const u32 written = at(app, record + kReceiverFile);
     if (written != 0)
     {
-        if (!closeFile(app, ts, written))
-            return std::nullopt;
+        crt::fclose(app, written);
         put(app, record + kReceiverFile, 0);
-        if (!beginReceive(app, ts, kReceiver, kNextBytes, kTransferName))
-            return std::nullopt;
+        beginReceive(app, kReceiver, kNextBytes, kTransferName);
         return 0;
     }
     put(app, record + kReceiverDone, 1);
     copyText(app, folder, kDataPath);
-    if (!endPath(app, ts, folder))
-        return std::nullopt;
-    const std::optional<u32> last = lastOf(app, ts, folder, kBackslash);
-    if (!last || !guest::direct<0x4385a0, freePlayerFolder>(app, ts, *last + 1) || !makeFolder(app, ts, folder)
-        || !endPath(app, ts, folder))
-        return std::nullopt;
+    endPath(app, folder);
+    const u32 last = crt::strrchr(app, folder, kBackslash);
+    freePlayerFolder(app, last + 1);
+    crt::mkdir(app, folder);
+    endPath(app, folder);
     appendText(app, folder, kCarpName);
-    if (!copyFile(app, ts, folder, kCarpFile))
-        return std::nullopt;
+    copyFile(app, folder, kCarpFile);
     copyText(app, carp, folder);
-    const std::optional<u32> carpName = lastOf(app, ts, carp, kBackslash);
-    if (!carpName)
-        return std::nullopt;
-    copyText(app, *carpName + 1, kCarVivName);
-    const std::optional<u32> viv = unlessStopped(ts, guest::direct<0x43ba20, load::placeholderViv>(app, ts));
-    if (!viv || !copyFile(app, ts, carp, *viv) || !guest::direct<0x43baa0, appendCarp>(app, ts, carp)
-        || !guest::direct<0x439d90, loadCars>(app, ts))
-        return std::nullopt;
-    guest::direct<0x43bc00, setLastId>(app, ts, kTransferTitle);
-    if (ts.terminate || !guest::direct<0x43bc40, nameLastCar>(app, ts, kTransferName))
-        return std::nullopt;
-    guest::direct<0x43bc70, setLastFlags>(app, ts, at(app, kTransferWord));
-    if (ts.terminate)
-        return std::nullopt;
-    guest::direct<0x43bc90, markLastAfterOthers>(app, ts);
-    if (ts.terminate || !guest::direct<0x439d90, loadCars>(app, ts))
-        return std::nullopt;
+    const u32 carpName = crt::strrchr(app, carp, kBackslash);
+    copyText(app, carpName + 1, kCarVivName);
+    const u32 viv = load::placeholderViv(app);
+    copyFile(app, carp, viv);
+    appendCarp(app, carp);
+    loadCars(app);
+    setLastId(app, kTransferTitle);
+    nameLastCar(app, kTransferName);
+    setLastFlags(app, at(app, kTransferWord));
+    markLastAfterOthers(app);
+    loadCars(app);
     return 0;
 }
 
 }  // namespace
 
-/* 0x49b540: beginReceive for the record eax, ebx bytes, the buffer edx; edx the record when
- * there is no buffer. */
-nfs::u32 beginCarpReceive(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 record = args.eax, buffer = args.edx;
-    const std::optional<u32> result = beginReceive(app, ts, record, args.ebx, buffer);
-    if (!result)
-        return args.eax;
-    args.eax = *result;
-    if (buffer == 0)
-        args.edx = record;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x49b5f0: receiveChunk for the record eax, the ebx bytes at edx. */
-nfs::u32 receiveCarpChunk(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> result = receiveChunk(app, ts, args.eax, args.edx, args.ebx);
-    if (!result)
-        return args.eax;
-    args.eax = *result;
-    ts.sp += 4;
-    return args.eax;
-}
-
 namespace
 {
 
-// beginCarpSend's frame: five registers pushed, then 0x270 bytes: the text's size at -0x10, the
-// .viv's FILE at -0x14, the text's place at -0x18, the .viv's path at -0x144, the car's
-// carp.txt's path at -0x270 -- each handed to a function it calls.
-constexpr u32 kSendPushed = 0x14, kSendFrame = 0x270, kSendSize = 0x10, kSendFile = 0x14, kSendPlace = 0x18;
-constexpr u32 kSendVivPath = 0x144, kSendPath = 0x270;
 // The header sent: the car's id at +1, its record's +0x380 at +0x14, the text's size at +0x18;
 // 0x1c bytes in all.
 constexpr u32 kHeaderCarId = 1, kHeaderCarWord = 0x14, kHeaderSize = 0x18, kHeaderBytes = 0x1c;
 constexpr u32 kCarRecordWord = 0x380;
 
-/* 0x4df690: sprintf (cdecl), its arguments as given; false when the game stopped. */
-bool print(App* app, ThreadState& ts, std::initializer_list<u32> arguments)
-{
-    const u32* const word = arguments.begin();
-    guest::Words rest({});
-    for (std::size_t i = 2; i < arguments.size(); ++i)
-        rest.word[rest.count++] = word[i];
-    return unlessStopped(ts, guest::direct<0x4df690, watcom::clib::sprintf>(app, ts, word[0], word[1], rest))
-        .has_value();
-}
-
 /* 0x4ea290: the file named `name` in the .viv at `viv` found, its place to [place] and its size
- * to [size]; false when the game stopped. */
-bool findVivEntry(App* app, ThreadState& ts, u32 viv, u32 name, u32 place, u32 size)
+ * to [size]. */
+void findVivEntry(App* app, u32 viv, const char* name, u32* place, u32* size)
 {
-    return guest::direct<0x4ea290, locatedEntry>(app, ts, viv, name, u32(0), place, size).has_value();
+    host::locateEntryNamed(app, viv, name, u32(0), place, size);
 }
 
 /* Whether a copy of `count` bytes from `from` to `to` lands on its source from above (memmove's
- * backwards: it leaves eax and edx where they were and ebx all ones; forwards, eax and edx past the
- * bytes and ebx 0). */
+ * backwards: it gives `from` back; forwards, the end of the bytes written). */
 bool movesBackwards(u32 from, u32 to, u32 count)
 {
     return to > from && to < from + count;
 }
 
-/* 0x4ea4f0: `count` bytes from `from` to `to`; what it leaves in ebx to `countLeft`.  False when the
- * game stopped. */
-bool moveMemory(App* app, ThreadState& ts, u32 from, u32 to, u32 count, u32& countLeft)
+/* 0x4ea4f0: `count` bytes from `from` to `to`. */
+void moveMemory(App* app, u32 from, u32 to, u32 count)
 {
-    if (!guest::direct<0x4ea4f0, ea::moveMemory>(app, ts, to, from, count) || ts.terminate)
-        return false;
-    countLeft = movesBackwards(from, to, count) ? 0xffffffffu : 0u;
-    return true;
+    ea::moveMemory(app, to, from, count);
 }
 
 /* 0x49b800's core: car's carp.txt made ready to send: the header (+1 the car's id, +0x14 its
  * record's +0x380, +0x18 the text's size) filled in from the car's folder's car.VIV, opened (its
  * handle to 0x79f978) and its FILE put at the text; the car's name to the transfer's name, and
- * the header's 0x1c bytes sent to every machine (0x4a60e0, which may change edx: what it leaves
- * there to `packetLeft`).  The FILE; nullopt when the game stopped. */
-std::optional<u32> beginSend(App* app, ThreadState& ts, u32 header, u32 car, u32& packetLeft)
+ * the header's 0x1c bytes sent to every machine (0x4a60e0).  The FILE. */
+u32 beginSend(App* app, u32 header, u32 car)
 {
-    const GuestFrame frame(ts, kSendPushed, kSendFrame);
-    const u32 size = frame - kSendSize, file = frame - kSendFile, place = frame - kSendPlace;
-    const u32 viv = frame - kSendVivPath, path = frame - kSendPath;
-    const std::optional<u32> record = carRecord(app, ts, i32(car));
-    if (!record)
-        return std::nullopt;
-    const std::optional<u32> id = carId(app, ts, i32(car));
-    if (!id)
-        return std::nullopt;
-    copyGuest(app, header + kHeaderCarId, *id, kCarIdBytes);
-    copyText(app, path, kDataPath);
-    if (!endPath(app, ts, path))
-        return std::nullopt;
-    const std::optional<u32> folder = guest::direct<0x4392b0, folderOf>(app, ts, car);
-    if (!folder)
-        return std::nullopt;
-    appendText(app, path, *folder);
-    appendText(app, path, kCarpPath);
-    copyText(app, viv, path);
-    const std::optional<u32> vivName = lastOf(app, ts, viv, kBackslash);
-    if (!vivName || !print(app, ts, {*vivName + 1, kCarVivPath}))
-        return std::nullopt;
-    const std::optional<u32> opened = guest::direct<0x43b830, ea::vivOpened>(app, ts, viv, file);
-    if (!opened)
-        return std::nullopt;
-    put(app, kSendViv, *opened);
-    const std::optional<u32> carpName = lastOf(app, ts, path, kBackslash);
-    if (!carpName || !guest::direct<0x43b9d0, ea::vivFileFound>(app, ts, at(app, kSendViv), *carpName + 1, place, size)
-        || !seekFile(app, ts, at(app, file), at(app, place), 0))
-        return std::nullopt;
-    put(app, header + kHeaderSize, at(app, size));
-    put(app, header + kHeaderCarWord, at(app, *record + kCarRecordWord));
-    const std::optional<u32> name = guest::direct<0x439250, nameOf>(app, ts, car);
-    if (!name)
-        return std::nullopt;
-    copyText(app, kTransferName, *name);
-    const std::optional<ea::Regs> sent = guest::direct<0x4a60e0, ea::packetSent>(app, ts, u32(0), header, kHeaderBytes);
-    if (!sent)
-        return std::nullopt;
-    packetLeft = sent->edx;
-    return at(app, file);
+    u32 size = 0, file = 0, place = 0;
+    const u32 record = carRecord(app, i32(car));
+    const u32 id = carId(app, i32(car));
+    copyGuest(app, header + kHeaderCarId, id, kCarIdBytes);
+    // The car's carp.txt: the data path, ended with a backslash, the car's folder and the carp's name.
+    std::string path = arena::text(app, kDataPath);
+    if (path.empty() || path.back() != '\\')
+        path += '\\';
+    const u32 folder = folderOf(app, car);
+    path += arena::text(app, folder);
+    path += arena::text(app, kCarpPath);
+    // The .viv beside it: car.VIV in the same folder.
+    const std::size_t lastBackslash = path.rfind('\\');
+    const std::string viv = path.substr(0, lastBackslash + 1) + arena::text(app, kCarVivPath);
+    const u32 opened = ea::host::vivOpened(app, viv.c_str(), &file);
+    put(app, kSendViv, opened);
+    ea::host::vivFileFound(app, at(app, kSendViv), path.substr(lastBackslash + 1).c_str(), &place, &size);
+    crt::fseek(app, file, place, 0);
+    put(app, header + kHeaderSize, size);
+    put(app, header + kHeaderCarWord, at(app, record + kCarRecordWord));
+    const u32 name = nameOf(app, car);
+    copyText(app, kTransferName, name);
+    ea::packetSent(app, u32(0), header, kHeaderBytes);
+    return file;
 }
 
 }  // namespace
-
-/* 0x49b800: beginSend for the header eax, car edx; edx as the packet's sending leaves it. */
-nfs::u32 beginCarpSend(App* app, ThreadState& ts, nfs::Args& args)
-{
-    u32 packetLeft = args.edx;
-    const std::optional<u32> file = beginSend(app, ts, args.eax, args.edx, packetLeft);
-    if (!file)
-        return args.eax;
-    args.eax = *file;
-    args.edx = packetLeft;
-    ts.sp += 4;
-    return args.eax;
-}
 
 namespace
 {
@@ -673,186 +419,179 @@ u32 toByte(u32 value)
     return s32(value) < 0 ? 0 : s32(value) > kTop ? u32(kTop) : value;
 }
 
-/* What 0x49c880 leaves in eax and edx: the brightness stored, and the brightest of the three. */
-struct HsvLeft
-{
-    u32 brightness, brightest;
-};
-
 /* 0x49c880's core: the colour at `rgb` -- red, green, blue, 0 to 255, and a fourth -- as hue,
  * saturation and brightness to `hsv`: the hue in 8.8 parts of a turn (its sixth from which of
  * the three is largest), the others 0 to 255, each held to 0 to 255; the fourth as it is.  A hue
  * below 0 has its high word counted on (inc word [hsv + 2]), as the code does.  The colour is
- * read again where the code reads it, after the first writes: the two may be one. */
-HsvLeft rgbToHsvAt(App* app, u32 rgb, u32 hsv)
+ * read again where the code reads it, after the first writes: the two may be one.  The brightness
+ * stored. */
+u32 rgbToHsvOf(const u32* rgb, u32* hsv)
 {
-    const u32 red = at(app, rgb + kRed), green = at(app, rgb + kGreen), blue = at(app, rgb + kBlue);
+    constexpr u32 red_ = kRed / 4, green_ = kGreen / 4, blue_ = kBlue / 4, fourth_ = kFourth / 4;
+    constexpr u32 hue_ = kHue / 4, saturation_ = kSaturation / 4, brightness_ = kBrightness / 4;
+    const u32 red = rgb[red_], green = rgb[green_], blue = rgb[blue_];
     const u32 greenBlueMost = s32(blue) < s32(green) ? green : blue;
     const u32 most = s32(greenBlueMost) < s32(red) ? red : greenBlueMost;
     const u32 greenBlueLeast = s32(green) < s32(blue) ? green : blue;
     const u32 least = s32(greenBlueLeast) > s32(red) ? red : greenBlueLeast;
-    const u32 fourth = at(app, rgb + kFourth);
-    put(app, hsv + kHue, 0);
-    put(app, hsv + kSaturation, 0);
-    put(app, hsv + kFourth, fourth);
+    const u32 fourth = rgb[fourth_];
+    hsv[hue_] = 0;
+    hsv[saturation_] = 0;
+    hsv[fourth_] = fourth;
     const u32 range = most - least;
-    put(app, hsv + kBrightness, most);
+    hsv[brightness_] = most;
     if (most != 0 && range != 0)
     {
-        put(app, hsv + kSaturation, divide(s32(range << 8), most).first);
+        hsv[saturation_] = divide(s32(range << 8), most).first;
         u32 hue;
-        if (most == at(app, rgb + kRed))
-            hue = fixedOver(at(app, rgb + kGreen) - at(app, rgb + kBlue), range);
-        else if (const u32 g = at(app, rgb + kGreen); most == g)
-            hue = fixedOver(at(app, rgb + kBlue) - at(app, rgb + kRed), range) + kGreenThird;
+        if (most == rgb[red_])
+            hue = fixedOver(rgb[green_] - rgb[blue_], range);
+        else if (const u32 g = rgb[green_]; most == g)
+            hue = fixedOver(rgb[blue_] - rgb[red_], range) + kGreenThird;
         else
-            hue = fixedOver(at(app, rgb + kRed) - g, range) + kBlueThird;
-        put(app, hsv + kHue, hue);
-        const u32 sixth = divide(s32(at(app, hsv + kHue)), kSixths).first;
-        put(app, hsv + kHue, sixth);
+            hue = fixedOver(rgb[red_] - g, range) + kBlueThird;
+        hsv[hue_] = hue;
+        const u32 sixth = divide(s32(hsv[hue_]), kSixths).first;
+        hsv[hue_] = sixth;
         if (s32(sixth) < 0)
-            putHalf(app, hsv + kHue + 2, u16(half(app, hsv + kHue + 2) + 1));
+            hsv[hue_] += 0x10000;   // the hue's high half counted on, as the code's inc word [hsv + 2]
     }
-    put(app, hsv + kHue, fixedTimes(kTurn, at(app, hsv + kHue)));
-    put(app, hsv + kHue, toByte(at(app, hsv + kHue)));
-    put(app, hsv + kSaturation, toByte(at(app, hsv + kSaturation)));
-    const u32 brightest = at(app, hsv + kBrightness);
-    const u32 brightness = toByte(brightest);
-    put(app, hsv + kBrightness, brightness);
-    return {brightness, brightest};
+    hsv[hue_] = fixedTimes(kTurn, hsv[hue_]);
+    hsv[hue_] = toByte(hsv[hue_]);
+    hsv[saturation_] = toByte(hsv[saturation_]);
+    const u32 brightness = toByte(hsv[brightness_]);
+    hsv[brightness_] = brightness;
+    return brightness;
+}
+
+/* rgbToHsvOf on the game's memory. */
+u32 rgbToHsvAt(App* app, u32 rgb, u32 hsv)
+{
+    return rgbToHsvOf(&app->getMemory<u32>(rgb), &app->getMemory<u32>(hsv));
 }
 
 }  // namespace
 
-/* 0x49c880: rgbToHsvAt for the colour at eax, to edx; eax the brightness stored, edx the brightest
- * of the three before it was held to 255. */
-nfs::u32 rgbToHsv(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const HsvLeft left = rgbToHsvAt(app, args.eax, args.edx);
-    args.eax = left.brightness;
-    args.edx = left.brightest;
-    ts.sp += 4;
-    return args.eax;
-}
-
 namespace
 {
 
-/* 0x4dfd56 (__CHP): `value` chopped toward 0, and stored as a dword (fistp); never nullopt (the
- * optional is the callers' stop signal). */
-std::optional<u32> chopToInteger(App* app, ThreadState& ts, const nfs::Float& value)
+/* 0x4dfd56 (__CHP): `value` chopped toward 0, and stored as a dword (fistp). */
+u32 chopToInteger(App* app, const nfs::Float& value)
 {
-    const double whole = guest::direct<kChop, watcom::clib::chop>(app, ts, double(value));
+    const double whole = crt::chop(app, double(value));
     return u32(fp::toInteger<s32>(nfs::Float(whole)));
 }
+
+}  // namespace
+
+namespace host
+{
+namespace
+{
+
+/* hsvToRgbAt below on host pointers (this file's): the colour's four words at `hsv` to the four
+ * at `rgb`, each read again where the code reads it -- the two may be one.  The blue stored. */
+u32 hsvToRgbAt(App* app, const u32* hsv, u32* rgb)
+{
+    const auto in = [&](u32 offset) { return hsv[offset / 4]; };
+    const auto out = [&](u32 offset) { return rgb[offset / 4]; };
+    const auto set = [&](u32 offset, u32 value) { rgb[offset / 4] = value; };
+    set(kFourth, in(kFourth));
+    const u32 brightness = in(kBrightness);
+    if (s32(brightness) <= 0)
+    {
+        set(kGreen, 0);
+        set(kBlue, 0);
+        set(kRed, 0);
+    }
+    else if (s32(in(kSaturation)) <= 0)
+    {
+        set(kRed, brightness);
+        set(kGreen, brightness);
+        set(kBlue, brightness);
+    }
+    else
+    {
+        const u32 hue = in(kHue);
+        const u32 sixth = u32(s32(hue * u32(kSixths)) >> 8);
+        const u32 fraction = chopToInteger(
+            app, fp::sub(fp::mul(nfs::Float(s32(hue)), nfs::Float(kSix)), nfs::Float(s32(sixth << 8))));
+        const u32 part = fixedOver(fraction, kTurn);
+        const u32 saturation = in(kSaturation);
+        const u32 low = u32(s32(in(kBrightness) * (kTurn - saturation)) >> 8);
+        const u32 falling = u32(s32((kTurn - fixedTimes(saturation, part)) * in(kBrightness)) >> 8);
+        const u32 full = in(kBrightness);
+        const u32 rising = u32(s32((kTurn - fixedTimes(saturation, 0x10000 - part)) * full) >> 8);
+        switch (sixth)
+        {
+        case 0:
+            set(kRed, in(kBrightness));
+            set(kGreen, rising);
+            set(kBlue, low);
+            break;
+        case 1:
+            set(kRed, falling);
+            set(kGreen, in(kBrightness));
+            set(kBlue, low);
+            break;
+        case 2:
+            set(kRed, low);
+            set(kGreen, in(kBrightness));
+            set(kBlue, rising);
+            break;
+        case 3:
+            set(kRed, low);
+            set(kGreen, falling);
+            set(kBlue, in(kBrightness));
+            break;
+        case 4:
+            set(kGreen, low);
+            set(kRed, rising);
+            set(kBlue, in(kBrightness));
+            break;
+        case 5:
+            set(kRed, full);
+            set(kGreen, low);
+            set(kBlue, falling);
+            break;
+        default:
+            break;
+        }
+    }
+    set(kRed, toByte(out(kRed)));
+    set(kGreen, toByte(out(kGreen)));
+    const u32 held = toByte(out(kBlue));
+    set(kBlue, held);
+    return held;
+}
+
+}  // namespace
+}  // namespace host
+
+namespace
+{
 
 /* 0x49ca50's core: the colour at `hsv` as hue, saturation and brightness to `rgb` as red, green
  * and blue, each held to 0 to 255, and the fourth as it is: none bright, black; none saturated,
  * grey; else by the hue's sixth (the x87's (hue * 6) less its whole sixths, chopped), the
  * switch's six cases (nfs3.exe's table at 0x49ca34) -- a sixth out of them leaves the three as
  * they were before the holding.  The colour is read again where the code reads it, after the
- * first writes: the two may be one.  What it leaves in eax and edx: the blue stored, and the
- * blue before it was held; nullopt when the game stopped. */
-std::optional<HsvLeft> hsvToRgbAt(App* app, ThreadState& ts, u32 hsv, u32 rgb)
+ * first writes: the two may be one.  The blue stored. */
+u32 hsvToRgbAt(App* app, u32 hsv, u32 rgb)
 {
-    put(app, rgb + kFourth, at(app, hsv + kFourth));
-    const u32 brightness = at(app, hsv + kBrightness);
-    if (s32(brightness) <= 0)
-    {
-        put(app, rgb + kGreen, 0);
-        put(app, rgb + kBlue, 0);
-        put(app, rgb + kRed, 0);
-    }
-    else if (s32(at(app, hsv + kSaturation)) <= 0)
-    {
-        put(app, rgb + kRed, brightness);
-        put(app, rgb + kGreen, brightness);
-        put(app, rgb + kBlue, brightness);
-    }
-    else
-    {
-        const u32 hue = at(app, hsv + kHue);
-        const u32 sixth = u32(s32(hue * u32(kSixths)) >> 8);
-        const std::optional<u32> fraction = chopToInteger(
-            app, ts, fp::sub(fp::mul(nfs::Float(s32(hue)), f64(app, kSix)), nfs::Float(s32(sixth << 8))));
-        if (!fraction)
-            return std::nullopt;
-        const u32 part = fixedOver(*fraction, kTurn);
-        const u32 saturation = at(app, hsv + kSaturation);
-        const u32 low = u32(s32(at(app, hsv + kBrightness) * (kTurn - saturation)) >> 8);
-        const u32 falling = u32(s32((kTurn - fixedTimes(saturation, part)) * at(app, hsv + kBrightness)) >> 8);
-        const u32 full = at(app, hsv + kBrightness);
-        const u32 rising = u32(s32((kTurn - fixedTimes(saturation, 0x10000 - part)) * full) >> 8);
-        switch (sixth)
-        {
-        case 0:
-            put(app, rgb + kRed, at(app, hsv + kBrightness));
-            put(app, rgb + kGreen, rising);
-            put(app, rgb + kBlue, low);
-            break;
-        case 1:
-            put(app, rgb + kRed, falling);
-            put(app, rgb + kGreen, at(app, hsv + kBrightness));
-            put(app, rgb + kBlue, low);
-            break;
-        case 2:
-            put(app, rgb + kRed, low);
-            put(app, rgb + kGreen, at(app, hsv + kBrightness));
-            put(app, rgb + kBlue, rising);
-            break;
-        case 3:
-            put(app, rgb + kRed, low);
-            put(app, rgb + kGreen, falling);
-            put(app, rgb + kBlue, at(app, hsv + kBrightness));
-            break;
-        case 4:
-            put(app, rgb + kGreen, low);
-            put(app, rgb + kRed, rising);
-            put(app, rgb + kBlue, at(app, hsv + kBrightness));
-            break;
-        case 5:
-            put(app, rgb + kRed, full);
-            put(app, rgb + kGreen, low);
-            put(app, rgb + kBlue, falling);
-            break;
-        default:
-            break;
-        }
-    }
-    put(app, rgb + kRed, toByte(at(app, rgb + kRed)));
-    put(app, rgb + kGreen, toByte(at(app, rgb + kGreen)));
-    const u32 blue = at(app, rgb + kBlue);
-    const u32 held = toByte(blue);
-    put(app, rgb + kBlue, held);
-    return HsvLeft{held, blue};
+    return host::hsvToRgbAt(app, &app->getMemory<u32>(hsv), &app->getMemory<u32>(rgb));
 }
 
 }  // namespace
 
-/* 0x49ca50: hsvToRgbAt for the colour at eax, to edx; eax the blue stored, edx the blue before it
- * was held to 255. */
-nfs::u32 hsvToRgb(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<HsvLeft> left = hsvToRgbAt(app, ts, args.eax, args.edx);
-    if (!left)
-        return args.eax;
-    args.eax = left->brightness;
-    args.edx = left->brightest;
-    ts.sp += 4;
-    return args.eax;
-}
-
 namespace
 {
 
-// tintPixel's frame: two registers pushed, then 0x30 bytes: the colour asked as hue, saturation,
-// brightness at -0x20 and as red, green, blue at -0x30, which hsvToRgbAt works in.
-constexpr u32 kTintPushed = 8, kTintFrame = 0x30, kTintHsv = 0x20, kTintRgb = 0x30;
 // A 1555 pixel: its top bit, and a channel's five bits at 10 (red), 5 (green) and 0 (blue).
 constexpr u32 kPixelTop = 0x8000, kPixelBlueBits = 0xff;
 
-/* What 0x49cc50 leaves: the pixel in eax, and in edx its red and green with the top bit. */
-struct TintLeft
+/* What 0x49cc50 gives: the pixel, and its red and green with the top bit. */
+struct Tinted
 {
     u32 pixel, redGreen;
 };
@@ -860,41 +599,33 @@ struct TintLeft
 /* 0x49cc50's core: the 1555 pixel in the colour at `color` (hue, saturation, brightness, the
  * fourth): 0 unless its top bit is set; else its blue (as a brightness, over 255 less the
  * colour's fourth unless that is 255) times the colour's brightness, held to 255, makes the
- * colour's red, green and blue (hsvToRgbAt, in a frame at the code's depth), 1555 again with the
- * top bit.  nullopt when the game stopped. */
-std::optional<TintLeft> tint(App* app, ThreadState& ts, u32 pixel, u32 color)
+ * colour's red, green and blue (hsvToRgbAt), 1555 again with the top bit.  The colour asked as
+ * hue, saturation and brightness and as red, green and blue, which the code keeps in its frame,
+ * are its own here. */
+Tinted tint(App* app, u32 pixel, const u32* color)
 {
     if ((pixel & kPixelTop) == 0)
-        return TintLeft{0, 0};
-    const GuestFrame frame(ts, kTintPushed, kTintFrame);
-    const u32 hsv = frame - kTintHsv, rgb = frame - kTintRgb;
+        return Tinted{0, 0};
+    u32 hsv[4], rgb[4] = {};  // rgb: a sixth outside 0..5 would leave its three unwritten
     const u32 blue = ((pixel & 0xffff) << 3) & kPixelBlueBits;
     float scale = float(nfs::Float(s32(blue)));
-    if (at(app, color + kFourth) != kTop)
+    if (color[kFourth / 4] != kTop)
         scale = float(fp::div(nfs::Float(scale),
-                              fp::sub(f64(app, kFull), nfs::Float(s32(at(app, color + kFourth))))));
-    put(app, hsv + kHue, at(app, color + kHue));
-    put(app, hsv + kSaturation, at(app, color + kSaturation));
-    const std::optional<u32> brightness =
-        chopToInteger(app, ts, fp::mul(nfs::Float(s32(at(app, color + kBrightness))), nfs::Float(scale)));
-    if (!brightness)
-        return std::nullopt;
-    put(app, hsv + kBrightness, *brightness);
-    if (s32(at(app, hsv + kBrightness)) > kTop)
-        put(app, hsv + kBrightness, kTop);
-    put(app, hsv + kFourth, at(app, color + kFourth));
-    if (!hsvToRgbAt(app, ts, hsv, rgb))
-        return std::nullopt;
-    const u32 redGreen = ((u32(s32(at(app, rgb + kRed)) >> 3) << 10) | kPixelTop)
-                           | (u32(s32(at(app, rgb + kGreen)) >> 3) << 5);
-    return TintLeft{u32(s32(at(app, rgb + kBlue)) >> 3) | redGreen, redGreen};
+                              fp::sub(f64(app, kFull), nfs::Float(s32(color[kFourth / 4])))));
+    hsv[kHue / 4] = color[kHue / 4];
+    hsv[kSaturation / 4] = color[kSaturation / 4];
+    const u32 brightness =
+        chopToInteger(app, fp::mul(nfs::Float(s32(color[kBrightness / 4])), nfs::Float(scale)));
+    hsv[kBrightness / 4] = brightness;
+    if (s32(hsv[kBrightness / 4]) > kTop)
+        hsv[kBrightness / 4] = kTop;
+    hsv[kFourth / 4] = color[kFourth / 4];
+    host::hsvToRgbAt(app, hsv, rgb);
+    const u32 redGreen = ((u32(s32(rgb[kRed / 4]) >> 3) << 10) | kPixelTop)
+                           | (u32(s32(rgb[kGreen / 4]) >> 3) << 5);
+    return Tinted{u32(s32(rgb[kBlue / 4]) >> 3) | redGreen, redGreen};
 }
 
-// nearestModelColor's frame: five registers pushed, then 0x44 bytes: a model's colour as floats
-// at -0x1c, the one asked at -0x28, their difference at -0x34 (each handed to 0x4e0000 and
-// 0x4e06a0), red, green and blue at -0x44 (hsvToRgbAt's).
-constexpr u32 kNearestPushed = 0x14, kNearestFrame = 0x44, kNearestColor = 0x1c, kNearestWanted = 0x28;
-constexpr u32 kNearestDifference = 0x34, kNearestRgb = 0x44;
 // A model's colours' count (+0x7fc) and its colours (+0x800); its second colours' count (+0x900)
 // and its second colours (+0x904); 16 bytes a colour.
 constexpr u32 kModelColors = 0x7fc, kModelColor = 0x800, kModelSeconds = 0x900, kModelSecond = 0x904;
@@ -902,52 +633,36 @@ constexpr u32 kColorShift = 4;
 // The distance to beat at first (the code's float bits 0x447a0000).
 constexpr float kStartDistance = 1000.0f;
 
-/* What 0x49d240 leaves: the index in eax, and edx as the code leaves it -- the vectors'
- * subtraction's (0x4e0000) when there was a colour to try, else the first conversion's. */
-struct NearestLeft
-{
-    u32 index, left;
-};
-
 /* Red, green and blue at `rgb` to floats at `to`, each a float of the dword (fild; fstp). */
-void rgbToFloats(App* app, u32 rgb, u32 to)
+void rgbToFloats(const u32* rgb, float* to)
 {
-    putF32(app, to, nfs::Float(s32(at(app, rgb + kRed))));
-    putF32(app, to + 4, nfs::Float(s32(at(app, rgb + kGreen))));
-    putF32(app, to + 8, nfs::Float(s32(at(app, rgb + kBlue))));
+    to[0] = float(nfs::Float(s32(rgb[kRed / 4])));
+    to[1] = float(nfs::Float(s32(rgb[kGreen / 4])));
+    to[2] = float(nfs::Float(s32(rgb[kBlue / 4])));
 }
 
 /* 0x49d240's core: which of the model's colours (as many as it has of both kinds) is nearest the
  * colour at `color`, as red, green and blue (hsvToRgbAt each): the first nearer than 1000 and
  * every other one nearer; 0 if none.  The distance is the vectors' (0x4e0000 the difference,
  * 0x4e06a0 its length, on the x87's stack) compared there with the best, as the code does: C0
- * set below it, or unordered.  nullopt when the game stopped. */
-std::optional<NearestLeft> nearestColor(App* app, ThreadState& ts, u32 model, u32 color)
+ * set below it, or unordered.  The index. */
+u32 nearestColor(App* app, u32 model, const u32* color)
 {
-    const GuestFrame frame(ts, kNearestPushed, kNearestFrame);
-    const u32 tried = frame - kNearestColor, wanted = frame - kNearestWanted;
-    const u32 difference = frame - kNearestDifference, rgb = frame - kNearestRgb;
+    // A model's colour as floats, the one asked, and their difference.
+    float tried[3] = {}, wanted[3] = {}, difference[3] = {};
+    u32 rgb[4] = {};
     float best = kStartDistance;
     u32 nearest = 0;
-    std::optional<HsvLeft> converted = hsvToRgbAt(app, ts, color, rgb);
-    if (!converted)
-        return std::nullopt;
-    u32 lastLeft = converted->brightest;
-    rgbToFloats(app, rgb, wanted);
+    host::hsvToRgbAt(app, color, rgb);
+    rgbToFloats(rgb, wanted);
     for (u32 index = 0; s32(index) < s32(at(app, model + kModelColors))
                           && s32(index) < s32(at(app, model + kModelSeconds));
          ++index)
     {
-        if (!hsvToRgbAt(app, ts, model + kModelColor + (index << kColorShift), rgb))
-            return std::nullopt;
-        rgbToFloats(app, rgb, tried);
-        guest::direct<0x4e0000, vertices::offsetVectorList<false>>(app, ts, 1, wanted, tried, difference);
-        if (ts.terminate)
-            return std::nullopt;
-        lastLeft = wanted;  // the edx it leaves, the vectors' first
-        const double length = guest::direct<0x4e06a0, vertices::vectorLength>(app, ts, difference);
-        if (ts.terminate)
-            return std::nullopt;
+        host::hsvToRgbAt(app, &app->getMemory<u32>(model + kModelColor + (index << kColorShift)), rgb);
+        rgbToFloats(rgb, tried);
+        vertices::vec::offset<false>(1, wanted, tried, difference);
+        const double length = vertices::vec::length(difference);
         const float distance = float(length);
         const bool below = (fp::compare(nfs::Float(length), nfs::Float(best)) & 0x100) != 0;
         if (below)
@@ -956,148 +671,66 @@ std::optional<NearestLeft> nearestColor(App* app, ThreadState& ts, u32 model, u3
             best = distance;
         }
     }
-    return NearestLeft{nearest, lastLeft};
+    return nearest;
 }
 
 }  // namespace
 
-/* 0x49cc50: tint for the pixel eax, the colour at edx; edx its red and green (as it was, for a
- * pixel without its top bit). */
-nfs::u32 tintPixel(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<TintLeft> left = tint(app, ts, args.eax, args.edx);
-    if (!left)
-        return args.eax;
-    if ((args.eax & kPixelTop) != 0)
-        args.edx = left->redGreen;
-    args.eax = left->pixel;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x49d240: nearestColor for the model eax, the colour at edx; edx as the code leaves it. */
-nfs::u32 nearestModelColor(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<NearestLeft> left = nearestColor(app, ts, args.eax, args.edx);
-    if (!left)
-        return args.eax;
-    args.eax = left->index;
-    args.edx = left->left;
-    ts.sp += 4;
-    return args.eax;
-}
-
 namespace
 {
 
-// readCarColors' frame: three registers pushed, then 0x254 bytes: whether car.fce was found at -4,
-// its place at -8, the .viv's FILE at -0x14, the colours' count at -0x18 (each handed to a
-// function it calls), red, green and blue at -0x28 (hsvToRgbAt's), the colours read at -0x128,
-// the .viv's name at -0x254.
-constexpr u32 kReadPushed = 0xc, kReadFrame = 0x254, kReadFound = 4, kReadPlace = 8, kReadFile = 0x14;
-constexpr u32 kReadCount = 0x18, kReadRgb = 0x28, kReadHsv = 0x128, kReadName = 0x254;
 // The .fce's colours' count, its colours (0x100 bytes: 16 at most), its 12 bytes at +0x28.
 constexpr u32 kFceColorsBytes = 0x100, kFceTwelve = 0x28, kTwelveBytes = 0xc, kMostColors = 0x10;
-// mrc.c's trace when car.fce is not found: its line, and the words the code hands with it.
-constexpr u32 kTraceLine = 0x5a, kTraceLevel = 1, kTraceSize = 0x104, kTraceWords = 0x14;
 // fseek's whence: from the start, from where it is.
 constexpr u32 kSeekSet = 0, kSeekCurrent = 1;
 
 }  // namespace
 
 /* 0x49c700's core: the colours of the model car.fce in the .viv named `name` ("%s.viv"): their
- * count ([+0x7fc]) to [count], the first `wanted` of them (16 at most) as red, green, blue and
+ * count ([+0x7fc]) to *count, the first `wanted` of them (16 at most) as red, green, blue and
  * the fourth, a byte each, to `colors` on; its 12 bytes at +0x28 to `twelve`.  Not found, a trace
- * of mrc.c's line 0x5a and [count] 0.  The .viv's file is read (fseek, fread) into a frame at the
- * code's depth.  nullopt when the game stopped. */
-std::optional<ColorsLeft> readColors(App* app, ThreadState& ts, u32 name, u32 colors, u32 wanted, u32 count,
-                                     u32 twelve)
+ * of mrc.c's line 0x5a and *count 0. */
+void coloursRead(App* app, const char* name, u32 colors, u32 wanted, u32* count, u32 twelve)
 {
-    const GuestFrame frame(ts, kReadPushed, kReadFrame);
-    const u32 found = frame - kReadFound, place = frame - kReadPlace, file = frame - kReadFile;
-    const u32 read = frame - kReadCount, rgb = frame - kReadRgb, hsv = frame - kReadHsv;
-    const u32 vivName = frame - kReadName;
-    put(app, count, 0);
-    if (!print(app, ts, {vivName, kVivFormat, name}))
-        return std::nullopt;
-    const std::optional<u32> viv = guest::direct<0x43b830, ea::vivOpened>(app, ts, vivName, file);
-    if (!viv)
-        return std::nullopt;
-    // What it leaves in ecx, the entry, for the thunk that gives it on.
-    const std::optional<ea::VivSearch> search =
-        guest::direct<0x43b9d0, ea::vivFile>(app, ts, *viv, kFceName, place, found);
-    if (!search)
-        return std::nullopt;
-    const u32 findLeft = search->entry;
-    if (at(app, found) == 0)
+    u32 file = 0, place = 0, found = 0;
+    u32 read = 0, hsv[0x40] = {}, rgb[4] = {};
+    *count = 0;
+    const std::string vivName = std::string(name) + ".viv";
+    const u32 viv = ea::host::vivOpened(app, vivName.c_str(), &file);
+    ea::host::vivFile(app, viv, arena::text(app, kFceName), &place, &found);
+    if (found == 0)
     {
-        const std::optional<u32> closed = guest::direct<0x43b9b0, ea::vivClosed>(app, ts, *viv, file);
-        if (!closed)
-            return std::nullopt;
-        {
-            // The trace's words pushed as the code pushes them (it reads none of them).
-            const GuestFrame words(ts, 0, kTraceWords);
-            u32 slot = words - kTraceWords;
-            for (const u32 word : {kTraceLine, kTraceLevel, kTraceFormat, kTraceFile, kTraceSize})
-            {
-                put(app, slot, word);
-                slot += 4;
-            }
-            guest::direct<0x42d510, ea::traceOff>(app, ts);
-            if (ts.terminate)
-                return std::nullopt;
-        }
-        return ColorsLeft{*closed, place, findLeft, file};
+        ea::host::vivClosed(app, viv, &file);
+        // mrc.c's trace (line 0x5a), compiled out: the words the code pushes for it go unread.
+        ea::traceOff(app);
+        return;
     }
     const auto seekFrom = [&](u32 offset) {
-        return seekFile(app, ts, at(app, file), at(app, place), kSeekSet)
-               && seekFile(app, ts, at(app, file), offset, kSeekCurrent);
+        crt::fseek(app, file, place, kSeekSet);
+        crt::fseek(app, file, offset, kSeekCurrent);
     };
-    const auto readInto = [&](u32 to, u32 bytes) {
-        return readFile(app, ts, to, bytes, 1, at(app, file)).has_value();
-    };
-    if (!seekFrom(kModelColors) || !readInto(read, 4) || !seekFrom(kModelColor) || !readInto(hsv, kFceColorsBytes)
-        || !seekFrom(kFceTwelve) || !readInto(twelve, kTwelveBytes)
-        || !guest::direct<0x43b9b0, ea::vivClosed>(app, ts, *viv, file))
-        return std::nullopt;
-    u32 index = 0, lastColor = file;
-    for (; s32(index) < s32(wanted) && index < kMostColors; ++index)
+    seekFrom(kModelColors);
+    crt::host::fread(app, &read, 4, 1, file);
+    seekFrom(kModelColor);
+    crt::host::fread(app, hsv, kFceColorsBytes, 1, file);
+    seekFrom(kFceTwelve);
+    crt::fread(app, twelve, kTwelveBytes, 1, file);
+    ea::host::vivClosed(app, viv, &file);
+    for (u32 index = 0; s32(index) < s32(wanted) && index < kMostColors; ++index)
     {
-        if (!hsvToRgbAt(app, ts, hsv + (index << kColorShift), rgb))
-            return std::nullopt;
-        lastColor = colors + index * 4;
-        putByte(app, lastColor, byte(app, rgb + kRed));
-        putByte(app, lastColor + 1, byte(app, rgb + kGreen));
-        putByte(app, lastColor + 2, byte(app, rgb + kBlue));
-        putByte(app, lastColor + 3, byte(app, rgb + kFourth));
+        host::hsvToRgbAt(app, hsv + 4 * index, rgb);
+        const u32 colorAt = colors + index * 4;
+        putByte(app, colorAt, u8(rgb[0]));
+        putByte(app, colorAt + 1, u8(rgb[1]));
+        putByte(app, colorAt + 2, u8(rgb[2]));
+        putByte(app, colorAt + 3, u8(rgb[3]));
     }
-    const u32 total = at(app, read);
-    put(app, count, total);
-    return ColorsLeft{total, 1, index, lastColor};
-}
-
-/* 0x49c700: readColors for the .viv named eax, the colours to edx, ebx of them, their count to
- * [ecx], the 12 bytes to [esp+4]; eax, ebx, ecx and edx as the code leaves them. */
-nfs::u32 readCarColors(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<ColorsLeft> left =
-        readColors(app, ts, args.eax, args.edx, args.ebx, args.ecx, at(app, ts.sp + kReturnSlot));
-    if (!left)
-        return args.eax;
-    args.eax = left->eax;
-    args.ebx = left->ebx;
-    args.ecx = left->ecx;
-    args.edx = left->edx;
-    ts.sp += kReturnSlot + 4;
-    return args.eax;
+    *count = read;
 }
 
 namespace
 {
 
-// scaleTexture's frame: three registers pushed, then 0x30 bytes (its locals, none handed on);
-// fitTexture's: three registers pushed, then scaleTexture's four words.
-constexpr u32 kScalePushed = 0xc, kScaleFrame = 0x30, kFitPushed = 0xc, kScaleWords = 0x10;
 // A 32-bit pixel: red, green, blue, alpha a byte each; a 1555 word's channels at 10, 5 and 0.
 constexpr u32 kPixelGreen = 1, kPixelBlue = 2, kPixelAlpha = 3, kAlphaHalf = 0x80, kAlphaFull = 0xff;
 constexpr u32 kBlackDrawn = 0x8001;
@@ -1109,93 +742,64 @@ constexpr u32 kSides[] = {0x200, 0x100, 0x80, 0x40, 0x20, 0x10, 8, 4, 2};
  * any; tinted (tint, as deep as the code calls it) in the colour `color` where the alpha's top
  * bit is clear, else in `second` where it is not 0xff -- when there is the colour; 0x8000 drawn
  * as 0x8001 while [0x7a3a6c]'s low bit is set.  The steps are the x87's quotients stored as
- * floats, the nearest pixel the step's sum chopped (0x4dfd56).  nullopt when the game stopped. */
-std::optional<Left> scaleInto(App* app, ThreadState& ts, u32 to, u32 pixels, u32 width, u32 height, u32 toWidth,
-                              u32 toHeight, u32 color, u32 second)
+ * floats, the nearest pixel the step's sum chopped (0x4dfd56). */
+void scaleInto(App* app, u32 to, u32 pixels, u32 width, u32 height, u32 toWidth,
+               u32 toHeight, const u32* color, u32 second)
 {
-    const GuestFrame frame(ts, kScalePushed, kScaleFrame);
     const nfs::Float across = fp::div(nfs::Float(s32(width)), nfs::Float(s32(toWidth)));
     const nfs::Float down = fp::div(nfs::Float(s32(height)), nfs::Float(s32(toHeight)));
     const float columnStep = float(across), rowStep = float(down);
-    Left left{toHeight, width, 0, pixels};
-    u32 row = 0;
-    for (; s32(row) < s32(toHeight); ++row)
+    for (u32 row = 0; s32(row) < s32(toHeight); ++row)
     {
-        const std::optional<u32> sourceRow =
-            chopToInteger(app, ts, fp::mul(nfs::Float(s32(row)), nfs::Float(rowStep)));
-        if (!sourceRow)
-            return std::nullopt;
-        const u32 line = pixels + ((*sourceRow * width) << 2);
+        const u32 sourceRow =
+            chopToInteger(app, fp::mul(nfs::Float(s32(row)), nfs::Float(rowStep)));
+        const u32 line = pixels + ((sourceRow * width) << 2);
         float x = 0.0f;
-        left.ebx = 0;
-        left.edx = line;
-        const auto nearest = [&]() -> std::optional<u32> {
-            const std::optional<u32> column = chopToInteger(app, ts, nfs::Float(x));
-            if (!column)
-                return std::nullopt;
-            return line + (*column << 2);
+        const auto nearest = [&]() -> u32 {
+            const u32 column = chopToInteger(app, nfs::Float(x));
+            return line + (column << 2);
         };
-        u32 column = 0;
-        for (; s32(column) < s32(toWidth); ++column)
+        for (u32 column = 0; s32(column) < s32(toWidth); ++column)
         {
-            const std::optional<u32> first = nearest();
-            if (!first)
-                return std::nullopt;
-            const u32 top = byte(app, *first + kPixelAlpha) != 0 ? kPixelTop : 0;
-            const std::optional<u32> source = nearest();
-            if (!source)
-                return std::nullopt;
-            const u32 high = u32(byte(app, *source + kPixelBlue)) >> 3;
-            const u32 low = u32(byte(app, *source)) >> 3;
-            const u32 middle = u32(byte(app, *source + kPixelGreen)) >> 3;
-            std::optional<u32> tintIn;  // the colour a tint is in, if any
-            if (color != 0 && byte(app, *source + kPixelAlpha) < kAlphaHalf)
+            const u32 alphaSource = nearest();
+            const u32 top = byte(app, alphaSource + kPixelAlpha) != 0 ? kPixelTop : 0;
+            const u32 source = nearest();
+            const u32 high = u32(byte(app, source + kPixelBlue)) >> 3;
+            const u32 low = u32(byte(app, source)) >> 3;
+            const u32 middle = u32(byte(app, source + kPixelGreen)) >> 3;
+            const u32* tintIn = nullptr;  // the colour a tint is in, if any
+            if (color != nullptr && byte(app, source + kPixelAlpha) < kAlphaHalf)
                 tintIn = color;
             else if (second != 0)
             {
-                const std::optional<u32> alpha = nearest();
-                if (!alpha)
-                    return std::nullopt;
-                if (byte(app, *alpha + kPixelAlpha) < kAlphaFull)
-                    tintIn = second;
+                const u32 alpha = nearest();
+                if (byte(app, alpha + kPixelAlpha) < kAlphaFull)
+                    tintIn = &app->getMemory<u32>(second);
             }
-            u32 pixel, redGreen;
-            if (tintIn)
+            u32 pixel;
+            if (tintIn != nullptr)
             {
                 const u32 plain = ((high << 10) | top | (middle << 5) | low) & 0xffff;
-                const GuestFrame call(ts, kReturnSlot, 0);
-                const std::optional<TintLeft> tinted = tint(app, ts, plain, *tintIn);
-                if (!tinted)
-                    return std::nullopt;
-                pixel = tinted->pixel;
-                redGreen = (plain & kPixelTop) != 0 ? tinted->redGreen : *tintIn;
+                pixel = tint(app, plain, tintIn).pixel;
             }
             else
-            {
-                redGreen = top | (high << 10) | (middle << 5);
-                pixel = low | redGreen;
-            }
+                pixel = low | top | (high << 10) | (middle << 5);
             putHalf(app, to, u16(pixel));
             if ((at(app, kBlackVisible) & (half(app, to) == kPixelTop ? 1u : 0u)) != 0)
                 putHalf(app, to, kBlackDrawn);
             x = float(fp::add(nfs::Float(x), nfs::Float(columnStep)));
             to += 2;
-            left.ebx = column + 1;
-            left.edx = redGreen;
         }
-        left.eax = column;
     }
-    left.ecx = row;
-    return left;
 }
 
 /* 0x49cea0's core: the `width` by `height` pixels at `pixels` made a texture at `texture`: its
  * size ([texture], [texture + 4]) the largest power of two no larger than the width, 512 at most
  * (the port's: 256 in the game's code, 512 reached only where the size asked for is 512,
  * port_thrash.h) -- or the size asked for when the width is larger than it -- and the pixels
- * scaled to it at texture + 8, in the colours `color` and `second`.  What the scaling leaves. */
-std::optional<Left> fitInto(App* app, ThreadState& ts, u32 texture, u32 pixels, u32 width, u32 height,
-                            u32 asked, u32 color, u32 second)
+ * scaled to it at texture + 8, in the colours `color` and `second`. */
+void fitInto(App* app, u32 texture, u32 pixels, u32 width, u32 height,
+                            u32 asked, const u32* color, u32 second)
 {
     u32 size = 1;
     if (s32(width) > s32(asked))
@@ -1209,46 +813,11 @@ std::optional<Left> fitInto(App* app, ThreadState& ts, u32 texture, u32 pixels, 
             }
     put(app, texture + 4, size);
     put(app, texture, size);
-    const GuestFrame call(ts, kFitPushed + kScaleWords + kReturnSlot, 0);
-    return scaleInto(app, ts, texture + 8, pixels, width, height, at(app, texture), at(app, texture + 4), color,
-                     second);
+    scaleInto(app, texture + 8, pixels, width, height, at(app, texture), at(app, texture + 4), color,
+            second);
 }
 
 }  // namespace
-
-/* 0x49cd00: scaleInto for the ebx by ecx pixels at edx, to eax, [esp+4] by [esp+8], the colours
- * [esp+0xc] and [esp+0x10]; eax, ebx, ecx and edx as the code leaves them. */
-nfs::u32 scaleTexture(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 words = ts.sp + kReturnSlot;
-    const std::optional<Left> left = scaleInto(app, ts, args.eax, args.edx, args.ebx, args.ecx, at(app, words),
-                                               at(app, words + 4), at(app, words + 8), at(app, words + 0xc));
-    if (!left)
-        return args.eax;
-    args.eax = left->eax;
-    args.ebx = left->ebx;
-    args.ecx = left->ecx;
-    args.edx = left->edx;
-    ts.sp += kReturnSlot + kScaleWords;
-    return args.eax;
-}
-
-/* 0x49cea0: fitInto for the ebx by ecx pixels at edx, to eax, [esp+4] asked, the colours [esp+8]
- * and [esp+0xc]; eax, ebx, ecx and edx as the scaling leaves them. */
-nfs::u32 fitTexture(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 words = ts.sp + kReturnSlot;
-    const std::optional<Left> left = fitInto(app, ts, args.eax, args.edx, args.ebx, args.ecx, at(app, words),
-                                             at(app, words + 4), at(app, words + 8));
-    if (!left)
-        return args.eax;
-    args.eax = left->eax;
-    args.ebx = left->ebx;
-    args.ecx = left->ecx;
-    args.edx = left->edx;
-    ts.sp += kReturnSlot + 0xc;
-    return args.eax;
-}
 
 namespace
 {
@@ -1263,11 +832,6 @@ constexpr u32 kTextureWidth = 0, kTextureHeight = 4, kTexturePixels = 8, kBlockA
 // A .tga's header: its id's length (+0), its width (+0xc) and height (+0xe), little-endian
 // words; the pixels after its 18 bytes and the id.
 constexpr u32 kTgaIdLength = 0, kTgaWidth = 0xc, kTgaHeight = 0xe, kTgaHeader = 0x12;
-// loadArtTextures' frame: three registers pushed, then 0x1c bytes; loadTgaTexture's: three, then
-// 0x18; the three words each hands fitTexture, and loadTgaTexture takes.
-constexpr u32 kArtPushed = 0xc, kArtFrame = 0x1c, kTgaPushed = 0xc, kTgaFrame = 0x18, kThreeWords = 0xc;
-// loadCarModel's frame: four registers pushed, then 0xd8 bytes, the name made at its top.
-constexpr u32 kModelPushed = 0x10, kModelFrame = 0xd8;
 // A file loaded as it is, or quietly (0x4e0ec0's mode).
 constexpr u32 kLoadPlain = 0, kLoadQuiet = 0x10;
 
@@ -1277,77 +841,39 @@ u32 textureBytes(u32 most)
     return most * most * 2 + kTexturePixels;
 }
 
-/* What the memmove of `count` bytes from `from` to `to` leaves in eax, ebx, ecx and edx (ecx
- * as it was). */
-Left movedLeft(u32 from, u32 to, u32 count, u32 ecx)
-{
-    if (movesBackwards(from, to, count))
-        return Left{from, 0xffffffffu, ecx, to};
-    return Left{to + count, 0, ecx, from + count};
-}
-
-/* fitInto as the code calls it, three words on the guest's stack under the caller's frame. */
-std::optional<Left> fitCalled(App* app, ThreadState& ts, u32 texture, u32 pixels, u32 width, u32 height,
-                              u32 asked, u32 color, u32 second)
-{
-    const GuestFrame call(ts, kThreeWords + kReturnSlot, 0);
-    return fitInto(app, ts, texture, pixels, width, height, asked, color, second);
-}
-
 /* 0x49d130's core: the textures of the model from the .art's pictures at `picture`, `most` at
  * most each way, in the colour `color` -- and the model's second colours' first, if it has them:
  * each picture fitted into a block of the game's memory (fitInto), allocated as a texture
  * (0x49c600, its handle to the model's +0x1e04 on) and given the pixels (0x49c620); a picture of
  * no size has no texture (0).  Only for a model of more than one picture -- the block freed only
- * then.  What it leaves in the four registers; nullopt when the game stopped. */
-std::optional<Left> loadArt(App* app, ThreadState& ts, u32 model, u32 picture, u32 most, u32 color)
+ * then. */
+void loadArt(App* app, u32 model, u32 picture, u32 most, const u32* color)
 {
-    const GuestFrame frame(ts, kArtPushed, kArtFrame);
-    const std::optional<u32> block = guest::direct<0x4e1620, ea::reserved>(app, ts, kNoName, textureBytes(most), kBlockAlign);
-    if (!block)
-        return std::nullopt;
+    const u32 block = ea::reserved(app, kNoName, textureBytes(most), kBlockAlign);
     const u32 seconds = at(app, model + kModelSeconds);
     const u32 second = seconds != 0 ? model + kModelSecond : 0;
     const u32 count = at(app, model + kModelPictures);
     if (s32(count) <= 1)
-        return Left{count, kBlockAlign, color, seconds};
-    Left left{};
+        return;
     for (u32 index = 0; s32(index) < s32(count); ++index)
     {
         const u32 handle = model + index * 4 + kModelTexture;
         if (at(app, picture + kPictureWidth) != 0 && at(app, picture + kPictureHeight) != 0)
         {
-            if (!fitCalled(app, ts, *block, picture + kPicturePixels, at(app, picture + kPictureWidth),
-                           at(app, picture + kPictureHeight), most, color, second))
-                return std::nullopt;
-            const std::optional<u32> texture = guest::direct<0x49c600, graphics::allocatedTexture>(
-                app, ts, at(app, *block + kTextureWidth), at(app, *block + kTextureHeight));
-            if (!texture)
-                return std::nullopt;
-            put(app, handle, *texture);
-            if (!textureGiven(app, ts, *texture, *block + kTexturePixels, at(app, *block + kTextureWidth),
-                              at(app, *block + kTextureHeight)))
-                return std::nullopt;
-            left.edx = *block + kTexturePixels;
+            fitInto(app, block, picture + kPicturePixels, at(app, picture + kPictureWidth),
+                           at(app, picture + kPictureHeight), most, color, second);
+            const u32 texture = graphics::allocatedTexture(
+                app, at(app, block + kTextureWidth), at(app, block + kTextureHeight));
+            put(app, handle, texture);
+            textureGiven(app, texture, block + kTexturePixels, at(app, block + kTextureWidth),
+                              at(app, block + kTextureHeight));
         }
         else
-        {
             put(app, handle, 0);
-            left.edx = model;
-        }
-        left.ecx = at(app, picture + kPictureHeight);
-        picture += ((at(app, picture + kPictureWidth) * left.ecx) << 2) + kPicturePixels;
-        left.ebx = index + 1;
+        picture += ((at(app, picture + kPictureWidth) * at(app, picture + kPictureHeight)) << 2) + kPicturePixels;
     }
-    left.eax = count;
-    if (*block != 0)
-    {
-        const std::optional<u32> freed = guest::direct<0x4e1890, ea::purgeBlock>(app, ts, *block);
-        if (!freed)
-            return std::nullopt;
-        left.eax = *freed;
-    }
-    return left;
+    if (block != 0)
+        ea::purgeBlock(app, block);
 }
 
 /* 0x49d320's core: the model's texture from the .tga at `tga`, `most` at most each way (a .tga of
@@ -1357,221 +883,121 @@ std::optional<Left> loadArt(App* app, ThreadState& ts, u32 model, u32 picture, u
  * picture of some size, else no texture (0); the texture `texture`, or one allocated (0x49c600),
  * its handle to the model's +0x1e04, given the pixels (0x49c620) when `upload` says so; the
  * fitted pixels copied to `copyTo` when there is one.  The block of the game's memory they were
- * fitted in freed.  What it leaves in the four registers; nullopt when the game stopped. */
-std::optional<Left> loadTga(App* app, ThreadState& ts, u32 model, u32 tga, u32 most, u32 texture, u32 color,
+ * fitted in freed.  What the load gives back: the texture of a model of one picture and a
+ * .tga of some size, the .tga's id's length for one of no size, else the model's pictures'
+ * count -- the copy's end (the start when it overlaps its source from above) where one was
+ * made, the block's freeing's answer where one was. */
+u32 loadTga(App* app, u32 model, u32 tga, u32 most, u32 texture, const u32* color,
                             u32 upload, u32 copyTo)
 {
-    const GuestFrame frame(ts, kTgaPushed, kTgaFrame);
     const auto word = [&](u32 offset) { return u32(byte(app, tga + offset) | byte(app, tga + offset + 1) << 8); };
     if (at(app, model + kModelPictures) == 1)
         most = u32(port::driver::texture512Side(s32(most), int32_t(word(kTgaWidth))));
-    const std::optional<u32> block = guest::direct<0x4e1620, ea::reserved>(app, ts, kNoName, textureBytes(most), kBlockAlign);
-    if (!block)
-        return std::nullopt;
-    Left left{*block, at(app, model + kModelSeconds), color, textureBytes(most)};
+    const u32 block = ea::reserved(app, kNoName, textureBytes(most), kBlockAlign);
     u32 second = 0;
-    if (left.ebx != 0)
+    if (at(app, model + kModelSeconds) != 0)
     {
         u32 nearest = 0;
-        if (color != 0)
+        if (color != nullptr)
         {
-            const GuestFrame call(ts, kReturnSlot, 0);
-            const std::optional<NearestLeft> found = nearestColor(app, ts, model, color);
-            if (!found)
-                return std::nullopt;
-            nearest = found->index;
+            const u32 found = nearestColor(app, model, color);
+            nearest = found;
         }
         second = model + kModelSecond + (nearest << kColorShift);
-        left.eax = nearest << kColorShift;
-        left.edx = second;
     }
-    left.eax = at(app, model + kModelPictures);
-    if (left.eax == 1)
+    const u32 pictures = at(app, model + kModelPictures);
+    u32 result = pictures;
+    if (pictures == 1)
     {
         const u32 width = word(kTgaWidth), height = word(kTgaHeight);
-        left = Left{byte(app, tga + kTgaIdLength), width, tga, tga + kTgaHeader + byte(app, tga + kTgaIdLength)};
+        const u32 idLength = byte(app, tga + kTgaIdLength);
+        result = idLength;
         if (width != 0 && height != 0)
         {
-            const std::optional<Left> fitted = fitCalled(app, ts, *block, left.edx, width, height, most, color, second);
-            if (!fitted)
-                return std::nullopt;
-            left = *fitted;
+            fitInto(app, block, tga + kTgaHeader + idLength, width, height, most, color, second);
             if (texture == 0)
             {
-                const std::optional<u32> handle = guest::direct<0x49c600, graphics::allocatedTexture>(
-                    app, ts, at(app, *block + kTextureWidth), at(app, *block + kTextureHeight));
-                if (!handle)
-                    return std::nullopt;
-                left = Left{*handle, left.ebx, left.ecx, at(app, *block + kTextureHeight)};
-                texture = left.eax;
+                const u32 handle = graphics::allocatedTexture(
+                    app, at(app, block + kTextureWidth), at(app, block + kTextureHeight));
+                texture = handle;
             }
             else
             {
                 // port: the texture given made the fitted size, 256 or 512 (port_thrash.h)
-                port::driver::resizeTexture(app, texture, at(app, *block + kTextureWidth));
+                port::driver::resizeTexture(app, texture, at(app, block + kTextureWidth));
             }
-            left.eax = texture;
+            result = texture;
             put(app, model + kModelTexture, texture);
             if (upload != 0)
-            {
-                if (!textureGiven(app, ts, texture, *block + kTexturePixels, at(app, *block + kTextureWidth),
-                                  at(app, *block + kTextureHeight)))
-                    return std::nullopt;
-                left = Left{texture, at(app, *block + kTextureWidth), at(app, *block + kTextureHeight),
-                            *block + kTexturePixels};
-            }
+                textureGiven(app, texture, block + kTexturePixels, at(app, block + kTextureWidth),
+                             at(app, block + kTextureHeight));
         }
         else
             put(app, model + kModelTexture, 0);
     }
     if (copyTo != 0)
     {
-        const u32 bytes = (at(app, *block + kTextureWidth) * 2) * at(app, *block + kTextureHeight);
-        u32 ebxLeft;
-        if (!moveMemory(app, ts, *block + kTexturePixels, copyTo, bytes, ebxLeft))
-            return std::nullopt;
-        left = movedLeft(*block + kTexturePixels, copyTo, bytes, left.ecx);
+        const u32 from = block + kTexturePixels;
+        const u32 bytes = (at(app, block + kTextureWidth) * 2) * at(app, block + kTextureHeight);
+        moveMemory(app, from, copyTo, bytes);
+        result = movesBackwards(from, copyTo, bytes) ? from : copyTo + bytes;
     }
-    if (*block != 0)
+    if (block != 0)
     {
-        const std::optional<u32> freed = guest::direct<0x4e1890, ea::purgeBlock>(app, ts, *block);
-        if (!freed)
-            return std::nullopt;
-        left.eax = *freed;
+        const u32 freed = ea::purgeBlock(app, block);
+        result = freed;
     }
-    return left;
-}
-
-/* loadTga as the code calls it, its three words on the guest's stack under the caller's frame. */
-std::optional<Left> tgaCalled(App* app, ThreadState& ts, u32 model, u32 tga, u32 most, u32 color)
-{
-    const GuestFrame call(ts, kThreeWords + kReturnSlot, 0);
-    return loadTga(app, ts, model, tga, most, 0, color, 1, 0);
+    return result;
 }
 
 /* 0x49d450's core: the car's model named `name`: "%s.fce" loaded and made ready, its texture from
- * "%s00.tga" when it is of one picture and the file named `name` is there, else from "%s.art";
+ * "%s00.tga" when it is of one picture and the file named `name` is there, else from "%s.art" (each
+ * path sprintf'd, a string of this function's own);
  * `most` at most each way, in its colour `color` (of as many as it has).  The files loaded
- * freed; the model, and what the texture's loading leaves in ebx and edx (ebx the .art, for
- * one).  nullopt when the game stopped. */
-std::optional<Left> loadModel(App* app, ThreadState& ts, u32 name, u32 most, u32 color)
+ * freed; the model. */
+u32 loadModel(App* app, const char* name, u32 most, u32 color)
 {
-    const GuestFrame frame(ts, kModelPushed, kModelFrame);
-    const u32 path = frame - kModelFrame;
-    if (!print(app, ts, {path, kFceFormat, name}))
-        return std::nullopt;
-    const std::optional<u32> fce = guest::direct<0x4e0ec0, ea::loadWhole>(app, ts, path, kLoadPlain);
-    if (!fce)
-        return std::nullopt;
-    const std::optional<u32> model = modelReady(app, ts, *fce);
-    if (!model || !print(app, ts, {path, kTgaFormat, name}))
-        return std::nullopt;
+    std::string path = std::string(name) + ".fce";
+    const u32 fce = ea::host::loadWhole(app, path.c_str(), kLoadPlain);
+    const u32 model = modelReady(app, fce);
+    path = std::string(name) + "00.tga";
     bool fromTga = false;
-    if (at(app, *model + kModelPictures) == 1)
+    if (at(app, model + kModelPictures) == 1)
     {
-        const std::optional<bool> exists = guest::direct<0x4e0e60, ea::fileThere>(app, ts, name);
-        if (!exists)
-            return std::nullopt;
-        fromTga = *exists;
+        const bool exists = ea::host::fileThere(app, name);
+        fromTga = exists;
     }
     // The colour asked for: the model's colour `color` modulo as many as it has (idiv's
     // remainder), or none.
-    const auto colorOf = [&]() -> u32 {
-        const u32 colors = at(app, *model + kModelColors);
+    const auto colorOf = [&]() -> const u32* {
+        const u32 colors = at(app, model + kModelColors);
         if (s32(colors) <= 0)
-            return 0;
-        return *model + kModelColor + (divide(s32(color), colors).second << kColorShift);
+            return nullptr;
+        return &app->getMemory<u32>(model + kModelColor + (divide(s32(color), colors).second << kColorShift));
     };
-    std::optional<Left> left;
     if (fromTga)
     {
-        const std::optional<u32> tga = guest::direct<0x4e0ec0, ea::loadWhole>(app, ts, path, kLoadQuiet);
-        if (!tga)
-            return std::nullopt;
-        left = tgaCalled(app, ts, *model, *tga, most, colorOf());
-        if (!left || (*tga != 0 && !guest::direct<0x4e1890, ea::purgeBlock>(app, ts, *tga)))
-            return std::nullopt;
+        const u32 tga = ea::host::loadWhole(app, path.c_str(), kLoadQuiet);
+        loadTga(app, model, tga, most, 0, colorOf(), 1, 0);
+        if (tga != 0)
+            ea::purgeBlock(app, tga);
     }
     else
     {
-        if (!print(app, ts, {path, kArtFormat, name}))
-            return std::nullopt;
-        const std::optional<u32> art = guest::direct<0x4e0ec0, ea::loadWhole>(app, ts, path, kLoadQuiet);
-        if (!art)
-            return std::nullopt;
-        {
-            const GuestFrame call(ts, kReturnSlot, 0);
-            left = loadArt(app, ts, *model, *art, most, colorOf());
-        }
-        if (!left || (*art != 0 && !guest::direct<0x4e1890, ea::purgeBlock>(app, ts, *art)))
-            return std::nullopt;
-        left->ebx = *art;
+        path = std::string(name) + ".art";
+        const u32 art = ea::host::loadWhole(app, path.c_str(), kLoadQuiet);
+        loadArt(app, model, art, most, colorOf());
+        if (art != 0)
+            ea::purgeBlock(app, art);
     }
-    left->eax = *model;
-    return left;
+    return model;
 }
 
 }  // namespace
 
-/* 0x49d130: loadArt for the model eax, the pictures at edx, ebx at most, the colour ecx; eax, ebx,
- * ecx and edx as the code leaves them. */
-nfs::u32 loadArtTextures(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<Left> left = loadArt(app, ts, args.eax, args.edx, args.ebx, args.ecx);
-    if (!left)
-        return args.eax;
-    args.eax = left->eax;
-    args.ebx = left->ebx;
-    args.ecx = left->ecx;
-    args.edx = left->edx;
-    ts.sp += kReturnSlot;
-    return args.eax;
-}
-
-/* 0x49d320: loadTga for the model eax, the .tga at edx, ebx at most, the texture ecx, the colour
- * [esp+4], whether to upload [esp+8], where to copy [esp+0xc]; eax, ebx, ecx and edx as the code
- * leaves them. */
-nfs::u32 loadTgaTexture(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 words = ts.sp + kReturnSlot;
-    const std::optional<Left> left = loadTga(app, ts, args.eax, args.edx, args.ebx, args.ecx, at(app, words),
-                                             at(app, words + 4), at(app, words + 8));
-    if (!left)
-        return args.eax;
-    args.eax = left->eax;
-    args.ebx = left->ebx;
-    args.ecx = left->ecx;
-    args.edx = left->edx;
-    ts.sp += kReturnSlot + kThreeWords;
-    return args.eax;
-}
-
-/* 0x49d450: loadModel for the name at eax, edx at most, the colour ebx; ebx and edx as the
- * texture's loading leaves them. */
-nfs::u32 loadCarModel(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<Left> left = loadModel(app, ts, args.eax, args.edx, args.ebx);
-    if (!left)
-        return args.eax;
-    args.eax = left->eax;
-    args.ebx = left->ebx;
-    args.edx = left->edx;
-    ts.sp += kReturnSlot;
-    return args.eax;
-}
-
 namespace
 {
 
-// loadVivCarModel's frame: three registers pushed, then 0x23c bytes: the file's place at -0x18,
-// its size at -0x1c, the colour as hue, saturation and brightness at -0x2c and as red, green and
-// blue at -0x3c (16 bytes each, nfs3.exe's zeros at first), the path at -0x23c.
-constexpr u32 kVivModelPushed = 0xc, kVivModelFrame = 0x23c, kVivModelPlace = 0x18, kVivModelSize = 0x1c;
-constexpr u32 kVivModelHsv = 0x2c, kVivModelRgb = 0x3c, kVivModelPath = 0x23c, kColorBytes = 0x10;
-// copyVivCarModel's: four registers pushed, then 0x208 bytes: the place at -4, the size at -8,
-// the path at -0x208.
-constexpr u32 kVivCopyPushed = 0x10, kVivCopyFrame = 0x208, kVivCopyPlace = 4, kVivCopySize = 8;
-constexpr u32 kVivCopyPath = 0x208;
 // A car's model (+0x8a4) and its colour as hue, saturation and brightness (+0x8a8 on).
 constexpr u32 kCarModel = 0x8a4, kCarColor = 0x8a8;
 
@@ -1581,104 +1007,55 @@ constexpr u32 kCarModel = 0x8a4, kCarColor = 0x8a8;
  * "%s00.tga" in it): the .fce copied into a block of the game's memory and made ready, its
  * texture from the .tga, `most` at most each way -- in the colour at `color` (red, green, blue
  * and the fourth, a byte each: as hue, saturation and brightness to the car's +0x8a8 on) when
- * there is one.  The block, and what the texture's loading (loadTga) leaves in ebx, ecx and edx;
- * nullopt when the game stopped. */
-std::optional<Left> loadVivModel(App* app, ThreadState& ts, u32 car, u32 name, u32 most, u32 color, u32 viv)
+ * there is one.  The block. */
+u32 vivModelLoaded(App* app, u32 car, const char* name, u32 most, u32 color, u32 viv)
 {
-    const GuestFrame frame(ts, kVivModelPushed, kVivModelFrame);
-    const u32 place = frame - kVivModelPlace, size = frame - kVivModelSize, hsv = frame - kVivModelHsv;
-    const u32 rgb = frame - kVivModelRgb, path = frame - kVivModelPath;
-    copyGuest(app, hsv, kZeros, kColorBytes);
-    copyGuest(app, rgb, kMoreZeros, kColorBytes);
-    if (!print(app, ts, {path, kVivFceFormat, name}) || !findVivEntry(app, ts, viv, path, place, size))
-        return std::nullopt;
-    const u32 fce = viv + at(app, place);
-    const std::optional<u32> block = guest::direct<0x4e1620, ea::reserved>(app, ts, kVivNoName, at(app, size), u32(0));
-    if (!block || !guest::direct<0x4ea4f0, ea::moveMemory>(app, ts, *block, fce, at(app, size))
-        || !modelReady(app, ts, *block)
-        || !print(app, ts, {path, kVivTgaFormat, name}) || !findVivEntry(app, ts, viv, path, place, size))
-        return std::nullopt;
-    const u32 tga = viv + at(app, place);
-    u32 asked = 0;
+    u32 place = 0, size = 0;
+    u32 hsv[4] = {}, rgb[4] = {};  // 16 zero bytes each (nfs3.exe 0x4b7a10 and 0x4b7a20 held zeros)
+    findVivEntry(app, viv, (std::string(name) + ".fce").c_str(), &place, &size);
+    const u32 fce = viv + place;
+    const u32 block = ea::reserved(app, kVivNoName, size, u32(0));
+    ea::moveMemory(app, block, fce, size);
+    modelReady(app, block);
+    findVivEntry(app, viv, (std::string(name) + "00.tga").c_str(), &place, &size);
+    const u32 tga = viv + place;
+    const u32* asked = nullptr;
     if (color != 0)
     {
-        put(app, rgb + kRed, byte(app, color));
-        put(app, rgb + kGreen, byte(app, color + 1));
-        put(app, rgb + kBlue, byte(app, color + 2));
-        put(app, rgb + kFourth, byte(app, color + 3));
-        rgbToHsvAt(app, rgb, hsv);
-        put(app, car + kCarColor + kHue, at(app, hsv + kHue));
-        put(app, car + kCarColor + kSaturation, at(app, hsv + kSaturation));
-        put(app, car + kCarColor + kBrightness, at(app, hsv + kBrightness));
+        // The cast entry's colour (named in the settings block).
+        rgb[kRed / 4] = placeAt<u8>(app, color);
+        rgb[kGreen / 4] = placeAt<u8>(app, color + 1);
+        rgb[kBlue / 4] = placeAt<u8>(app, color + 2);
+        rgb[kFourth / 4] = placeAt<u8>(app, color + 3);
+        rgbToHsvOf(rgb, hsv);
+        put(app, car + kCarColor + kHue, hsv[kHue / 4]);
+        put(app, car + kCarColor + kSaturation, hsv[kSaturation / 4]);
+        put(app, car + kCarColor + kBrightness, hsv[kBrightness / 4]);
         asked = hsv;
     }
-    std::optional<Left> left = tgaCalled(app, ts, *block, tga, most, asked);
-    if (!left)
-        return std::nullopt;
-    left->eax = *block;
-    return left;
+    loadTga(app, block, tga, most, 0, asked, 1, 0);
+    return block;
 }
 
 /* 0x4b7ba0's core: another of the model named `name` in the .viv at `viv`: "%s.fce" copied into a
  * block of the game's memory, given the texture of the car's model and made ready.  The block;
- * nullopt when the game stopped.  What the copy (0x4ea4f0) leaves in ebx to `copyLeft`. */
-std::optional<u32> copyVivModel(App* app, ThreadState& ts, u32 car, u32 name, u32 viv, u32& copyLeft)
+ *. */
+u32 vivModelCopied(App* app, u32 car, const char* name, u32 viv)
 {
-    const GuestFrame frame(ts, kVivCopyPushed, kVivCopyFrame);
-    const u32 place = frame - kVivCopyPlace, size = frame - kVivCopySize, path = frame - kVivCopyPath;
-    if (!print(app, ts, {path, kVivFceFormat, name}) || !findVivEntry(app, ts, viv, path, place, size))
-        return std::nullopt;
-    const u32 fce = viv + at(app, place);
-    const std::optional<u32> block = guest::direct<0x4e1620, ea::reserved>(app, ts, kVivNoName, at(app, size), u32(0));
-    if (!block || !moveMemory(app, ts, fce, *block, at(app, size), copyLeft))
-        return std::nullopt;
-    put(app, *block + kModelTexture, at(app, at(app, car + kCarModel) + kModelTexture));
-    if (!modelReady(app, ts, *block))
-        return std::nullopt;
-    return *block;
-}
-
-/* 0x4b7a60: loadVivModel for car eax, the name at edx, ebx at most, the colour at ecx, the .viv
- * at [esp+4]; ebx, ecx and edx as the texture's loading leaves them. */
-nfs::u32 loadVivCarModel(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<Left> left =
-        loadVivModel(app, ts, args.eax, args.edx, args.ebx, args.ecx, at(app, ts.sp + kReturnSlot));
-    if (!left)
-        return args.eax;
-    args.eax = left->eax;
-    args.ebx = left->ebx;
-    args.ecx = left->ecx;
-    args.edx = left->edx;
-    ts.sp += kReturnSlot + 4;
-    return args.eax;
-}
-
-/* 0x4b7ba0: copyVivModel for car eax, the name at edx, the .viv at ebx; edx the texture given,
- * ebx as the copy leaves it. */
-nfs::u32 copyVivCarModel(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 car = args.eax;
-    u32 copyLeft = args.ebx;
-    const std::optional<u32> block = copyVivModel(app, ts, car, args.edx, args.ebx, copyLeft);
-    if (!block)
-        return args.eax;
-    args.eax = *block;
-    args.edx = at(app, *block + kModelTexture);
-    args.ebx = copyLeft;
-    ts.sp += 4;
-    return args.eax;
+    u32 place = 0, size = 0;
+    findVivEntry(app, viv, (std::string(name) + ".fce").c_str(), &place, &size);
+    const u32 fce = viv + place;
+    const u32 block = ea::reserved(app, kVivNoName, size, u32(0));
+    moveMemory(app, fce, block, size);
+    put(app, block + kModelTexture, at(app, at(app, car + kCarModel) + kModelTexture));
+    modelReady(app, block);
+    return block;
 }
 
 namespace
 {
 
-// The players' names (0x549784, 0x54978c), whether one will do (0x4721f0).
-// The program's path's buffer, a frame's under the six registers loadPlayerSpecs pushes;
-// a file's size asked for with this mode; chmod's read and write; access's write.
-constexpr u32 kModuleBytes = 0xfc, kSpecsPushed = 0x18;
-// A call's return address's slot: where one of this file's cores calls another, the callee's
-// frame as deep as the code's.
+// A file's size asked for with this mode; chmod's read and write; access's write.
 constexpr u32 kSizeMode = 0x10, kReadWrite = 0x180, kWritable = 2;
 
 /* Player's spec `index`'s 0x30 bytes, or 0: no table for the player, or the index outside 0 to 49. */
@@ -1751,54 +1128,46 @@ i32 firstFreeSpec(App* app, u32 player)
 }
 
 /* 0x4dc5a0's core: player's spec `index` given the car id at `id` and the spec at `spec`, each
- * cleared (0x4e0640) where there is none; nothing for an index outside.  False when the game
- * stopped. */
-bool storeSpec(App* app, ThreadState& ts, u32 player, i32 index, u32 id, u32 spec)
+ * cleared (0x4e0640) where there is none; nothing for an index outside. */
+void storeSpec(App* app, u32 player, i32 index, u32 id, u32 spec)
 {
     const u32 slot = specSlot(player, index);
     if (slot == 0)
-        return true;
+        return;
     if (id != 0)
         copyGuest(app, slot + kSpecCarId, id, kCarIdBytes);
-    else if (!clearBytes(app, ts, slot + kSpecCarId, kCarIdBytes))
-        return false;
+    else
+        crt::memset(app, slot + kSpecCarId, 0u, kCarIdBytes);
     if (spec != 0)
         copyGuest(app, slot + kSpecCar, spec, kCarSpecBytes);
-    else if (!clearBytes(app, ts, slot + kSpecCar, kCarSpecBytes))
-        return false;
-    return true;
+    else
+        crt::memset(app, slot + kSpecCar, 0u, kCarSpecBytes);
 }
 
 /* 0x4dc670's core: player's specs made anew: the table cleared, then each car there is (to the
  * first there is not) given a spec in use, its id and the default spec, while there are specs
- * free.  How many; nullopt when the game stopped. */
-std::optional<i32> makeDefaultSpecs(App* app, ThreadState& ts, u32 player)
+ * free.  How many. */
+i32 makeDefaultSpecs(App* app, u32 player)
 {
     i32 made = 0;
     const u32 table = specsOf(player);
     if (table == 0)
         return made;
-    if (!clearBytes(app, ts, table, kSpecsBytes))
-        return std::nullopt;
+    crt::memset(app, table, 0u, kSpecsBytes);
     for (i32 car = 0;; ++car)
     {
-        const std::optional<u32> record = carRecord(app, ts, car);
-        if (!record)
-            return std::nullopt;
-        if (*record != 0 && made < i32(kSpecCount))
+        const u32 record = carRecord(app, car);
+        if (record != 0 && made < i32(kSpecCount))
         {
-            const std::optional<u32> id = carId(app, ts, car);
-            if (!id)
-                return std::nullopt;
-            if (*id != 0)
+            const u32 id = carId(app, car);
+            if (id != 0)
             {
-                if (!storeSpec(app, ts, player, made, *id, kDefaultSpec))
-                    return std::nullopt;
+                storeSpec(app, player, made, id, kDefaultSpec);
                 markSpec(app, player, made, 1);
                 ++made;
             }
         }
-        if (*record == 0)
+        if (record == 0)
             return made;
     }
 }
@@ -1806,8 +1175,8 @@ std::optional<i32> makeDefaultSpecs(App* app, ThreadState& ts, u32 player)
 /* 0x4dc710's core: player's specs brought up to the cars there are: each in use whose car is no
  * longer known (0x439990) cleared and marked free; each car there is (to the first there is not)
  * without a spec given one, free, its id and the default spec.  Whether anything was added or
- * taken; nullopt when the game stopped. */
-std::optional<bool> refreshSpecsOf(App* app, ThreadState& ts, u32 player)
+ * taken. */
+bool refreshSpecsOf(App* app, u32 player)
 {
     bool changed = false;
     const u32 table = specsOf(player);
@@ -1820,40 +1189,32 @@ std::optional<bool> refreshSpecsOf(App* app, ThreadState& ts, u32 player)
         const u32 id = specCarId(player, index);
         if (id == 0)
             continue;
-        const u32 known = guest::direct<0x439990, placeById>(app, ts, id);
-        if (ts.terminate)
-            return std::nullopt;
+        const u32 known = placeById(app, arena::memory(app, u32(id)));
         if (known != 0xffffffff)
             continue;
-        if (!storeSpec(app, ts, player, index, 0, 0))
-            return std::nullopt;
+        storeSpec(app, player, index, 0, 0);
         markSpec(app, player, index, 0);
         changed = true;
     }
     for (i32 car = 0;; ++car)
     {
-        const std::optional<u32> record = carRecord(app, ts, car);
-        if (!record)
-            return std::nullopt;
-        if (*record != 0)
+        const u32 record = carRecord(app, car);
+        if (record != 0)
         {
-            const std::optional<u32> id = carId(app, ts, car);
-            if (!id)
-                return std::nullopt;
-            if (*id != 0)
+            const u32 id = carId(app, car);
+            if (id != 0)
             {
-                const i32 found = specOfCar(app, player, *id);
+                const i32 found = specOfCar(app, player, id);
                 const i32 free = found >= 0 ? -1 : firstFreeSpec(app, player);
                 if (free != -1)
                 {
-                    if (!storeSpec(app, ts, player, free, *id, kDefaultSpec))
-                        return std::nullopt;
+                    storeSpec(app, player, free, id, kDefaultSpec);
                     markSpec(app, player, free, 1);
                     changed = true;
                 }
             }
         }
-        if (*record == 0)
+        if (record == 0)
             return changed;
     }
 }
@@ -1886,312 +1247,127 @@ i32 readSpecsFrom(App* app, u32 player, u32 file, u32 bytes)
     return index;
 }
 
-std::optional<u32> saveSpecs(App* app, ThreadState& ts, u32 player);
+u32 saveSpecs(App* app, u32 player);
 
 /* 0x4dca50's core: player's specs saved, when the player's name will do: the file made writable
  * if it is there and is not (chmod 0x180), the specs brought up to the cars there are, the table
- * written whole (0x4eebb0).  What that gives, or 0; nullopt when the game stopped. */
-std::optional<u32> saveSpecs(App* app, ThreadState& ts, u32 player)
+ * written whole (0x4eebb0).  What that gives, or 0. */
+u32 saveSpecs(App* app, u32 player)
 {
-    const GuestFrame frame(ts, kSpecsPushed, 0);  // as deep as the code's: access hands on a frame of its own
     const u32 name = specsName(player), table = specsOf(player);
     if (name == 0)
         return 0;
-    const std::optional<u32> valid = nameWillDo(app, ts, name);
-    if (!valid)
-        return std::nullopt;
-    if (*valid == 0 || table == 0)
+    const u32 valid = nameWillDo(app, name);
+    if (valid == 0 || table == 0)
         return 0;
     const u32 path = makeSpecPath(app, name);
-    const std::optional<bool> exists = guest::direct<0x4e0e60, ea::fileThere>(app, ts, path);
-    if (!exists)
-        return std::nullopt;
-    if (*exists)
+    const bool exists = ea::fileThere(app, path);
+    if (exists)
     {
-        const std::optional<u32> locked = accessFile(app, ts, path, kWritable);
-        if (!locked)
-            return std::nullopt;
-        if (*locked != 0 && !chmodFile(app, ts, path, kReadWrite))
-            return std::nullopt;
+        const u32 locked = crt::access(app, path, kWritable);
+        if (locked != 0)
+            crt::chmod(app, path, kReadWrite);
     }
-    if (!refreshSpecsOf(app, ts, player))
-        return std::nullopt;
-    return guest::direct<0x4eebb0, saveBlockQuietly>(app, ts, path, table, kSpecsBytes);
+    refreshSpecsOf(app, player);
+    return saveBlockQuietly(app, path, table, kSpecsBytes);
 }
 
 }  // namespace
 
 /* 0x4dc940's core: player's specs loaded, when the player's name will do: the table cleared; a
- * file of another machine's (0x472940, by the program's path, put in a frame at the code's depth)
- * deleted, and with none the specs made anew and saved; else the file
+ * file of another machine's (0x472940, by the program's path) deleted, and with none the specs made anew and saved; else the file
  * read in and freed, and saved again if bringing it up to the cars there are changed it -- made
- * anew instead when it would not load.  eax as the code leaves it: the player for one with no
+ * anew instead when it would not load.  The player for one with no
  * table, 0 for a name that will not do, else what the last of the specs' functions gave;
- * nullopt when the game stopped. */
-std::optional<u32> playerSpecs(App* app, ThreadState& ts, u32 player)
+ *. */
+u32 playerSpecs(App* app, u32 player)
 {
-    const GuestFrame frame(ts, kSpecsPushed, kModuleBytes);
-    const u32 module = frame - kModuleBytes;
     const u32 table = specsOf(player), name = specsName(player);
     if (name == 0)
         return player;
-    const std::optional<u32> valid = nameWillDo(app, ts, name);
-    if (!valid)
-        return std::nullopt;
-    if (*valid == 0 || table == 0)
-        return *valid;
-    if (!clearBytes(app, ts, table, kSpecsBytes))
-        return std::nullopt;
+    const u32 valid = nameWillDo(app, name);
+    if (valid == 0 || table == 0)
+        return valid;
+    crt::memset(app, table, 0u, kSpecsBytes);
     const u32 path = makeSpecPath(app, name);
-    // The program's path, C:\ and its name, however many bytes it takes.
-    guest::putText(app, module, os::programPath(app).c_str());
-    const std::optional<bool> exists = guest::direct<0x4e0e60, ea::fileThere>(app, ts, path);
-    if (!exists)
-        return std::nullopt;
-    bool anew = !*exists;
+    // The program's path, C:\ and its name.
+    const std::string module = os::kProgramPath;
+    const bool exists = ea::fileThere(app, path);
+    bool anew = !exists;
     if (!anew)
     {
-        const std::optional<u32> foreign = guest::direct<0x472940, writtenBefore>(app, ts, path, module);
-        if (!foreign)
-            return std::nullopt;
-        if (*foreign != 0)
+        const u32 foreign =
+            host::writtenBefore(app, arena::text(app, path), module.c_str());
+        if (foreign != 0)
         {
-            if (!unlinkFile(app, ts, path))
-                return std::nullopt;
+            crt::unlink(app, path);
             anew = true;
         }
     }
     if (anew)
     {
-        if (!makeDefaultSpecs(app, ts, player))
-            return std::nullopt;
-        const GuestFrame call(ts, kReturnSlot, 0);
-        return saveSpecs(app, ts, player);
+        makeDefaultSpecs(app, player);
+        return saveSpecs(app, player);
     }
-    const std::optional<u32> size = feCore<0x4e43a0, frontend::eaa::fileSize>(app, ts, path);
-    if (!size)
-        return std::nullopt;
-    const std::optional<u32> file = guest::direct<0x4e0fe0, ea::loadQuietly>(app, ts, path, kSizeMode);
-    if (!file)
-        return std::nullopt;
-    if (*file == 0)
+    const u32 size = frontend::eadisplay::fileSize(app, path);
+    const u32 file = ea::loadQuietly(app, path, kSizeMode);
+    if (file == 0)
     {
-        const std::optional<i32> made = makeDefaultSpecs(app, ts, player);
-        if (!made)
-            return std::nullopt;
-        return u32(*made);
+        const i32 made = makeDefaultSpecs(app, player);
+        return u32(made);
     }
-    if (s32(*size) > 0)
-        readSpecsFrom(app, player, *file, *size);
-    if (!guest::direct<0x4e1890, ea::purgeBlock>(app, ts, *file))
-        return std::nullopt;
-    const std::optional<bool> changed = refreshSpecsOf(app, ts, player);
+    if (s32(size) > 0)
+        readSpecsFrom(app, player, file, size);
+    ea::purgeBlock(app, file);
+    const bool changed = refreshSpecsOf(app, player);
     if (!changed)
-        return std::nullopt;
-    if (!*changed)
         return 0;
-    const GuestFrame call(ts, kReturnSlot, 0);
-    return saveSpecs(app, ts, player);
-}
-
-/* 0x4dc3a0: markSpec for player eax, spec edx, bl; eax, ebx and edx as the game's code leaves
- * them. */
-nfs::u32 setSpecUsed(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 player = args.eax, index = args.edx;
-    const u8 inUse = u8(args.ebx);
-    markSpec(app, player, i32(index), inUse);
-    const u32 slot = specSlot(player, i32(index));
-    if (slot != 0)
-    {
-        args.eax = slot;
-        args.ebx = index;
-        args.edx = (specsOf(player) & ~0xffu) | inUse;
-    }
-    else
-    {
-        args.eax = index;
-        args.edx = specsOf(player);
-    }
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc3f0: specInUse for player eax, spec edx, in al; eax's top as the code leaves it (the
- * slot's offset, or the index), edx the table. */
-nfs::u32 specUsed(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 player = args.eax, index = args.edx;
-    const u8 used = specInUse(app, player, i32(index));
-    const u32 offset = specSlot(player, i32(index)) != 0 ? index * kSpecBytes : index;
-    args.eax = (offset & ~0xffu) | used;
-    args.edx = specsOf(player);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc440: specCarId for player eax, spec edx; edx the table. */
-nfs::u32 specCarName(App*, ThreadState& ts, nfs::Args& args)
-{
-    const u32 player = args.eax;
-    args.eax = specCarId(player, i32(args.edx));
-    args.edx = specsOf(player);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc490: specOfCar for player eax, the id at edx; edx where the search stopped (-1 with no
- * table, 50 with no spec found). */
-nfs::u32 findSpec(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 player = args.eax;
-    const i32 found = specOfCar(app, player, args.edx);
-    args.eax = u32(found);
-    args.edx = specsOf(player) == 0 ? 0xffffffff : found >= 0 ? u32(found) : kSpecCount;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc500: firstFreeSpec for player eax. */
-nfs::u32 freeSpecSlot(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = u32(firstFreeSpec(app, args.eax));
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc5a0: storeSpec for player eax, spec edx, the id at ebx, the spec at ecx; eax, ebx, ecx and
- * edx as the code leaves them: with the spec there, the copies' (the count, ecx 0) or the
- * clearings' (where it cleared, the count, edx 0). */
-nfs::u32 setSpec(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 player = args.eax, index = args.edx, id = args.ebx, spec = args.ecx;
-    if (!storeSpec(app, ts, player, i32(index), id, spec))
-        return args.eax;
-    const u32 table = specsOf(player);
-    if (table == 0)
-    {
-        args.edx = 0;
-    }
-    else if (specSlot(player, i32(index)) == 0)
-    {
-        args.eax = index;
-        args.edx = 0;
-    }
-    else
-    {
-        args.eax = spec != 0 ? kCarSpecBytes : specSlot(player, i32(index)) + kSpecCar;
-        args.ebx = spec != 0 ? table : kCarSpecBytes;
-        args.ecx = 0;
-        args.edx = spec != 0 && id != 0 ? index : 0;
-    }
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc670: makeDefaultSpecs for player eax. */
-nfs::u32 defaultSpecs(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<i32> made = makeDefaultSpecs(app, ts, args.eax);
-    if (!made)
-        return args.eax;
-    args.eax = u32(*made);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc710: refreshSpecsOf for player eax, in al. */
-nfs::u32 refreshSpecs(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<bool> changed = refreshSpecsOf(app, ts, args.eax);
-    if (!changed)
-        return args.eax;
-    args.eax = *changed ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc800: makeSpecPath for the name at eax. */
-nfs::u32 specPath(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = makeSpecPath(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc8b0: readSpecsFrom for player eax, the ebx bytes at edx; eax, ebx and edx as the code
- * leaves them: ebx the table, edx the bytes read, eax the player when none were, else the last
- * copy's count -- or 50, stopped by the table's end with bytes left. */
-nfs::u32 readSpecs(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 player = args.eax, file = args.edx, bytes = args.ebx;
-    const i32 read = readSpecsFrom(app, player, file, bytes);
-    const u32 offset = u32(read) * kSpecBytes;
-    args.ebx = specsOf(player);
-    args.edx = offset;
-    if (read == 0)
-        args.eax = player;
-    else if (read == i32(kSpecCount) && s32(offset) < s32(bytes))
-        args.eax = kSpecCount;
-    else
-        args.eax = kSpecBytes;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dc940: playerSpecs for player eax. */
-nfs::u32 loadPlayerSpecs(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const EspKept kept(ts);
-    const std::optional<u32> result = playerSpecs(app, ts, args.eax);
-    if (!result)
-        return args.eax;
-    args.eax = *result;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4dca50: saveSpecs for player eax. */
-nfs::u32 savePlayerSpecs(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const EspKept kept(ts);
-    const std::optional<u32> result = saveSpecs(app, ts, args.eax);
-    if (!result)
-        return args.eax;
-    args.eax = *result;
-    ts.sp += 4;
-    return args.eax;
+    return saveSpecs(app, player);
 }
 
 /* The typed cores of the thunks above, for callers that call them as C++ (native_load_carmodels.h). */
 u32 colourToHsv(App* app, u32 rgb, u32 hsv)
 {
-    return rgbToHsvAt(app, rgb, hsv).brightness;
+    return rgbToHsvAt(app, rgb, hsv);
 }
 
-std::optional<u32> hsvToColour(App* app, ThreadState& ts, u32 hsv, u32 rgb)
+u32 host::colourToHsv(const u32* rgb, u32* hsv)
 {
-    const std::optional<HsvLeft> left = hsvToRgbAt(app, ts, hsv, rgb);
-    if (!left)
-        return std::nullopt;
-    return left->brightness;
+    return rgbToHsvOf(rgb, hsv);
 }
 
-std::optional<u32> tgaLoaded(App* app, ThreadState& ts, u32 model, u32 tga, u32 most, u32 texture, u32 color,
+u32 hsvToColour(App* app, u32 hsv, u32 rgb)
+{
+    return hsvToRgbAt(app, hsv, rgb);
+}
+
+u32 host::hsvToColour(App* app, const u32* hsv, u32* rgb)
+{
+    return host::hsvToRgbAt(app, hsv, rgb);
+}
+
+u32 tgaLoaded(App* app, u32 model, u32 tga, u32 most, u32 texture, u32 color,
                                u32 upload, u32 copyTo)
 {
-    const std::optional<Left> left = loadTga(app, ts, model, tga, most, texture, color, upload, copyTo);
-    if (!left)
-        return std::nullopt;
-    return left->eax;
+    return loadTga(app, model, tga, most, texture, color != 0 ? &app->getMemory<u32>(color) : nullptr, upload,
+                   copyTo);
 }
 
-std::optional<u32> modelLoaded(App* app, ThreadState& ts, u32 name, u32 most, u32 color)
+u32 host::tgaLoaded(App* app, u32 model, u32 tga, u32 most, u32 texture, const u32* color,
+                    u32 upload, u32 copyTo)
 {
-    const std::optional<Left> left = loadModel(app, ts, name, most, color);
-    if (!left)
-        return std::nullopt;
-    return left->eax;
+    return loadTga(app, model, tga, most, texture, color, upload, copyTo);
+}
+
+u32 modelLoaded(App* app, u32 name, u32 most, u32 color)
+{
+    return loadModel(app, arena::text(app, name), most, color);
+}
+
+/* The same named by a host string. */
+u32 host::modelLoaded(App* app, const char* name, u32 most, u32 color)
+{
+    return loadModel(app, name, most, color);
 }
 
 u32 specIndexOf(App* app, u32 player, u32 id)
@@ -2199,26 +1375,24 @@ u32 specIndexOf(App* app, u32 player, u32 id)
     return u32(specOfCar(app, player, id));
 }
 
-std::optional<u32> specsSavedOf(App* app, ThreadState& ts, u32 player)
+u32 specsSavedOf(App* app, u32 player)
 {
-    const EspKept kept(ts);
-    return saveSpecs(app, ts, player);
+    return saveSpecs(app, player);
 }
 
-std::optional<u32> carpReceiveBegun(App* app, ThreadState& ts, u32 record, u32 bytes, u32 buffer)
+u32 carpReceiveBegun(App* app, u32 record, u32 bytes, u32 buffer)
 {
-    return beginReceive(app, ts, record, bytes, buffer);
+    return beginReceive(app, record, bytes, buffer);
 }
 
-std::optional<u32> carpChunkReceived(App* app, ThreadState& ts, u32 record, u32 data, u32 count)
+u32 carpChunkReceived(App* app, u32 record, u32 data, u32 count)
 {
-    return receiveChunk(app, ts, record, data, count);
+    return receiveChunk(app, record, data, count);
 }
 
-std::optional<u32> carpSendBegun(App* app, ThreadState& ts, u32 header, u32 car)
+u32 carpSendBegun(App* app, u32 header, u32 car)
 {
-    u32 packetLeft = car;
-    return beginSend(app, ts, header, car, packetLeft);
+    return beginSend(app, header, car);
 }
 
 }  // namespace load

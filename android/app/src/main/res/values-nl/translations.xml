@@ -62,10 +62,8 @@
  <string name="orientation_auto">Automatisch draaien — beide richtingen</string>
  <string name="orientation_landscape">Vast — liggend</string>
  <string name="orientation_landscape_reverse">Vast — liggend, omgedraaid</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Beeldsnelheid</string>
- <string name="fps_error">Voer een geheel getal van 1 tot 240 in</string>
+ <string name="fps_normal">Normaal</string>
  <string name="save">Opslaan</string>
  <string name="settings_saved">Instellingen opgeslagen</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Probeer de bediening</string>
  <string name="touch_dim_label">Knoppen automatisch verbergen</string>
  <string name="touch_edge_label">Afstand tot de randen</string>
+ <string name="touch_notch_safe">Veilige zone van de notch</string>
+ <string name="touch_notch_safe_note">Houdt de knoppen weg van de camera-uitsparing. Uit: ze kunnen tot aan de rand van het scherm. Geldt vanaf de volgende keer dat het spel start.</string>
  <string name="touch_dim_note">Begint zodra alle vingers zijn opgetild. Verborgen knoppen reageren meteen.</string>
  <string name="editor_drag_title">Sleep de knoppen</string>
  <string name="editor_resize_hint">Kies om te schalen</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">Gamepad 1 speelt de effecten van het spel zoals ze zijn. De sterkte stel je in het spel in: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Uitlijnen op raster</string>
  <string name="fps_unlimited">Onbeperkt</string>
+ <string name="game_running_title">Spel actief</string>
+ <string name="game_running_text">Houdt de race in leven terwijl het spel op de achtergrond staat.</string>
 </resources>

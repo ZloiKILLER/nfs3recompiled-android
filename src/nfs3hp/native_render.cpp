@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <nfs3hp.h>
 #include "native_handling.h"
 #include "game_settings.h"
@@ -7,13 +8,12 @@
 #include "native_load_track.h"
 #include "port_thrash.h"
 #include "port_sound_calls.h"
-#include "thrash_calls.h"
 #include "native_render.h"
 #include "native_ea_threads.h"
 #include "native_frontend.h"
-#include "native_frontend_rendc.h"
-#include "native_frontend_simc.h"
-#include "native_frontend_simd.h"
+#include "native_frontend_renderobjects.h"
+#include "native_frontend_simviews.h"
+#include "native_frontend_simcameras.h"
 #include "port_text.h"
 #include "native_game.h"
 #include "port_shapes.h"
@@ -22,28 +22,29 @@
 #include "native_track.h"
 #include "native_graphics.h"
 #include "native_vertices.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "native_ai_race.h"
-#include "native_frontend_hudr.h"
+#include "native_frontend_hudelements.h"
 #include "native_carstate.h"
 #include "native_collide.h"
+#include "native_decompiled.h"
 #include "native_ea_memory.h"
-#include "native_frontend_eaa.h"
-#include "native_frontend_eab.h"
-#include "native_frontend_hudx.h"
-#include "native_frontend_hudz.h"
-#include "native_frontend_loopb.h"
-#include "native_frontend_menua.h"
-#include "native_frontend_menue.h"
+#include "native_frontend_eadisplay.h"
+#include "native_frontend_ealibrary.h"
+#include "native_frontend_hudrecords.h"
+#include "native_frontend_hudlayout.h"
+#include "native_frontend_raceloop.h"
+#include "native_frontend_menulists.h"
+#include "native_frontend_menuwidgets.h"
 #include "native_frontend_pause.h"
-#include "native_frontend_renda.h"
-#include "native_frontend_rendb.h"
-#include "native_frontend_rendd.h"
-#include "native_frontend_rende.h"
-#include "native_frontend_sime.h"
-#include "native_frontend_wata.h"
-#include "native_frontend_watb.h"
-#include "native_frontend_wina.h"
+#include "native_frontend_rendersky.h"
+#include "native_frontend_renderhud.h"
+#include "native_frontend_rendercars.h"
+#include "native_frontend_rendereffects.h"
+#include "native_frontend_simeffects.h"
+#include "native_frontend_appfiles.h"
+#include "native_frontend_eashapes.h"
+#include "native_frontend_appwindow.h"
 #include "native_graphics.h"
 #include "native_raceload.h"
 #include "native_track.h"
@@ -52,6 +53,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <tuple>
 #include <type_traits>
@@ -82,22 +84,17 @@
  * HUD pictures, car detail, the loading screen at 4:3) are made here; the
  * tools/apply_*.py scripts leave these functions out (NATIVE_SITES).
  *
- * Each keeps its work in C++ locals (plan step 3); the registers are read at
- * its entry, set for a call out -- the callee's register arguments as its code
- * reads them (entry_regs.py), esi where a callee reads a pointer there -- and
- * left at its exit as the game's callers read them: eax where a caller reads
- * it, every register but the function's own arguments as it came.  Memory
- * comes out as the game's code leaves it, but for the stack below the
- * returned esp.  THRASH's exports are called through guest::driver
- * (thrash_calls.h, plan step 4): the port's driver as C++ where the game's
- * pointer leads to it.  hud (sub_482b00) alone is still written on the
- * registers and the flags (Registers, IntegerFlags, callWithRegisters). */
+ * Each is a typed core -- its inputs parameters, its result the result.  A call
+ * out is a C++ call of another typed core, what the original pushes
+ * for it handed as parameters.  Memory comes out as the game's code leaves it.
+ * THRASH's exports are the port's driver (port::driver) as C++.  Locals stay in the arena (arena::Locals) only where a
+ * callee of another file takes them by address; each says which. */
 namespace nfs3hp
 {
 
 // nfs3hp_main.cpp: a view pass's kind as the main view's where the mirror is drawn in full.
 nfs::u32 mirrorAsMain(nfs::u32 kind);
-// nfs3hp_main.cpp: View Distance Full kept whole (sub_41d620's tables, split-screen far
+// nfs3hp_main.cpp: View Distance Full kept whole (0x41d620's tables, split-screen far
 // distance) and the mirror at the main view's distances.
 nfs::u32 viewDistanceReduced(nfs::App* app, nfs::u32 reduced);
 nfs::u32 splitFarDistance(nfs::App* app, nfs::u32 distance);
@@ -111,7 +108,7 @@ void hudTablePanel(nfs::App* app, nfs::u32 player, bool otherLayout);
 // nfs3hp_main.cpp: the cabin's rectangle fitted to 4:3 (x, y, width, height).
 nfs::u32 cabinRect(nfs::App* app, nfs::u32 field);
 // nfs3hp_main.cpp: the loading screen at 4:3 (a port).
-void loadingScreenFit(nfs::App* app, nfs::ThreadState& ts, bool on);
+void loadingScreenFit(nfs::App* app, bool on);
 
 namespace
 {
@@ -168,216 +165,7 @@ inline void setByte(nfs::u32& r, unsigned k, nfs::u32 value)
     r = (r & ~(0xffu << (8 * k))) | ((value & 0xff) << (8 * k));
 }
 
-/* The integer flags of the game's code's cmp, test, and, or, inc and dec:
- * CF, ZF, SF and OF; PF and AF are only ever set by sahf.  Stored only when
- * one of them was set since the last store, so a callee's flags stand until
- * an instruction after the call sets them again. */
-struct IntegerFlags
-{
-    bool cf = false;
-    bool of = false;
-    bool zf = false;
-    bool sf = false;
-    bool set = false;
-
-    void logic(nfs::u32 value)
-    {
-        cf = of = false;
-        zf = !value;
-        sf = value >> 31;
-        set = true;
-    }
-    void logic8(nfs::u8 value)
-    {
-        cf = of = false;
-        zf = !value;
-        sf = value >> 7;
-        set = true;
-    }
-    void compare(nfs::u32 a, nfs::u32 b)
-    {
-        const nfs::u32 result = a - b;
-        cf = a < b;
-        of = ((a >> 31) != (result >> 31)) && ((a >> 31) != (b >> 31));
-        zf = !result;
-        sf = result >> 31;
-        set = true;
-    }
-    void logic16(nfs::u16 value)
-    {
-        cf = of = false;
-        zf = !value;
-        sf = value >> 15;
-        set = true;
-    }
-    void compare16(nfs::u16 a, nfs::u16 b)
-    {
-        const nfs::u16 result = nfs::u16(a - b);
-        cf = a < b;
-        of = ((a >> 15) != (result >> 15)) && ((a >> 15) != (b >> 15));
-        zf = !result;
-        sf = result >> 15;
-        set = true;
-    }
-    void compare8(nfs::u8 a, nfs::u8 b)
-    {
-        const nfs::u8 result = nfs::u8(a - b);
-        cf = a < b;
-        of = ((a >> 7) != (result >> 7)) && ((a >> 7) != (b >> 7));
-        zf = !result;
-        sf = result >> 7;
-        set = true;
-    }
-    void add(nfs::u32 a, nfs::u32 b)
-    {
-        const nfs::u32 result = a + b;
-        cf = result < a;
-        of = ((a >> 31) == (b >> 31)) && ((a >> 31) != (result >> 31));
-        zf = !result;
-        sf = result >> 31;
-        set = true;
-    }
-    // inc and dec leave CF as it was
-    void inc(nfs::u32 before)
-    {
-        const nfs::u32 result = before + 1;
-        of = !(before >> 31) && (result >> 31);
-        zf = !result;
-        sf = result >> 31;
-        set = true;
-    }
-    void dec(nfs::u32 before)
-    {
-        const nfs::u32 result = before - 1;
-        of = (before >> 31) && !(result >> 31);
-        zf = !result;
-        sf = result >> 31;
-        set = true;
-    }
-    // shl by 2..31: OF as it was
-    void shl(nfs::u32 value, unsigned count)
-    {
-        cf = (value >> (32 - count)) & 1;
-        const nfs::u32 result = value << count;
-        zf = !result;
-        sf = result >> 31;
-        set = true;
-    }
-    // inc of a byte register: CF as it was
-    void inc8(nfs::u8 before)
-    {
-        const nfs::u8 result = nfs::u8(before + 1);
-        of = before == 0x7f;
-        zf = !result;
-        sf = result >> 7;
-        set = true;
-    }
-    // sar by 2..31: CF the last bit out, OF as it was
-    void sar(nfs::u32 value, unsigned count)
-    {
-        cf = (nfs::s32(value) >> (count - 1)) & 1;
-        const nfs::u32 result = nfs::u32(nfs::s32(value) >> count);
-        zf = !result;
-        sf = result >> 31;
-        set = true;
-    }
-    // The flags a callee left, for an inc or dec that keeps CF.
-    // A callee's flags are not handed back (a callee leaves none): the code's own stay.
-    void load(const nfs::ThreadState&) { set = false; }
-    void store(nfs::ThreadState&) { set = false; }
-};
-
-/* The registers as the code has them between its calls -- what the ts's eax, edx, ebx, ecx, esi, edi and ebp held while this
- * file's functions ran under the game's addresses -- one set for each guest thread: a thunk takes them from its arguments
- * (RegisterImage) and gives them back as they stand when it returns; a call of the game's code hands them on and takes
- * back what the callee left. */
-// One image for this file and native_graphics.cpp / native_render.cpp alike: the code hands its registers between
-// the two (the pass in ebx, the record in esi) as the game's did through the machine's.
-thread_local nfs::Args& g = guest::registerImage();
-
-class RegisterImage
-{
-public:
-    /* The image is the thunk's arguments while it runs.  Called with an Args of its own (from outside these files), the
-     * image a caller here was working with is kept aside and put back after, as the registers' values that caller holds;
-     * called with the image itself (this file's calls), nothing to do. */
-    explicit RegisterImage(nfs::Args& args) : args(args), own(&args != &g)
-    {
-        if (own)
-        {
-            outer = g;
-            g = args;
-        }
-    }
-    ~RegisterImage()
-    {
-        if (own)
-        {
-            args = g;
-            g = outer;
-        }
-    }
-    RegisterImage(const RegisterImage&) = delete;
-    RegisterImage& operator=(const RegisterImage&) = delete;
-
-private:
-    nfs::Args& args;
-    const bool own;
-    nfs::Args outer;
-};
-
-/* What the registers' guard kept of them: ebx, ecx, edx, esi, edi and ebp of the image, and esp, back as they were
- * when it goes. */
-class Kept
-{
-public:
-    explicit Kept(nfs::ThreadState& ts)
-        : ts_(ts), ebx_(g.ebx), ecx_(g.ecx), edx_(g.edx), esi_(g.esi), edi_(g.edi), ebp_(g.ebp), esp_(ts.sp)
-    {
-    }
-    ~Kept()
-    {
-        g.ebx = ebx_;
-        g.ecx = ecx_;
-        g.edx = edx_;
-        g.esi = esi_;
-        g.edi = edi_;
-        g.ebp = ebp_;
-        ts_.sp = esp_;
-    }
-    Kept(const Kept&) = delete;
-    Kept& operator=(const Kept&) = delete;
-
-private:
-    nfs::ThreadState& ts_;
-    nfs::u32 ebx_, ecx_, edx_, esi_, edi_, ebp_, esp_;
-};
-
-/* A call of the game's code as the game's code makes one: a slot for the return address, then the callee's thunk with
- * the image's registers; its eax comes into g.eax and what it left in the others back into g, and esp is as its ret leaves
- * it (the words the code pushed for it taken off) -- guest::pointerCall restores esp, which these callers cannot have, so
- * only a callee that is no thunk goes through it.  False when the game is shutting down, as the game's code then
- * returns at once. */
-bool call(nfs::App* app, nfs::ThreadState& ts, nfs::u32 address)
-{
-    const nfs::ThunkPtr thunk = app->thunkAt(address);
-    if (!thunk)
-    {
-        const std::optional<nfs::u32> eax = guest::pointerCall(app, ts, address, g);
-        if (!eax)
-            return false;
-        g.eax = *eax;
-        return true;
-    }
-    ts.sp -= 4;
-    const nfs::u32 eax = thunk(app, ts, g);
-    if (ts.terminate)
-        return false;
-    g.eax = eax;
-    return true;
-}
-
-/* Guest memory as the natives read and write it. */
+/* Arena memory as the natives read and write it. */
 struct Memory
 {
     nfs::App* app;
@@ -399,69 +187,40 @@ inline double fild32(const Memory& m, nfs::u32 address)
     return double(nfs::s32(m.word(address)));
 }
 
-/* The registers the game's code works the screen with: they come out of
- * these helpers as its copies of them leave them. */
-struct Registers
-{
-    nfs::u32 eax, ebx, ecx, edx, esi, edi;
-};
-
 /* A point in view space (x, y, z floats at `s`) onto the screen as a vertex
- * at `v`: z of 0 taken as 2^-16 (written back), 1/z at `inverse` and at +0xc,
+ * at `v` (eight words): z of 0 taken as 2^-16 (written back), 1/z at `inverse` and at +0xc,
  * x, y scaled ([0x56009c], [0x5600a0]) and centred ([0x5600a4], [0x5600a8]),
- * z's bits at +8.  As sub_47a1f0 and sub_4946e0 write it inline;
- * leaves edx with z's bits. */
-void projectPoint(const Memory& m, nfs::u32 s, nfs::u32 inverse, nfs::u32 v, Registers& r)
+ * z's bits at +8.  As 0x4946e0 writes it inline. */
+void projectPoint(const Memory& m, float* s, float& inverse, nfs::u32* v)
 {
-    if (!(m.word(s + 8) & 0x7fffffff))
-        m.word(s + 8, 0x37800080);
-    m.store(inverse, M::div(1.0, m.load(s + 8)));
-    const double x = M::mul(m.load(0x56009c), m.load(inverse));
-    const double y = M::mul(m.load(0x5600a0), m.load(inverse));
-    m.word(v + 0xc, m.word(inverse));
-    const double screenY = M::mul(y, m.load(s + 4));
-    const double screenX = M::mul(x, m.load(s));
-    r.edx = m.word(s + 8);
-    m.store(v, M::add(screenX, m.load(0x5600a4)));
-    m.word(v + 8, r.edx);
-    m.store(v + 4, M::add(screenY, m.load(0x5600a8)));
-}
-
-/* A call with the registers held in `r`, which get what the callee leaves. */
-bool callWithRegisters(nfs::App* app, nfs::ThreadState& ts, IntegerFlags& flags, Registers& r, nfs::u32 ebp,
-                       nfs::u32 esp, nfs::u32 target)
-{
-    flags.store(ts);
-    g.eax = r.eax;
-    g.ebx = r.ebx;
-    g.ecx = r.ecx;
-    g.edx = r.edx;
-    g.esi = r.esi;
-    g.edi = r.edi;
-    g.ebp = ebp;
-    ts.sp = esp;
-    if (!call(app, ts, target))
-        return false;
-    r = { g.eax, g.ebx, g.ecx, g.edx, g.esi, g.edi };
-    flags.load(ts);
-    return true;
+    nfs::u32 zBits;
+    std::memcpy(&zBits, &s[2], sizeof zBits);
+    if (!(zBits & 0x7fffffff))
+        s[2] = asFloat(0x37800080);
+    inverse = float(M::div(1.0, double(s[2])));
+    const double x = M::mul(m.load(0x56009c), double(inverse));
+    const double y = M::mul(m.load(0x5600a0), double(inverse));
+    v[3] = asBits(inverse);
+    const double screenY = M::mul(y, double(s[1]));
+    const double screenX = M::mul(x, double(s[0]));
+    const nfs::u32 z = asBits(s[2]);
+    v[0] = asBits(float(M::add(screenX, m.load(0x5600a4))));
+    v[2] = z;
+    v[1] = asBits(float(M::add(screenY, m.load(0x5600a8))));
 }
 
 /* The HUD's border width in pixels: the screen's width times [k0] and [k1]
  * (4/640), as fistp rounds it.  The width is the 4:3 one hudReferenceWidth
  * gives (a port, the port's HUD scale change, in place of [0x7cdac8]). */
-nfs::u32 hudBorder(nfs::App* app, nfs::ThreadState& ts, nfs::u32 k0, nfs::u32 k1)
+nfs::u32 hudBorder(nfs::App* app, nfs::u32 k0, nfs::u32 k1)
 {
     const Memory m{app};
     const double width = double(nfs::s32(hudReferenceWidth(app)));
     return nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(M::mul(M::mul(width, m.load(k0)), m.load(k1)))));
 }
 
-/* The typed natives' words (plan step 5): a core with named parameters that keeps its locals in
- * C++, and a thunk under the game's name that takes the registers and leaves them, the flags
- * and the x87 as the game's code does. */
+/* The typed natives' words: a core with named parameters that keeps its locals in C++ and gives back its result. */
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 using nfs::u32;
 using nfs::u8;
 using i32 = std::int32_t;
@@ -470,6 +229,12 @@ u32 at(App* app, u32 address) { return app->getMemory<u32>(address); }
 void put(App* app, u32 address, u32 value) { app->getMemory<u32>(address) = value; }
 u8 byteAt(App* app, u32 address) { return app->getMemory<u8>(address); }
 void putByte(App* app, u32 address, u8 value) { app->getMemory<u8>(address) = value; }
+// `count` words of a C++ table to `to` in the arena.
+void putWords(App* app, u32 to, const u32* words, u32 count)
+{
+    for (u32 k = 0; k < count; ++k)
+        put(app, to + 4 * k, words[k]);
+}
 
 // The driver's abilities (THRASH_about's): bit 0x40 a driver drawing with alpha, 6 others.
 constexpr u32 kDriverAbilities = 0x7a3a58;
@@ -485,101 +250,6 @@ u32 darkened(u32 colour, u32 scale)
     return (alphaGreen & 0xff00ff00) | ((redBlue >> 8) & 0xff00ff);
 }
 
-/* The caller's registers as a thunk found them, for those the original pushes on entry and
- * pops before its ret: restore() gives back the ones named and returns past the return address
- * and `popped` bytes of arguments. */
-class Entry
-{
-public:
-    enum : unsigned { kEbx = 1, kEcx = 2, kEdx = 4, kEsi = 8, kEdi = 16, kEbp = 32 };
-    explicit Entry(const ThreadState& ts)
-        : esp(ts.sp), saved{g.ebx, g.ecx, g.edx, g.esi, g.edi, g.ebp}
-    {
-    }
-    void restore(ThreadState& ts, unsigned which, u32 popped = 0) const
-    {
-        u32* const registers[] = {&g.ebx, &g.ecx, &g.edx, &g.esi, &g.edi, &g.ebp};
-        for (unsigned k = 0; k < 6; ++k)
-            if (which & (1u << k))
-                *registers[k] = saved[k];
-        ts.sp = esp + 4 + popped;
-    }
-    const u32 esp;  // the return address's
-
-private:
-    u32 saved[6];
-};
-
-/* A call by address with ebp at the original's frame and esp as deep as its is there; the
- * registers the original has at the call are set by each callee's helper, every other one is as
- * the caller left it.  False when the game stopped. */
-bool callIn(App* app, ThreadState& ts, u32 frame, u32 esp, u32 target)
-{
-    g.ebp = frame;
-    ts.sp = esp;
-    return call(app, ts, target);
-}
-
-/* The functions the register code below calls whose results come back on st(0), where they have a
- * typed core (plan step 1): in the game the core as C++, the registers, the flags and esp left as
- * the call by address leaves them and the result handed back.  Each takes
- * what callWithRegisters takes and moves esp on as the call does; nullopt when the game stopped. */
-// What callWithRegisters hands a callee: the flags, the registers, ebp and esp.
-void handOver(ThreadState& ts, IntegerFlags& flags, const Registers& r, u32 ebp, u32 esp)
-{
-    flags.store(ts);
-    g.eax = r.eax;
-    g.ebx = r.ebx;
-    g.ecx = r.ecx;
-    g.edx = r.edx;
-    g.esi = r.esi;
-    g.edi = r.edi;
-    g.ebp = ebp;
-    ts.sp = esp;
-}
-
-// __CHP (0x4dfd56) on `value`, handed it on st(0): watcom::clib::chop, which leaves all else as it was.
-std::optional<double> chopValue(App* app, ThreadState& ts, IntegerFlags& flags, Registers& r, u32 ebp, u32& esp,
-                                double value)
-{
-    handOver(ts, flags, r, ebp, esp);
-    const double whole = guest::direct<0x4dfd56, watcom::clib::chop>(app, ts, value);
-    flags.load(ts);
-    return whole;
-}
-
-/* A core of the `words` words the code pushes (stdcall) whose result the code takes off st(0), run as
- * C++ by `core` (handed the first two words): the registers (eax too), the flags and ebp as the call
- * by address leaves them, esp past the words. */
-template <typename Core>
-std::optional<double> pushedValueOf(App* app, ThreadState& ts, IntegerFlags& flags, const Registers& r, u32 ebp,
-                                    u32& esp, u32 words, Core core)
-{
-    handOver(ts, flags, r, ebp, esp);
-    std::optional<double> value;
-    try
-    {
-        value = core(app->getMemory<u32>(esp), app->getMemory<u32>(esp + 4));
-    }
-    catch (const fe::Terminated&)
-    {
-    }
-    if (!value || ts.terminate)
-        return std::nullopt;
-    esp += 4 * words;
-    flags.load(ts);
-    return value;
-}
-
-// sub_4d1390, the scale pushed: port_text's textScaleSet, which leaves all else (eax too) as it was;
-// the scale before it, which the code drops (fstp st(0)).
-bool textScalePushed(App* app, ThreadState& ts, IntegerFlags& flags, Registers& r, u32 ebp, u32& esp)
-{
-    return pushedValueOf(app, ts, flags, r, ebp, esp, 1, [&](u32 scale, u32) {
-        return guest::direct<0x4d1390, port::text::textScaleSet>(app, ts, scale);
-    }).has_value();
-}
-
 }
 
 namespace render
@@ -589,33 +259,18 @@ namespace render
 namespace
 {
 
-/* ---- Calls out to a typed core (plan step 7) ----
- * The callee's typed core through guest::direct (native_guest.h).  What the callee reads reaches it as parameters -- the register arguments and the stack
- * words it takes (in the order its core takes them) -- so nothing is set in a register or pushed for it;
- * only ebp and esp are put where the original has them at the call (`frame`, `esp`: esp before the words
- * would be pushed), the other registers as the caller has them, which the callee keeps.  A word the callee
- * takes as a float is handed as its bits.  False when the game stopped; the callee's eax, where the core
- * returns one, is left in g.eax for the code that reads it after the call. */
+/* ---- Calls out to a typed core ----
+ * Another file's typed core called as C++ with the words the callee's call hands it: the register arguments and then
+ * the words its call pushes, in the order its core takes them.  A word the callee takes as a float is handed as its
+ * bits; the core's own result comes back. */
 template <typename F>
-struct CoreSignature;
+struct CoreCall;
 template <typename R, typename... P>
-struct CoreSignature<R (*)(App*, ThreadState&, P...)>
+struct CoreCall<R (*)(App*, P...)>
 {
     static constexpr std::size_t count = sizeof...(P);
-    template <std::size_t I>
-    using type = std::tuple_element_t<I, std::tuple<P...>>;
-};
-template <typename R, typename... P>
-struct CoreSignature<R (*)(App*, const ThreadState&, P...)> : CoreSignature<R (*)(App*, ThreadState&, P...)>
-{
-};
-// A core that takes no context (its arguments only).
-template <typename R, typename... P>
-struct CoreSignature<R (*)(App*, P...)>
-{
-    static constexpr std::size_t count = sizeof...(P);
-    template <std::size_t I>
-    using type = std::tuple_element_t<I, std::tuple<P...>>;
+    template <auto Core, std::size_t... I>
+    static decltype(auto) run(App* app, const u32* words, std::index_sequence<I...>);
 };
 
 template <typename T>
@@ -627,147 +282,42 @@ inline T coreArgument(u32 word)
         return static_cast<T>(word);
 }
 
-inline bool coreStored(ThreadState&, bool done) { return done; }
-inline bool coreStored(ThreadState& ts, u32 eax)
+template <typename R, typename... P>
+template <auto Core, std::size_t... I>
+decltype(auto) CoreCall<R (*)(App*, P...)>::run(App* app, const u32* words,
+                                                              std::index_sequence<I...>)
 {
-    g.eax = eax;
-    return true;
-}
-inline bool coreStored(ThreadState& ts, std::int32_t eax) { return coreStored(ts, u32(eax)); }
-template <typename T>
-inline bool coreStored(ThreadState& ts, const std::optional<T>& result)
-{
-    if (!result)
-        return false;
-    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>)
-        g.eax = u32(*result);
-    return true;
+    return Core(app, coreArgument<P>(words[I])...);
 }
 
-template <u32 Address, auto Core, bool StoreEax, std::size_t... I>
-bool coreCallWords(App* app, ThreadState& ts, u32 frame, u32 esp, const u32* words, std::index_sequence<I...>)
+template <auto Core, typename... V>
+decltype(auto) wordCall(App* app, V... values)
 {
-    using Signature = CoreSignature<std::decay_t<decltype(Core)>>;
-    const Kept kept(ts);
-    g.ebp = frame;
-    ts.sp = esp;
-    try
-    {
-    using Result = decltype(guest::direct<Address, Core>(app, ts, coreArgument<typename Signature::template type<I>>(words[I])...));
-    if constexpr (std::is_void_v<Result>)
-    {
-        guest::direct<Address, Core>(app, ts, coreArgument<typename Signature::template type<I>>(words[I])...);
-        return !ts.terminate;
-    }
-    else
-    {
-        const Result result = guest::direct<Address, Core>(app, ts, coreArgument<typename Signature::template type<I>>(words[I])...);
-        if (ts.terminate)
-            return false;
-        if constexpr (StoreEax)
-            return coreStored(ts, result);
-        else
-            return true;
-    }
-    }
-    catch (const fe::Terminated&)  // a menu core's stop, as its thunk (fe::runThunk) takes it
-    {
-        return false;
-    }
-}
-
-template <u32 Address, auto Core, typename... V>
-bool coreAt(App* app, ThreadState& ts, u32 frame, u32 esp, V... values)
-{
-    using Signature = CoreSignature<std::decay_t<decltype(Core)>>;
-    static_assert(sizeof...(V) == Signature::count, "the call hands the callee what its ByAddress lists");
+    using Call = CoreCall<std::decay_t<decltype(Core)>>;
+    static_assert(sizeof...(V) == Call::count, "the call hands the callee what its ByAddress lists");
     const u32 words[] = {u32(values)..., 0};
-    return coreCallWords<Address, Core, true>(app, ts, frame, esp, words, std::make_index_sequence<sizeof...(V)>{});
-}
-
-/* coreAt for a core whose result is not what the code reads in eax (sub_41aaf0's and sub_420230's is edx, which
- * nothing reads after them): eax is left as it was. */
-template <u32 Address, auto Core, typename... V>
-bool coreAtKeepingEax(App* app, ThreadState& ts, u32 frame, u32 esp, V... values)
-{
-    using Signature = CoreSignature<std::decay_t<decltype(Core)>>;
-    static_assert(sizeof...(V) == Signature::count, "the call hands the callee what its ByAddress lists");
-    const u32 words[] = {u32(values)..., 0};
-    return coreCallWords<Address, Core, false>(app, ts, frame, esp, words, std::make_index_sequence<sizeof...(V)>{});
-}
-
-/* A call by address as the original makes it: ebp at its frame, esp as deep as its is there,
- * `registers` into eax, edx, ebx and ecx in turn (the callee's register arguments); after it
- * every register but eax as it was before.  False when the game stopped. */
-bool callAt(App* app, ThreadState& ts, u32 frame, u32 esp, u32 target, std::initializer_list<u32> registers = {})
-{
-    const Kept kept(ts);
-    u32* const into[] = {&g.eax, &g.edx, &g.ebx, &g.ecx};
-    unsigned i = 0;
-    for (const u32 value : registers)
-        *into[i++] = value;
-    return callIn(app, ts, frame, esp, target);
-}
-
-/* sprintf (0x4df690) at the original's depth: `buffer` and `format` and the words after them, `esp` the stack
- * pointer before those words were pushed (they are handed on as parameters). */
-bool sprintfAt(App* app, ThreadState& ts, u32 frame, u32 esp, u32 buffer, u32 format, guest::Words words)
-{
-    const Kept kept(ts);
-    g.ebp = frame;
-    ts.sp = esp;
-    guest::direct<0x4df690, watcom::clib::sprintf>(app, ts, buffer, format, words);
-    return !ts.terminate;
-}
-
-/* callAt for a callee that also takes a pointer in esi (sub_479100, sub_49c470, sub_4c7380,
- * sub_420230, sub_420650, sub_448330: their code reads it), esi as it was after it. */
-bool callAtEsi(App* app, ThreadState& ts, u32 frame, u32 esp, u32 target, u32 esi,
-               std::initializer_list<u32> registers = {})
-{
-    const Kept kept(ts);
-    g.esi = esi;
-    return callAt(app, ts, frame, esp, target, registers);
-}
-
-/* One of THRASH's exports through the game's pointer to it (guest::driver, thrash_calls.h: the
- * port's driver as C++ where the pointer leads to it), its words
- * pushed from `esp` as the original pushes them: stdcall, every register but eax kept. */
-template <u32 Slot, auto Fn, typename... W>
-std::optional<u32> driverAt(App* app, ThreadState& ts, u32 esp, W... words)
-{
-    const Kept kept(ts);
-    ts.sp = esp;
-    const std::optional<u32> result = guest::driver<Slot, Fn>(app, ts, words...);
-    if (!result)
-        return result;
-    // The export's eax: its result; a void one's leaves eax as it was.
-    if constexpr (std::is_void_v<decltype(Fn(app, ts, u32(words)...))>)
-        return g.eax;
-    else
-        g.eax = *result;
-    return result;
-}
-
-/* sub_4e0090 (simd's vectorDistance) from `from` to `to` at the original's depth, as a call through its pointer
- * (guest::pointerCall): the distance it leaves on the x87's top comes back as the float result; its eax (the difference's
- * address) is left in g.eax, every other register and esp as they were.  nullopt when the game stopped. */
-std::optional<double> distanceAt(App* app, ThreadState& ts, u32 frame, u32 esp, u32 from, u32 to)
-{
-    const Kept kept(ts);
-    ts.sp = esp;
-    nfs::Args registers = g;
-    registers.eax = from;
-    registers.edx = to;
-    registers.ebp = frame;
-    const std::optional<u32> eax = guest::pointerCall(app, ts, 0x4e0090, registers);
-    if (!eax)
-        return std::nullopt;
-    g.eax = *eax;
-    return registers.floatResult;
+    return Call::template run<Core>(app, words, std::make_index_sequence<sizeof...(V)>{});
 }
 
 /* A vertex's clip code from the bits of its 1/z, y and x, as screenCode works it out. */
+u8 clipCode(const Memory& m, const u32* v)
+{
+    const u32 w = v[3];
+    if ((w & 0x80000000) || nfs::s32(w) >= nfs::s32(m.word(0x7d34f8)))
+        return 0x10;
+    u8 code = 0;
+    const u32 y = v[1];
+    if ((y & 0x80000000) || nfs::s32(y) < nfs::s32(m.word(0x7d3504)))
+        code |= 8;
+    else if (nfs::s32(y) > nfs::s32(m.word(0x7d3500)))
+        code |= 4;
+    const u32 x = v[0];
+    if ((x & 0x80000000) || nfs::s32(x) < nfs::s32(m.word(0x7d34fc)))
+        code |= 1;
+    else if (nfs::s32(x) > nfs::s32(m.word(0x7d350c)))
+        code |= 2;
+    return code;
+}
 u8 clipCode(const Memory& m, u32 v)
 {
     const u32 w = m.word(v + 0xc);
@@ -787,128 +337,73 @@ u8 clipCode(const Memory& m, u32 v)
     return code;
 }
 
-/* __CHP (0x4dfd56) on `value` at the original's depth, every register kept: watcom::clib::chop.
- * nullopt when the game stopped. */
-std::optional<double> chopAt(App* app, ThreadState& ts, u32 frame, u32 esp, double value)
+/* __CHP (0x4dfd56) on `value`: crt::chop. */
+double chopOf(App* app, double value)
 {
-    const Kept kept(ts);
-    g.ebp = frame;
-    ts.sp = esp;
-    return guest::direct<0x4dfd56, watcom::clib::chop>(app, ts, value);
+    return crt::chop(app, value);
 }
 
-/* The functions whose results come back on st(0), at the original's depth (`esp` past the words
- * the code pushes for them), every register kept: the core as C++.  nullopt
- * when the game stopped. */
-template <typename Core>
-std::optional<double> resultIn(App* app, ThreadState& ts, u32 frame, u32 esp, Core core)
+// 0x4e01f0 on the vectors `a` and `b`: vertices::dotProduct.
+double dotOf(App* app, u32 a, u32 b)
 {
-    const Kept kept(ts);
-    g.ebp = frame;
-    ts.sp = esp;
-    std::optional<double> value;
-    try
-    {
-        value = core();
-    }
-    catch (const fe::Terminated&)
-    {
-    }
-    if (!value || ts.terminate)
-        return std::nullopt;
-    return value;
+    return vertices::dotProduct(app, a, b);
 }
 
-// The pushed word `i` (0 the last pushed) of a call at `esp`.
-u32 pushedAt(App* app, u32 esp, u32 i) { return at(app, esp + 4 * i); }
-
-// sub_4e01f0 on the vectors `a` and `b`: vertices::dotProduct.
-std::optional<double> dotAt(App* app, ThreadState& ts, u32 frame, u32 esp, u32 a, u32 b)
+// 0x4972f0 on the vector `v`: vertices::normaliseVector, its length.
+double normalisedOf(App* app, u32 v)
 {
-    return resultIn(app, ts, frame, esp, [&]() -> std::optional<double> {
-        return guest::direct<0x4e01f0, vertices::dotProduct>(app, ts, a, b);
-    });
+    return double(vertices::normaliseVector(app, v));
 }
 
-// sub_4972f0 on the vector `v`: vertices::normaliseVector, its length.
-std::optional<double> normalisedAt(App* app, ThreadState& ts, u32 frame, u32 esp, u32 v)
+// 0x4968a0 on the matrix `matrix` and the six floats the call pushes, the last pushed first: vertices::groundHeightAt.
+double groundHeightOf(App* app, u32 matrix, const u32 (&pushed)[6])
 {
-    return resultIn(app, ts, frame, esp, [&]() -> std::optional<double> {
-        return double(guest::direct<0x4972f0, vertices::normaliseVector>(app, ts, v));
-    });
+    return double(vertices::groundHeightAt(app, matrix, asFloat(pushed[0]), asFloat(pushed[1]), asFloat(pushed[2]),
+                                           asFloat(pushed[3]), asFloat(pushed[4]), asFloat(pushed[5])));
 }
 
-// sub_4968a0 on the matrix `matrix` and the six floats pushed (ret 0x18): vertices::groundHeightAt.
-std::optional<double> groundHeightAt(App* app, ThreadState& ts, u32 frame, u32 esp, u32 matrix)
+// 0x4ea930 and 0x4ea950 on the angle pushed: simcameras's sineValue and cosineValue.
+double sineOf(App* app, u32 angle)
 {
-    return resultIn(app, ts, frame, esp, [&]() -> std::optional<double> {
-        const auto pushed = [&](u32 i) { return asFloat(pushedAt(app, esp, i)); };
-        return double(guest::direct<0x4968a0, vertices::groundHeightAt>(app, ts, matrix, pushed(0), pushed(1),
-                                                                         pushed(2), pushed(3), pushed(4), pushed(5)));
-    });
+    return frontend::simcameras::sineValue(app, angle);
 }
-
-// sub_4ea930 and sub_4ea950 on the angle pushed: simd's sineValue and cosineValue.
-std::optional<double> sineAt(App* app, ThreadState& ts, u32 frame, u32 esp)
+double cosineOf(App* app, u32 angle)
 {
-    return resultIn(app, ts, frame, esp, [&]() -> std::optional<double> {
-        return guest::direct<0x4ea930, frontend::simd::sineValue>(app, ts, pushedAt(app, esp, 0));
-    });
+    return frontend::simcameras::cosineValue(app, angle);
 }
-std::optional<double> cosineAt(App* app, ThreadState& ts, u32 frame, u32 esp)
+
+// 0x4ea920 on the float pushed: simviews's squareRootOf.
+double squareRootOf(App* app, u32 value)
 {
-    return resultIn(app, ts, frame, esp, [&]() -> std::optional<double> {
-        return guest::direct<0x4ea950, frontend::simd::cosineValue>(app, ts, pushedAt(app, esp, 0));
-    });
+    return frontend::simviews::squareRootOf(app, value);
 }
 
-// sub_4ea920 on the float pushed: simc's squareRootOf.
-std::optional<double> squareRootAt(App* app, ThreadState& ts, u32 frame, u32 esp)
+// 0x4ea9c0 on the two floats pushed, `last` the one pushed last: simcameras's angleOfFloatsValue.
+double angleOf(App* app, u32 last, u32 first)
 {
-    return resultIn(app, ts, frame, esp, [&]() -> std::optional<double> {
-        return guest::direct<0x4ea920, frontend::simc::squareRootOf>(app, ts, pushedAt(app, esp, 0));
-    });
+    return frontend::simcameras::angleOfFloatsValue(app, last, first);
 }
 
-// sub_4ea9c0 on the two floats pushed (the first last): simd's angleOfFloatsValue.
-std::optional<double> angleAt(App* app, ThreadState& ts, u32 frame, u32 esp)
+/* 0x49d5c0 (all of `model`'s parts) through renderobjects's typed core: the nearest depth it leaves on st(0). */
+double modelDepthAll(App* app, u32 model, const float* matrix1, const float* place1,
+                     const float* matrix2, const float* place2, u32 environment)
 {
-    return resultIn(app, ts, frame, esp, [&]() -> std::optional<double> {
-        return guest::direct<0x4ea9c0, frontend::simd::angleOfFloatsValue>(app, ts, pushedAt(app, esp, 0),
-                                                                            pushedAt(app, esp, 1));
-    });
+    return frontend::renderobjects::modelTransformAll(app, model, matrix1, place1, matrix2, place2, environment).depth;
 }
 
-/* sub_49d5c0 (`all`) or sub_49de20, `registers` its arguments and its words pushed: rendc's as the
- * game's code calls it, the nearest depth it leaves on st(0). */
-std::optional<double> modelDepthAt(App* app, ThreadState& ts, u32 frame, u32 esp, bool all,
-                                   std::initializer_list<u32> registers)
+/* 0x49de20 (part `part` of `model`) through renderobjects's typed core: the nearest depth it leaves on st(0). */
+double modelDepthPart(App* app, u32 model, u32 part, const float* matrix0, const float* place0,
+                      const float* matrix1, const float* place1, const float* matrix2, const float* place2,
+                      u32 environment)
 {
-    const Kept kept(ts);
-    u32* const into[] = {&g.eax, &g.edx, &g.ebx, &g.ecx};
-    unsigned i = 0;
-    for (const u32 value : registers)
-        *into[i++] = value;
-    g.ebp = frame;
-    ts.sp = esp - 4;  // the return address's slot, as call() leaves it
-    nfs::Args handed = g;
-    const std::optional<double> depth = all ? frontend::rendc::modelTransformAllCalled(app, ts, handed)
-                                            : frontend::rendc::modelTransformPartCalled(app, ts, handed);
-    g.eax = handed.eax;
-    return depth;
-}
-
-/* `words` pushed under `esp`, the first pushed first: esp after them. */
-u32 pushWords(App* app, u32 esp, std::initializer_list<u32> words)
-{
-    for (const u32 word : words)
-        put(app, esp -= 4, word);
-    return esp;
+    return frontend::renderobjects::modelTransformPart(app, model, part, matrix0, place0, matrix1, place1, matrix2, place2,
+                                               environment)
+        .depth;
 }
 
 }
 
-/* sub_4bf790: sub_4c1aa0's clipper, a triangle whose corners carry z, cut to
+/* 0x4bf790: 0x4c1aa0's clipper, a triangle whose corners carry z, cut to
  * the view and drawn as a fan of THRASH_drawtri.
  *   eax  its three corners (pointers to the game's 0x20-byte records: x, y at
  *        +0, +4, z at +8, 1/w at +0xc, colour at +0x10, s, t at +0x18, +0x1c);
@@ -931,17 +426,14 @@ u32 pushWords(App* app, u32 esp, std::initializer_list<u32> words)
 namespace
 {
 
-u32 clipByZOf(App* app, ThreadState& ts, u32 corners, u8 clipCodes, u32 codes)
+u32 clipByZOf(App* app, const u32* corners, u8 clipCodes, const u8* codes)
 {
     const Memory m{app};
-    // push ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0xf4; sub ebp, 0x82
-    const nfs::u32 frameEsp = ts.sp - 0x104;
-    const nfs::u32 frameEbp = ts.sp - 0x92;
 
     // The corners copied (rep movsd), each pointer read as its copy starts.
     for (nfs::u32 i = 0; i < 3; ++i)
     {
-        const nfs::u32 from = m.word(corners + 4 * i);
+        const nfs::u32 from = corners[i];
         const nfs::u32 to = 0x7d3510 + 0x20 * i;
         for (nfs::u32 k = 0; k < 0x20; k += 4)
             m.word(to + k, m.word(from + k));
@@ -967,11 +459,11 @@ u32 clipByZOf(App* app, ThreadState& ts, u32 corners, u8 clipCodes, u32 codes)
         m.word(0x7d3564, 0);
     }
 
-    nfs::u32 list = 0x5600c8;    // [ebp+0x56]; codes [ebp+0x52]
-    nfs::u32 outList = 0x7d2db8; // ecx
-    nfs::u32 outCodes = 0x7d0db0; // edx
-    nfs::u32 count = 3;          // ebx
-    nfs::u32 made = 0;           // [ebp+0x4e]
+    nfs::u32 list = 0x5600c8;    // [frameBase+0x56]; codes [frameBase+0x52]
+    nfs::u32 outList = 0x7d2db8;
+    nfs::u32 outCodes = 0x7d0db0;
+    nfs::u32 count = 3;
+    nfs::u32 made = 0;           // [frameBase+0x4e]
 
     auto codeX = [&](nfs::u32 vertex, nfs::u32 code) {
         const double x = m.load(vertex);
@@ -1019,18 +511,18 @@ u32 clipByZOf(App* app, ThreadState& ts, u32 corners, u8 clipCodes, u32 codes)
         nfs::u32 previous = count - 1;
         for (nfs::u32 current = 0; current < count; previous = current++)
         {
-            const nfs::u8 previousCode = m.byte(codes + previous);
+            const nfs::u8 previousCode = codes[previous];
             if (!(previousCode & bit))
             {
                 m.word(outList + 4 * kept, m.word(list + 4 * previous));
                 m.byte(outCodes + kept, previousCode);
                 ++kept;
             }
-            if ((previousCode ^ m.byte(codes + current)) & bit)
+            if ((previousCode ^ codes[current]) & bit)
             {
                 const nfs::u32 vertex = 0x7cf4b0 + made * 0x20;
                 makeVertex(m.word(list + 4 * previous), m.word(list + 4 * current), vertex, outCodes + kept,
-                           m.byte(codes + previous));
+                           codes[previous]);
                 ++made;
                 m.word(outList + 4 * kept, vertex);
                 ++kept;
@@ -1039,7 +531,7 @@ u32 clipByZOf(App* app, ThreadState& ts, u32 corners, u8 clipCodes, u32 codes)
         if (kept < 3)
             return false;
         list = outList;
-        codes = outCodes;
+        codes = &app->getMemory<u8>(outCodes);
         outList += 4 * kept;
         outCodes += kept;
         count = kept;
@@ -1048,7 +540,7 @@ u32 clipByZOf(App* app, ThreadState& ts, u32 corners, u8 clipCodes, u32 codes)
     auto orCodes = [&]() {
         clipCodes = 0;
         for (nfs::u32 i = count; i-- > 0;)
-            clipCodes |= m.byte(codes + i);
+            clipCodes |= codes[i];
     };
 
     if (clipCodes & 0x10)
@@ -1174,43 +666,28 @@ u32 clipByZOf(App* app, ThreadState& ts, u32 corners, u8 clipCodes, u32 codes)
                 skip = skip || (m.word(vertex + field) | 0x80000000) == 0xffc00000;
         if (skip)
             continue;
-        if (!driverAt<thrash::kThrashDrawTri, &port::driver::drawTri>(app, ts, frameEsp, first, b, c).has_value())
-            return 0;
+        port::driver::drawTri(app, first, b, c);
     }
     return drawn;
 }
 
 }
 
-// sub_4bf790 by address: the corners in eax, their codes or-ed in bl, the codes in edx.
-nfs::u32 clipByZ(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    const u32 drawn = clipByZOf(app, ts, g.eax, u8(g.ebx), g.edx);
-    if (ts.terminate)
-        return g.eax;
-    g.eax = drawn;
-    ts.sp += 4;
-    return g.eax;
-}
-
-/* sub_4c20e0: a quad (eax, edx, ebx, ecx: a, b, c, d) whose corners carry z,
- * to the screen -- as sub_4c12e0 is for the clipper of sub_4c2cd0, here for
- * sub_4bf790's.  Nothing when the four share a clip bit (the byte at +0x14);
+/* 0x4c20e0: a quad (eax, edx, ebx, ecx: a, b, c, d) whose corners carry z,
+ * to the screen -- as 0x4c12e0 is for the clipper of 0x4c2cd0, here for
+ * 0x4bf790's.  Nothing when the four share a clip bit (the byte at +0x14);
  * THRASH_drawquad ([0x9ef94c]) when none has one; otherwise triangles a b c
- * and a c d, each skipped when its corners share a bit, clipped by sub_4bf790
+ * and a c d, each skipped when its corners share a bit, clipped by 0x4bf790
  * when one has one, else drawn by THRASH_drawtri ([0x9ef974]).  A corner
- * drawn gets its depth from 1/z (65535 for a z of 0) as sub_4c1aa0's do,
+ * drawn gets its depth from 1/z (65535 for a z of 0) as 0x4c1aa0's do,
  * +0x14 cleared and 1/w held to 0..1; nothing is drawn of a quad or triangle
  * with an indefinite in a corner's x, y, depth, 1/w, s or t. */
-nfs::u32 quadByZ(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+void quadByZOf(App* app, u32 a, u32 b, u32 c, u32 d)
+{
     const Memory m{app};
-    // push esi, edi, ebp; mov ebp, esp; sub esp, 0xdc; sub ebp, 0x82
-    const nfs::u32 frameEbp = ts.sp - 0x8e;
-    const nfs::u32 frameEsp = ts.sp - 0xe8;
-    const nfs::u32 a = g.eax, b = g.edx, c = g.ebx, d = g.ecx;
 
     // A corner as THRASH takes it: its depth, +0x14 cleared, 1/w held to 0..1.
     auto corner = [&](nfs::u32 v) {
@@ -1233,28 +710,24 @@ nfs::u32 quadByZ(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                     return true;
         return false;
     };
-    auto leave = [&]() -> nfs::u32 { ts.sp += 4; return g.eax; };
 
-    m.word(frameEbp + 0x7e, d);
+    // The four codes, and the clipper's list of corners, as the code keeps them in its frame.
     const nfs::u8 ca = m.byte(a + 0x14), cb = m.byte(b + 0x14), cc = m.byte(c + 0x14), cd = m.byte(d + 0x14);
-    m.byte(frameEbp - 0x46, ca);
-    m.byte(frameEbp - 0x45, cb);
-    m.byte(frameEbp - 0x44, cc);
-    m.byte(frameEbp - 0x43, cd);
+    nfs::u8 codes[4] = { ca, cb, cc, cd };
+    u32 corners[3];
 
     const nfs::u8 threeShared = ca & cb & cc;
     if (cd & threeShared)
-        return leave();
+        return;
     const nfs::u8 threeAny = ca | cb | cc;
     if (!(cd | threeAny))
     {
         for (const nfs::u32 v : { a, b, c, d })
             corner(v);
         if (anyIndefinite({ a, b, c, d }))
-            return leave();
-        if (!driverAt<thrash::kThrashDrawQuad, &port::driver::drawQuad>(app, ts, frameEsp, a, b, c, d).has_value())
-            return g.eax;
-        return leave();
+            return;
+        port::driver::drawQuad(app, a, b, c, d);
+        return;
     }
 
     // Triangle a b c.
@@ -1262,50 +735,47 @@ nfs::u32 quadByZ(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     {
         if (threeAny)
         {
-            m.word(frameEbp - 0x5a, a);
-            m.word(frameEbp - 0x56, b);
-            m.word(frameEbp - 0x52, c);
-            if (!coreAt<0x4bf790, render::clippedByZ>(app, ts, frameEbp, frameEsp, frameEbp - 0x5a, frameEbp - 0x46, threeAny))
-                return g.eax;
+            corners[0] = a;
+            corners[1] = b;
+            corners[2] = c;
+            render::clippedByZ(app, corners, codes, threeAny);
         }
         else
         {
             for (const nfs::u32 v : { a, b, c })
                 corner(v);
-            if (!anyIndefinite({ a, b, c })
-                && !driverAt<thrash::kThrashDrawTri, &port::driver::drawTri>(app, ts, frameEsp, a, b, c).has_value())
-                return g.eax;
+            if (!anyIndefinite({ a, b, c }))
+                port::driver::drawTri(app, a, b, c);
         }
     }
 
-    // Triangle a c d, the codes read back from the frame.
-    const nfs::u8 ta = m.byte(frameEbp - 0x46), tc = m.byte(frameEbp - 0x44), td = m.byte(frameEbp - 0x43);
+    // Triangle a c d, the codes read back.
+    const nfs::u8 ta = codes[0], tc = codes[2], td = codes[3];
     if (ta & tc & td)
-        return leave();
+        return;
     const nfs::u8 any2 = ta | tc | td;
     if (any2)
     {
         // The clipper's list and codes: a, c, d.
-        m.word(frameEbp - 0x5a, a);
-        m.word(frameEbp - 0x52, d);
-        m.byte(frameEbp - 0x45, m.byte(frameEbp - 0x44));
-        m.byte(frameEbp - 0x44, m.byte(frameEbp - 0x43));
-        m.word(frameEbp - 0x56, c);
-        if (!coreAt<0x4bf790, render::clippedByZ>(app, ts, frameEbp, frameEsp, frameEbp - 0x5a, frameEbp - 0x46, any2))
-            return g.eax;
-        return leave();
+        corners[0] = a;
+        corners[2] = d;
+        codes[1] = codes[2];
+        codes[2] = codes[3];
+        corners[1] = c;
+        render::clippedByZ(app, corners, codes, any2);
+        return;
     }
     for (const nfs::u32 v : { a, c, d })
         corner(v);
     if (anyIndefinite({ a, c, d }))
-        return leave();
-    if (!driverAt<thrash::kThrashDrawTri, &port::driver::drawTri>(app, ts, frameEsp, a, c, d).has_value())
-        return g.eax;
-    leave();
-    return g.eax;
+        return;
+    port::driver::drawTri(app, a, c, d);
+    return;
 }
 
-/* sub_433e30: the triangles of a polygon list that carry colours of their
+}
+
+/* 0x433e30: the triangles of a polygon list that carry colours of their
  * own, from the record in eax while the next is a triangle too (type 3).  A
  * record: the next at +0, its flags at +7, its corners at +8, +0xc, +0x10;
  * for the first pass (flag 0x80) their colours at +0x40.., the texture at
@@ -1315,29 +785,22 @@ nfs::u32 quadByZ(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
  * (state 1, kept in [0x554e54]) and the blending (state 0x68, kept in
  * [0x554e58]: off for the first pass, on for the second).  A triangle with
  * no clip code goes to THRASH_drawtri -- in the first pass with each
- * corner's depth worked out from its 1/w as sub_4c11b0 does it -- the rest
- * to sub_4c11b0.  Returns the record it stopped at (0 at the end) in eax. */
-nfs::u32 colouredTriangles(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * corner's depth worked out from its 1/w as 0x4c11b0 does it -- the rest
+ * to 0x4c11b0.  Returns the record it stopped at (0 at the end) in eax. */
+u32 colouredTrianglesOf(App* app, u32 record)
 {
-    const RegisterImage image(args);
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0xc
-    const nfs::u32 ebp = ts.sp - 24;
-    const nfs::u32 frameEsp = ts.sp - 36;
-    nfs::u32 record = g.eax;
 
-    auto setState = [&](nfs::u32 state, nfs::u32 value) {
-        return driverAt<thrash::kThrashSetState, &port::driver::setState>(app, ts, frameEsp, state, value).has_value();
-    };
+    auto setState = [&](nfs::u32 state, nfs::u32 value) { port::driver::setState(app, state, value); };
     auto setBlending = [&](nfs::u32 on) {
         if (m.word(0x554e58) == on)
-            return true;
+            return;
         m.word(0x554e58, on);
-        return setState(0x68, on);
+        setState(0x68, on);
     };
     /* One pass's colours, s, t and texture: colours from `colours`, the
      * texture's record field at `texture`, s, t from `st` on. */
-    auto prepare = [&](nfs::u32 colours, nfs::u32 texture, nfs::u32 st) -> bool {
+    auto prepare = [&](nfs::u32 colours, nfs::u32 texture, nfs::u32 st) {
         for (nfs::u32 i = 0; i < 3; ++i)
             m.word(m.word(record + 8 + 4 * i) + 0x10, m.word(record + colours + 4 * i));
         const nfs::u32 handle = m.word(record + texture);
@@ -1350,24 +813,25 @@ nfs::u32 colouredTriangles(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             }
         const nfs::u32 kept = handle ? m.word(record + texture) : 0;
         if (m.word(0x554e54) == kept)
-            return true;
+            return;
         m.word(0x554e54, kept);
-        return setState(1, kept);
+        setState(1, kept);
     };
-    // The triangle to THRASH_drawtri, or to sub_4c11b0 when `clipped`.
+    // The triangle to THRASH_drawtri, or to 0x4c11b0 when `clipped`.
     auto draw = [&](bool clipped) {
         const nfs::u32 a = m.word(record + 8), b = m.word(record + 0xc), c = m.word(record + 0x10);
         if (clipped)
-            return coreAt<0x4c11b0, vertices::triangleClipped>(app, ts, ebp, frameEsp, a, b, c);
-        return driverAt<thrash::kThrashDrawTri, &port::driver::drawTri>(app, ts, frameEsp, a, b, c).has_value();
+            wordCall<vertices::triangleClipped>(app, a, b, c);
+        else
+            port::driver::drawTri(app, a, b, c);
     };
 
     for (;;)
     {
         if (m.byte(record + 7) & 0x80)
         {
-            if (!setBlending(0) || !prepare(0x40, 0x18, 0x20))
-                return g.eax;
+            setBlending(0);
+            prepare(0x40, 0x18, 0x20);
             bool clipped = false;
             for (const nfs::u32 corner : { 8u, 0xcu, 0x10u })
                 clipped = clipped || m.word(m.word(record + corner) + 0x14) != 0;
@@ -1386,144 +850,140 @@ nfs::u32 colouredTriangles(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                     m.store(at + 8, M::add(m.load(0x560098), m.load(at + 8)));
                 }
             }
-            if (!draw(clipped))
-                return g.eax;
+            draw(clipped);
         }
 
         if (m.byte(record + 7) & 0x40)
         {
-            if (!setBlending(1) || !prepare(0x74, 0x50, 0x54))
-                return g.eax;
+            setBlending(1);
+            prepare(0x74, 0x50, 0x54);
             bool clipped = false;
             for (const nfs::u32 corner : { 8u, 0xcu, 0x10u })
                 clipped = clipped || m.byte(m.word(record + corner) + 0x14) != 0;
-            if (!draw(clipped))
-                return g.eax;
+            draw(clipped);
         }
 
         record = m.word(record);
         if (!record || nfs::u16(m.word(record + 4)) != 3)
             break;
     }
-    g.eax = record;
-    ts.sp += 4;
-    return g.eax;
+    return record;
 }
 
-/* sub_47a190: the sky of a view (eax).  Unless [0x55d2a4], sub_479ed0 first;
+/* 0x47a190: the sky of a view (eax).  Unless [0x55d2a4], 0x479ed0 first;
  * then, unless [0x6fbc2c] is 1 or the view's kind (its first word, the
  * mirror's as the main view's where the port draws it in full) is 1 -- when
- * [0x55d154] gets [0x7d3684] -- the sky by sub_47b850 and, with [0x55d260],
- * sub_4946e0; with [0x55d2a4], sub_479ed0 after, each handed the view. */
-nfs::u32 sky(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * [0x55d154] gets [0x7d3684] -- the sky by 0x47b850 and, with [0x55d260],
+ * 0x4946e0; with [0x55d2a4], 0x479ed0 after, each handed the view. */
+namespace
 {
-    const RegisterImage image(args);
-    const Memory m{app};
-    // push edx, ebp; mov ebp, esp
-    const nfs::u32 ebp = ts.sp - 8;
-    const nfs::u32 view = g.eax;
 
-    if (m.word(0x55d2a4) == 0 && !coreAt<0x479ed0, frontend::renda::sun>(app, ts, ebp, ebp, view))
-        return g.eax;
+// 0x47a190's work for the view `view`.
+void skyOf(App* app, u32 view)
+{
+    const Memory m{app};
+
+    if (m.word(0x55d2a4) == 0)
+        wordCall<frontend::rendersky::sun>(app, view);
     // port (apply_mirror_detail): clouds and lightning in the mirror too
     if (gameSettings(app).skyDetail == 1 || mirrorAsMain(m.word(view)) == 1)
         m.word(0x55d154, m.word(0x7d3684));
-    else if (!coreAt<0x47b850, render::skyDomeDrawn>(app, ts, ebp, ebp, view)
-             || (m.word(0x55d260) != 0 && !coreAt<0x4946e0, render::lightningDrawn>(app, ts, ebp, ebp, view)))
-        return g.eax;
-    if (m.word(0x55d2a4) != 0 && !coreAt<0x479ed0, frontend::renda::sun>(app, ts, ebp, ebp, view))
-        return g.eax;
-    ts.sp += 4;
-    return g.eax;
+    else
+    {
+        wordCall<render::skyDomeDrawn>(app, view);
+        if (m.word(0x55d260) != 0)
+            wordCall<render::lightningDrawn>(app, view);
+    }
+    if (m.word(0x55d2a4) != 0)
+        wordCall<frontend::rendersky::sun>(app, view);
 }
 
-/* sub_47a880: a view's sky, from the pass in eax; the 8 bytes sub_479100
+}
+
+/* 0x47a880: a view's sky, from the pass in eax; the 8 bytes 0x479100
  * leaves at its frame's -0x10 go to esi's address, returned in eax.  The
  * level of detail is (1 - [0x55d268]) * [0x55d1c8] * [0x53b2f8] rounded; then
- * sub_478dc0 (two outputs on the stack), sub_479080, sub_478e10, sub_470b70,
- * and unless sub_47a4c0 says the view has none: for a view of kind 1 (the
+ * 0x478dc0 (two outputs on the stack), 0x479080, 0x478e10, 0x470b70,
+ * and unless 0x47a4c0 says the view has none: for a view of kind 1 (the
  * mirror's as the main view's where the port draws it in full) the dome by
- * sub_47a1f0 or else sub_4790d0, and unless [0x6fbc2c] is 2 the rest --
- * sub_479680, sub_4790d0 at that level, sub_470b20, the sky's parts
- * (sub_47a190), sub_4799d0, sub_479b90 with [0x55d160], sub_4790d0,
- * sub_470ad0.  Everything goes through those calls; esi is left past the 8
+ * 0x47a1f0 or else 0x4790d0, and unless [0x6fbc2c] is 2 the rest --
+ * 0x479680, 0x4790d0 at that level, 0x470b20, the sky's parts
+ * (0x47a190), 0x4799d0, 0x479b90 with [0x55d160], 0x4790d0,
+ * 0x470ad0.  Everything goes through those calls; esi is left past the 8
  * bytes it copies. */
-nfs::u32 viewSky(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x47a880's work for the pass `view`, the two words to `to`.
+void viewSkyOf(App* app, u32 view, u32* to)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, edi, ebp; mov ebp, esp; sub esp, 0x10
-    const nfs::u32 ebp = ts.sp - 20;
-    const nfs::u32 frameEsp = ts.sp - 36;
-    const nfs::u32 to = g.esi;
-    const nfs::u32 view = g.eax;
+    // The words simeffects's fogAtCamera (the fog's colour and distance) and rendersky's skyListEnd (the list's two ends) write.
+    u32 fog[2] = { 0, 0 };
+    u32 ends[2] = { 0, 0 };
 
     const double detail = M::mul(M::mul(M::sub(1.0, m.load(0x55d268)), m.load(0x55d1c8)), m.loadDouble(0x53b2f8));
     const nfs::u32 level = nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(detail)));
-    m.word(frameEsp - 4, level);
-    if (!coreAt<0x478dc0, frontend::renda::viewRectangle>(app, ts, ebp, frameEsp) || !coreAt<0x479080, frontend::renda::skyListStart>(app, ts, ebp, frameEsp) || !coreAt<0x478e10, frontend::sime::fogAtCamera>(app, ts, ebp, frameEsp, view, ebp - 8, ebp - 4)
-        || !coreAt<0x470b70, frontend::renda::fogBoth>(app, ts, ebp, frameEsp, m.word(ebp - 8), m.word(ebp - 4)) || !coreAt<0x47a4c0, frontend::renda::skyFlat>(app, ts, ebp, frameEsp, view))
-        return g.eax;
-    bool done = g.eax != 0;
+    wordCall<frontend::rendersky::viewRectangle>(app);
+    wordCall<frontend::rendersky::skyListStart>(app);
+    frontend::simeffects::fogAtCamera(app, view, &fog[0], &fog[1]);
+    wordCall<frontend::rendersky::fogBoth>(app, fog[0], fog[1]);
+    bool done = wordCall<frontend::rendersky::skyFlat>(app, view) != 0;
     // port (apply_mirror_detail): the sky's dome rather than a flat sky in the mirror too
     if (!done && mirrorAsMain(m.word(view)) == 1)
     {
-        if (!coreAt<0x47a1f0, render::flatSkyDrawn>(app, ts, ebp, frameEsp))
-            return g.eax;
-        done = g.eax != 0;
-        if (!done && !coreAt<0x4790d0, frontend::renda::skyListKeep>(app, ts, ebp, frameEsp, view))
-            return g.eax;
+        done = wordCall<render::flatSkyDrawn>(app) != 0;
+        if (!done)
+            wordCall<frontend::rendersky::skyListKeep>(app, view);
     }
     done = done || gameSettings(app).skyDetail == 2;
     if (!done)
     {
-        if (!coreAt<0x479680, frontend::renda::skyGradientRing>(app, ts, ebp, frameEsp, view) || !coreAt<0x4790d0, frontend::renda::skyListKeep>(app, ts, ebp, frameEsp, view)
-            || !coreAt<0x470b20, frontend::renda::fogDensityTimes>(app, ts, ebp, frameEsp, m.word(ebp - 4), level) || !coreAt<0x47a190, render::skyDrawn>(app, ts, ebp, frameEsp, view) || !coreAt<0x4799d0, frontend::renda::skyHazeRing>(app, ts, ebp, frameEsp, view)
-            || (m.word(0x55d160) != 0 && !coreAt<0x479b90, frontend::renda::skyCloudRing>(app, ts, ebp, frameEsp, view)) || !coreAt<0x4790d0, frontend::renda::skyListKeep>(app, ts, ebp, frameEsp, view)
-            || !coreAt<0x470ad0, frontend::renda::fogDensity>(app, ts, ebp, frameEsp, m.word(ebp - 4)))
-            return g.eax;
+        wordCall<frontend::rendersky::skyGradientRing>(app, view);
+        wordCall<frontend::rendersky::skyListKeep>(app, view);
+        wordCall<frontend::rendersky::fogDensityTimes>(app, fog[1], level);
+        wordCall<render::skyDrawn>(app, view);
+        wordCall<frontend::rendersky::skyHazeRing>(app, view);
+        if (m.word(0x55d160) != 0)
+            wordCall<frontend::rendersky::skyCloudRing>(app, view);
+        wordCall<frontend::rendersky::skyListKeep>(app, view);
+        wordCall<frontend::rendersky::fogDensity>(app, fog[1]);
     }
-    // sub_479100 leaves its 8 bytes at esi
-    if (!coreAt<0x479100, frontend::renda::skyListEnd>(app, ts, ebp, frameEsp, ebp - 0x10))
-        return g.eax;
-    // movsd twice: the result to [esi], esi past what it copied
-    m.word(to, m.word(ebp - 0x10));
-    m.word(to + 4, m.word(ebp - 0xc));
-    g.eax = to;
-    g.esi = ebp - 8;
-    ts.sp += 4;
-    return g.eax;
+    frontend::rendersky::skyListEnd(app, ends);
+    // movsd twice: the result to [esi]
+    to[0] = ends[0];
+    to[1] = ends[1];
 }
 
-/* sub_47a1f0: the sky as one quad over the whole screen, for a flat sky.  A
- * polygon record of 0xa0 bytes is allocated (sub_4bbf80, [0x6ff9f8] its
+}
+
+/* 0x47a1f0: the sky as one quad over the whole screen, for a flat sky.  A
+ * polygon record of 0xa0 bytes is allocated (0x4bbf80, [0x6ff9f8] its
  * texture); four vertices on the stack -- the corners of the screen's rect
  * at [0x6fdc40..4c] (integers), 1500 deep, 1/z 0.000667 -- get their clip
- * codes, and go to sub_478cb0 by value with the texture four times.
- * Returns the record allocation's second word ([ebp+0x7a]: 0 unless the
+ * codes, and go to 0x478cb0 by value with the texture four times.
+ * Returns the record allocation's second word ([frameBase+0x7a]: 0 unless the
  * allocator wrote it). */
-nfs::u32 flatSky(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+u32 flatSkyOf(App* app)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x8c; sub ebp, 0x82
-    const nfs::u32 ebp = ts.sp - 0x9a;
-    const nfs::u32 frameEsp = ts.sp - 0xa4;
-    auto leave = [&]() -> nfs::u32 {
-        g.eax = m.word(ebp + 0x7a);
-        ts.sp += 4;
-        return g.eax; };
+    // The record's slot and the word after it, which the code returns: nothing writes that one.
+    u32 taken[2] = { 0, 0 };
 
     const nfs::u32 texture = m.word(0x6ff9f8);
-    m.word(ebp + 0x7a, 0);
-    if (!coreAt<0x4bbf80, frontend::rendd::openListTake>(app, ts, ebp, frameEsp, ebp + 0x76, 0xa0))
-        return g.eax;
-    if (!g.eax)
-        return leave();
-    // The four corners: (B, C), (A, C), (A, D), (B, D) of the rect A, B, C, D.
+    const u32 took = frontend::rendercars::host::openListTake(app, &taken[0], 0xa0u);
+    if (!took)
+        return taken[1];
+    /* The four corners: (B, C), (A, C), (A, D), (B, D) of the rect A, B, C, D, the vertices in the arena (kept: the
+     * record quadRecord makes stores their addresses and the list is drawn after this returns, case a); their colours the texture, four times, and the flag 0. */
+    const arena::Locals corners(app, 0x80);
     const float a = float(nfs::s32(m.word(0x6fdc40))), b = float(nfs::s32(m.word(0x6fdc44)));
     const float c = float(nfs::s32(m.word(0x6fdc48))), d = float(nfs::s32(m.word(0x6fdc4c)));
-    const nfs::u32 v[4] = { ebp - 0xa, ebp + 0x16, ebp + 0x36, ebp + 0x56 };
+    const nfs::u32 v[4] = { corners.address(), corners.address() + 0x20, corners.address() + 0x40,
+                            corners.address() + 0x60 };
     const float xy[4][2] = { { b, c }, { a, c }, { a, d }, { b, d } };
     for (int i = 0; i < 4; ++i)
     {
@@ -1532,69 +992,55 @@ nfs::u32 flatSky(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.word(v[i] + 8, 0x44bb8000);
         m.word(v[i] + 0xc, 0x3a2ec33e);
     }
+    frontend::rendersky::QuadSource quad;
     for (int i = 0; i < 4; ++i)
-        m.byte(v[i] + 0x14, clipCode(m, v[i]));
-    // push 0, the texture four times, then the vertices by value, v[3] first.
-    nfs::u32 esp = pushWords(app, frameEsp, { 0, texture, texture, texture, texture });
-    for (int i = 3; i >= 0; --i)
     {
-        esp -= 0x20;
-        for (nfs::u32 k = 0; k < 0x20; k += 4)
-            m.word(esp + k, m.word(v[i] + k));
+        m.byte(v[i] + 0x14, clipCode(m, v[i]));
+        quad.vertices[i] = v[i];
+        quad.colours[i] = texture;
     }
-    if (!coreAt<0x478cb0, frontend::renda::quadRecord>(app, ts, ebp, esp, m.word(ebp + 0x76)))
-        return g.eax;
-    leave();
-    return g.eax;
+    quad.flag = 0;
+    frontend::rendersky::host::quadRecord(app, taken[0], quad);
+    return taken[1];
 }
 
-/* sub_47b850: the sky's dome, from the view in eax, when [0x55d1f4] asks for
- * one: sub_47b5c0 makes the 13 x 13 vertices at 0x6fdc50 (0x1a0 a row),
- * sub_47b4f0 projects them from the view's position scaled and moved
- * ([0x55d208], [0x55d214], [0x55d218]), sub_47b3a0 with [0x55d250], the
- * sun's glare by sub_47b7d0 when the sky is the textured one and [0x6fbc38]
+}
+
+/* 0x47b850: the sky's dome, from the view in eax, when [0x55d1f4] asks for
+ * one: 0x47b5c0 makes the 13 x 13 vertices at 0x6fdc50 (0x1a0 a row),
+ * 0x47b4f0 projects them from the view's position scaled and moved
+ * ([0x55d208], [0x55d214], [0x55d218]), 0x47b3a0 with [0x55d250], the
+ * sun's glare by 0x47b7d0 when the sky is the textured one and [0x6fbc38]
  * is below 1 (the port lets it through on this driver too); then a list of
- * quad records (allocated by sub_4bbe40, 0x20 each) for the cells whose four
+ * quad records (allocated by 0x4bbe40, 0x20 each) for the cells whose four
  * corners share no clip bit, flags 2 or 3 (4 more without [0x55d204]), the
- * texture record 0x55d21c, closed by sub_4bbde0 and drawn by sub_4bbf40. */
-nfs::u32 skyDome(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * texture record 0x55d21c, closed by 0x4bbde0 and drawn by 0x4bbf40. */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x47b850's work for the view `view`.
+void skyDomeOf(App* app, u32 view)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x30
-    const nfs::u32 ebp = ts.sp - 24;
-    const nfs::u32 frameEsp = ts.sp - 0x48;
-    const nfs::u32 view = g.eax;
-    // eax is left as the last call leaves it, or as below
-    auto leave = [&](nfs::u32 eax) -> nfs::u32 {
-        g.eax = eax;
-        ts.sp += 4;
-        return g.eax;
-    };
 
     const nfs::u32 dome = m.word(0x55d1f4);
     if (!dome)
-        return leave(view);
+        return;
     const nfs::u32 recordFlags = (dome == 1 ? 3 : 2) | (m.word(0x55d204) ? 0 : 4);
-    if (!coreAt<0x47b5c0, frontend::renda::skyWeather>(app, ts, ebp, frameEsp))
-        return g.eax;
+    wordCall<frontend::rendersky::skyWeather>(app);
     const double scale = m.load(0x55d208);
     const double across = M::add(M::mul(m.load(view + 8), scale), m.load(0x55d214));
     const double up = M::add(M::mul(m.load(view + 0x10), scale), m.load(0x55d218));
-    if (!coreAt<0x47b4f0, frontend::renda::domeVertices>(app, ts, ebp, frameEsp, view, 0xa9, 0x6ff9fc, 0x6ff170, 0x6fdc50, asBits(float(across)), asBits(float(up))))
-        return g.eax;
-    if (m.word(0x55d250) != 0 && !coreAt<0x47b3a0, frontend::renda::flashOnGrid>(app, ts, ebp, frameEsp))
-        return g.eax;
+    wordCall<frontend::rendersky::domeVertices>(app, view, 0xa9, 0x6ff9fc, 0x6ff170, 0x6fdc50, asBits(float(across)), asBits(float(up)));
+    if (m.word(0x55d250) != 0)
+        wordCall<frontend::rendersky::flashOnGrid>(app);
     // port (apply_alpha_intensity): the glare on every driver
-    if (m.word(0x55d1f4) == 1 && 1.0 > double(gameSettings(app).alphaIntensity)
-        && !coreAt<0x47b7d0, render::glareVerticesSet>(app, ts, ebp, frameEsp, 0xa9, 0x6fdc50))
-        return g.eax;
-    const nfs::u32 first = ebp - 0x28;  // the records' block, as sub_4bbe40 writes it
-    if (!coreAt<0x4bbe40, frontend::rendd::arenaHere>(app, ts, ebp, frameEsp, first))
-        return g.eax;
-    if (!g.eax)
-        return leave(0);
-    nfs::u32 record = m.word(first);
+    if (m.word(0x55d1f4) == 1 && 1.0 > double(gameSettings(app).alphaIntensity))
+        wordCall<render::glareVerticesSet>(app, 0xa9, 0x6fdc50);
+    // The records' block: where Render_GetTm's buffer is now (rendercars's arenaHere).
+    nfs::u32 first = 0;
+    frontend::rendercars::host::arenaHere(app, &first);
+    nfs::u32 record = first;
     nfs::u32 cells = 0;
     nfs::u32 shared = 0;
     const nfs::u32 grid = 0x6fdc50;
@@ -1618,55 +1064,54 @@ nfs::u32 skyDome(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             ++cells;
         }
     if (!cells)
-        return leave(shared);
+        return;
     const nfs::u32 last = record - 0x20;
-    if (!coreAt<0x4bbde0, frontend::rendd::arenaTake>(app, ts, ebp, frameEsp, first, cells << 5))
-        return g.eax;
-    const nfs::u32 list = m.word(first);
+    frontend::rendercars::host::arenaTake(app, &first, cells << 5);
+    const nfs::u32 list = first;
     m.word(last, 0);
-    if (!coreAt<0x4bbf40, frontend::rendd::openListAppend>(app, ts, ebp, frameEsp, list, last))
-        return g.eax;
-    ts.sp += 4;
-    return g.eax;
+    wordCall<frontend::rendercars::openListAppend>(app, list, last);
 }
 
-/* sub_4946e0: the lightning, from the view in eax.  Of the 240 bolts at
+}
+
+/* 0x4946e0: the lightning, from the view in eax.  Of the 240 bolts at
  * 0x79c570 (0x30 each), each one alive (its first word) gets a colour --
  * pale blue at alpha min(255, life * 510 / [0x55e4ac]), black for a bolt
  * with +4 set -- and its start (+0x10) and each of its points (pointers at
  * +0x20 on, count at +0x1c, the point at +0x10 of each) turned by the view's
  * matrix (+0x44) and projected with their clip codes; every segment whose
- * ends share no clip bit becomes a quad record (sub_4bbf80, 0xa0 bytes,
+ * ends share no clip bit becomes a quad record (0x4bbf80, 0xa0 bytes,
  * flags 5) of the start twice and the point twice, the second of each moved
  * a pixel right and down. */
-nfs::u32 lightning(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4946e0's work for the view `view`.
+void lightningOf(App* app, u32 view)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x7c
-    const nfs::u32 ebp = ts.sp - 24;
-    const nfs::u32 frameEsp = ts.sp - 0x94;
-    const nfs::u32 view = g.eax;
-    Registers unused{};
+    /* The frame's words as C++ locals: the two vertices it projects (eight words, copied whole into the records,
+     * the words it never writes as the stack held them: zero) and the two turned points with their 1/z. */
+    u32 startVertex[8] = {}, endVertex[8] = {};
+    float startTurned[3] = {}, endTurned[3] = {};
+    float startInverse = 0, endInverse = 0;
+    auto codeOf = [](u32* vertex) -> nfs::u8& { return *(reinterpret_cast<nfs::u8*>(vertex) + 0x14); };
 
     // A point at `p` (3 floats) turned by the view's matrix into `s`.
-    auto turn = [&](nfs::u32 p, nfs::u32 s) {
+    auto turn = [&](nfs::u32 p, float* s) {
         const nfs::u32 matrix = view + 0x44;
         for (nfs::u32 i = 0; i < 3; ++i)
         {
             const double sum = M::add(M::mul(m.load(p), m.load(matrix + 4 * i)),
                                       M::mul(m.load(p + 4), m.load(matrix + 0xc + 4 * i)));
-            m.store(s + 4 * i, M::add(sum, M::mul(m.load(p + 8), m.load(matrix + 0x18 + 4 * i))));
+            s[i] = float(M::add(sum, M::mul(m.load(p + 8), m.load(matrix + 0x18 + 4 * i))));
         }
     };
 
-    if (!coreAt<0x494630, frontend::rendc::boltsStep>(app, ts, ebp, frameEsp))
-        return g.eax;
-    nfs::u32 eax = 0;  // as the loops leave it
+    wordCall<frontend::renderobjects::boltsStep>(app);
     for (nfs::u32 index = 0; nfs::s32(index) < 0xf0; ++index)
     {
         const nfs::u32 bolt = 0x79c570 + index * 0x30;
-        eax = bolt;
         const nfs::u32 life = m.word(bolt);
         if (!life)
             continue;
@@ -1675,25 +1120,24 @@ nfs::u32 lightning(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             alpha = 0xff;
         const nfs::u32 colour = m.word(bolt + 4) != 0 ? 0 : (alpha << 24) | 0xe2e2ff;
         // The start.
-        turn(bolt + 0x10, ebp - 0x3c);
-        projectPoint(m, ebp - 0x3c, ebp - 0x24, ebp - 0x7c, unused);
-        m.byte(ebp - 0x68, clipCode(m, ebp - 0x7c));
+        turn(bolt + 0x10, startTurned);
+        projectPoint(m, startTurned, startInverse, startVertex);
+        codeOf(startVertex) = clipCode(m, startVertex);
         for (nfs::u32 i = 0;; ++i)
         {
-            eax = i;
             if (nfs::s32(i) >= nfs::s32(m.word(bolt + 0x1c)))
                 break;
             const nfs::u32 point = m.word(bolt + 0x20 + 4 * i) + 0x10;
-            turn(point, ebp - 0x30);
-            projectPoint(m, ebp - 0x30, ebp - 0x18, ebp - 0x5c, unused);
-            m.byte(ebp - 0x48, clipCode(m, ebp - 0x5c));
-            if (m.byte(ebp - 0x68) & m.byte(ebp - 0x48))
+            turn(point, endTurned);
+            projectPoint(m, endTurned, endInverse, endVertex);
+            codeOf(endVertex) = clipCode(m, endVertex);
+            if (codeOf(startVertex) & codeOf(endVertex))
                 continue;
-            if (!coreAt<0x4bbf80, frontend::rendd::openListTake>(app, ts, ebp, frameEsp, ebp - 0x1c, 0xa0))
-                return g.eax;
-            if (!g.eax)
+            u32 slot = 0;
+            const u32 taken = frontend::rendercars::host::openListTake(app, &slot, 0xa0);
+            if (!taken)
                 continue;
-            const nfs::u32 record = m.word(ebp - 0x1c);
+            const nfs::u32 record = slot;
             app->getMemory<nfs::u16>(record + 4) = 0;
             m.word(record, 0);
             app->getMemory<nfs::u16>(record + 6) = 5;
@@ -1706,9 +1150,12 @@ nfs::u32 lightning(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                 for (nfs::u32 k = 0; k < 0x20; k += 4)
                     m.word(to + k, m.word(from + k));
             };
-            copy(record + 0x40, ebp - 0x7c);
+            for (nfs::u32 k = 0; k < 8; ++k)
+            {
+                m.word(record + 0x40 + 4 * k, startVertex[k]);
+                m.word(record + 0x80 + 4 * k, endVertex[k]);
+            }
             copy(record + 0x20, record + 0x40);
-            copy(record + 0x80, ebp - 0x5c);
             copy(record + 0x60, record + 0x80);
             m.word(record + 0x30, colour);
             m.word(record + 0x50, colour);
@@ -1722,67 +1169,57 @@ nfs::u32 lightning(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             m.byte(record + 0x74, clipCode(m, record + 0x60));
         }
     }
-    g.eax = eax;
-    ts.sp += 4;
-    return g.eax;
 }
 
+}
 
-/* sub_482620: the start's countdown, while [0x7d3684] is between 0x120 and
- * 0x220 and [0x552858] (the number) at most 3: sub_475b50's lettering
- * (record 3, [0x55b088]) at the screen's middle (sub_4beb80), the number
- * printed by sub_4df690 ("%d" at 0x53b5d4) or the word of sub_4d1850(0x150)
- * for 0, centred by sub_476fb0's width, turned by sub_4ea9e0's matrix (a
+/* 0x482620: the start's countdown, while [0x7d3684] is between 0x120 and
+ * 0x220 and [0x552858] (the number) at most 3: 0x475b50's lettering
+ * (record 3, [0x55b088]) at the screen's middle (0x4beb80), the number
+ * printed by 0x4df690 ("%d" at 0x53b5d4) or the word of 0x4d1850(0x150)
+ * for 0, centred by 0x476fb0's width, turned by 0x4ea9e0's matrix (a
  * quarter of a turn per 64 ticks, or 0.05) and sized by the ticks
  * ([0x53b5dc], [0x53b5e0] once more on [0x6fd3b0] 1, [0x53b5e4] for the
  * word), its height from the screen's height ([0x53b5d8], 40 or 80). */
-nfs::u32 countdown(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
-    const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x6c
-    const nfs::u32 ebp = ts.sp - 24;
-    const nfs::u32 frameEsp = ts.sp - 24 - 0x6c;
-    auto leave = [&]() -> nfs::u32 { ts.sp += 4; return g.eax; };
-    auto callTo = [&](nfs::u32 target, std::initializer_list<nfs::u32> registers, nfs::u32 esp) {
-        return callAt(app, ts, ebp, esp, target, registers);
-    };
 
-    // rep movsd: the 9 words at 0x47bb94 to ebp - 0x6c
-    for (nfs::u32 k = 0; k < 0x24; k += 4)
-        m.word(ebp - 0x6c + k, m.word(0x47bb94 + k));
+// 0x482620's work (the view it is handed, it does not read).
+void countdownOf(App* app)
+{
+    const Memory m{app};
+    // The frame's words as C++ locals: the identity matrix (nfs3.exe 0x47bb94) and the turned one, the number's text and
+    // the viewport (left, top, width, height).
+    const float identity[9] = { 1.0f, 0, 0, 0, 1.0f, 0, 0, 0, 1.0f };
+    float turned[9] = {};
+    char numberText[0x14] = {};
+    std::int32_t viewLeft = 0, viewTop = 0, viewWidth = 0, viewHeight = 0;
     const nfs::u32 ticks = m.word(0x7d3684);
     if (nfs::s32(ticks) >= 0x220 || nfs::s32(ticks) <= 0x120 || m.byte(0x552858) > 3)
-        return leave();
+        return;
     m.word(0x55b088, 3);
-    if (!coreAt<0x4beb80, port::text::viewportOf>(app, ts, ebp, frameEsp, ebp - 0x18, ebp - 0x24, ebp - 0x20, ebp - 0x1c))
-        return g.eax;
+    port::text::host::viewport(app, viewLeft, viewTop, viewWidth, viewHeight);
     // Half a width and a height, rounded toward zero (sar edx, 31; sub; sar 1).
     auto half = [](nfs::u32 value) { return nfs::u32(nfs::s32(value - nfs::u32(nfs::s32(value) >> 31)) >> 1); };
-    const nfs::u32 width = m.word(ebp - 0x20);
+    const nfs::u32 width = nfs::u32(viewWidth);
     const double heightScale = double(float(M::mul(double(nfs::s32(width)), m.load(0x53b5d8))));
-    const nfs::u32 centre = m.word(ebp - 0x18) + half(width);
+    const nfs::u32 centre = nfs::u32(viewLeft) + half(width);
     const nfs::u32 lines = gameSettings(app).playMode == 1 ? 0x28 : 0x50;
-    const nfs::u32 middle = half(m.word(ebp - 0x1c)) + m.word(ebp - 0x24);
+    const nfs::u32 middle = half(nfs::u32(viewHeight)) + nfs::u32(viewTop);
     const double height = M::mul(double(nfs::s32(lines)), heightScale);
     const double top = M::sub(double(nfs::s32(middle)), height);
     const nfs::u8 number = m.byte(0x552858);
-    const std::optional<double> topWhole = chopAt(app, ts, ebp, frameEsp, top);
-    if (!topWhole)
-        return g.eax;
+    const double topWhole = chopOf(app, top);
     // the top's low half, as sar of the word under it by 16 reads it
-    const nfs::u32 y = nfs::u32(nfs::s32(nfs::s16(fp::toInteger<nfs::s32>(*topWhole))));
-    // The lettering: its matrix by sub_4ea9e0, then sub_475b50 at the centre less half `text`'s width.
+    const nfs::u32 y = nfs::u32(nfs::s32(nfs::s16(fp::toInteger<nfs::s32>(topWhole))));
+    // The lettering: its matrix by 0x4ea9e0, then 0x475b50 at the centre less half `text`'s width.
     auto print = [&](nfs::u32 angle, nfs::u32 textWidth, auto&& makeText) {
         const nfs::u16 left = nfs::u16(centre - nfs::u32(nfs::s32(textWidth) >> 1));
         const nfs::u32 x = nfs::u32(nfs::s32(nfs::s16(left)));
-        if (!coreAt<0x4ea9e0, frontend::simd::rotateX>(app, ts, ebp, frameEsp, ebp - 0x6c, angle, ebp - 0x48))
-            return false;
+        frontend::simcameras::host::rotateX(app, identity, angle, turned);
         const nfs::u32 size = m.word(0x679014);
-        const std::optional<nfs::u32> made = makeText();
-        if (!made)
-            return false;
-        return coreAt<0x475b50, render::solidTextDrawn>(app, ts, ebp, frameEsp, *made, x, y, 0x41f00000, size, 0, ebp - 0x48);
+        const char* const made = makeText();
+        render::solidTextDrawn(app, reinterpret_cast<const nfs::u8*>(made), x, y, 0x41f00000, size, 0, turned);
     };
     if (number)
     {
@@ -1794,242 +1231,220 @@ nfs::u32 countdown(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.store(0x679014, size);
         if (gameSettings(app).playMode == 1)
             m.store(0x679014, M::mul(m.load(0x679014), m.load(0x53b5e0)));
-        if (!sprintfAt(app, ts, ebp, frameEsp - 12, ebp - 0x14, 0x53b5d4, guest::Words({ number }))
-            || !coreAt<0x476fb0, frontend::renda::stringWidth>(app, ts, ebp, frameEsp, ebp - 0x14))
-            return g.eax;
-        auto number = [&]() { return std::optional<nfs::u32>(ebp - 0x14); };
-        if (!print(asBits(float(angle)), g.eax, number))
-            return g.eax;
-        return leave();
+        crt::host::sprintf(app, numberText, 0x53b5d4, arena::Words({ number }));
+        const u32 textWidth = frontend::rendersky::stringWidth(app, numberText);
+        auto numberString = [&]() { return static_cast<const char*>(numberText); };
+        print(asBits(float(angle)), textWidth, numberString);
+        return;
     }
     const nfs::u32 t = (m.word(0x7d3684) - 0x200) & 7;
     const double grown = M::add(M::mul(double(nfs::s32(t)), m.load(0x53b5dc)), m.load(0x53b5e4));
     m.store(0x679014, M::mul(grown, heightScale));
     if (gameSettings(app).playMode == 1)
         m.store(0x679014, M::mul(m.load(0x679014), m.load(0x53b5e0)));
-    if (!coreAt<0x4d1850, port::text::lineText>(app, ts, ebp, frameEsp, frameEsp - 4, 0x150, 0) || !coreAt<0x476fb0, frontend::renda::stringWidth>(app, ts, ebp, frameEsp, g.eax))
-        return g.eax;
+    const u32 word = u32(wordCall<port::text::lineText>(app, 0x150, 0));
+    const u32 textWidth = frontend::rendersky::stringWidth(app, &app->getMemory<char>(word));
     // the word asked for again, under the lettering's words
-    if (!print(0x3d4ccccd, g.eax, [&]() -> std::optional<nfs::u32> {
-            if (!coreAt<0x4d1850, port::text::lineText>(app, ts, ebp, frameEsp, frameEsp - 4, 0x150, 0))
-                return std::nullopt;
-            return g.eax;
-        }))
-        return g.eax;
-    leave();
-    return g.eax;
+    print(0x3d4ccccd, textWidth, [&]() {
+        return static_cast<const char*>(&app->getMemory<char>(u32(wordCall<port::text::lineText>(app, 0x150, 0))));
+    });
 }
 
-/* sub_4b9bc0: a car's lights (car in eax, view in edx; the mirror counts as
- * the main view, a port): its position (+0x910) and matrix (sub_4206f0),
- * nothing when the view is 1 or the car is behind or more than 100 ahead
- * (sub_4e0430 into ebp - 0x28, z against 100 and -[view+0x30]); then the
- * lights' state (sub_49c410, sub_49d640, the night set by sub_4b97b0 and
- * sub_4b9550 when [0x6fd4c8]), sub_49d750 .. sub_49d780, the glare
- * (sub_49d5c0 with the position raised by [view+0x2c]), the shadow
- * (sub_4c7380 without the z-buffer, [0x7a3a60] 0), sub_49c420, and with [0x6fd4ac] 8 and
- * [view+0x34] the headlights' beam on the road (sub_492370) when the car
- * faces the camera (sub_4e01f0 below 0), its strength the dot times
- * [0x5400f8]. */
-nfs::u32 carLights(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    const Memory m{app};
-    // push ebx, ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0x4c
-    const nfs::u32 ebp = ts.sp - 20;
-    const nfs::u32 frameEsp = ts.sp - 20 - 0x4c;
-    const nfs::u32 car = g.eax, view = g.edx;
-    auto leave = [&]() -> nfs::u32 { ts.sp += 4; return g.eax; };
-    auto callTo = [&](nfs::u32 target, std::initializer_list<nfs::u32> registers,
-                      nfs::u32 esp = 0) { return callAt(app, ts, ebp, esp ? esp : frameEsp, target, registers); };
+}
 
-    for (nfs::u32 k = 0; k < 0xc; k += 4)
-        m.word(ebp - 0x40 + k, m.word(car + 0x910 + k));
-    if (!callTo(0x4206f0, { car + 0xc, 1 }))
-        return g.eax;
-    const nfs::u32 matrix = g.eax;
+/* 0x4b9bc0: a car's lights (car in eax, view in edx; the mirror counts as
+ * the main view, a port): its position (+0x910) and matrix (0x4206f0),
+ * nothing when the view is 1 or the car is behind or more than 100 ahead
+ * (0x4e0430 into frameBase - 0x28, z against 100 and -[view+0x30]); then the
+ * lights' state (0x49c410, 0x49d640, the night set by 0x4b97b0 and
+ * 0x4b9550 when [0x6fd4c8]), 0x49d750 .. 0x49d780, the glare
+ * (0x49d5c0 with the position raised by [view+0x2c]), the shadow
+ * (0x4c7380 without the z-buffer, [0x7a3a60] 0), 0x49c420, and with [0x6fd4ac] 8 and
+ * [view+0x34] the headlights' beam on the road (0x492370) when the car
+ * faces the camera (0x4e01f0 below 0), its strength the dot times
+ * [0x5400f8]. */
+namespace
+{
+
+// 0x4b9bc0's work for the car `car` in the view `view`.
+void carLightsOf(App* app, u32 car, u32 view)
+{
+    const Memory m{app};
+    // The frame's words as C++ locals: the place (frameBase - 0x40), the environment direction (- 0x4c), the camera-space
+    // point (- 0x28), the objects' list (- 0x1c) and the glare's point (- 0x34) and depth (- 0x10).
+    float place[3], direction[3], turned[3], glareAt[3];
+    u32 list[2];
+    float glareDepth;
+    float* const viewMatrix = vertices::vec::floats(app, view + 0x44);
+    float* const viewPlace = vertices::vec::floats(app, view + 0x38);
+
+    std::memcpy(place, &app->getMemory<float>(car + 0x910), sizeof place);
+    const u32 placed = wordCall<trackdata::placeColour>(app, car + 0xc, 1);
+    const nfs::u32 matrix = placed;
     nfs::u32 lightMatrix = matrix;
     // port (apply_mirror_detail): the mirror as the main view
     if (mirrorAsMain(m.word(view)) == 1)
-        return leave();
-    if (!callTo(0x4e0430, { 1, ebp - 0x40, view + 0x44, view + 0x38 }, pushWords(app, frameEsp, { ebp - 0x28 })))
-        return g.eax;
-    if (nfs::s32(m.word(ebp - 0x20)) > 0x42c80000)
-        return leave();
-    if (-m.load(m.word(0x55fe2c) + 0x30) > m.load(ebp - 0x20))
-        return leave();
-    if (!callTo(0x49c410, {}) || !callTo(0x49d640, {}))
-        return g.eax;
+        return;
+    vertices::vec::transform(1, place, viewMatrix, viewPlace, turned);
+    if (nfs::s32(asBits(turned[2])) > 0x42c80000)
+        return;
+    if (-m.load(m.word(0x55fe2c) + 0x30) > double(turned[2]))
+        return;
+    wordCall<frontend::renderobjects::objectsBegin>(app);
+    wordCall<decompiled::sunLightingReset>(app);
     // port (apply_mirror_detail): the mirror as the main view
     if (gameSettings(app).night != 0 && mirrorAsMain(m.word(view)) != 1)
     {
-        if (!callTo(0x4b97b0, { car, matrix }) || !callTo(0x4b9550, { car, g.eax }))
-            return g.eax;
-        lightMatrix = g.eax;
+        const u32 night = wordCall<render::nightColourOf>(app, car, matrix);
+        const u32 lit = wordCall<frontend::rendercars::trackLitColour>(app, car, night);
+        lightMatrix = lit;
     }
-    if (!callTo(0x49d750, { gameSettings(app).useSpecular != 0 ? 1u : 0u }) || !callTo(0x49d760, { 0x55d2a8 })
-        || !callTo(0x49d8f0, { lightMatrix }) || !callTo(0x49d800, { 0x4f4f4f4f, 0x7f7f7f7f })
-        || !callTo(0x4e0000, { 1, view + 8, ebp - 0x40, ebp - 0x4c }) || !callTo(0x49d780, { ebp - 0x4c }))
-        return g.eax;
+    wordCall<frontend::renderobjects::modelSetShading>(app, gameSettings(app).useSpecular != 0 ? 1u : 0u);
+    wordCall<frontend::renderobjects::modelSetLight>(app, 0x55d2a8u);
+    wordCall<frontend::renderobjects::modelSetColour>(app, lightMatrix);
+    wordCall<render::glareColoursSet>(app, 0x4f4f4f4fu, 0x7f7f7f7fu);
+    vertices::vec::offset<false>(1, vertices::vec::floats(app, view + 8), place, direction);
+    frontend::renderobjects::modelSetEnvironment(app, direction);
     const nfs::u32 camera = m.word(0x55fe2c);
-    m.store(ebp - 0x3c, M::add(m.load(ebp - 0x3c), m.load(camera + 0x2c)));
-    const std::optional<double> nearest =
-        modelDepthAt(app, ts, ebp, pushWords(app, frameEsp, { m.word(m.word(0x563a90) + 4), view + 0x38 }), true,
-                     { camera, car + 0x8ec, ebp - 0x40, view + 0x44 });
-    if (!nearest)
-        return g.eax;
-    app->getMemory<float>(ebp - 0x10) = float(*nearest);
-    // the objects' two ends to esi's ebp - 0x1c
-    if (!callAtEsi(app, ts, ebp, frameEsp, 0x49c470, ebp - 0x1c))
-        return g.eax;
-    if (m.word(0x7a3a60) == 0
-        && !callAtEsi(app, ts, ebp, pushWords(app, frameEsp, { m.word(ebp - 0x18), m.word(ebp - 0x1c) }), 0x4c7380,
-                      ebp - 0x1c))
-        return g.eax;
-    const double nearer = M::sub(m.load(ebp - 0x20), m.load(0x7dcfe0));
-    if (!callTo(0x49c420, { view, ebp - 0x1c }, pushWords(app, frameEsp, { asBits(float(nearer)) })))
-        return g.eax;
+    place[1] = float(M::add(double(place[1]), m.load(camera + 0x2c)));
+    const double nearest = modelDepthAll(app, camera, vertices::vec::floats(app, car + 0x8ec), place, viewMatrix,
+                                         viewPlace, m.word(m.word(0x563a90) + 4));
+    glareDepth = float(nearest);
+    // the objects' two ends to the list
+    frontend::renderobjects::host::objectsEnd(app, list);
+    // sorted into the list
+    if (m.word(0x7a3a60) == 0)
+        frontend::rendereffects::host::polygonsSorted(app, list, list[0]);
+    const double nearer = M::sub(double(turned[2]), m.load(0x7dcfe0));
+    const nfs::u32 depth = asBits(float(nearer));
+    frontend::renderobjects::host::objectsDraw(app, view, list, depth);
     if (gameSettings(app).track != 8)
-        return leave();
+        return;
     const nfs::u32 camera2 = m.word(0x55fe2c);
     if (m.word(camera2 + 0x34) == 0)
-        return leave();
-    if (!callTo(0x4e0430, { 1, camera2 + 0x38, car + 0x8ec, ebp - 0x40 }, pushWords(app, frameEsp, { ebp - 0x34 })))
-        return g.eax;
-    const std::optional<double> facing = dotAt(app, ts, ebp, frameEsp, car + 0x904, view + 0x2c);
-    if (!facing)
-        return g.eax;
-    const double dot = double(float(*facing));
+        return;
+    vertices::vec::transform(1, vertices::vec::floats(app, camera2 + 0x38), vertices::vec::floats(app, car + 0x8ec), place,
+                             glareAt);
+    const double facing = dotOf(app, car + 0x904, view + 0x2c);
+    const double dot = double(float(facing));
     if (!(0.0 > dot))
-        return leave();
+        return;
     const double strength = M::mul(-dot, m.loadDouble(0x5400f8));
-    if (!callTo(0x492370, { view },
-                pushWords(app, frameEsp, { 0, m.word(ebp - 0x10), asBits(float(strength)), 0xffff0000,
-                                           m.word(ebp - 0x2c), m.word(ebp - 0x30), m.word(ebp - 0x34) })))
-        return g.eax;
-    leave();
-    return g.eax;
+    // its seven words as the code pushes them, the last pushed (the lowest) first, laid where the pushes put them
+    wordCall<vertices::lightGlowDrawn>(app, view, asBits(glareAt[0]), asBits(glareAt[1]), asBits(glareAt[2]),
+                                       0xffff0000u, asBits(float(strength)), asBits(glareDepth), 0u);
 }
 
-/* sub_4bae00: a detailed car's lights (car in eax, view in edx; the mirror
+}
+
+/* 0x4bae00: a detailed car's lights (car in eax, view in edx; the mirror
  * counts as the main view, a port): its model ([car+0x8a4]) and matrix
- * (sub_4ba810), nothing without lights in the model ([+0xf8]); the night set
- * (sub_4b97b0, sub_4b9550 when [0x6fd4c8]), sub_4ba320, sub_4ba350, the
+ * (0x4ba810), nothing without lights in the model ([+0xf8]); the night set
+ * (0x4b97b0, 0x4b9550 when [0x6fd4c8]), 0x4ba320, 0x4ba350, the
  * model's position ([car+0x98..0xa0], y raised by [0x540124]) and matrix
- * (+0xc0) for sub_4b93c0; then sub_49de20 draws the headlights (+0xfc, its
+ * (+0xc0) for 0x4b93c0; then 0x49de20 draws the headlights (+0xfc, its
  * value kept), the extra ones (+0x18c, with [car+0x660]), and -- between
- * sub_4b9140, sub_4b90e0, sub_4b9280 -- the four brake and indicator lights
+ * 0x4b9140, 0x4b90e0, 0x4b9280 -- the four brake and indicator lights
  * (+0x108, +0x114, +0x120, +0x12c, raised by [car+0x93c] or [car+0x940])
- * not masked in [car+0x99c]; sub_4e0280, sub_4b8740 and sub_4b81a0 last. */
-nfs::u32 detailedCarLights(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * not masked in [car+0x99c]; 0x4e0280, 0x4b8740 and 0x4b81a0 last. */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4bae00's work for the car `car` in the view `view`.
+void detailedCarLightsOf(App* app, u32 car, u32 view)
+{
     const Memory m{app};
-    // push ebx, ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0xc0; sub ebp, 0x82
-    const nfs::u32 ebp = ts.sp - 20 - 0x82;
-    const nfs::u32 frameEsp = ts.sp - 20 - 0xc0;
-    const nfs::u32 car = g.eax, view = g.edx;
+    // The frame's matrices and places as C++ locals, zero as the arena's frame started: the car's matrix, the body's
+    // lean, the wheels' turn, their product, a light's place, the model's place and the body's depth.
+    float carMatrix[9] = {}, lean[9] = {}, wheels[9] = {}, product[9] = {};
+    float lightPlace[3] = {}, modelPlace[3] = {};
+    float bodyDepthKept = 0;
+    float* const viewMatrix = vertices::vec::floats(app, view + 0x44);
+    float* const viewPlace = vertices::vec::floats(app, view + 0x38);
     const nfs::u32 model = m.word(car + 0x8a4);
-    auto leave = [&]() -> nfs::u32 { ts.sp += 4; return g.eax; };
-    auto callTo = [&](nfs::u32 target, std::initializer_list<nfs::u32> registers,
-                      nfs::u32 esp = 0) { return callAt(app, ts, ebp, esp ? esp : frameEsp, target, registers); };
-    // sub_49de20 for light `which` at `at` of the model, raised by the car's `raise`, its depth not wanted
+    // 0x49de20 for light `which` at `at` of the model, raised by the car's `raise`, its depth not wanted
     auto light = [&](nfs::u32 which, nfs::u32 at, nfs::u32 raise) {
-        for (nfs::u32 k = 0; k < 0xc; k += 4)
-            m.word(ebp + 0x52 + k, m.word(model + at + k));
-        const double raised = M::add(m.load(ebp + 0x56), m.load(car + raise));
-        const nfs::u32 esp = pushWords(app, frameEsp, { 0, view + 0x38, view + 0x44, ebp + 0x5e, ebp - 0x3e });
-        m.store(ebp + 0x56, raised);
-        return modelDepthAt(app, ts, ebp, esp, false, { model, which, ebp + 0xa, ebp + 0x52 }).has_value();
+        std::memcpy(lightPlace, &app->getMemory<float>(model + at), sizeof lightPlace);
+        const double raised = M::add(double(lightPlace[1]), m.load(car + raise));
+        lightPlace[1] = float(raised);
+        modelDepthPart(app, model, which, wheels, lightPlace, carMatrix, modelPlace, viewMatrix, viewPlace, 0);
     };
 
-    if (!coreAt<0x4ba810, frontend::rendd::carAverageColour>(app, ts, ebp, frameEsp, car))
-        return g.eax;
-    nfs::u32 matrix = g.eax;
+    const u32 average = wordCall<frontend::rendercars::carAverageColour>(app, car);
+    nfs::u32 matrix = average;
     if (!model || nfs::s32(m.word(model + 0xf8)) <= 0)
-        return leave();
+        return;
     // port (apply_mirror_detail): the mirror as the main view
     if (gameSettings(app).night != 0 && mirrorAsMain(m.word(view)) != 1)
     {
-        if (!coreAt<0x4b97b0, render::nightColourOf>(app, ts, ebp, frameEsp, car, matrix) || !coreAt<0x4b9550, frontend::rendd::trackLitColour>(app, ts, ebp, frameEsp, car, g.eax))
-            return g.eax;
-        matrix = g.eax;
+        const u32 night = wordCall<render::nightColourOf>(app, car, matrix);
+        const u32 lit = wordCall<frontend::rendercars::trackLitColour>(app, car, night);
+        matrix = lit;
     }
-    if (!coreAt<0x4ba320, frontend::rendd::carStates>(app, ts, ebp, frameEsp, view, car, matrix) || !coreAt<0x4ba350, frontend::rendd::carShade>(app, ts, ebp, frameEsp, view, car, matrix))
-        return g.eax;
-    const nfs::u32 lights = g.eax;
-    for (nfs::u32 k = 0; k < 0x24; k += 4)
-        m.word(ebp - 0x3e + k, m.word(car + 0xc0 + k));
-    m.word(ebp + 0x5e, m.word(car + 0x98));
-    m.word(ebp + 0x62, m.word(car + 0x9c));
-    const double up = M::add(m.load(ebp + 0x62), m.load(0x540124));
-    m.word(ebp + 0x66, m.word(car + 0xa0));
-    m.store(ebp + 0x62, up);
-    if (!coreAt<0x4b93c0, frontend::rendd::bodyLean>(app, ts, ebp, frameEsp, car, ebp - 0x1a, ebp - 0x3e))
-        return g.eax;
-    const nfs::u32 bodyWords = pushWords(app, frameEsp, { lights, view + 0x38, view + 0x44, ebp + 0x5e, ebp - 0x3e });
-    const std::optional<double> bodyDepth =
-        modelDepthAt(app, ts, ebp, bodyWords, false, { model, 0, ebp - 0x1a, model + 0xfc });
-    if (!bodyDepth)
-        return g.eax;
+    wordCall<frontend::rendercars::carStates>(app, view, car, matrix);
+    const u32 shade = wordCall<frontend::rendercars::carShade>(app, view, car, matrix);
+    const nfs::u32 lights = shade;
+    std::memcpy(carMatrix, &app->getMemory<float>(car + 0xc0), sizeof carMatrix);
+    std::memcpy(modelPlace, &app->getMemory<float>(car + 0x98), sizeof modelPlace);
+    const double up = M::add(double(modelPlace[1]), m.load(0x540124));
+    modelPlace[1] = float(up);
+    frontend::rendercars::bodyLean(app, car, lean, carMatrix);
+    const double bodyDepth =
+        modelDepthPart(app, model, 0, lean, vertices::vec::floats(app, model + 0xfc), carMatrix, modelPlace,
+                       viewMatrix, viewPlace, lights);
     // kept where the code keeps it, next to the position the callees are handed
-    app->getMemory<float>(ebp + 0x6a) = float(*bodyDepth);
+    bodyDepthKept = float(bodyDepth);
     if (m.word(car + 0x660))
-    {
-        const nfs::u32 esp = pushWords(app, frameEsp, { lights, view + 0x38, view + 0x44, ebp + 0x5e, ebp - 0x3e });
-        if (!modelDepthAt(app, ts, ebp, esp, false, { model, 0xc, ebp - 0x1a, model + 0x18c }))
-            return g.eax;
-    }
-    if (!coreAt<0x4b9140, frontend::rendd::frontWheelTurn>(app, ts, ebp, frameEsp, car, ebp + 0xa, 1) || !coreAt<0x4b90e0, frontend::rendd::bodyShake>(app, ts, ebp, frameEsp, car, 0))
-        return g.eax;
-    if (!(m.byte(car + 0x99c) & 1) && !light(1, 0x108, 0x93c))
-        return g.eax;
-    if (!(m.byte(car + 0x99c) & 2) && !light(2, 0x114, 0x93c))
-        return g.eax;
-    if (!coreAt<0x4b9280, frontend::rendd::rearWheelTurn>(app, ts, ebp, frameEsp, car, ebp + 0xa) || !coreAt<0x4b90e0, frontend::rendd::bodyShake>(app, ts, ebp, frameEsp, car, 1))
-        return g.eax;
-    if (!(m.byte(car + 0x99c) & 8) && !light(3, 0x120, 0x940))
-        return g.eax;
-    if (!(m.byte(car + 0x99c) & 4) && !light(4, 0x12c, 0x940))
-        return g.eax;
-    if (!coreAt<0x4e0280, vertices::multiplyMatrix>(app, ts, ebp, frameEsp, ebp - 0x1a, ebp - 0x3e, ebp + 0x2e)
-        || !coreAt<0x4b8740, frontend::rendd::carLights>(app, ts, ebp, frameEsp, view, car, ebp + 0x2e, ebp + 0x5e, m.word(ebp + 0x6a), matrix)
-        || !coreAt<0x4b81a0, frontend::rendd::carShadow>(app, ts, ebp, frameEsp, car, view))
-        return g.eax;
-    leave();
-    return g.eax;
+        modelDepthPart(app, model, 0xc, lean, vertices::vec::floats(app, model + 0x18c), carMatrix, modelPlace,
+                       viewMatrix, viewPlace, lights);
+    frontend::rendercars::frontWheelTurn(app, car, wheels, 1);
+    wordCall<frontend::rendercars::bodyShake>(app, car, 0);
+    if (!(m.byte(car + 0x99c) & 1))
+        light(1, 0x108, 0x93c);
+    if (!(m.byte(car + 0x99c) & 2))
+        light(2, 0x114, 0x93c);
+    frontend::rendercars::rearWheelTurn(app, car, wheels);
+    wordCall<frontend::rendercars::bodyShake>(app, car, 1);
+    if (!(m.byte(car + 0x99c) & 8))
+        light(3, 0x120, 0x940);
+    if (!(m.byte(car + 0x99c) & 4))
+        light(4, 0x12c, 0x940);
+    vertices::vec::multiply(lean, carMatrix, product);
+    frontend::rendercars::carLights(app, view, car, product, modelPlace, asBits(bodyDepthKept), matrix);
+    frontend::rendercars::carShadow(app, car, view);
 }
 
+}
 
 namespace
 {
 
-/* sub_475b50's colours of a face by the eight lights of its look (`look`, at +0x30, 0x40 bytes
+/* 0x475b50's colours of a face by the eight lights of its look (`look`, at +0x30, 0x40 bytes
  * each: +0 kind, +4 on the face, +8 colour, +0xc on, +0x10 until, +0x18 position, +0x20 range,
- * +0x24 fading by its own +0, ..), summed in its frame (`ebp`) at ebp - 0x5a (red), - 0x4e
+ * +0x24 fading by its own +0, ..), summed in its frame (`frameBase`) at frameBase - 0x5a (red), - 0x4e
  * (green), - 0x72 (blue) from the colours at 0x474d20.., held to 255, to the three corners at
  * 0x55cfac: the face `faceIndex` of the letter, its corners' bytes at `face`, their normals from
- * `normals`, the faces' from `faceNormals`.  Its floats where the code keeps them in the frame.
- * False when the game stopped. */
-bool eightLights(App* app, ThreadState& ts, u32 ebp, u32 esp, u32 look, u8 faceIndex, u32 face, u32 normals,
+ * `normals`, the faces' from `faceNormals`.  Its floats where the code keeps them in the frame. */
+void eightLights(App* app, u32 frameBase, u32 look, u8 faceIndex, u32 face, u32 normals,
                  u32 faceNormals)
 {
     const Memory m{app};
     auto byteAt = [&](u32 address) { return u32(m.byte(address)); };
     auto fild = [&](u32 value) { return double(nfs::s32(value)); };
-    const u32 sums[] = { ebp - 0x5a, ebp - 0x4e, ebp - 0x72 };  // red, green, blue: one float a corner
+    const u32 sums[] = { frameBase - 0x5a, frameBase - 0x4e, frameBase - 0x72 };  // red, green, blue: one float a corner
+    // The three corners' colours start at 0 (the three zero tables at nfs3.exe 0x474d20, 0x474d2c, 0x474d38).
     for (u32 k = 0; k < 0xc; k += 4)
     {
-        m.word(ebp - 0x5a + k, m.word(0x474d20 + k));
-        m.word(ebp - 0x4e + k, m.word(0x474d2c + k));
-        m.word(ebp - 0x72 + k, m.word(0x474d38 + k));
+        m.word(frameBase - 0x5a + k, 0);
+        m.word(frameBase - 0x4e + k, 0);
+        m.word(frameBase - 0x72 + k, 0);
     }
     // The light's colour times `light` added to corner `k`'s sums.
     auto addLight = [&](u32 k, u32 light) {
         const double value = m.load(light);
-        const double red = M::mul(value, m.load(ebp + 2));
-        const double green = M::mul(value, m.load(ebp + 6));
-        const double blue = M::mul(value, m.load(ebp + 0xa));
+        const double red = M::mul(value, m.load(frameBase + 2));
+        const double green = M::mul(value, m.load(frameBase + 6));
+        const double blue = M::mul(value, m.load(frameBase + 0xa));
         m.store(sums[0] + 4 * k, M::add(red, m.load(sums[0] + 4 * k)));
         m.store(sums[1] + 4 * k, M::add(green, m.load(sums[1] + 4 * k)));
         m.store(sums[2] + 4 * k, M::add(blue, m.load(sums[2] + 4 * k)));
@@ -2051,42 +1466,38 @@ bool eightLights(App* app, ThreadState& ts, u32 ebp, u32 esp, u32 look, u8 faceI
                 continue;
             }
             const u32 colour = m.word(light + 0x38);
-            m.store(ebp + 2, fild((colour & 0xff0000) >> 16));
-            m.store(ebp + 6, fild((colour & 0xff00) >> 8));
-            m.store(ebp + 0xa, fild(colour & 0xff));
+            m.store(frameBase + 2, fild((colour & 0xff0000) >> 16));
+            m.store(frameBase + 6, fild((colour & 0xff00) >> 8));
+            m.store(frameBase + 0xa, fild(colour & 0xff));
             if (m.word(light + 0x34))
             {
                 // On each corner.
                 for (u32 k = 0; k < 3; ++k)
                 {
-                    const std::optional<double> dot =
-                        dotAt(app, ts, ebp, esp, normals + byteAt(face + k) * 12, light + 0x58);
-                    if (!dot)
-                        return false;
-                    m.store(ebp + 0x2a, *dot);
-                    if (!(0.0 >= m.load(ebp + 0x2a)))
-                        addLight(k, ebp + 0x2a);
+                    const double dot =
+                        dotOf(app, normals + byteAt(face + k) * 12, light + 0x58);
+                    m.store(frameBase + 0x2a, dot);
+                    if (!(0.0 >= m.load(frameBase + 0x2a)))
+                        addLight(k, frameBase + 0x2a);
                 }
                 continue;
             }
             // On the face: the same to all three corners.
-            const std::optional<double> dot =
-                dotAt(app, ts, ebp, esp, faceNormals + u32(faceIndex) * 12, light + 0x58);
-            if (!dot)
-                return false;
-            m.store(ebp + 0x36, *dot);
-            if (0.0 >= m.load(ebp + 0x36))
+            const double dot =
+                dotOf(app, faceNormals + u32(faceIndex) * 12, light + 0x58);
+            m.store(frameBase + 0x36, dot);
+            if (0.0 >= m.load(frameBase + 0x36))
                 continue;
             for (u32 k = 0; k < 3; ++k)
-                addLight(k, ebp + 0x36);
+                addLight(k, frameBase + 0x36);
         }
         if (nfs::s32(m.word(look + 0x234)) > 1)
         {
             // Shared by the lights on.
-            m.store(ebp + 0x1a, M::div(1.0, fild(m.word(look + 0x234))));
+            m.store(frameBase + 0x1a, M::div(1.0, fild(m.word(look + 0x234))));
             for (u32 k = 0; k < 3; ++k)
             {
-                const double share = m.load(ebp + 0x1a);
+                const double share = m.load(frameBase + 0x1a);
                 const double red = M::mul(m.load(sums[0] + 4 * k), share);
                 const double green = M::mul(m.load(sums[1] + 4 * k), share);
                 const double blue = M::mul(share, m.load(sums[2] + 4 * k));
@@ -2099,7 +1510,7 @@ bool eightLights(App* app, ThreadState& ts, u32 ebp, u32 esp, u32 look, u8 faceI
 
     // `dot` times the spot's colour and `inverse` added to corner `k`'s sums, each held to 255.
     auto addSpot = [&](u32 k, u32 dot, u32 inverse) {
-        const u32 colours[] = { ebp + 0x1e, ebp + 0x32, ebp + 0x2e };
+        const u32 colours[] = { frameBase + 0x1e, frameBase + 0x32, frameBase + 0x2e };
         for (int c = 0; c < 3; ++c)
         {
             const double add = M::mul(M::mul(m.load(dot), m.load(colours[c])), m.load(inverse));
@@ -2109,35 +1520,29 @@ bool eightLights(App* app, ThreadState& ts, u32 ebp, u32 esp, u32 look, u8 faceI
                 m.word(to, 0x437f0000);
         }
     };
-    /* The spot's direction to the point at ebp - 0x66, from sub_4e0090's distance: 1 over it to
-     * `inverse`, the direction made a unit by sub_4ea920's square root.  False when the game
-     * stopped. */
-    auto direction = [&](u32 spot, u32 inverse) -> bool {
-        const std::optional<double> measured = distanceAt(app, ts, ebp, esp, spot + 0x58, ebp - 0x66);
-        if (!measured)
-            return false;
-        const double distance = *measured;
+    /* The spot's direction to the point at frameBase - 0x66, from 0x4e0090's distance: 1 over it to
+     * `inverse`, the direction made a unit by 0x4ea920's square root. */
+    auto direction = [&](u32 spot, u32 inverse) {
+        double distance = 0.0;
+        frontend::simcameras::vectorDistance(app, spot + 0x58, frameBase - 0x66, std::ref(distance));
         const double over = M::div(1.0, distance);
-        m.store(ebp - 0x66, M::sub(m.load(spot + 0x58), m.load(ebp - 0x66)));
-        const double dy = M::sub(m.load(ebp - 0x62), m.load(spot + 0x5c));
-        m.store(ebp - 0x62, dy);
-        const double dy2 = M::mul(dy, m.load(ebp - 0x62));
-        const double dx2 = M::mul(m.load(ebp - 0x66), m.load(ebp - 0x66));
-        const u32 pushed = pushWords(app, esp, { asBits(float(M::add(dy2, dx2))) });
+        m.store(frameBase - 0x66, M::sub(m.load(spot + 0x58), m.load(frameBase - 0x66)));
+        const double dy = M::sub(m.load(frameBase - 0x62), m.load(spot + 0x5c));
+        m.store(frameBase - 0x62, dy);
+        const double dy2 = M::mul(dy, m.load(frameBase - 0x62));
+        const double dx2 = M::mul(m.load(frameBase - 0x66), m.load(frameBase - 0x66));
+        const u32 square = asBits(float(M::add(dy2, dx2)));
         m.store(inverse, over);
-        const std::optional<double> root = squareRootAt(app, ts, ebp, pushed);
-        if (!root)
-            return false;
-        const double unit = M::div(1.0, *root);
-        const double dx = M::mul(m.load(ebp - 0x66), unit);
-        const double dyUnit = M::mul(unit, m.load(ebp - 0x62));
-        m.store(ebp - 0x66, dx);
-        m.store(ebp - 0x62, dyUnit);
-        return true;
+        const double root = squareRootOf(app, square);
+        const double unit = M::div(1.0, root);
+        const double deltaX = M::mul(m.load(frameBase - 0x66), unit);
+        const double dyUnit = M::mul(unit, m.load(frameBase - 0x62));
+        m.store(frameBase - 0x66, deltaX);
+        m.store(frameBase - 0x62, dyUnit);
     };
-    // The normal at `normal` against the direction at ebp - 0x66, to `to`.
+    // The normal at `normal` against the direction at frameBase - 0x66, to `to`.
     auto facing = [&](u32 normal, u32 to) {
-        m.store(to, M::add(M::mul(m.load(normal + 4), m.load(ebp - 0x62)), M::mul(m.load(normal), m.load(ebp - 0x66))));
+        m.store(to, M::add(M::mul(m.load(normal + 4), m.load(frameBase - 0x62)), M::mul(m.load(normal), m.load(frameBase - 0x66))));
         return !(0.0 >= m.load(to));
     };
     if (m.word(look + 0x230) - m.word(look + 0x234))
@@ -2155,36 +1560,36 @@ bool eightLights(App* app, ThreadState& ts, u32 ebp, u32 esp, u32 look, u8 faceI
             if (m.word(spot + 0x30) == 2 && fading)
             {
                 // Fading: its colour times what [+0x4c] holds over +0x50.
-                m.store(ebp - 0x16, M::div(1.0, m.load(spot + 0x50)));
-                m.word(ebp + 0x12, m.word(fading));
-                if (0.0 > m.load(ebp + 0x12))
+                m.store(frameBase - 0x16, M::div(1.0, m.load(spot + 0x50)));
+                m.word(frameBase + 0x12, m.word(fading));
+                if (0.0 > m.load(frameBase + 0x12))
                     continue;
-                const bool within = !(m.load(ebp + 0x12) >= m.load(spot + 0x50));
+                const bool within = !(m.load(frameBase + 0x12) >= m.load(spot + 0x50));
                 const u32 colour = m.word(spot + 0x38);
                 if (within)
                 {
                     const double red = fild((colour & 0xff0000) >> 16);
-                    const double k = M::mul(m.load(ebp + 0x12), m.load(ebp - 0x16));
+                    const double k = M::mul(m.load(frameBase + 0x12), m.load(frameBase - 0x16));
                     const double redK = M::mul(red, k);
                     const double greenK = M::mul(fild((colour & 0xff00) >> 8), k);
                     const double blueK = M::mul(k, fild(colour & 0xff));
-                    m.store(ebp + 0x1e, redK);
-                    m.store(ebp + 0x32, greenK);
-                    m.store(ebp + 0x2e, blueK);
+                    m.store(frameBase + 0x1e, redK);
+                    m.store(frameBase + 0x32, greenK);
+                    m.store(frameBase + 0x2e, blueK);
                 }
                 else
                 {
-                    m.store(ebp + 0x1e, fild((colour & 0xff0000) >> 16));
-                    m.store(ebp + 0x32, fild((colour & 0xff00) >> 8));
-                    m.store(ebp + 0x2e, fild(colour & 0xff));
+                    m.store(frameBase + 0x1e, fild((colour & 0xff0000) >> 16));
+                    m.store(frameBase + 0x32, fild((colour & 0xff00) >> 8));
+                    m.store(frameBase + 0x2e, fild(colour & 0xff));
                 }
             }
             else
             {
                 const u32 colour = m.word(spot + 0x38);
-                m.store(ebp + 0x1e, fild((colour & 0xff0000) >> 16));
-                m.store(ebp + 0x32, fild((colour & 0xff00) >> 8));
-                m.store(ebp + 0x2e, fild(colour & 0xff));
+                m.store(frameBase + 0x1e, fild((colour & 0xff0000) >> 16));
+                m.store(frameBase + 0x32, fild((colour & 0xff00) >> 8));
+                m.store(frameBase + 0x2e, fild(colour & 0xff));
             }
             if (m.word(spot + 0x34) == 0)
             {
@@ -2200,15 +1605,14 @@ bool eightLights(App* app, ThreadState& ts, u32 ebp, u32 esp, u32 look, u8 faceI
                 double w = M::add(m.load(0x55cfa4), m.load(0x55cfc4));
                 w = M::add(w, m.load(0x55cfe4));
                 w = M::mul(w, m.load(0x53b08c));
-                m.store(ebp - 0x66, x);
-                m.store(ebp - 0x62, y);
-                m.store(ebp - 0x5e, w);
-                if (!direction(spot, ebp + 0xe))
-                    return false;
-                if (!facing(faceNormals + u32(faceIndex) * 12, ebp + 0x26))
+                m.store(frameBase - 0x66, x);
+                m.store(frameBase - 0x62, y);
+                m.store(frameBase - 0x5e, w);
+                direction(spot, frameBase + 0xe);
+                if (!facing(faceNormals + u32(faceIndex) * 12, frameBase + 0x26))
                     continue;
                 for (u32 k = 0; k < 3; ++k)
-                    addSpot(k, ebp + 0x26, ebp + 0xe);
+                    addSpot(k, frameBase + 0x26, frameBase + 0xe);
                 continue;
             }
             // On each corner, from where it is on the screen.
@@ -2217,13 +1621,12 @@ bool eightLights(App* app, ThreadState& ts, u32 ebp, u32 esp, u32 look, u8 faceI
                 const u32 corner = 0x55cf9c + (k << 5);
                 const double x = M::mul(m.load(corner), m.load(0x53b090));
                 const double y = M::mul(m.load(corner + 4), m.load(0x53b094));
-                m.word(ebp - 0x5e, m.word(corner + 8));
-                m.store(ebp - 0x66, x);
-                m.store(ebp - 0x62, y);
-                if (!direction(spot, ebp + 0x16))
-                    return false;
-                if (facing(normals + byteAt(face + k) * 12, ebp + 0x22))
-                    addSpot(k, ebp + 0x22, ebp + 0x16);
+                m.word(frameBase - 0x5e, m.word(corner + 8));
+                m.store(frameBase - 0x66, x);
+                m.store(frameBase - 0x62, y);
+                direction(spot, frameBase + 0x16);
+                if (facing(normals + byteAt(face + k) * 12, frameBase + 0x22))
+                    addSpot(k, frameBase + 0x22, frameBase + 0x16);
             }
         }
     }
@@ -2233,20 +1636,17 @@ bool eightLights(App* app, ThreadState& ts, u32 ebp, u32 esp, u32 look, u8 faceI
         u32 channel[3];
         for (int c = 0; c < 3; ++c)
         {
-            const std::optional<double> whole = chopAt(app, ts, ebp, esp, m.load(sums[c] + 4 * k));
-            if (!whole)
-                return false;
-            channel[c] = u32(fp::toInteger<nfs::s32>(nfs::Float(*whole)));
+            const double whole = chopOf(app, m.load(sums[c] + 4 * k));
+            channel[c] = u32(fp::toInteger<nfs::s32>(nfs::Float(whole)));
         }
         m.word(0x55cfac + (k << 5),
                0xff000000 | ((channel[0] << 16) & 0xff0000) | ((channel[1] << 8) & 0xff00) | (channel[2] & 0xff));
     }
-    return true;
 }
 
 }
 
-/* sub_475b50: a line of lettering in solid letters -- the countdown's number,
+/* 0x475b50: a line of lettering in solid letters -- the countdown's number,
  * the race's messages -- stdcall:
  *   eax  the text (bytes, 0 ending it), dx, bx  where it starts on the screen
  *   +4   the depth's scale (0: flat letters), +8  the size, +0xc  a texture
@@ -2256,88 +1656,72 @@ bool eightLights(App* app, ThreadState& ts, u32 ebp, u32 esp, u32 look, u8 faceI
  * at +0x2c, eight lights of 0x40 bytes from +0x30 and their counts at +0x230,
  * +0x234); the letters' models are the font at [0x679010] (first letter at
  * +0, count at +1, a 0x20-byte record a letter from +0x10: vertices, faces,
- * normals, advance).  Each letter's vertices are turned by sub_4e03b0 into
+ * normals, advance).  Each letter's vertices are turned by 0x4e03b0 into
  * a buffer in the frame, put on the screen with a depth from 1 - (z / scale
- * + 2) * 0.1 held to [[0x53b078], 1], s and t from sub_4ea9c0's angle of the
+ * + 2) * 0.1 held to [[0x53b078], 1], s and t from 0x4ea9c0's angle of the
  * normal, and its faces that face the screen drawn by THRASH_drawtri from
  * 0x55cf9c, coloured as the kind asks: by the face's place in the letter, by
  * fog with the depth, by the light on each corner or on the face, or by the
- * eight lights (sub_4e01f0, sub_4e0090, sub_4ea920; a light whose time
+ * eight lights (0x4e01f0, 0x4e0090, 0x4ea920; a light whose time
  * [0x7d3684] has passed is dropped).  The pen moves on by the letter's
  * advance (20 for a byte no letter has) times the size.  Without a scale the
  * letters are drawn flat, depth 1. */
-nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x475b50's work: the text `text` from the pen (`x`, `y`), the depth's scale `scale` and the size `size` (floats'
+ * bits), the texture record `texture` and the matrix `matrix` (nine floats, nullptr for none) its stack words. */
+void solidTextOf(App* app, const nfs::u8* text, u32 x, u32 y, u32 scale, u32 size, u32 texture,
+                 const float* matrix)
+{
     const Memory m{app};
-    // push ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0x58e4; sub ebp, 0x72
-    const nfs::u32 entry = ts.sp;
-    const nfs::u32 ebp = entry - 16 - 0x72;
-    const nfs::u32 frameEsp = entry - 16 - 0x58e4;
+    /* The frame as the code has it (four pushes, then 0x58e4 bytes, frameBase 0x72 under them), in the arena: the
+     * two words it keeps from letter to letter (frameBase + 0x3a, frameBase + 0x4a) are read before anything writes them. */
+    const arena::Locals frame(app, 16 + 0x58e4);
+    const nfs::u32 frameBase = frame.address() + 0x58e4 - 0x72;
     // The letter's turned vertices, then its normals and its faces' normals.
-    const nfs::u32 rotated = ebp - 0x5872;
+    const nfs::u32 rotated = frameBase - 0x5872;
     // The vertices on the screen, 20 bytes each: x, y, depth, s, t.
-    const nfs::u32 screen = ebp - 0x2872;
-    const nfs::u32 scale = entry + 4, size = entry + 8, texture = entry + 0xc, matrix = entry + 0x10;
+    const nfs::u32 screen = frameBase - 0x2872;
     const nfs::u32 corners = 0x55cf9c;  // THRASH's three, 0x20 bytes each: x, y, 1/w, depth, colour, s, t
-    nfs::u32 text = g.eax;
-    nfs::u16 penX = nfs::u16(g.edx), penY = nfs::u16(g.ebx);
-    auto leave = [&](nfs::u32 eax) -> nfs::u32 {
-        g.eax = eax;
-        ts.sp += 4 + 0x10;
-        return g.eax;
-    };
-    auto callTo = [&](nfs::u32 target, std::initializer_list<nfs::u32> registers, nfs::u32 esp = 0) {
-        return callAt(app, ts, ebp, esp ? esp : frameEsp, target, registers);
-    };
+    nfs::u16 penX = nfs::u16(x), penY = nfs::u16(y);
     auto fild32 = [&](nfs::u32 value) { return double(nfs::s32(value)); };
     auto fild16 = [&](nfs::u16 value) { return double(nfs::s16(value)); };
     auto byteAt = [&](nfs::u32 address) { return nfs::u32(m.byte(address)); };
-    // sub_4dfd56 on `value`, then fistp
-    std::optional<nfs::u32> truncated;
+    // 0x4dfd56 on `value`, then fistp
+    nfs::u32 truncated = 0;
     auto truncate = [&](double value) {
-        const std::optional<double> whole = chopAt(app, ts, ebp, frameEsp, value);
-        if (!whole)
-            return false;
-        truncated = nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(*whole)));
-        return true;
+        const double whole = chopOf(app, value);
+        truncated = nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(whole)));
     };
     // The pen moved on by `width`.
     auto advancePen = [&](double width) {
-        if (!truncate(M::add(width, fild16(penX))))
-            return false;
-        penX = nfs::u16(*truncated);
-        return true;
-    };
-    // A float sub_4e0090 leaves on the FPU (simd's vectorDistance, which has no core giving it back).
-    auto distanceTo = [&](nfs::u32 position, nfs::u32 point) -> std::optional<double> {
-        return distanceAt(app, ts, ebp, frameEsp, position, point);
+        truncate(M::add(width, fild16(penX)));
+        penX = nfs::u16(truncated);
     };
     // The colour of the channels `red`, `green` and `blue` (0..255) times `light`, chopped, under `top`.
     auto lit = [&](nfs::u32 top, nfs::u32 red, nfs::u32 green, nfs::u32 blue,
-                   double light) -> std::optional<nfs::u32> {
-        if (!truncate(M::mul(fild32(red), light)))
-            return std::nullopt;
-        const nfs::u32 r = (*truncated << 16) & 0xff0000;
+                   double light) {
+        truncate(M::mul(fild32(red), light));
+        const nfs::u32 r = (truncated << 16) & 0xff0000;
         const double g = M::mul(fild32(green), light);
         const double b = M::mul(light, fild32(blue));
-        if (!truncate(g))
-            return std::nullopt;
-        const nfs::u32 gr = (*truncated << 8) & 0xff00;
-        if (!truncate(b))
-            return std::nullopt;
-        return (top & 0xff000000) | r | gr | (*truncated & 0xff);
+        truncate(g);
+        const nfs::u32 gr = (truncated << 8) & 0xff00;
+        truncate(b);
+        return (top & 0xff000000) | r | gr | (truncated & 0xff);
     };
 
     const nfs::u32 lookIndex = m.word(0x55b088);
     const nfs::u32 look = 0x55b08c + lookIndex * 0x238;
-    if (text == 0 || m.word(0x679010) == 0 || m.word(0x55b088) == 0xffffffff)
-        return leave(lookIndex * 0x238);
+    if (text == nullptr || m.word(0x679010) == 0 || m.word(0x55b088) == 0xffffffff)
+        return;
     const nfs::u32 lookTexture = m.word(look + 0x2c);
     if (lookTexture)
     {
-        if (!coreAt<0x431900, graphics::sendState>(app, ts, ebp, frameEsp, 1, m.word(lookTexture + 4)) || !coreAt<0x431900, graphics::sendState>(app, ts, ebp, frameEsp, 0xd, 1))
-            return g.eax;
+        // 0x431900 hands its answer back (graphics::stateAnswer)
+        wordCall<graphics::stateAnswer>(app, 1, m.word(lookTexture + 4));
+        wordCall<graphics::stateAnswer>(app, 0xd, 1);
     }
     else
     {
@@ -2347,15 +1731,13 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.word(0x55cfd4, 0x3f800000);
         m.word(0x55cff4, 0x3f800000);
         m.word(0x55cff8, 0x3f800000);
-        const nfs::u32 handle = m.word(texture);
-        if (!coreAt<0x431900, graphics::sendState>(app, ts, ebp, frameEsp, 1, handle ? m.word(handle + 4) : 0))
-            return g.eax;
+        const nfs::u32 handle = texture;
+        wordCall<graphics::stateAnswer>(app, 1, handle ? m.word(handle + 4) : 0);
     }
-    if (!truncate(M::add(M::mul(m.load(size), m.load(m.word(0x679010) + 8)), fild16(penY))))
-        return g.eax;
-    penY = nfs::u16(*truncated);
+    truncate(M::add(M::mul(double(asFloat(size)), m.load(m.word(0x679010) + 8)), fild16(penY)));
+    penY = nfs::u16(truncated);
 
-    if (!(m.word(scale) & 0x7fffffff))
+    if (!(scale & 0x7fffffff))
     {
         // Flat letters: the colour +0x14, depth 1, 1/w 0.
         const nfs::u32 colour = m.word(look + 0x14);
@@ -2365,21 +1747,21 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.word(0x55cffc, m.word(0x55cffc) + 1);
         for (;; ++text)
         {
-            if (m.byte(text) == 0)
-                return leave(text);
+            if (*text == 0)
+                return;
             const nfs::u32 font = m.word(0x679010);
-            const nfs::u32 c = byteAt(text);
+            const nfs::u32 c = nfs::u32(*text);
             double width;
             if (c >= byteAt(font) && nfs::s32(c) < nfs::s32(byteAt(font) + byteAt(font + 1)))
             {
                 const nfs::u32 part = font + 0x10 + (c << 5);
                 for (nfs::u8 faceIndex = 0;
-                     faceIndex < m.byte((byteAt(text) << 5) + m.word(0x679010) + 0x10); ++faceIndex)
+                     faceIndex < m.byte((nfs::u32(*text) << 5) + m.word(0x679010) + 0x10); ++faceIndex)
                 {
                     const nfs::u32 face = m.word(part + 0x1c) + nfs::u32(faceIndex) * 3;
                     const nfs::u32 vertices = m.word(part + 0x10);
                     const nfs::u32 v0 = vertices + byteAt(face) * 12;
-                    const double letterSize = m.load(size);
+                    const double letterSize = double(asFloat(size));
                     const double x0 = M::mul(m.load(v0), letterSize);
                     const nfs::u32 v1 = vertices + byteAt(face + 1) * 12;
                     const double y0 = M::mul(m.load(v0 + 4), letterSize);
@@ -2400,22 +1782,19 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                         m.word(0x55cfa4 + k, 0);
                     m.store(0x55cfdc, M::add(x2, x));
                     m.store(0x55cfe0, M::sub(y, y2));
-                    if (!driverAt<thrash::kThrashDrawTri, &port::driver::drawTri>(app, ts,
-                        frameEsp, 0x55cf9c, 0x55cfbc, 0x55cfdc).has_value())
-                        return g.eax;
+                    port::driver::drawTri(app, 0x55cf9c, 0x55cfbc, 0x55cfdc);
                 }
-                width = M::mul(m.load(size), m.load(part + 4));
+                width = M::mul(double(asFloat(size)), m.load(part + 4));
             }
             else
-                width = M::mul(m.load(size), m.load(0x53b098));
-            if (!advancePen(width))
-                return g.eax;
+                width = M::mul(double(asFloat(size)), m.load(0x53b098));
+            advancePen(width);
         }
     }
 
-    const double inverseScale = double(float(M::div(1.0, m.load(scale))));
+    const double inverseScale = double(float(M::div(1.0, double(asFloat(scale)))));
     {
-        const double depthScale = m.load(scale);
+        const double depthScale = double(asFloat(scale));
         const double fontScale = m.load(m.word(0x679010) + 4);
         if (depthScale < fontScale || depthScale > fontScale)
         {
@@ -2429,58 +1808,52 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                     break;
                 const nfs::u32 part = (c << 5) + font + 0x10;
                 for (nfs::u32 v = byteAt(part + 2); nfs::s32(v) < nfs::s32(byteAt(part + 3)); ++v)
-                    m.word(m.word(part + 0x10) + v * 12 + 8, m.word(scale));
+                    m.word(m.word(part + 0x10) + v * 12 + 8, scale);
             }
-            m.word(font + 4, m.word(scale));
+            m.word(font + 4, scale);
         }
     }
 
     // What the code keeps in the frame from letter to letter.
-    nfs::u32 normals = m.word(ebp + 0x3a), faceNormals = m.word(ebp + 0x4a);
+    nfs::u32 normals = m.word(frameBase + 0x3a), faceNormals = m.word(frameBase + 0x4a);
 
     for (;; ++text)
     {
-        if (m.byte(text) == 0)
+        if (*text == 0)
             break;
         const nfs::u32 font = m.word(0x679010);
-        const nfs::u32 c = byteAt(text);
+        const nfs::u32 c = nfs::u32(*text);
         if (c < byteAt(font) || nfs::s32(c) >= nfs::s32(byteAt(font) + byteAt(font + 1)))
         {
-            if (!advancePen(M::mul(m.load(size), m.load(0x53b098))))
-                return g.eax;
+            advancePen(M::mul(double(asFloat(size)), m.load(0x53b098)));
             continue;
         }
         const nfs::u32 part = font + 0x10 + (c << 5);
-        const nfs::u32 turning = m.word(matrix);
+        const float* const turning = matrix;
         if (!turning)
         {
             // No matrix: the rest drawn flat by a call of its own, this letter first.
-            if (!coreAt<0x475b50, render::solidTextDrawn>(app, ts, ebp, frameEsp, text, nfs::u32(nfs::s32(nfs::s16(penX))),
-                                                          nfs::u32(nfs::s32(nfs::s16(penY))), 0, m.word(size), m.word(texture), 0))
-                return g.eax;
+            render::solidTextDrawn(app, text, nfs::u32(nfs::s32(nfs::s16(penX))), nfs::u32(nfs::s32(nfs::s16(penY))), 0, size, texture, nullptr);
             continue;
         }
 
-        // The letter's vertices turned (sub_4e03b0) into the frame's buffer, its normals after them,
+        // The letter's vertices turned (0x4e03b0) into the frame's buffer, its normals after them,
         // its faces' normals after those.
         auto turn = [&](nfs::u32 count, nfs::u32 from, nfs::u32 to) {
-            return coreAt<0x4e03b0, vertices::turnVectors>(app, ts, ebp, frameEsp, count, from, turning, to);
+            vertices::vec::turn(i32(count), vertices::vec::floats(app, from), turning, vertices::vec::floats(app, to));
         };
-        auto turnFaces = [&]() { return turn(byteAt(part + 1), m.word(part + 0x14), faceNormals); };
+        auto turnFaces = [&]() { turn(byteAt(part + 1), m.word(part + 0x14), faceNormals); };
         const nfs::u32 kind = m.word(look);
         if (kind == 2)
         {
-            if (!turn(byteAt(part + 3) * 2, m.word(part + 0x10), rotated))
-                return g.eax;
+            turn(byteAt(part + 3) * 2, m.word(part + 0x10), rotated);
             normals = rotated + byteAt(part + 3) * 12;
         }
         else if (kind == 3 && m.word(look + 0x2c) == 0)
         {
-            if (!turn(byteAt(part + 3), m.word(part + 0x10), rotated))
-                return g.eax;
+            turn(byteAt(part + 3), m.word(part + 0x10), rotated);
             faceNormals = rotated + byteAt(part + 3) * 12;
-            if (!turnFaces())
-                return g.eax;
+            turnFaces();
         }
         else
         {
@@ -2488,18 +1861,15 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             const bool both = kind2 == 4 || (kind2 == 3 && m.word(look + 0x2c) != 0);
             if (!both)
             {
-                if (!turn(byteAt(part + 3), m.word(part + 0x10), rotated))
-                    return g.eax;
+                turn(byteAt(part + 3), m.word(part + 0x10), rotated);
             }
             else
             {
-                if (!turn(byteAt(part + 3) * 2, m.word(part + 0x10), rotated))
-                    return g.eax;
+                turn(byteAt(part + 3) * 2, m.word(part + 0x10), rotated);
                 const nfs::u32 n = byteAt(part + 3);
                 normals = rotated + n * 12;
                 faceNormals = rotated + n * 24;
-                if (!turnFaces())
-                    return g.eax;
+                turnFaces();
             }
         }
 
@@ -2508,7 +1878,7 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         {
             const nfs::u32 from = rotated + v * 12;
             const nfs::u32 to = screen + v * 20;
-            const double letterSize = m.load(size);
+            const double letterSize = double(asFloat(size));
             const double x = M::mul(m.load(from), letterSize);
             m.store(to, M::add(x, fild16(penX)));
             const double y = M::mul(letterSize, m.load(from + 4));
@@ -2524,17 +1894,15 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             if (m.word(look + 0x2c) != 0)
             {
                 const nfs::u32 normal = normals + v * 12;
-                const std::optional<double> angle =
-                    angleAt(app, ts, ebp, pushWords(app, frameEsp, { m.word(normal + 4), m.word(normal + 8) }));
-                if (!angle)
-                    return g.eax;
-                m.store(to + 0xc, M::add(*angle, m.load(0x53b080)));
+                const double angle =
+                    angleOf(app, m.word(normal + 8), m.word(normal + 4));
+                m.store(to + 0xc, M::add(angle, m.load(0x53b080)));
                 m.store(to + 0x10, M::mul(m.load(0x53b080), M::add(1.0, m.load(normal))));
             }
         }
 
         // The faces, three vertex bytes each from [part + 0x1c].
-        for (nfs::u8 faceIndex = 0; faceIndex < m.byte(m.word(0x679010) + (byteAt(text) << 5) + 0x11); ++faceIndex)
+        for (nfs::u8 faceIndex = 0; faceIndex < m.byte(m.word(0x679010) + (nfs::u32(*text) << 5) + 0x11); ++faceIndex)
         {
             const nfs::u32 face = m.word(part + 0x1c) + nfs::u32(faceIndex) * 3;
             for (nfs::u32 k = 0; k < 3; ++k)
@@ -2568,7 +1936,7 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             case 0:
             {
                 // The letter's first faces in +8, the next as many in +0xc, the rest in +0x10.
-                const nfs::u8 first = m.byte((byteAt(text) << 5) + m.word(0x679010) + 0x10);
+                const nfs::u8 first = m.byte((nfs::u32(*text) << 5) + m.word(0x679010) + 0x10);
                 const bool second = nfs::s32(nfs::u32(faceIndex)) < nfs::s32(nfs::u32(first) * 2);
                 const nfs::u32 field = faceIndex < first ? 8 : second ? 0xc : 0x10;
                 const nfs::u32 colour = m.word(look + field);
@@ -2600,18 +1968,15 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                         const double t = M::div(m.load(vertex + 8), m.load(look + (beyond ? 0x18 : 0x1c)));
                         const double u = M::sub(1.0, t);
                         const double fogRed = M::mul(fild32((colours >> 16) & 0xff), u);
-                        if (!truncate(M::add(fogRed, M::mul(fild32((blend >> 16) & 0xff), t))))
-                            return g.eax;
-                        const nfs::u32 top = (m.word(look + 0x14) & 0xff000000) | ((*truncated << 16) & 0xff0000);
+                        truncate(M::add(fogRed, M::mul(fild32((blend >> 16) & 0xff), t)));
+                        const nfs::u32 top = (m.word(look + 0x14) & 0xff000000) | ((truncated << 16) & 0xff0000);
                         const double fogGreen = M::mul(fild32((colours >> 8) & 0xff), u);
                         const double green = M::add(fogGreen, M::mul(fild32((blend >> 8) & 0xff), t));
                         const double fogBlue = M::mul(u, fild32(colours & 0xff));
-                        if (!truncate(green))
-                            return g.eax;
-                        const nfs::u32 greenBits = (*truncated << 8) & 0xff00;
-                        if (!truncate(M::add(M::mul(t, fild32(blend & 0xff)), fogBlue)))
-                            return g.eax;
-                        colour = top | greenBits | (*truncated & 0xff);
+                        truncate(green);
+                        const nfs::u32 greenBits = (truncated << 8) & 0xff00;
+                        truncate(M::add(M::mul(t, fild32(blend & 0xff)), fogBlue));
+                        colour = top | greenBits | (truncated & 0xff);
                     }
                     m.word(0x55cfac + (k << 5), colour);
                 }
@@ -2621,37 +1986,30 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                 // Each corner lit by its normal against the light at +0x20.
                 for (nfs::u32 k = 0; k < 3; ++k)
                 {
-                    const std::optional<double> dot = dotAt(app, ts, ebp, frameEsp, cornerNormal(k), look + 0x20);
-                    if (!dot)
-                        return g.eax;
-                    const double light = 0.0 > double(float(*dot)) ? 0.0 : double(float(*dot));
-                    const std::optional<nfs::u32> colour =
+                    const double dot = dotOf(app, cornerNormal(k), look + 0x20);
+                    const double light = 0.0 > double(float(dot)) ? 0.0 : double(float(dot));
+                    const nfs::u32 colour =
                         lit(m.word(look + 0x14), (colours >> 16) & 0xff, (colours >> 8) & 0xff, colours & 0xff, light);
-                    if (!colour)
-                        return g.eax;
-                    m.word(0x55cfac + (k << 5), *colour);
+                    m.word(0x55cfac + (k << 5), colour);
                 }
                 break;
             case 3:
             {
                 // The face lit by its normal against the light at +0x20.
-                const std::optional<double> dot = dotAt(app, ts, ebp, frameEsp, faceNormal(), look + 0x20);
-                if (!dot)
-                    return g.eax;
-                const double light = 0.0 > double(float(*dot)) ? 0.0 : double(float(*dot));
-                const std::optional<nfs::u32> colour =
+                const double dot = dotOf(app, faceNormal(), look + 0x20);
+                const double light = 0.0 > double(float(dot)) ? 0.0 : double(float(dot));
+                const nfs::u32 colour =
                     lit(m.word(look + 0x14), (colours >> 16) & 0xff, (colours >> 8) & 0xff, colours & 0xff, light);
-                if (!colour)
-                    return g.eax;
-                m.word(0x55cfac, *colour);
-                m.word(0x55cfcc, *colour);
-                m.word(0x55cfec, *colour);
+                m.word(0x55cfac, colour);
+                m.word(0x55cfcc, colour);
+                m.word(0x55cfec, colour);
                 break;
             }
             case 4:
-                if (!eightLights(app, ts, ebp, frameEsp, look, faceIndex, face, normals, faceNormals))
-                    return g.eax;
+            {
+                eightLights(app, frameBase, look, faceIndex, face, normals, faceNormals);
                 break;
+            }
             default:
                 break;
             }
@@ -2663,128 +2021,110 @@ nfs::u32 solidText(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             m.store(0x55cfa4, w0);
             m.store(0x55cfc4, w1);
             m.store(0x55cfe4, w2);
-            if (!driverAt<thrash::kThrashDrawTri, &port::driver::drawTri>(app, ts,
-                frameEsp, 0x55cf9c, 0x55cfbc, 0x55cfdc).has_value())
-                return g.eax;
+            port::driver::drawTri(app, 0x55cf9c, 0x55cfbc, 0x55cfdc);
         }
-        if (!advancePen(M::mul(m.load(size), m.load(part + 4))))
-            return g.eax;
+        advancePen(M::mul(double(asFloat(size)), m.load(part + 4)));
     }
 
     if (m.word(look + 0x2c) != 0)
-    {
-        if (!coreAt<0x431900, graphics::sendState>(app, ts, ebp, frameEsp, 0xd, 0))
-            return g.eax;
-        return leave(g.eax);
-    }
-    leave(look);
-    return g.eax;
+        wordCall<graphics::stateAnswer>(app, 0xd, 0);
 }
 
+}
 
-/* sub_4bb200: a medium car's lights (car in eax, view in edx; the mirror
- * counts as the main view, a port), as sub_4bae00 does a detailed car's:
- * its model ([car+0x8a4]) and matrix (sub_4206f0), nothing without lights in
- * the model ([+0xf8]); the night set (sub_4b97b0 when [0x6fd4c8]),
- * sub_4ba320, sub_4ba350, the position (y raised by [0x54012c]) for
- * sub_4b93c0; the headlights by sub_49de20 (their value kept), then between
- * sub_4b9140, sub_4b90e0, sub_4b9280 the four lights at +0x108, +0x114,
- * +0x120, +0x12c raised by [car+0x93c] or [car+0x940]; sub_4e0280,
- * sub_4b8740 and sub_4b81a0 last. */
-nfs::u32 mediumCarLights(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x4bb200: a medium car's lights (car in eax, view in edx; the mirror
+ * counts as the main view, a port), as 0x4bae00 does a detailed car's:
+ * its model ([car+0x8a4]) and matrix (0x4206f0), nothing without lights in
+ * the model ([+0xf8]); the night set (0x4b97b0 when [0x6fd4c8]),
+ * 0x4ba320, 0x4ba350, the position (y raised by [0x54012c]) for
+ * 0x4b93c0; the headlights by 0x49de20 (their value kept), then between
+ * 0x4b9140, 0x4b90e0, 0x4b9280 the four lights at +0x108, +0x114,
+ * +0x120, +0x12c raised by [car+0x93c] or [car+0x940]; 0x4e0280,
+ * 0x4b8740 and 0x4b81a0 last. */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4bb200's work for the car `car` in the view `view`.
+void mediumCarLightsOf(App* app, u32 car, u32 view)
+{
     const Memory m{app};
-    // push ebx, ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0xc8; sub ebp, 0x82
-    const nfs::u32 ebp = ts.sp - 20 - 0x82;
-    const nfs::u32 frameEsp = ts.sp - 20 - 0xc8;
-    const nfs::u32 car = g.eax, view = g.edx;
+    // The frame's matrices and places as C++ locals, zero as the arena's frame started (as detailedCarLightsOf's).
+    float carMatrix[9] = {}, lean[9] = {}, wheels[9] = {}, product[9] = {};
+    float lightPlace[3] = {}, modelPlace[3] = {};
+    float bodyDepthKept = 0;
+    float* const viewMatrix = vertices::vec::floats(app, view + 0x44);
+    float* const viewPlace = vertices::vec::floats(app, view + 0x38);
     const nfs::u32 model = m.word(car + 0x8a4);
-    auto leave = [&]() -> nfs::u32 { ts.sp += 4; return g.eax; };
-    auto callTo = [&](nfs::u32 target, std::initializer_list<nfs::u32> registers,
-                      nfs::u32 esp = 0) { return callAt(app, ts, ebp, esp ? esp : frameEsp, target, registers); };
-    // sub_49de20 for light `which` at `at` of the model, raised by the car's `raise`, its depth not wanted
+    // 0x49de20 for light `which` at `at` of the model, raised by the car's `raise`, its depth not wanted
     auto light = [&](nfs::u32 which, nfs::u32 at, nfs::u32 raise) {
-        for (nfs::u32 k = 0; k < 0xc; k += 4)
-            m.word(ebp + 0x4a + k, m.word(model + at + k));
-        const double raised = M::add(m.load(ebp + 0x4e), m.load(car + raise));
-        const nfs::u32 esp = pushWords(app, frameEsp, { 0, view + 0x38, view + 0x44, ebp + 0x56, ebp - 0x46 });
-        m.store(ebp + 0x4e, raised);
-        return modelDepthAt(app, ts, ebp, esp, false, { model, which, ebp + 2, ebp + 0x4a }).has_value();
+        std::memcpy(lightPlace, &app->getMemory<float>(model + at), sizeof lightPlace);
+        const double raised = M::add(double(lightPlace[1]), m.load(car + raise));
+        lightPlace[1] = float(raised);
+        modelDepthPart(app, model, which, wheels, lightPlace, carMatrix, modelPlace, viewMatrix, viewPlace, 0);
     };
 
-    if (!coreAt<0x4206f0, trackdata::placeColour>(app, ts, ebp, frameEsp, car + 0xc, 1))
-        return g.eax;
-    nfs::u32 matrix = g.eax;
+    const u32 colour = wordCall<trackdata::placeColour>(app, car + 0xc, 1);
+    nfs::u32 matrix = colour;
     if (!model || nfs::s32(m.word(model + 0xf8)) <= 0)
-        return leave();
+        return;
     // port (apply_mirror_detail): the mirror as the main view
     if (gameSettings(app).night != 0 && mirrorAsMain(m.word(view)) != 1)
     {
-        if (!coreAt<0x4b97b0, render::nightColourOf>(app, ts, ebp, frameEsp, car, matrix))
-            return g.eax;
-        matrix = g.eax;
+        const u32 night = wordCall<render::nightColourOf>(app, car, matrix);
+        matrix = night;
     }
-    if (!coreAt<0x4ba320, frontend::rendd::carStates>(app, ts, ebp, frameEsp, view, car, matrix) || !coreAt<0x4ba350, frontend::rendd::carShade>(app, ts, ebp, frameEsp, view, car, matrix))
-        return g.eax;
-    // the words after the position are kept where the code keeps them
-    m.word(ebp + 0x62, g.eax);
-    for (nfs::u32 k = 0; k < 0x24; k += 4)
-        m.word(ebp - 0x46 + k, m.word(car + 0xc0 + k));
-    m.word(ebp + 0x56, m.word(car + 0x98));
-    m.word(ebp + 0x5a, m.word(car + 0x9c));
-    const double up = M::add(m.load(ebp + 0x5a), m.load(0x54012c));
-    m.word(ebp + 0x5e, m.word(car + 0xa0));
-    m.store(ebp + 0x5a, up);
-    if (!coreAt<0x4b93c0, frontend::rendd::bodyLean>(app, ts, ebp, frameEsp, car, ebp - 0x22, ebp - 0x46))
-        return g.eax;
-    const nfs::u32 bodyWords =
-        pushWords(app, frameEsp, { m.word(ebp + 0x62), view + 0x38, view + 0x44, ebp + 0x56, ebp - 0x46 });
-    const std::optional<double> bodyDepth =
-        modelDepthAt(app, ts, ebp, bodyWords, false, { model, 0, ebp - 0x22, model + 0xfc });
-    if (!bodyDepth)
-        return g.eax;
-    app->getMemory<float>(ebp + 0x66) = float(*bodyDepth);
-    if (!coreAt<0x4b9140, frontend::rendd::frontWheelTurn>(app, ts, ebp, frameEsp, car, ebp + 2, 1) || !coreAt<0x4b90e0, frontend::rendd::bodyShake>(app, ts, ebp, frameEsp, car, 0) || !light(1, 0x108, 0x93c)
-        || !light(2, 0x114, 0x93c) || !coreAt<0x4b9280, frontend::rendd::rearWheelTurn>(app, ts, ebp, frameEsp, car, ebp + 2) || !coreAt<0x4b90e0, frontend::rendd::bodyShake>(app, ts, ebp, frameEsp, car, 1)
-        || !light(3, 0x120, 0x940) || !light(4, 0x12c, 0x940))
-        return g.eax;
-    if (!coreAt<0x4e0280, vertices::multiplyMatrix>(app, ts, ebp, frameEsp, ebp - 0x22, ebp - 0x46, ebp + 0x26)
-        || !coreAt<0x4b8740, frontend::rendd::carLights>(app, ts, ebp, frameEsp, view, car, ebp + 0x26, ebp + 0x56, m.word(ebp + 0x66), matrix)
-        || !coreAt<0x4b81a0, frontend::rendd::carShadow>(app, ts, ebp, frameEsp, car, view))
-        return g.eax;
-    leave();
-    return g.eax;
+    wordCall<frontend::rendercars::carStates>(app, view, car, matrix);
+    const u32 shade = wordCall<frontend::rendercars::carShade>(app, view, car, matrix);
+    std::memcpy(carMatrix, &app->getMemory<float>(car + 0xc0), sizeof carMatrix);
+    std::memcpy(modelPlace, &app->getMemory<float>(car + 0x98), sizeof modelPlace);
+    const double up = M::add(double(modelPlace[1]), m.load(0x54012c));
+    modelPlace[1] = float(up);
+    frontend::rendercars::bodyLean(app, car, lean, carMatrix);
+    const double bodyDepth =
+        modelDepthPart(app, model, 0, lean, vertices::vec::floats(app, model + 0xfc), carMatrix, modelPlace,
+                       viewMatrix, viewPlace, shade);
+    bodyDepthKept = float(bodyDepth);
+    frontend::rendercars::frontWheelTurn(app, car, wheels, 1);
+    wordCall<frontend::rendercars::bodyShake>(app, car, 0);
+    light(1, 0x108, 0x93c);
+    light(2, 0x114, 0x93c);
+    frontend::rendercars::rearWheelTurn(app, car, wheels);
+    wordCall<frontend::rendercars::bodyShake>(app, car, 1);
+    light(3, 0x120, 0x940);
+    light(4, 0x12c, 0x940);
+    vertices::vec::multiply(lean, carMatrix, product);
+    frontend::rendercars::carLights(app, view, car, product, modelPlace, asBits(bodyDepthKept), matrix);
+    frontend::rendercars::carShadow(app, car, view);
 }
 
-/* sub_4b97b0: a car's colour at night (car in eax, its colour in edx; the
+}
+
+/* 0x4b97b0: a car's colour at night (car in eax, its colour in edx; the
  * colour back in eax): the other cars' headlights (+0x734, with bit 0x20 of
- * +0x200) and lights (+0x660) that reach it -- turned to it by sub_4e0430,
+ * +0x200) and lights (+0x660) that reach it -- turned to it by 0x4e0430,
  * ahead and within their range (+0x64 .. +0x6c), inside their cone -- add
  * their colours (+0x70, +0x74 when behind) weighted by nearness (and by
  * nearness to the beam's axis for the lights); the average is added to the
  * colour's channels, each held to 0..255, alpha opaque. */
-nfs::u32 nightColour(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+u32 nightColourOfCar(App* app, u32 car, u32 colour)
+{
     const Memory m{app};
-    // push ebx, ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0x68
-    const nfs::u32 ebp = ts.sp - 20;
-    const nfs::u32 frameEsp = ts.sp - 20 - 0x68;
-    const nfs::u32 car = g.eax, colour = g.edx;
     // fistp
     auto integer = [](double value) { return nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(value))); };
-    // |[from]|: fld, fchs when below 0
-    auto magnitude = [&](nfs::u32 from) {
-        const double value = m.load(from);
-        return 0.0 > value ? -value : value;
+    // |value|: fld, fchs when below 0
+    auto magnitude = [](float value) {
+        const double loaded = value;
+        return 0.0 > loaded ? -loaded : loaded;
     };
-    // The point at ebp - 0x50 into the light's space at `to` by sub_4e0430; true when it is lit:
-    // its z (`to` + 8) from [light+0x64] to [light+0x6c], x and y within z either way.
-    auto inBeam = [&](nfs::u32 light, nfs::u32 to) {
-        const double z = m.load(to + 8);
-        return z >= m.load(light + 0x64) && !(z > m.load(light + 0x6c)) && !(magnitude(to) > z)
-               && !(magnitude(to + 4) > z);
+    // The point turned into the light's space (`v`, by 0x4e0430); true when it is lit:
+    // its z from [light+0x64] to [light+0x6c], x and y within z either way.
+    auto inBeam = [&](nfs::u32 light, const float* v) {
+        const double z = v[2];
+        return z >= m.load(light + 0x64) && !(z > m.load(light + 0x6c)) && !(magnitude(v[0]) > z)
+               && !(magnitude(v[1]) > z);
     };
     // The light's colour at `weight` (a float) added to the sums.
     nfs::u32 count = 0, red = 0, green = 0, blue = 0;
@@ -2795,9 +2135,10 @@ nfs::u32 nightColour(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         ++count;
     };
 
-    // The point: the car's position, at ebp - 0x50 as sub_4e0430 takes it.
-    for (nfs::u32 k = 0; k < 0xc; k += 4)
-        m.word(ebp - 0x50 + k, m.word(car + 0x98 + k));
+    // The point: the car's position, as 0x4e0430 takes it; its place for a headlight and for a light.
+    float point[3];
+    std::memcpy(point, &app->getMemory<nfs::u8>(car + 0x98), sizeof point);
+    float beam[3], lamp[3];
     for (nfs::u32 i = 0; nfs::s32(i) < nfs::s32(m.word(0x5efd9c)); ++i)
     {
         const nfs::u32 other = m.word(i * 4 + 0x5efac8);
@@ -2808,28 +2149,28 @@ nfs::u32 nightColour(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         {
             const nfs::u32 light = other + 0x734;
             nfs::u32 lightColour = m.word(light + 0x70);
-            if (!coreAt<0x4e0430, vertices::transformPointList>(app, ts, ebp, frameEsp, 1, ebp - 0x50, light + 0x28, light + 0x58, ebp - 0x68))
-                return g.eax;
-            if (0.0 > m.load(ebp - 0x60))
+            vertices::vec::transform(1, point, vertices::vec::floats(app, light + 0x28),
+                                     vertices::vec::floats(app, light + 0x58), beam);
+            if (0.0 > double(beam[2]))
             {
                 // Behind it: z the other way, the rear colour.
-                m.byte(ebp - 0x5d, m.byte(ebp - 0x5d) ^ 0x80);
+                beam[2] = asFloat(asBits(beam[2]) ^ 0x80000000);
                 lightColour = m.word(light + 0x74);
             }
-            if (!inBeam(light, ebp - 0x68))
+            if (!inBeam(light, beam))
                 continue;
-            const double weight = double(float(M::sub(1.0, M::div(m.load(ebp - 0x60), m.load(light + 0x6c)))));
+            const double weight = double(float(M::sub(1.0, M::div(double(beam[2]), m.load(light + 0x6c)))));
             add(lightColour, weight);
         }
         if (m.word(other + 0x660) == 0)
             continue;
         const nfs::u32 light = other + 0x660;
-        if (!coreAt<0x4e0430, vertices::transformPointList>(app, ts, ebp, frameEsp, 1, ebp - 0x50, other + 0x688, other + 0x6b8, ebp - 0x5c))
-            return g.eax;
-        if (!inBeam(light, ebp - 0x5c))
+        vertices::vec::transform(1, point, vertices::vec::floats(app, other + 0x688),
+                                 vertices::vec::floats(app, other + 0x6b8), lamp);
+        if (!inBeam(light, lamp))
             continue;
-        const double ahead = double(float(M::sub(1.0, M::div(m.load(ebp - 0x54), m.load(light + 0x6c)))));
-        const double across = M::div(double(float(magnitude(ebp - 0x5c))), m.load(ebp - 0x54));
+        const double ahead = double(float(M::sub(1.0, M::div(double(lamp[2]), m.load(light + 0x6c)))));
+        const double across = M::div(double(float(magnitude(lamp[0]))), double(lamp[2]));
         const nfs::u32 lightColour = m.word(light + 0x70);
         add(lightColour, double(float(M::mul(M::sub(1.0, across), ahead))));
     }
@@ -2845,27 +2186,27 @@ nfs::u32 nightColour(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         result = 0xff000000 | (channel((colour >> 16) & 0xff, red) << 16) | (channel((colour >> 8) & 0xff, green) << 8)
                  | channel(colour & 0xff, blue);
     }
-    g.eax = result;
-    ts.sp += 4;
-    return g.eax;
+    return result;
 }
 
-/* sub_41b9b0: a view's pass (view in eax): the glare colour at 0x552e1c --
+}
+
+/* 0x41b9b0: a view's pass (view in eax): the glare colour at 0x552e1c --
  * grey, darkened by the sun's glare [0x6fbc38] when that is below 1 (on
- * every driver, a port) -- then sub_41aaf0 for the view, the cars' sub_42d160
- * for the main view, sub_41cdc0 with the track's record, the four
- * sub_4c7790s, sub_41b8c0, the two sub_4c7940s, sub_4217e0 and sub_494170. */
-nfs::u32 viewPass(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * every driver, a port) -- then 0x41aaf0 for the view, the cars' 0x42d160
+ * for the main view, 0x41cdc0 with the track's record, the four
+ * 0x4c7790s, 0x41b8c0, the two 0x4c7940s, 0x4217e0 and 0x494170. */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x41b9b0's work for the view `view`.
+void viewPassOf(App* app, u32 view)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, ebp; mov ebp, esp; sub esp, 0x38
-    const nfs::u32 ebp = ts.sp - 20;
-    const nfs::u32 frameEsp = ts.sp - 20 - 0x38;
-    const nfs::u32 view = g.eax;
-    auto callTo = [&](nfs::u32 target, std::initializer_list<nfs::u32> registers, nfs::u32 esp = 0) {
-        return callAt(app, ts, ebp, esp ? esp : frameEsp, target, registers);
-    };
+    /* The frame as the code has it (five pushes, then 0x38 bytes), in the arena: track's drawTrackBlocks and
+     * bracketOrdered write their lists to it by address. */
+    const arena::Locals frame(app, 20 + 0x38);
+    const nfs::u32 frameBase = frame.address() + 0x38;
 
     m.word(0x552e1c, 0x7f7f7f7f);
     // port (apply_alpha_intensity): the glare on every driver
@@ -2877,69 +2218,40 @@ nfs::u32 viewPass(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.word(0x552e1c, darkened(m.word(0x552e1c), scale));
     }
     const nfs::u32 kind = m.word(view);
-    if ((kind == 0 && !coreAtKeepingEax<0x41aaf0, track::viewOnCameraBlock>(app, ts, ebp, frameEsp, view, m.word(view + 4)))
-        || (kind == 1 && !coreAtKeepingEax<0x41aaf0, track::viewOnCameraBlock>(app, ts, ebp, frameEsp, view, 1)))
-        return g.eax;
+    if (kind == 0)
+        wordCall<track::viewOnCameraBlock>(app, view, m.word(view + 4));
+    else if (kind == 1)
+        wordCall<track::viewOnCameraBlock>(app, view, 1);
     if (m.word(view) == 0 && m.word(view + 4) == 0)
         for (nfs::u32 i = 0; nfs::s32(i) < nfs::s32(m.word(0x5efd9c)); ++i)
         {
             const nfs::u32 car = m.word(i * 4 + 0x5efac8);
-            if (!(m.byte(car + 0x200) & 0x40) && !m.byte(car + 0x88) && !coreAt<0x42d160, raceload::placeShadow>(app, ts, ebp, frameEsp, car))
-                return g.eax;
+            if (!(m.byte(car + 0x200) & 0x40) && !m.byte(car + 0x88))
+                wordCall<raceload::placeShadow>(app, car);
         }
     const nfs::u32 track = m.word(m.word(0x5dd830) + 0x10) * 0x5c0 + 0x571370;
-    if (!coreAt<0x41cdc0, track::drawTrackBlocks>(app, ts, ebp, frameEsp, view, track + 0xb4, ebp - 0x38))
-        return g.eax;
+    wordCall<track::drawTrackBlocks>(app, view, track + 0xb4, frameBase - 0x38);
     const nfs::u32 slots[] = { 0x7dcfe8, 0x7dcff4, 0x7dcff0, 0x7dcfe4 };
     const nfs::u32 values[] = { 0x38, 0x30, 0x20, 0x28 };
     for (int k = 0; k < 4; ++k)
-        if (!coreAt<0x4c7790, vertices::bucketsDepthedInto>(app, ts, ebp, frameEsp, m.word(ebp - values[k]), m.word(slots[k])))
-            return g.eax;
-    if (!coreAt<0x41b8c0, track::bracketOrdered>(app, ts, ebp, frameEsp, ebp - 0x10)
-        || !coreAt<0x4c7940, frontend::rende::drawListAdd>(app, ts, ebp, frameEsp, m.word(ebp - 0x10), m.word(ebp - 0xc), m.word(0x7dcff8))
-        || !coreAt<0x4c7940, frontend::rende::drawListAdd>(app, ts, ebp, frameEsp, m.word(ebp - 0x18), m.word(ebp - 0x14), m.word(0x7dcff8))
-        || !coreAt<0x4217e0, carstate::nodeOfCamera>(app, ts, ebp, frameEsp, m.word(view + 4)) || !coreAt<0x494170, frontend::rendc::conesDraw>(app, ts, ebp, frameEsp, view, g.eax))
-        return g.eax;
-    ts.sp += 4;
-    return g.eax;
+        wordCall<vertices::bucketsDepthedInto>(app, m.word(frameBase - values[k]), m.word(slots[k]));
+    wordCall<track::bracketOrdered>(app, frameBase - 0x10);
+    wordCall<frontend::rendereffects::drawListAdd>(app, m.word(frameBase - 0x10), m.word(frameBase - 0xc), m.word(0x7dcff8));
+    wordCall<frontend::rendereffects::drawListAdd>(app, m.word(frameBase - 0x18), m.word(frameBase - 0x14), m.word(0x7dcff8));
+    const u32 node = wordCall<carstate::nodeOfCamera>(app, m.word(view + 4));
+    wordCall<frontend::renderobjects::conesDraw>(app, view, node);
 }
 
-/* sub_434870's core: the polygon lists' drawers for the driver's abilities
- * ([0x7a3a58]): the five pointers at 0x5f0780.. and 0x5f0788. */
+}
+
+/* 0x434870's core: the polygon lists' drawers for the driver's abilities
+ * ([0x7a3a58]): the drawers that draw by z with the 0x40 ability, else the lists'. */
 void choosePolygonDrawers(nfs::App* app)
 {
     const Memory m{app};
-    m.word(0x5f0788, 0x433d40);
     const nfs::u8 abilities = m.byte(0x7a3a58);
-    if (abilities & 0x40)
-    {
-        m.word(0x5f0784, 0x4336e0);
-        m.word(0x5f0790, 0x4339d0);
-        m.word(0x5f0794, 0x434850);
-        m.word(0x5f078c, 0x4347b0);
-        m.word(0x5f0780, 0x433840);
-    }
-    else
-    {
-        m.word(0x5f0784, 0x433a50);
-        m.word(0x5f0790, 0x4347d0);
-        m.word(0x5f0794, 0x434850);
-        m.word(0x5f078c, 0x4347b0);
-        m.word(0x5f0780, 0x433bb0);
-    }
+    collide::polygonDrawersChosen((abilities & 0x40) ? collide::PolygonDrawers::ByZ : collide::PolygonDrawers::Lists);
 }
-
-/* sub_434870: choosePolygonDrawers; eax as the code leaves it: 0x4347b0 with bit 0x40 of the
- * abilities (Direct3D), else 0x433bb0. */
-nfs::u32 polygonDrawers(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    choosePolygonDrawers(app);
-    g.eax = (byteAt(app, kDriverAbilities) & 0x40) ? 0x4347b0 : 0x433bb0;
-    ts.sp += 4;
-    return g.eax;
-}
-
 
 namespace
 {
@@ -2968,42 +2280,46 @@ void setGlareColours(App* app, u32 first, u32 second)
 
 }
 
-/* sub_49d800: setGlareColours for eax and edx; no caller reads what it leaves in eax. */
-nfs::u32 glareColours(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    setGlareColours(app, g.eax, g.edx);
-    ts.sp += 4;
-    return g.eax;
-}
-
-/* sub_472d10: the detail settings, the game's highest of the five it chose by
+/* 0x472d10: the detail settings, the game's highest of the five it chose by
  * the machine's speed: the eight words of each of the tables at 0x472168.. to
  * 0x6fbc28 (the view distance, kept full: a port), 0x6fbc2c, 0x6fbc1c,
  * 0x6fbc30, 0x6fbc20, 0x6fbc24, 0x6fbc3c and 0x791b28; the glare at 1 (0.5
- * when sub_4ee310 finds the driver's name at 0x53b01c), the screen width
- * (640) for sub_4bee80, and sub_4483a0, sub_448330's choice of 0x6fbc34. */
-nfs::u32 detailSettings(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * when 0x4ee310 finds the driver's name at 0x53b01c), the screen width
+ * (640) for 0x4bee80, and 0x4483a0, 0x448330's choice of 0x6fbc34. */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x472d10's work; its result, the table it chose for [0x791b28].
+u32 detailSettingsOf(App* app)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x174
-    const nfs::u32 ebp = ts.sp - 24;
-    const nfs::u32 frameEsp = ts.sp - 24 - 0x174;
+    /* The frame as the code has it (six pushes, then 0x174 bytes), in the arena: menulists's copyChosenMode
+     * copies the chosen mode into it by address. */
+    const arena::Locals frame(app, 24 + 0x174);
+    const nfs::u32 frameBase = frame.address() + 0x174;
     GameSettings& settings = gameSettings(app);
     // The eight tables of five words (movsd, movsd, movsw), in the frame as the code keeps them.
     const nfs::u32 tables[] = { 0x60, 0x30, 0x54, 0x48, 0x3c, 0xc, 0x24, 0x18 };
+    // The eight tables of five 16-bit words (nfs3.exe 0x472168), as bytes.
+    constexpr nfs::u32 kDetailTables[20] = { 0x00030003, 0x00010002, 0x00020001, 0x00010001, 0x00000000,
+                                             0x00000000, 0x00010001, 0x00020001, 0x00010002, 0x00000000,
+                                             0x00010002, 0x00000001, 0x00000000, 0x00010001, 0x00010001,
+                                             0x00000000, 0x00010001, 0x00000001, 0x00000000, 0x00010001 };
     for (nfs::u32 k = 0; k < 8; ++k)
     {
         if (k == 7)
             settings.unknown1868 = 2;
         for (nfs::u32 b = 0; b < 10; b += 2)
-            app->getMemory<nfs::u16>(ebp - tables[k] + b) = app->getMemory<nfs::u16>(0x472168 + 10 * k + b);
+        {
+            nfs::u16 entry;
+            std::memcpy(&entry, reinterpret_cast<const char*>(kDetailTables) + 10 * k + b, 2);
+            app->getMemory<nfs::u16>(frameBase - tables[k] + b) = entry;
+        }
     }
     // The detail for the fastest machine the game knows of: no phone is slower.
     const nfs::u32 level = 4;
     auto entryOf = [&](nfs::u32 table) {
-        return nfs::u32(nfs::s32(m.word(ebp + level * 2 - table - 2)) >> 16);
+        return nfs::u32(nfs::s32(m.word(frameBase + level * 2 - table - 2)) >> 16);
     };
     settings.viewDistance = 0;  // port (apply_view_distance): View Distance Full at any CPU speed
     settings.skyDetail = entryOf(0x30);
@@ -3023,16 +2339,15 @@ nfs::u32 detailSettings(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     settings.configVersion = abilities;
     if (abilities & 0x40)
     {
-        if (!coreAt<0x4ee310, watcom::clib::strcmp>(app, ts, ebp, frameEsp, 0x7a3a74, 0x53b01c))
-            return g.eax;
-        if (!g.eax)
+        const u32 differs = wordCall<crt::strcmp>(app, 0x7a3a74, 0x53b01c);
+        if (!differs)
             settings.alphaIntensityBits = 0x3f000000;
     }
     const nfs::u32 width = 0x280;
-    if (!coreAt<0x4bee80, graphics::screenModeFor>(app, ts, ebp, frameEsp, width) || !coreAt<0x4483a0, frontend::menua::chooseModeOfWidth>(app, ts, ebp, frameEsp, g.eax)
-        || !coreAt<0x448330, frontend::menua::copyChosenMode>(app, ts, ebp, frameEsp, ebp - 0x174))
-        return g.eax;
-    if (m.word(ebp - 0x164))
+    const u32 mode = wordCall<graphics::screenModeFor>(app, width);
+    wordCall<frontend::menulists::chooseModeOfWidth>(app, mode);
+    wordCall<frontend::menulists::copyChosenMode>(app, frameBase - 0x174);
+    if (m.word(frameBase - 0x164))
         settings.projectedText = 1;
     else
     {
@@ -3041,27 +2356,28 @@ nfs::u32 detailSettings(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     }
     const nfs::u32 table = entryOf(0x54);
     m.word(0x791b28, table);
-    g.eax = table;
-    ts.sp += 4;
-    return g.eax;
+    return table;
 }
 
-/* sub_4ddb40: the sparks of a group (eax: the group at +4) -- the
+}
+
+/* 0x4ddb40: the sparks of a group (eax: the group at +4) -- the
  * [0x8ca278] records of 20 bytes from 0x8c08c0 + group * 400: x, y, a
  * count, a size, an angle -- each with a count drawn as a quad record
- * (sub_4bbf80, 0xa0 bytes, flags 1, texture 0x8ca288) turned by the angle
- * (sub_4ea950, sub_4ea930), its size scaled by the count over [0x8ca27c]
+ * (0x4bbf80, 0xa0 bytes, flags 1, texture 0x8ca288) turned by the angle
+ * (0x4ea950, 0x4ea930), its size scaled by the count over [0x8ca27c]
  * when [0x8ca22c] is 1, its grey [0x8ca284] * count / [0x8ca27c] darkened by
  * the sun's glare times [0x5497dc] when that is below 1 (on every driver, a
  * port), depth 0.1, 1/w 0.9, with the corners' clip codes. */
-nfs::u32 sparks(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4ddb40's work for the view `view`.
+void sparksOf(App* app, u32 view)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x5c
-    const nfs::u32 ebp = ts.sp - 24;
-    const nfs::u32 frameEsp = ts.sp - 24 - 0x5c;
-    const nfs::u32 group = m.word(g.eax + 4);
+    const nfs::u32 group = m.word(view + 4);
+    u32 record = 0;  // the record's slot, as rendercars's openListTake fills it
     const nfs::u32 glareScale = nfs::u32(fp::toInteger<nfs::s32>(
         nfs::Float(M::mul(double(gameSettings(app).alphaIntensity), m.loadDouble(0x5497dc)))));
     auto asDouble = [](nfs::u32 bits) { return double(asFloat(bits)); };
@@ -3078,19 +2394,15 @@ nfs::u32 sparks(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         const nfs::u32 grey = idiv(m.word(0x8ca284) * count, m.word(0x8ca27c)).quotient;
         if (m.word(0x8ca22c) == 1)
             sizeBits = asBits(float(M::div(M::mul(fild32(m, spark + 8), asDouble(sizeBits)), fild32(m, 0x8ca27c))));
-        const std::optional<double> cosine = cosineAt(app, ts, ebp, pushWords(app, frameEsp, { angle }));
-        if (!cosine)
-            return g.eax;
-        const double a = M::mul(*cosine, asDouble(sizeBits));
-        const std::optional<double> sine = sineAt(app, ts, ebp, pushWords(app, frameEsp, { angle }));
-        if (!sine)
-            return g.eax;
-        const double b = M::mul(*sine, asDouble(sizeBits));
+        const double cosine = cosineOf(app, angle);
+        const double a = M::mul(cosine, asDouble(sizeBits));
+        const double sine = sineOf(app, angle);
+        const double b = M::mul(sine, asDouble(sizeBits));
         // The corners on the screen, each a float.
         float xs[4], ys[4];
         {
             const double x = asDouble(xBits), y = asDouble(yBits), aa = double(float(a));
-            const double sx = m.load(0x56009c), sy = m.load(0x5600a0), cx = m.load(0x5600a4), cy = m.load(0x5600a8);
+            const double sx = m.load(0x56009c), sy = m.load(0x5600a0), offsetX = m.load(0x5600a4), offsetY = m.load(0x5600a8);
             const double y1 = M::mul(M::add(y, aa), sy);
             const double x1 = M::mul(M::add(x, aa), sx);
             const double y2 = M::mul(M::sub(y, aa), sy);
@@ -3098,22 +2410,20 @@ nfs::u32 sparks(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             const double bb = double(float(b));
             const double x3 = M::mul(M::sub(x, bb), sx);
             const double y3 = M::mul(M::add(y, bb), sy);
-            ys[1] = float(M::add(y1, cy));
+            ys[1] = float(M::add(y1, offsetY));
             const double x4 = M::mul(M::add(x, bb), sx);
             const double y4 = M::mul(M::sub(y, bb), sy);
-            xs[0] = float(M::add(x1, cx));
-            ys[3] = float(M::add(y2, cy));
-            xs[2] = float(M::add(x2, cx));
-            xs[1] = float(M::add(x3, cx));
-            ys[0] = float(M::add(y3, cy));
-            xs[3] = float(M::add(x4, cx));
-            ys[2] = float(M::add(y4, cy));
+            xs[0] = float(M::add(x1, offsetX));
+            ys[3] = float(M::add(y2, offsetY));
+            xs[2] = float(M::add(x2, offsetX));
+            xs[1] = float(M::add(x3, offsetX));
+            ys[0] = float(M::add(y3, offsetY));
+            xs[3] = float(M::add(x4, offsetX));
+            ys[2] = float(M::add(y4, offsetY));
         }
-        if (!coreAt<0x4bbf80, frontend::rendd::openListTake>(app, ts, ebp, frameEsp, ebp - 0x50, 0xa0))
-            return g.eax;
-        if (!g.eax)
+        const u32 taken = frontend::rendercars::host::openListTake(app, &record, 0xa0u);
+        if (!taken)
             break;
-        const nfs::u32 record = m.word(ebp - 0x50);
         nfs::u32 colour = (grey << 8) | (grey << 16) | (grey << 24) | grey;
         // port (apply_alpha_intensity): the glare on every driver
         if (1.0 > double(gameSettings(app).alphaIntensity))
@@ -3137,79 +2447,82 @@ nfs::u32 sparks(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             m.word(v + 0x10, colour);
         }
     }
-    ts.sp += 4;
-    return g.eax;
 }
 
-/* sub_491190: a light's glow, stdcall (view in eax; +4, +8, +0xc the light's
+}
+
+/* 0x491190: a light's glow, stdcall (view in eax; +4, +8, +0xc the light's
  * position as integers, +0x10 its kind): unless the detail [0x6fbc30] is 2
  * or the kind's blinking (0x55e3e0, 12 bytes a kind: phase, shift) has it
  * off, the position times [0x53bca0] turned by the view's matrix (+0x44)
  * and moved (+0x38), between 1 and 256 deep, projected and clip-coded twice
  * (1/z then 1/z times [0x53bca8]), and on the screen: two quad records
- * (sub_4bbde0, 0xa0 bytes, flags 1) of the kind's colour (darkened by the
+ * (0x4bbde0, 0xa0 bytes, flags 1) of the kind's colour (darkened by the
  * sun's glare when that is below 1, on every driver as a port), the inner
  * one also by the depth, each a square of the kind's size turned by an angle
- * from x / z (sub_4ea930, sub_4ea950), textures 0x8b47bc and 0x8b4840; the
- * second linked to the first and handed to sub_4c7610. */
-nfs::u32 glow(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * from x / z (0x4ea930, 0x4ea950), textures 0x8b47bc and 0x8b4840; the
+ * second linked to the first and handed to 0x4c7610. */
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x491190's work for the view `view`, the light at the integers `x`, `y`, `z`, its kind `kind` (its four stack
+ * words); its result, as below. */
+u32 glowOf(App* app, u32 view, u32 x, u32 y, u32 z, u32 kind)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x9c; sub ebp, 0x72
-    const nfs::u32 entry = ts.sp;
-    const nfs::u32 ebp = entry - 24 - 0x72;
-    const nfs::u32 frameEsp = entry - 24 - 0x9c;
-    const nfs::u32 view = g.eax;
-    const nfs::u32 vertex = ebp - 0x2a;  // the light on the screen: x, y, z, 1/z, colour, code
-    auto leave = [&](nfs::u32 eax) -> nfs::u32 {
-        g.eax = eax;
-        ts.sp = entry + 4 + 0x10;
-        return g.eax;
+    /* The frame's words as C++ locals, zero as the arena's frame started: the light on the screen (x, y, z, 1/z,
+     * colour, code; copied whole to the quads' corners, the words it never writes as the stack holds them), the light's
+     * place and its place in the view with the depth, 1/z, the kind's colour and size, and the two records' slots. */
+    u32 vertex[8] = {};
+    float point[3] = {}, turned[3] = {};
+    float inverse = 0;
+    u32 colour = 0;
+    float sizeOf = 0;
+    u32 slot1 = 0, slot2 = 0;
+    auto codeOf = [](u32* v) -> nfs::u8& { return *(reinterpret_cast<nfs::u8*>(v) + 0x14); };
+    // rep movsd of a 0x20-byte vertex: to an arena vertex from the frame's, or from another arena vertex
+    auto copyVertex = [&](nfs::u32 to, const u32* from) {
+        for (nfs::u32 k = 0; k < 8; ++k)
+            m.word(to + 4 * k, from[k]);
     };
-    // rep movsd of a 0x20-byte vertex
-    auto copyVertex = [&](nfs::u32 to, nfs::u32 from) {
+    auto copyArena = [&](nfs::u32 to, nfs::u32 from) {
         for (nfs::u32 k = 0; k < 0x20; k += 4)
             m.word(to + k, m.word(from + k));
     };
-    // What the code's clip code leaves in eax: 1/z's bits when it is behind, else x's.
-    auto codeEax = [&](nfs::u32 v) {
-        const nfs::u32 w = m.word(v + 0xc);
-        return (w & 0x80000000) || nfs::s32(w) >= nfs::s32(m.word(0x7d34f8)) ? w : m.word(v);
+    // What the glow gives back when the vertex is clipped: 1/z's bits when it is behind, else x's.
+    auto clippedValue = [&](const u32* v) {
+        const nfs::u32 w = v[3];
+        return (w & 0x80000000) || nfs::s32(w) >= nfs::s32(m.word(0x7d34f8)) ? w : v[0];
     };
-    // One of the two quads at [ebp + slot]: the vertex at ebp - 0x2a copied to its corners (`first`
-    // and those at [corner1..3]), turned by `angle` with half sizes `across`, `down` (kept at
-    // ebp + acrossAt, + downAt; the angle at + angleAt, the sine's share at + sineAt), clip-coded.
+    // One of the two quads: the vertex copied to its corners (`first` and those at corner1..3), turned by `angle` with
+    // half sizes `across`, `down` (kept in the quad, with the angle and the sine's share), clip-coded.
     struct Quad
     {
-        nfs::u32 slot, corner1, corner2, corner3, angleAt, acrossAt, downAt, sineAt;
+        nfs::u32 corner1, corner2, corner3;
+        float angle, across, down, sine;
     };
-    auto quad = [&](const Quad& q, nfs::u32 first, double across, double down, double angle) {
-        m.store(q.angleAt, angle);
-        copyVertex(m.word(q.corner3), vertex);
-        const double turn = M::mul(M::add(1.0, m.load(q.angleAt)), m.load(0x53bcb8));
-        copyVertex(m.word(q.corner2), m.word(q.corner3));
-        m.store(q.acrossAt, across);
-        m.store(q.downAt, down);
-        copyVertex(m.word(q.corner1), m.word(q.corner2));
-        m.store(q.angleAt, turn);
-        const nfs::u32 sineWords = pushWords(app, frameEsp, { m.word(q.angleAt) });
-        copyVertex(first, m.word(q.corner1));
-        const std::optional<double> sineTaken = sineAt(app, ts, ebp, sineWords);
-        if (!sineTaken)
-            return false;
-        const double sine = M::mul(*sineTaken, m.load(q.acrossAt));
-        const nfs::u32 cosineWords = pushWords(app, frameEsp, { m.word(q.angleAt) });
-        m.store(q.sineAt, sine);
-        const std::optional<double> cosineTaken = cosineAt(app, ts, ebp, cosineWords);
-        if (!cosineTaken)
-            return false;
-        const double cosine = M::mul(*cosineTaken, m.load(q.downAt));
-        const double s = m.load(q.sineAt);
+    auto quad = [&](Quad& q, nfs::u32 first, double across, double down, double angle) {
+        q.angle = float(angle);
+        copyVertex(q.corner3, vertex);
+        const double turn = M::mul(M::add(1.0, double(q.angle)), m.load(0x53bcb8));
+        copyArena(q.corner2, q.corner3);
+        q.across = float(across);
+        q.down = float(down);
+        copyArena(q.corner1, q.corner2);
+        q.angle = float(turn);
+        const nfs::u32 sineAngle = asBits(q.angle);
+        copyArena(first, q.corner1);
+        const double sineTaken = sineOf(app, sineAngle);
+        const double sine = M::mul(sineTaken, double(q.across));
+        const nfs::u32 cosineAngle = asBits(q.angle);
+        q.sine = float(sine);
+        const double cosineTaken = cosineOf(app, cosineAngle);
+        const double cosine = M::mul(cosineTaken, double(q.down));
+        const double s = double(q.sine);
         {
             const double x = M::sub(m.load(first), s);
             const double y = M::add(m.load(first + 4), cosine);
-            const nfs::u32 v = m.word(q.corner1);
+            const nfs::u32 v = q.corner1;
             m.store(first, x);
             m.store(first + 4, y);
             const double x1 = M::add(m.load(v), cosine);
@@ -3218,43 +2531,37 @@ nfs::u32 glow(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             m.store(v + 4, y1);
         }
         {
-            const nfs::u32 v = m.word(q.corner2);
+            const nfs::u32 v = q.corner2;
             const double x = M::add(m.load(v), s);
             const double y = M::sub(m.load(v + 4), cosine);
             m.store(v, x);
             m.store(v + 4, y);
         }
         {
-            const nfs::u32 v = m.word(q.corner3);
+            const nfs::u32 v = q.corner3;
             const double x = M::sub(m.load(v), cosine);
             const double y = M::sub(m.load(v + 4), s);
             m.store(v, x);
             m.store(v + 4, y);
         }
         m.byte(first + 0x14, clipCode(m, first));
-        for (nfs::u32 corner : { q.corner1, q.corner2, q.corner3 })
-        {
-            const nfs::u32 v = m.word(corner);
+        for (nfs::u32 v : { q.corner1, q.corner2, q.corner3 })
             m.byte(v + 0x14, clipCode(m, v));
-        }
-        return true;
     };
 
-    const nfs::u32 kind = m.word(entry + 0x10) & 0xf;
-    m.word(ebp + 0x42, 0);
-    m.word(ebp + 0x3a, 0);
+    kind &= 0xf;
     if (gameSettings(app).effectsLevel == 2)
-        return leave(view);
+        return view;
     const nfs::u32 blink = kind * 12 + 0x55e3e0;
     if (app->getMemory<nfs::u16>(blink) != 0)
     {
         const nfs::u32 phase = m.byte(blink + 3), shift = m.byte(blink + 2);
         const nfs::u32 on = nfs::u32(nfs::s32(m.word(0x7d3684) + phase) >> (shift & 31));
         if (on & 1)
-            return leave(on);
+            return on;
     }
-    m.word(ebp + 0x66, m.word(kind * 12 + 0x55e3dc));
-    m.word(ebp + 0x62, m.word(kind * 12 + 0x55e3e4));
+    colour = m.word(kind * 12 + 0x55e3dc);
+    sizeOf = asFloat(m.word(kind * 12 + 0x55e3e4));
     // port (apply_alpha_intensity): the glare on every driver
     {
         const double glare = double(gameSettings(app).alphaIntensity);
@@ -3262,66 +2569,61 @@ nfs::u32 glow(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         {
             const nfs::u32 scale =
                 nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(M::mul(glare, m.loadDouble(0x53bc98)))));
-            m.word(ebp + 0x66, darkened(m.word(ebp + 0x66), scale));
+            colour = darkened(colour, scale);
         }
     }
     {
         // Into the view: times [0x53bca0], turned by +0x44, moved by +0x38.
         const double c = m.loadDouble(0x53bca0);
-        const double px = M::mul(fild32(m, entry + 4), c);
-        const double py = M::mul(fild32(m, entry + 8), c);
-        const double pz = M::mul(c, fild32(m, entry + 0xc));
-        m.store(ebp - 0xa, px);
-        m.store(ebp - 6, py);
-        m.store(ebp - 2, pz);
-        const nfs::u32 v = ebp - 0xa, mx = view + 0x44;
+        const double px = M::mul(double(nfs::s32(x)), c);
+        const double py = M::mul(double(nfs::s32(y)), c);
+        const double pz = M::mul(c, double(nfs::s32(z)));
+        point[0] = float(px);
+        point[1] = float(py);
+        point[2] = float(pz);
+        const nfs::u32 mx = view + 0x44;
         double t[3];
         for (int i = 0; i < 3; ++i)
-            t[i] = M::add(M::add(M::mul(m.load(v), m.load(mx + 4 * i)), M::mul(m.load(v + 4), m.load(mx + 0xc + 4 * i))),
-                          M::mul(m.load(v + 8), m.load(mx + 0x18 + 4 * i)));
+            t[i] = M::add(M::add(M::mul(double(point[0]), m.load(mx + 4 * i)), M::mul(double(point[1]), m.load(mx + 0xc + 4 * i))),
+                          M::mul(double(point[2]), m.load(mx + 0x18 + 4 * i)));
         for (int i = 0; i < 3; ++i)
-            m.store(ebp + 2 + 4 * i, t[i]);
+            turned[i] = float(t[i]);
         for (int i = 0; i < 3; ++i)
-            m.store(ebp + 2 + 4 * i, M::add(m.load(ebp + 2 + 4 * i), m.load(view + 0x38 + 4 * i)));
+            turned[i] = float(M::add(double(turned[i]), m.load(view + 0x38 + 4 * i)));
     }
-    const nfs::u32 z = m.word(ebp + 0xa);
-    if (nfs::s32(z) > 0x43800000 || nfs::s32(z) < 0x3f800000)
-        return leave(z);
-    if (!(z & 0x7fffffff))
-        m.word(ebp + 0xa, 0x37800080);
+    const nfs::u32 depthBits = asBits(turned[2]);
+    if (nfs::s32(depthBits) > 0x43800000 || nfs::s32(depthBits) < 0x3f800000)
+        return depthBits;
+    if (!(depthBits & 0x7fffffff))
+        turned[2] = asFloat(0x37800080);
     {
         // The vertex: x, y, z, 1/z.
-        m.store(ebp + 0x1e, M::div(1.0, m.load(ebp + 0xa)));
-        const nfs::u32 inverse = ebp + 0x1e, p = ebp + 2;
-        const double sx = M::mul(m.load(0x56009c), m.load(inverse));
-        const double sy = M::mul(M::mul(m.load(0x5600a0), m.load(inverse)), m.load(p + 4));
-        m.word(vertex + 0xc, m.word(inverse));
-        const double x = M::mul(sx, m.load(p));
-        const nfs::u32 zBits = m.word(p + 8);
-        m.store(vertex, M::add(x, m.load(0x5600a4)));
-        m.word(vertex + 8, zBits);
-        m.store(vertex + 4, M::add(sy, m.load(0x5600a8)));
+        inverse = float(M::div(1.0, double(turned[2])));
+        const double sx = M::mul(m.load(0x56009c), double(inverse));
+        const double sy = M::mul(M::mul(m.load(0x5600a0), double(inverse)), double(turned[1]));
+        vertex[3] = asBits(inverse);
+        const double x = M::mul(sx, double(turned[0]));
+        const nfs::u32 zBits = asBits(turned[2]);
+        vertex[0] = asBits(float(M::add(x, m.load(0x5600a4))));
+        vertex[2] = zBits;
+        vertex[1] = asBits(float(M::add(sy, m.load(0x5600a8))));
     }
-    m.byte(vertex + 0x14, clipCode(m, vertex));
-    m.store(vertex + 0xc, M::mul(m.load(vertex + 0xc), m.loadDouble(0x53bca8)));
-    m.byte(vertex + 0x14, clipCode(m, vertex));
-    if (m.byte(vertex + 0x14))
-        return leave(codeEax(vertex));
+    codeOf(vertex) = clipCode(m, vertex);
+    vertex[3] = asBits(float(M::mul(double(asFloat(vertex[3])), m.loadDouble(0x53bca8))));
+    codeOf(vertex) = clipCode(m, vertex);
+    if (codeOf(vertex))
+        return clippedValue(vertex);
     {
         // The inner glow: the colour darkened by the depth too.
-        const nfs::u32 depth = nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(m.load(ebp + 0xa))));
-        m.word(vertex + 0x10, darkened(m.word(ebp + 0x66), (0x100 - depth) << 8));
+        const nfs::u32 depth = nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(double(turned[2]))));
+        vertex[4] = darkened(colour, (0x100 - depth) << 8);
     }
-    if (!coreAt<0x4bbde0, frontend::rendd::arenaTake>(app, ts, ebp, frameEsp, ebp + 0x3a, 0xa0))
-        return g.eax;
-    if (!g.eax)
-        return leave(0);
+    if (!frontend::rendercars::host::arenaTake(app, &slot1, 0xa0))
+        return 0;
     {
-        const nfs::u32 record = m.word(ebp + 0x3a);
-        m.word(ebp + 0x3e, record + 0x40);
-        m.word(ebp + 0x2a, record + 0x60);
-        m.word(ebp + 0x6a, record + 0x80);
-        const double angle = M::div(m.load(ebp + 2), m.load(ebp + 0xa));
+        const nfs::u32 record = slot1;
+        Quad first = { record + 0x40, record + 0x60, record + 0x80, 0, 0, 0, 0 };
+        const double angle = M::div(double(turned[0]), double(turned[2]));
         app->getMemory<nfs::u16>(record + 4) = 0;
         const double e = m.loadDouble(0x53bcb0);
         const double se = M::mul(m.load(0x56009c), e);
@@ -3329,36 +2631,30 @@ nfs::u32 glow(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         const double et = M::mul(e, m.load(0x5600a0));
         app->getMemory<nfs::u16>(record + 6) = 1;
         m.word(record + 0x18, 0x8b47bc);
-        const double size = m.load(ebp + 0x62);
+        const double size = double(sizeOf);
         const double across = M::mul(se, size);
         m.word(record + 8, record + 0x20);
         const double down = M::mul(size, et);
-        m.word(record + 0xc, m.word(ebp + 0x3e));
-        m.word(record + 0x10, m.word(ebp + 0x2a));
-        m.word(record + 0x14, m.word(ebp + 0x6a));
-        m.word(record + 0x1c, m.word(ebp - 0x22));
-        if (!quad({ ebp + 0x3a, ebp + 0x3e, ebp + 0x2a, ebp + 0x6a, ebp + 0x36, ebp + 0x22, ebp + 0x26, ebp + 0x2e },
-                  record + 0x20, across, down, angle))
-            return g.eax;
+        m.word(record + 0xc, first.corner1);
+        m.word(record + 0x10, first.corner2);
+        m.word(record + 0x14, first.corner3);
+        m.word(record + 0x1c, vertex[2]);
+        quad(first, record + 0x20, across, down, angle);
     }
     // The outer glow, linked to the inner one.
-    m.word(vertex + 0x10, m.word(ebp + 0x66));
-    if (!coreAt<0x4bbde0, frontend::rendd::arenaTake>(app, ts, ebp, frameEsp, ebp + 0x42, 0xa0))
-        return g.eax;
-    if (!g.eax)
-        return leave(0);
+    vertex[4] = colour;
+    if (!frontend::rendercars::host::arenaTake(app, &slot2, 0xa0))
+        return 0;
     {
-        const nfs::u32 record = m.word(ebp + 0x42);
-        const double sx = M::mul(m.load(0x56009c), m.load(vertex + 0xc));
-        const double sy = M::mul(m.load(0x5600a0), m.load(vertex + 0xc));
-        const double size = m.load(ebp + 0x62);
+        const nfs::u32 record = slot2;
+        const double sx = M::mul(m.load(0x56009c), double(asFloat(vertex[3])));
+        const double sy = M::mul(m.load(0x5600a0), double(asFloat(vertex[3])));
+        const double size = double(sizeOf);
         const double sw = M::mul(sx, size);
-        m.word(ebp + 0x4e, record + 0x40);
-        m.word(ebp + 0x52, record + 0x60);
-        m.word(ebp + 0x6e, record + 0x80);
-        const double angle = M::div(m.load(ebp + 2), m.load(ebp + 0xa));
+        Quad second = { record + 0x40, record + 0x60, record + 0x80, 0, 0, 0, 0 };
+        const double angle = M::div(double(turned[0]), double(turned[2]));
         app->getMemory<nfs::u16>(record + 4) = 0;
-        m.word(record, m.word(ebp + 0x3a));
+        m.word(record, slot1);
         const double sh = M::mul(size, sy);
         app->getMemory<nfs::u16>(record + 6) = 1;
         const double f = m.loadDouble(0x53bcc0);
@@ -3366,26 +2662,22 @@ nfs::u32 glow(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.word(record + 0x18, 0x8b4840);
         const double down = M::mul(f, sh);
         m.word(record + 8, record + 0x20);
-        m.word(record + 0xc, m.word(ebp + 0x4e));
-        m.word(record + 0x10, m.word(ebp + 0x52));
-        m.word(record + 0x14, m.word(ebp + 0x6e));
-        m.word(record + 0x1c, m.word(ebp - 0x22));
-        if (!quad({ ebp + 0x42, ebp + 0x4e, ebp + 0x52, ebp + 0x6e, ebp + 0x5e, ebp + 0x46, ebp + 0x4a, ebp + 0x56 },
-                  record + 0x20, across, down, angle))
-            return g.eax;
+        m.word(record + 0xc, second.corner1);
+        m.word(record + 0x10, second.corner2);
+        m.word(record + 0x14, second.corner3);
+        m.word(record + 0x1c, vertex[2]);
+        quad(second, record + 0x20, across, down, angle);
     }
-    if (!coreAt<0x4c7610, vertices::bucketsSortedInto>(app, ts, ebp, frameEsp, m.word(ebp + 0x42), m.word(0x7dcffc)))
-        return g.eax;
-    leave(g.eax);
-    return g.eax;
+    return wordCall<vertices::bucketsSortedInto>(app, slot2, m.word(0x7dcffc));
 }
 
+}
 
 namespace
 {
 
 // The glare's darkening of vertices' colours, a double: its integer from the glare by fistp.
-constexpr u32 kGlareToVertexScale = 0x53b418;
+constexpr double kGlareToVertexScale = 65536.0;  // [0x53b418]
 constexpr u32 kVertexBytes = 0x20, kVertexColour = 0x10;
 
 /* 0x47b7d0's work: the colours of `count` vertices from `vertices` darkened by the sun's glare
@@ -3394,34 +2686,23 @@ void glareVertexColours(App* app, u32 count, u32 vertices)
 {
     const Memory m{app};
     const u32 scale = u32(fp::toInteger<nfs::s32>(
-        nfs::Float(M::mul(double(gameSettings(app).alphaIntensity), m.loadDouble(kGlareToVertexScale)))));
+        nfs::Float(M::mul(double(gameSettings(app).alphaIntensity), kGlareToVertexScale))));
     for (u32 left = count; left != 0; --left, vertices += kVertexBytes)
         put(app, vertices + kVertexColour, darkened(at(app, vertices + kVertexColour), scale));
 }
 
 // The two buffers cleared for a race's drawing, and the words after them.
-constexpr u32 kZeroMemory = 0x4e070c;  // ZeroMemoryRegisterCall: edx bytes from eax
 constexpr u32 kDepthBuckets = 0x7ddfd0, kDepthBucketsBytes = 0x12c00;
 constexpr u32 kPolygonBuckets = 0x7f0bd0, kPolygonBucketsBytes = 0x6400;
 constexpr u32 kBucketsUsed = 0x7f6fd0;  // two words
 // Eight bytes of colours, set for a driver drawing with alpha.
 constexpr u32 kAlphaColours = 0x560f30;
 
-/* kZeroMemory on `bytes` from `address` in a frame at `frame`, esp there.  False when the game
- * stopped. */
-bool zeroMemory(App* app, ThreadState& ts, u32 frame, u32 address, u32 bytes)
+/* 0x4cb670's work: the result it leaves (the second clear's). */
+u32 clearDrawingBuffers(App* app)
 {
-    return coreAt<kZeroMemory, ea::clearBytes>(app, ts, frame, frame, address, bytes);
-}
-
-/* 0x4cb670's work, from a frame three words below the return address.  False when the game
- * stopped. */
-bool clearDrawingBuffers(App* app, ThreadState& ts)
-{
-    const u32 frame = ts.sp - 12;  // push ecx, edx, ebp; mov ebp, esp
-    if (!zeroMemory(app, ts, frame, kDepthBuckets, kDepthBucketsBytes)
-        || !zeroMemory(app, ts, frame, kPolygonBuckets, kPolygonBucketsBytes))
-        return false;
+    wordCall<ea::clearBytes>(app, kDepthBuckets, kDepthBucketsBytes);
+    const u32 secondClear = wordCall<ea::clearBytes>(app, kPolygonBuckets, kPolygonBucketsBytes);
     if (byteAt(app, kDriverAbilities) & kAbilityAlpha)
     {
         for (u32 k : {2u, 1u, 0u, 7u, 4u, 3u})
@@ -3431,80 +2712,55 @@ bool clearDrawingBuffers(App* app, ThreadState& ts)
     }
     put(app, kBucketsUsed + 4, 0);
     put(app, kBucketsUsed, 0);
-    return true;
+    return secondClear;
 }
 
 }
 
-/* sub_47b7d0: glareVertexColours for eax vertices from edx; no caller reads its eax. */
-nfs::u32 glareVertices(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x4cb670's, as C++ (native_render.h). */
+u32 buffersCleared(App* app)
 {
-    const RegisterImage image(args);
-    glareVertexColours(app, g.eax, g.edx);
-    ts.sp += 4;
-    return g.eax;
+    return clearDrawingBuffers(app);
 }
 
-/* sub_4cb670: clearDrawingBuffers; no caller reads its eax. */
-nfs::u32 clearBuffers(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    if (!clearDrawingBuffers(app, ts))
-        return g.eax;
-    ts.sp += 4;
-    return g.eax;
-}
-
-/* sub_4a4410: the ten bouncing pictures of a 2D screen (not on the Direct3D
- * drivers the strings at 0x53cf28 and 0x53cf34 name): placed at random (sub_4a4060) the first time, each moved by
- * its speed (0x7a1ae8, 0x7a1b10) and put back (sub_4a40c0) when it leaves
- * 150..640 x 0..450, drawn by sub_4d7d90 with eleven fading copies trailing
+/* 0x4a4410: the ten bouncing pictures of a 2D screen (not on the Direct3D
+ * drivers the strings at 0x53cf28 and 0x53cf34 name): placed at random (0x4a4060) the first time, each moved by
+ * its speed (0x7a1ae8, 0x7a1b10) and put back (0x4a40c0) when it leaves
+ * 150..640 x 0..450, drawn by 0x4d7d90 with eleven fading copies trailing
  * behind it (the last picture as a shadow, its y from 225), centred by its
  * scaled width. */
-nfs::u32 bouncers(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4a4410's work.
+void bouncersOf(App* app)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x18
-    const nfs::u32 ebp = ts.sp - 24;
-    const nfs::u32 frameEsp = ts.sp - 24 - 0x18;
-    auto callTo = [&](nfs::u32 target, std::initializer_list<nfs::u32> registers, nfs::u32 esp = 0) {
-        return callAt(app, ts, ebp, esp ? esp : frameEsp, target, registers);
-    };
-    // sub_4dfd56 on `value`, then fistp
-    std::optional<nfs::u32> truncated;
+    // 0x4dfd56 on `value`, then fistp
+    nfs::u32 truncated = 0;
     auto truncate = [&](double value) {
-        const std::optional<double> whole = chopAt(app, ts, ebp, frameEsp, value);
-        if (!whole)
-            return false;
-        truncated = nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(*whole)));
-        return true;
+        const double whole = chopOf(app, value);
+        truncated = nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(whole)));
     };
-    auto leave = [&]() -> nfs::u32 { ts.sp += 4; return g.eax; };
     auto half = [](nfs::u32 value) { return nfs::u32(nfs::s32(value - nfs::u32(nfs::s32(value) >> 31)) >> 1); };
     auto fild = [](nfs::u32 value) { return double(nfs::s32(value)); };
 
     if (m.byte(0x7a3a58) & 0x40)
         for (nfs::u32 name : { 0x53cf28u, 0x53cf34u })
         {
-            if (!coreAt<0x4e0820, watcom::clib::strstr>(app, ts, ebp, frameEsp, 0x7a3a74, name))
-                return g.eax;
-            if (g.eax)
-                return leave();
+            if (wordCall<crt::strstr>(app, 0x7a3a74, name))
+                return;
         }
     if (m.word(0x55e95c) == 0xffffffff)
         for (nfs::u32 i = 0; i < 10; ++i)
         {
-            if (!coreAt<0x4a40c0, frontend::rendc::skySpritePlace>(app, ts, ebp, frameEsp, i))
-                return g.eax;
+            wordCall<frontend::renderobjects::skySpritePlace>(app, i);
             if (i < 9)
             {
-                if (!coreAt<0x4a4060, frontend::rendc::skyRandomBetween>(app, ts, ebp, frameEsp, 0x96, 0x280))
-                    return g.eax;
-                m.word(i * 4 + 0x55e95c, g.eax);
-                if (!coreAt<0x4a4060, frontend::rendc::skyRandomBetween>(app, ts, ebp, frameEsp, 0, 0x1c2))
-                    return g.eax;
-                m.word(i * 4 + 0x7a1ac0, g.eax);
+                const u32 randomX = wordCall<frontend::renderobjects::skyRandomBetween>(app, 0x96, 0x280);
+                m.word(i * 4 + 0x55e95c, randomX);
+                const u32 randomY = wordCall<frontend::renderobjects::skyRandomBetween>(app, 0, 0x1c2);
+                m.word(i * 4 + 0x7a1ac0, randomY);
             }
         }
     for (nfs::u32 i = 0; i < 10; ++i)
@@ -3515,9 +2771,8 @@ nfs::u32 bouncers(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             const nfs::u32 y = m.word(at + 0x7a1ac0) + m.word(at + 0x7a1b10);
             m.word(at + 0x55e95c, x);
             m.word(at + 0x7a1ac0, y);
-            if ((nfs::s32(x) > 0x280 || nfs::s32(x) < 0x96 || nfs::s32(y) > 0x1c2 || nfs::s32(y) < 0)
-                && !coreAt<0x4a40c0, frontend::rendc::skySpritePlace>(app, ts, ebp, frameEsp, i))
-                return g.eax;
+            if (nfs::s32(x) > 0x280 || nfs::s32(x) < 0x96 || nfs::s32(y) > 0x1c2 || nfs::s32(y) < 0)
+                wordCall<frontend::renderobjects::skySpritePlace>(app, i);
         }
         nfs::u32 x = m.word(at + 0x55e95c);
         nfs::u32 y = m.word(at + 0x7a1ac0);
@@ -3532,9 +2787,8 @@ nfs::u32 bouncers(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                 // Centred by half its scaled width.
                 const nfs::u32 w = m.word((m.word(at + 0x7a1b38) << 4) + 0x55e8e0);
                 const double width = M::mul(fild(half(w)), m.load(at + 0x7a1b60));
-                if (!truncate(M::sub(fild(x), width)))
-                    return g.eax;
-                x = *truncated;
+                truncate(M::sub(fild(x), width));
+                x = truncated;
             }
             const nfs::u32 colour = (alpha << 24) + 0xffffff;
             const nfs::u32 picture = m.word(0x7a1b94);
@@ -3542,11 +2796,8 @@ nfs::u32 bouncers(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             {
                 const nfs::u32 kind = m.word(at + 0x7a1b38) << 4;
                 // The five stack words the code pushes (v, the width, the height, the scale's bits, the colour) are
-                // the core's arguments; esp as deep as the pushes make it.
-                if (!coreAt<0x4d7d90, frontend::menue::drawBouncer>(app, ts, ebp, frameEsp - 5 * 4, picture, x, y, 0,
-                                                                    m.word(kind + 0x55e8dc), m.word(kind + 0x55e8e0),
-                                                                    m.word(kind + 0x55e8e4), m.word(at + 0x7a1b60), colour))
-                    return g.eax;
+                // the core's arguments.
+                wordCall<frontend::menuwidgets::drawBouncer>(app, picture, x, y, 0, m.word(kind + 0x55e8dc), m.word(kind + 0x55e8e0), m.word(kind + 0x55e8e4), m.word(at + 0x7a1b60), colour);
             }
             if (i == 9)
                 y -= half(0xe1 - m.word(at + 0x7a1ac0));
@@ -3558,144 +2809,135 @@ nfs::u32 bouncers(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                 const nfs::u32 lift = half(0xe1 - m.word(at + 0x7a1ac0));
                 const double nextX = M::sub(fild(x), backX);
                 const double nextY = M::sub(fild(y), backY);
-                if (!truncate(nextY))
-                    return g.eax;
-                const nfs::u32 newY = *truncated;
-                if (!truncate(nextX))
-                    return g.eax;
-                x = *truncated;
+                truncate(nextY);
+                const nfs::u32 newY = truncated;
+                truncate(nextX);
+                x = truncated;
                 y = newY - lift;
             }
         }
     }
-    leave();
-    return g.eax;
 }
 
-/* sub_491bc0: a headlight's patch on the road, stdcall (view in eax; +4..+0xc
- * where it falls, +0x10 its colour, +0x14 for sub_420bf0, +0x18 its size,
+}
+
+/* 0x491bc0: a headlight's patch on the road, stdcall (view in eax; +4..+0xc
+ * where it falls, +0x10 its colour, +0x14 for 0x420bf0, +0x18 its size,
  * +0x1c the car or 0, +0x20 its direction kept): unless the detail
- * [0x6fbc30] is 2, [0x6fd4cc] is clear, sub_420bf0 refuses it or the view is
- * 1, the point snapped to the track (sub_420650, sub_4207e0, sub_4dcdd0; only
- * on surface 10), its distance from the view (sub_4972f0) shortened by the
+ * [0x6fbc30] is 2, [0x6fd4cc] is clear, 0x420bf0 refuses it or the view is
+ * 1, the point snapped to the track (0x420650, 0x4207e0, 0x4dcdd0; only
+ * on surface 10), its distance from the view (0x4972f0) shortened by the
  * car's facing, a square of the size held to [size, 30] across the road's
- * normal (sub_4e0160, sub_4e0050), its corners raised to the road by
- * sub_4968a0 when the track has heights there; projected (sub_4bf4c0) and,
+ * normal (0x4e0160, 0x4e0050), its corners raised to the road by
+ * 0x4968a0 when the track has heights there; projected (0x4bf4c0) and,
  * unless all off one side or (in front of the near plane) facing the wrong
- * way for [0x554e4c], a quad record (sub_4bbde0, 0xa0 bytes, flags 1,
+ * way for [0x554e4c], a quad record (0x4bbde0, 0xa0 bytes, flags 1,
  * texture 0x8b486c) of the colour, darkened by the sun's glare (on every
  * driver, a port).  Returns the record, or 0. */
-nfs::u32 roadLight(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x491bc0's work for the view `view`, its eight stack words `words` (the first one lowest); the record, or 0. */
+u32 roadLightOf(App* app, u32 view, const u32 (&words)[8])
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x204; sub ebp, 0x76
-    const nfs::u32 entry = ts.sp;
-    const nfs::u32 ebp = entry - 24 - 0x76;
-    const nfs::u32 frameEsp = entry - 24 - 0x204;
-    const nfs::u32 view = g.eax;
+    /* The frame as the code has it (six pushes, then 0x204 bytes, frameBase 0x76 under them), its eight words above the
+     * return address's slot, in the arena: kept there because vertices' objectVerticesOf (native_vertices.cpp, the
+     * vertices' own cluster) takes the corners and the projected vertices by arena address, and trackdata's
+     * arena-address functions the point and the track position; the vertices are copied whole into the record, the
+     * bytes they never get (+0x15 on) as the stack holds them. */
+    const arena::Locals frame(app, 24 + 0x204 + 4 + 0x20);
+    const nfs::u32 entry = frame.address() + 24 + 0x204;
+    const nfs::u32 frameBase = entry - 24 - 0x76;
+    for (nfs::u32 k = 0; k < 8; ++k)
+        m.word(entry + 4 + 4 * k, words[k]);
     // The arguments, which the code also writes: the point, the colour, the size.
     const nfs::u32 point = entry + 4, colour = entry + 0x10, size = entry + 0x18;
     const nfs::u32 refusal = m.word(entry + 0x14), car = m.word(entry + 0x1c), kept = entry + 0x20;
-    const nfs::u32 track = ebp - 0x10e;  // the track position sub_420650 and the rest work on
-    auto callTo = [&](nfs::u32 target, std::initializer_list<nfs::u32> registers, nfs::u32 esp = 0) {
-        return callAt(app, ts, ebp, esp ? esp : frameEsp, target, registers);
-    };
+    const nfs::u32 track = frameBase - 0x10e;  // the track position 0x420650 and the rest work on
     auto integer = [](double value) { return nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(value))); };
-    auto leave = [&](nfs::u32 eax) -> nfs::u32 {
-        g.eax = eax;
-        ts.sp = entry + 4 + 0x20;
-        return g.eax;
-    };
     // movsd three times
     auto copy3 = [&](nfs::u32 to, nfs::u32 from) {
         for (nfs::u32 k = 0; k < 0xc; k += 4)
             m.word(to + k, m.word(from + k));
     };
 
-    copy3(ebp + 6, 0x491110);
-    m.word(ebp + 0x66, 0);
+    // The vector (0, 1.0, 0) from nfs3.exe 0x491110, to frameBase + 6.
+    m.word(frameBase + 6, 0);
+    m.word(frameBase + 6 + 4, 0x3f800000);
+    m.word(frameBase + 6 + 8, 0);
+    m.word(frameBase + 0x66, 0);
     if (gameSettings(app).effectsLevel == 2 || gameSettings(app).weather == 0)
-        return leave(0);
-    if (!coreAt<0x420bf0, trackdata::placeInTunnel>(app, ts, ebp, frameEsp, point, refusal))
-        return g.eax;
-    if (g.eax || m.word(view) == 1)
-        return leave(0);
+        return 0;
+    const u32 tunnel = wordCall<trackdata::placeInTunnel>(app, point, refusal);
+    if (tunnel || m.word(view) == 1)
+        return 0;
     {
-        // To the track's fixed point and back (sub_420650).
+        // To the track's fixed point and back (0x420650).
         const double half = M::mul(m.load(size), m.loadDouble(0x53bcc8));
         const double toFixed = m.loadDouble(0x53bcd0);
         const nfs::u32 x = integer(M::mul(m.load(point), toFixed));
         m.store(size, half);
-        m.word(ebp + 0x2a, x);
-        m.word(ebp + 0x2e, integer(M::mul(m.load(point + 4), toFixed)));
-        m.word(ebp + 0x32, integer(M::mul(m.load(point + 8), toFixed)));
+        m.word(frameBase + 0x2a, x);
+        m.word(frameBase + 0x2e, integer(M::mul(m.load(point + 4), toFixed)));
+        m.word(frameBase + 0x32, integer(M::mul(m.load(point + 8), toFixed)));
     }
-    if (!coreAtKeepingEax<0x420650, trackdata::placeAt>(app, ts, ebp, frameEsp, ebp + 0x2a, 1, refusal, track))
-        return g.eax;
+    wordCall<trackdata::placeAt>(app, frameBase + 0x2a, 1, refusal, track);
     {
         const double fromFixed = m.loadDouble(0x53bcd8);
-        const double x = M::mul(fild32(m, ebp + 0x2a), fromFixed);
-        const double y = M::mul(fild32(m, ebp + 0x2e), fromFixed);
-        const double z = M::mul(fromFixed, fild32(m, ebp + 0x32));
+        const double x = M::mul(fild32(m, frameBase + 0x2a), fromFixed);
+        const double y = M::mul(fild32(m, frameBase + 0x2e), fromFixed);
+        const double z = M::mul(fromFixed, fild32(m, frameBase + 0x32));
         m.store(point, x);
         m.store(point + 4, y);
-        const nfs::u32 found = m.word(ebp - 0xf6);
+        const nfs::u32 found = m.word(frameBase - 0xf6);
         m.store(point + 8, z);
         if (!found)
-            return leave(0);
+            return 0;
     }
-    if (!coreAt<0x4207e0, trackdata::placeSurface>(app, ts, ebp, frameEsp, track, 1))
-        return g.eax;
-    const nfs::u32 place = g.eax;
-    if (!coreAt<0x4dcdd0, frontend::simd::rainAmount>(app, ts, ebp, frameEsp))
-        return g.eax;
-    if (m.word(((g.eax * 9) << 6) + (place & 0x3f) * 9 * 4 + 0x55308c) != 0xa)
-        return leave(0);
+    const u32 place = wordCall<trackdata::placeSurface>(app, track, 1);
+    const u32 rain = wordCall<frontend::simcameras::rainAmount>(app);
+    if (m.word(((rain * 9) << 6) + (place & 0x3f) * 9 * 4 + 0x55308c) != 0xa)
+        return 0;
     {
         // From the view (+8..+0x10), level.
-        const double dx = M::sub(m.load(point), m.load(view + 8));
+        const double deltaX = M::sub(m.load(point), m.load(view + 8));
         const double dy = M::sub(m.load(point + 4), m.load(view + 0xc));
         const double dz = M::sub(m.load(point + 8), m.load(view + 0x10));
-        m.store(ebp + 0x1e, dx);
-        m.store(ebp + 0x22, dy);
-        m.store(ebp + 0x26, dz);
-        m.word(ebp + 0x22, 0);
+        m.store(frameBase + 0x1e, deltaX);
+        m.store(frameBase + 0x22, dy);
+        m.store(frameBase + 0x26, dz);
+        m.word(frameBase + 0x22, 0);
     }
-    const std::optional<double> length1 = normalisedAt(app, ts, ebp, frameEsp, ebp + 0x1e);
-    if (!length1)
-        return g.eax;
-    m.store(ebp + 0x6e, *length1);
-    if (!(m.word(ebp + 0x6e) & 0x7fffffff))
-        return leave(0);
+    const double length1 = normalisedOf(app, frameBase + 0x1e);
+    m.store(frameBase + 0x6e, length1);
+    if (!(m.word(frameBase + 0x6e) & 0x7fffffff))
+        return 0;
     if (car != 0)
     {
         // Shortened by the car's facing (+0x18), reversed unless kept.
-        copy3(ebp - 6, car + 0x18);
+        copy3(frameBase - 6, car + 0x18);
         if (!m.word(kept))
-            for (const nfs::u32 top : { ebp + 1, ebp - 3, ebp + 5 })
+            for (const nfs::u32 top : { frameBase + 1, frameBase - 3, frameBase + 5 })
                 m.byte(top, m.byte(top) ^ 0x80);
-        const std::optional<double> dot = dotAt(app, ts, ebp, frameEsp, ebp - 6, ebp + 0x1e);
-        if (!dot)
-            return g.eax;
-        m.store(ebp + 0x6e, M::mul(-*dot, m.load(ebp + 0x6e)));
+        const double dot = dotOf(app, frameBase - 6, frameBase + 0x1e);
+        m.store(frameBase + 0x6e, M::mul(-dot, m.load(frameBase + 0x6e)));
     }
-    if (!coreAt<0x4e0160, frontend::simd::cross>(app, ts, ebp, frameEsp, ebp + 0x1e, ebp + 6, ebp - 0x12)
-        || !coreAt<0x4e0050, vertices::scaleVectorsBy>(app, ts, ebp, frameEsp, 1, ebp - 0x12, m.word(size), ebp - 0x12))
-        return g.eax;
+    frontend::simcameras::host::cross(vertices::vec::floats(app, frameBase + 0x1e), vertices::vec::floats(app, frameBase + 6),
+                                vertices::vec::floats(app, frameBase - 0x12));
+    wordCall<vertices::scaleVectorsBy>(app, 1, frameBase - 0x12, m.word(size), frameBase - 0x12);
     {
         // The length held to [size, 30].
-        const double length = M::mul(m.load(ebp + 0x6e), m.loadDouble(0x53bce0));
+        const double length = M::mul(m.load(frameBase + 0x6e), m.loadDouble(0x53bce0));
         const double least = m.load(size);
         const double along = !(length >= least) ? least : length > m.loadDouble(0x53bce8) ? 30.0 : length;
-        if (!coreAt<0x4e0050, vertices::scaleVectorsBy>(app, ts, ebp, frameEsp, 1, ebp + 0x1e, asBits(float(-along)), ebp + 0x1e))
-            return g.eax;
+        wordCall<vertices::scaleVectorsBy>(app, 1, frameBase + 0x1e, asBits(float(-along)), frameBase + 0x1e);
     }
     nfs::u32 heights;
     {
         // The four corners: point - across, + across, + across + along, - across + along.
-        const nfs::u32 across = ebp - 0x12, along = ebp + 0x1e;
-        const nfs::u32 corners[] = { ebp - 0x96, ebp - 0x8a, ebp - 0x7e, ebp - 0x72 };
+        const nfs::u32 across = frameBase - 0x12, along = frameBase + 0x1e;
+        const nfs::u32 corners[] = { frameBase - 0x96, frameBase - 0x8a, frameBase - 0x7e, frameBase - 0x72 };
         for (int c = 0; c < 4; ++c)
         {
             const nfs::u32 p = corners[c];
@@ -3707,56 +2949,51 @@ nfs::u32 roadLight(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                 m.store(p + k, side);
             }
             if (c == 3)
-                heights = m.word(ebp - 0xfa);
+                heights = m.word(frameBase - 0xfa);
             if (c >= 2)
                 for (nfs::u32 k = 0; k < 0xc; k += 4)
                     m.store(p + k, M::add(m.load(p + k), m.load(along + k)));
         }
     }
-    if (heights && m.word(ebp - 0xa2) == 0)
+    if (heights && m.word(frameBase - 0xa2) == 0)
     {
         // The road's heights at the corners.
-        if (!coreAtKeepingEax<0x420230, trackdata::takeFrame>(app, ts, ebp, frameEsp, track, ebp - 0x66, ebp - 0x1e))
-            return g.eax;
+        wordCall<trackdata::takeFrame>(app, track, frameBase - 0x66, frameBase - 0x1e);
         const double fromFixed = m.loadDouble(0x53bcd8);
         const nfs::u32 sources[] = { 0x66, 0x62, 0x5e, 0x5a, 0x56, 0x52, 0x4e, 0x4a, 0x46, 0xea, 0xe6, 0xe2 };
         double v[12];
         for (int i = 0; i < 12; ++i)
-            v[i] = M::mul(fild32(m, ebp - sources[i]), fromFixed);
+            v[i] = M::mul(fild32(m, frameBase - sources[i]), fromFixed);
         for (int i = 0; i < 9; ++i)
-            m.store(ebp - 0x42 + 4 * i, v[i]);
+            m.store(frameBase - 0x42 + 4 * i, v[i]);
         for (int i = 0; i < 3; ++i)
-            m.store(ebp + 0x12 + 4 * i, v[9 + i]);
+            m.store(frameBase + 0x12 + 4 * i, v[9 + i]);
         for (nfs::u32 k = 0; k < 4; ++k)
         {
             const nfs::u32 at = 12 * k;
-            const nfs::u32 esp =
-                pushWords(app, frameEsp, { m.word(at + ebp - 0x8e), m.word(at + ebp - 0x92), m.word(at + ebp - 0x96),
-                                           m.word(ebp + 0x1a), m.word(ebp + 0x16), m.word(ebp + 0x12) });
-            const std::optional<double> ground = groundHeightAt(app, ts, ebp, esp, ebp - 0x42);
-            if (!ground)
-                return g.eax;
-            m.store(at + ebp - 0x92, M::add(*ground, m.load(0x53bcf0)));
+            const u32 pushed[6] = { m.word(frameBase + 0x12), m.word(frameBase + 0x16), m.word(frameBase + 0x1a),
+                                    m.word(at + frameBase - 0x96), m.word(at + frameBase - 0x92), m.word(at + frameBase - 0x8e) };
+            const double ground = groundHeightOf(app, frameBase - 0x42, pushed);
+            m.store(at + frameBase - 0x92, M::add(ground, m.load(0x53bcf0)));
         }
     }
-    if (!coreAt<0x4bf4c0, vertices::objectVerticesOf>(app, ts, ebp, frameEsp, 4, ebp - 0x96, view + 0x44, view + 0x38, ebp - 0x18e))
-        return g.eax;
+    wordCall<vertices::objectVerticesOf>(app, 4, frameBase - 0x96, view + 0x44, view + 0x38, frameBase - 0x18e);
     {
-        const nfs::u32 c0 = m.byte(ebp - 0x17a), c1 = m.byte(ebp - 0x15a), c2 = m.byte(ebp - 0x13a);
-        const nfs::u32 c3 = m.byte(ebp - 0x11a);
+        const nfs::u32 c0 = m.byte(frameBase - 0x17a), c1 = m.byte(frameBase - 0x15a), c2 = m.byte(frameBase - 0x13a);
+        const nfs::u32 c3 = m.byte(frameBase - 0x11a);
         if (c0 & c1 & c2 & c3)
-            return leave(0);
+            return 0;
         if (!((c0 | c1 | c2 | c3) & 0x10))
         {
             // Facing: (x2 - x1)(y0 - y1) against (y2 - y1)(x0 - x1), twice.
-            const nfs::u32 v0 = ebp - 0x18e, v1 = ebp - 0x16e, v2 = ebp - 0x14e, v3 = ebp - 0x12e;
+            const nfs::u32 v0 = frameBase - 0x18e, v1 = frameBase - 0x16e, v2 = frameBase - 0x14e, v3 = frameBase - 0x12e;
             auto facing = [&](nfs::u32 a, nfs::u32 b, nfs::u32 c) {
                 const double p = M::mul(M::sub(m.load(c), m.load(b)), M::sub(m.load(a + 4), m.load(b + 4)));
                 const double q = M::mul(M::sub(m.load(c + 4), m.load(b + 4)), M::sub(m.load(a), m.load(b)));
                 return ((q > p ? 1u : 0u) ^ m.word(0x554e4c)) != 0;
             };
             if (!facing(v0, v1, v2) || !facing(v0, v2, v3))
-                return leave(0);
+                return 0;
         }
     }
     // port (apply_alpha_intensity): the glare on every driver
@@ -3766,12 +3003,13 @@ nfs::u32 roadLight(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             m.word(colour, darkened(m.word(colour), integer(M::mul(glare, m.loadDouble(0x53bcd0)))));
     }
     for (const nfs::u32 at : { 0x11eu, 0x13eu, 0x15eu, 0x17eu })
-        m.word(ebp - at, m.word(colour));
-    if (!coreAt<0x4bbde0, frontend::rendd::arenaTake>(app, ts, ebp, frameEsp, ebp + 0x66, 0xa0))
-        return g.eax;
-    if (!g.eax)
-        return leave(0);
-    const nfs::u32 record = m.word(ebp + 0x66);
+        m.word(frameBase - at, m.word(colour));
+    u32 taken = 0;
+    const u32 got = frontend::rendercars::host::arenaTake(app, &taken, 0xa0);
+    m.word(frameBase + 0x66, taken);
+    if (!got)
+        return 0;
+    const nfs::u32 record = taken;
     app->getMemory<nfs::u16>(record + 4) = 0;
     m.word(record, 0);
     app->getMemory<nfs::u16>(record + 6) = 1;
@@ -3780,101 +3018,18 @@ nfs::u32 roadLight(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     m.word(record + 0xc, record + 0x40);
     m.word(record + 0x10, record + 0x60);
     m.word(record + 0x14, record + 0x80);
-    m.word(record + 0x1c, m.word(ebp + 0x6e));
+    m.word(record + 0x1c, m.word(frameBase + 0x6e));
     for (nfs::u32 k = 0; k < 0x80; k += 4)
-        m.word(record + 0x20 + k, m.word(ebp - 0x18e + k));
-    leave(record);
-    return g.eax;
+        m.word(record + 0x20 + k, m.word(frameBase - 0x18e + k));
+    return record;
 }
 
+}
 
 // step 3, second part: the views, the effects, the HUD and the textures with their work in C++
-// locals; the registers only at their entries and exits and at the calls out.
+// locals.
 namespace
 {
-
-/* The calls out of a function whose frame is on the guest stack: esp as deep as the original's,
- * the words a callee takes pushed below it, each callee handed its register arguments (eax, edx,
- * ebx, ecx in that order) and nothing else set -- the other registers as the caller has them,
- * which the callees keep.  call() moves esp on as the callee pops; false when the game stopped,
- * the callee's eax in result(). */
-class Calls
-{
-public:
-    Calls(App* app, ThreadState& ts, u32 esp) : app(app), ts(ts), esp(esp) {}
-    void push(u32 value)
-    {
-        esp -= 4;
-        put(app, esp, value);
-        if (pending < 16)
-            pushed[pending] = value;
-        ++pending;
-    }
-    /* The callee's typed core (coreAt) at `Address`: its register arguments `regs`, then the words pushed
-     * since the last call, the last pushed first -- the order its core takes them.  The words are
-     * handed on as parameters; esp is where it was before them, as the callee's ret leaves it. */
-    template <u32 Address, auto Core, typename... V>
-    bool go(V... regs)
-    {
-        using Signature = CoreSignature<std::decay_t<decltype(Core)>>;
-        constexpr std::size_t count = Signature::count;
-        static_assert(sizeof...(V) <= count, "a call hands the callee no more than it takes");
-        // The callee's stack words are the last ones pushed, read where they lie as the callee reads them; the
-        // words pushed before them stay.
-        constexpr std::size_t stackWords = count - sizeof...(V);
-        u32 words[count + 1] = {u32(regs)..., 0};
-        for (std::size_t k = 0; k < stackWords; ++k)
-            words[sizeof...(V) + k] = at(app, esp + 4 * u32(k));
-        const u32 before = esp + 4 * u32(stackWords);
-        pending = 0;
-        esp = before;
-        return coreCallWords<Address, Core, true>(app, ts, g.ebp, before, words, std::make_index_sequence<count>{});
-    }
-    bool call(u32 target, std::initializer_list<u32> arguments = {})
-    {
-        pending = 0;
-        u32* const registers[] = {&g.eax, &g.edx, &g.ebx, &g.ecx};
-        unsigned k = 0;
-        for (const u32 a : arguments)
-            *registers[k++] = a;
-        ts.sp = esp;
-        if (!nfs3hp::call(app, ts, target))
-            return false;
-        esp = ts.sp;
-        return true;
-    }
-    u32 result() const { return g.eax; }
-    /* One of THRASH's exports through the game's pointer to it (guest::driver, thrash_calls.h: the
-     * port's driver as C++ where the pointer leads to it), its
-     * words already pushed: taken off as its ret takes them. */
-    template <u32 Slot, auto Fn>
-    bool driver()
-    {
-        return driverWith<Slot, Fn>(std::make_index_sequence<thrash::exportAt(Slot).bytes / 4>{});
-    }
-
-    App* const app;
-    ThreadState& ts;
-    u32 esp;
-
-private:
-    u32 pushed[16] = {};
-    std::size_t pending = 0;
-    template <u32 Slot, auto Fn, std::size_t... I>
-    bool driverWith(std::index_sequence<I...>)
-    {
-        pending = 0;
-        const u32 words[] = {at(app, esp + 4 * u32(I))..., 0};
-        ts.sp = esp + 4 * u32(sizeof...(I));
-        const std::optional<u32> result = guest::driver<Slot, Fn>(app, ts, words[I]...);
-        if (!result)
-            return false;
-        if constexpr (!std::is_void_v<decltype(Fn(app, ts, u32(words[I])...))>)
-            g.eax = *result;  // a void export leaves eax as it was
-        esp = ts.sp;
-        return true;
-    }
-};
 
 /* fcom a with b as the jump after its sahf reads it: CF a below b, ZF equal, both when unordered.
  * fcomAbove ja's (neither), fcomBelow jb's (CF), fcomBelowOrEqual jbe's (CF or ZF). */
@@ -3906,39 +3061,33 @@ u8 screenCodeOf(App* app, u32 v)
     return code;
 }
 
-// sub_4eb230: ea::randomFractionOf, a fraction on st(0) taken off; nullopt when the game stopped.
-std::optional<double> randomFraction(Calls& out)
+// 0x4eb230: ea::randomFractionOf, a fraction on st(0) taken off.
+double randomFraction(App* app)
 {
-    out.ts.sp = out.esp;
-    const std::optional<nfs::Float> fraction = guest::direct<0x4eb230, ea::randomFractionOf>(out.app, out.ts);
-    if (!fraction || out.ts.terminate)
-        return std::nullopt;
-    return double(*fraction);
+    const nfs::Float fraction = ea::randomFractionOf(app);
+    return double(fraction);
 }
 
 /* The effects' particles: their positions (12 bytes each, 9600 bytes a group), their states (+8
- * dead, +9 a streak's last place kept) and the screen points sub_4bf4c0 makes of them (0x20 bytes
+ * dead, +9 a streak's last place kept) and the screen points 0x4bf4c0 makes of them (0x20 bytes
  * each). */
 constexpr u32 kParticlePositions = 0x8c56e8, kParticleStates = 0x8c0be8, kParticlePoints = 0x8ba4c0;
 constexpr u32 kParticleGroupBytes = 9600;
 
 /* A particle at `position` put back at `view`: its height the view's (+0xc) plus [0x8ca264], x
- * and z the view's (+8, +0x10) scattered by sub_4eb230's fraction times [0x8ca25c] and [scale],
- * less [0x8ca25c].  False when the game stopped. */
-bool respawnParticle(Calls& out, u32 view, u32 position, u32 scale)
+ * and z the view's (+8, +0x10) scattered by 0x4eb230's fraction times [0x8ca25c] and [scale],
+ * less [0x8ca25c]. */
+void respawnParticle(App* app, u32 view, u32 position, u32 scale)
 {
-    const Memory m{out.app};
+    const Memory m{app};
     m.store(position + 4, M::add(m.load(view + 0xc), m.load(0x8ca264)));
     for (const u32 field : {8u, 0x10u})
     {
-        const std::optional<double> fraction = randomFraction(out);
-        if (!fraction)
-            return false;
+        const double fraction = randomFraction(app);
         const double spread = m.load(0x8ca25c);
-        const double scattered = M::sub(M::mul(M::mul(*fraction, spread), m.load(scale)), spread);
+        const double scattered = M::sub(M::mul(M::mul(fraction, spread), m.load(scale)), spread);
         m.store(position + (field == 8 ? 0 : 8), M::add(scattered, m.load(view + field)));
     }
-    return true;
 }
 
 // `count` words from `from` to `to`, forwards, as rep movsd copies them.
@@ -3948,33 +3097,17 @@ void copyWords(App* app, u32 to, u32 from, u32 count)
         put(app, to + 4 * k, at(app, from + 4 * k));
 }
 
-constexpr u32 kChop = 0x4dfd56;  // __CHP: st(0) to a whole value toward 0
-
-/* kChop on `value`: watcom::clib::chop, which leaves all else as it was.  nullopt when the game stopped. */
-std::optional<nfs::Float> chopped(Calls& out, nfs::Float value)
+/* kChop on `value`: crt::chop, which leaves all else as it was. */
+nfs::Float chopped(App* app, nfs::Float value)
 {
-    out.ts.sp = out.esp;
-    return nfs::Float(guest::direct<kChop, watcom::clib::chop>(out.app, out.ts, double(value)));
+    return nfs::Float(crt::chop(app, double(value)));
 }
 
-/* sub_4d1390, `scale` pushed: port_text's textScaleSet, which leaves all else (eax too) as it was;
- * the scale before it, which the code drops (fstp st(0)).  False when the game stopped. */
-bool setTextScale(Calls& out, u32 scale)
+/* 0x4d1390, `scale` pushed: port_text's textScaleSet, which leaves all else (the result too) as it was;
+ * the scale before it, which the code drops (fstp st(0)). */
+void setTextScale(App* app, u32 scale)
 {
-    out.push(scale);
-    out.ts.sp = out.esp;
-    try
-    {
-        guest::direct<0x4d1390, port::text::textScaleSet>(out.app, out.ts, scale);
-    }
-    catch (const fe::Terminated&)
-    {
-        return false;
-    }
-    if (out.ts.terminate)
-        return false;
-    out.esp += 4;
-    return true;
+    port::text::textScaleSet(app, scale);
 }
 
 // fcom a with b as je reads it after sahf: ZF, equal or unordered.
@@ -4006,17 +3139,18 @@ u32 glareDarkened(App* app, u32 colour, u32 factor)
 
 }
 
-/* sub_41df10: the next view record (0x54 bytes from 0x5dd0e0, [0x5dd0dc]
+/* 0x41df10: the next view record (0x54 bytes from 0x5dd0e0, [0x5dd0dc]
  * of them so far) for view kind eax, its screen edx and its owner ebx: the
  * cull distances and fog by the kind -- the main view, a split screen (its
  * cull at 500 as a single view's, a port), the mirror -- each also times
  * [0x536d6c] as floats; the count moved on (the record's number, left in
  * eax, no caller reads). */
-nfs::u32 viewRecord(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+void viewRecordOf(App* app, u32 kind, u32 screen, u32 owner)
+{
     const Memory m{app};
-    const u32 kind = g.eax, screen = g.edx, owner = g.ebx;
     const u32 record = 0x5dd0e0 + m.word(0x5dd0dc) * 0x54;
     m.word(record + 0x14, 0xffffffff);
     m.word(record + 0x18, 0xffffffff);
@@ -4068,82 +3202,82 @@ nfs::u32 viewRecord(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     m.store(record + 0x40, f);
     m.store(record + 0x2c, a);
     m.word(0x5dd0dc, m.word(0x5dd0dc) + 1);
-    ts.sp += 4;
-    return g.eax;
 }
 
-/* sub_41d960: the views for a race: sub_41de40, the track's setup
- * (sub_41d8a0, sub_40f280, stopping at [0x55e88c]), sub_41dae0, sub_41deb0,
- * the view records (sub_41df10: the main view and the mirror, or the two
- * halves of a split screen with [0x6fd3b0] 1), then sub_41d310 ..
- * sub_41d900. */
-nfs::u32 raceViews(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+}
+
+/* 0x41d960: the views for a race: 0x41de40, the track's setup
+ * (0x41d8a0, 0x40f280, stopping at [0x55e88c]), 0x41dae0, 0x41deb0,
+ * the view records (0x41df10: the main view and the mirror, or the two
+ * halves of a split screen with [0x6fd3b0] 1), then 0x41d310 ..
+ * 0x41d900. */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x41d960's work.
+void raceViewsOf(App* app)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    // push ebx, edx, esi, ebp; mov ebp, esp
-    Calls out(app, ts, entry.esp - 16);
+    // push ebx, edx, esi, frameBase; mov frameBase, esp
     m.word(0x5dd834, 0x1234);
-    if (!out.go<0x41de40, track::stillObjects>())
-        return g.eax;
+    wordCall<track::stillObjects>(app);
     if (m.word(0x55e88c) == 0)
     {
-        // sub_41d8a0 pushes eax, the setup's name, for its sprintf
-        if (!out.go<0x41d8a0, load::trackFile>(0x536d10) || !out.go<0x40f280, load::loadCameras>(out.result()))
-            return g.eax;
+        // 0x41d8a0 pushes the setup's name, for its sprintf
+        const u32 setupPath = wordCall<load::trackFile>(app, 0x536d10);
+        wordCall<load::loadCameras>(app, setupPath);
         if (m.word(0x55e88c) == 0)
         {
-            if (!out.go<0x41dae0, track::startObjectPool>() || !out.go<0x41deb0, track::startViewsOver>())
-                return g.eax;
+            wordCall<track::startObjectPool>(app);
+            wordCall<track::startViewsOver>(app);
             const bool split = gameSettings(app).playMode == 1;
-            if (!out.go<0x41df10, render::viewRecordMade>(split ? 1u : 0u, 0x10, 0x5dd090)
-                || !out.go<0x41df10, render::viewRecordMade>(split ? 2u : 3u, split ? 0x20u : 0x10u, 0x5dd0b4))
-                return g.eax;
-            if (!out.go<0x41d310, track::chooseView>(0) || !out.go<0x41d620, render::viewDistancesSet>() || !out.go<0x419b60, track::startArena>()
-                || !out.go<0x41d8a0, load::trackFile>(0x536d14) || !out.go<0x41dcc0, track::loadCollisionFile>(out.result()) || !out.go<0x41dc60, track::takeTrackTextures>()
-                || !out.go<0x41a100, track::loadTrackGeometry>() || !out.go<0x470b90, frontend::renda::fogReset>() || !out.go<0x41d900, track::modelsUnlimitedLeaving>(out.result()))
-                return g.eax;
+            wordCall<render::viewRecordMade>(app, split ? 1u : 0u, 0x10, 0x5dd090);
+            wordCall<render::viewRecordMade>(app, split ? 2u : 3u, split ? 0x20u : 0x10u, 0x5dd0b4);
+            wordCall<track::chooseView>(app, 0);
+            wordCall<render::viewDistancesSet>(app);
+            wordCall<track::startArena>(app);
+            const u32 collisionPath = wordCall<load::trackFile>(app, 0x536d14);
+            wordCall<track::loadCollisionFile>(app, collisionPath);
+            wordCall<track::takeTrackTextures>(app);
+            wordCall<track::loadTrackGeometry>(app);
+            wordCall<frontend::rendersky::fogReset>(app);
+            wordCall<track::unlimitedModels>(app);
         }
     }
-    entry.restore(ts, Entry::kEbx | Entry::kEdx | Entry::kEsi | Entry::kEbp);
-    return g.eax;
 }
 
+}
 
-/* sub_4de070: a view's smoke (view in eax, its group at +4; edx particles;
+/* 0x4de070: a view's smoke (view in eax, its group at +4; edx particles;
  * the result's two words -- first and last record -- to esi, which is
  * returned): the group's positions (0x8c56e8 + group * 9600, 12 bytes each)
- * projected by sub_4bf4c0 to 0x8ba4c0; each live one (byte 8 of its state at
+ * projected by 0x4bf4c0 to 0x8ba4c0; each live one (byte 8 of its state at
  * 0x8c0be8.. clear) behind the camera or past [0x8ca24c] is put back at the
- * view (sub_4eb230 scattering it), one too near ([0x5497fc]) when
- * sub_4dd930 says so; the rest become quads (0xa0 bytes each, flags 1,
+ * view (0x4eb230 scattering it), one too near ([0x5497fc]) when
+ * 0x4dd930 says so; the rest become quads (0xa0 bytes each, flags 1,
  * texture 0x8ca200) of the grey [0x8ca238] darkened by the sun's glare (on
  * every driver, a port), their size [0x8ca230] less depth times [0x8ca250]
- * times [0x549804], at most 1, closed by sub_4bbde0 (or sub_4bbe70 for
+ * times [0x549804], at most 1, closed by 0x4bbde0 (or 0x4bbe70 for
  * none). */
-nfs::u32 smoke(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x4de070's work for the view `view`, `count` particles, the two words to `list`. */
+void smokeOf(App* app, u32 view, u32 count, u32* list)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 result = g.esi, view = g.eax, count = g.edx;
-    // push ebx, ecx, edi, ebp; mov ebp, esp; sub esp, 0x5c
-    const u32 frame = entry.esp - 16;
-    const u32 records = frame - 0x3c, none = frame - 0x5c;  // handed to sub_4bbe40, sub_4bbe70
-    Calls out(app, ts, frame - 0x5c);
+    // The records' slot (rendercars's arenaHere and arenaTake write it) and an empty list (emptyList).
+    u32 records = 0;
+    u32 none[2] = {};
     const u32 group = m.word(view + 4);
     const u32 colour = glareDarkened(app, effectGrey(app), 0x5497e4);
     u32 first = 0, last = 0;
-    if (!out.go<0x4bbe40, frontend::rendd::arenaHere>(records))
-        return g.eax;
+    const u32 here = frontend::rendercars::host::arenaHere(app, &records);
     u32 quads = 0;
-    if (out.result())
+    if (here)
     {
-        u32 record = m.word(records);
-        out.push(kParticlePoints);
-        if (!out.go<0x4bf4c0, vertices::objectVerticesOf>(count, kParticlePositions + group * kParticleGroupBytes, view + 0x44, view + 0x38))
-            return g.eax;
+        u32 record = records;
+        wordCall<vertices::objectVerticesOf>(app, count, kParticlePositions + group * kParticleGroupBytes, view + 0x44, view + 0x38, kParticlePoints);
         for (u32 i = 0; i32(i) < i32(count); ++i)
         {
             const u32 particle = group * kParticleGroupBytes + i * 12;
@@ -4153,23 +3287,17 @@ nfs::u32 smoke(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             const u32 v = kParticlePoints + (i << 5);
             if (fcomAbove(m.load(v + 8), m.loadDouble(0x5497ec)) && fcomAbove(0.0, m.load(v + 8)))
             {
-                if (!respawnParticle(out, view, position, 0x5497f4))
-                    return g.eax;
+                respawnParticle(app, view, position, 0x5497f4);
                 continue;
             }
             if (!fcomBelow(0.0, m.load(v + 8)) || fcomBelow(fild32(m, 0x8ca24c), m.load(v + 8)) || m.byte(v + 0x14))
                 continue;
             if (fcomBelow(m.load(v + 8), m.loadDouble(0x5497fc)))
             {
-                out.push(m.word(position + 8));
-                out.push(m.word(position + 4));
-                out.push(m.word(position));
-                if (!out.go<0x4dd930, frontend::rende::smokeEmit>(view))
-                    return g.eax;
-                if (out.result())
+                const u32 emitted = wordCall<frontend::rendereffects::smokeEmit>(app, view, m.word(position), m.word(position + 4), m.word(position + 8));
+                if (emitted)
                 {
-                    if (!respawnParticle(out, view, position, 0x5497f4))
-                        return g.eax;
+                    respawnParticle(app, view, position, 0x5497f4);
                     continue;
                 }
             }
@@ -4212,57 +3340,52 @@ nfs::u32 smoke(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         if (quads)
         {
             last = record - 0xa0;
-            if (!out.go<0x4bbde0, frontend::rendd::arenaTake>(records, quads * 5 << 5))
-                return g.eax;
-            first = m.word(records);
+            frontend::rendercars::host::arenaTake(app, &records, quads * 5 << 5);
+            first = records;
             m.word(last, 0);
         }
     }
     if (!quads)
     {
-        if (!out.go<0x4bbe70, frontend::rendd::emptyList>(none))
-            return g.eax;
-        first = m.word(none);
-        last = m.word(none + 4);
+        frontend::rendercars::host::emptyList(none);
+        first = none[0];
+        last = none[1];
     }
-    m.word(result, first);
-    m.word(result + 4, last);
-    g.esi = frame - 0x54;  // as the code's copy of the two words leaves it
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdi | Entry::kEbp);
-    return g.eax;
+    list[0] = first;
+    list[1] = last;
 }
 
-/* sub_4de700: a view's spray streaks (view in eax, its group at +4; edx
+}
+
+/* 0x4de700: a view's spray streaks (view in eax, its group at +4; edx
  * particles; ebx where the count of live ones goes; the result's two words
- * to esi, which is returned): as sub_4de070, but each particle drawn as a
+ * to esi, which is returned): as 0x4de070, but each particle drawn as a
  * streak from where it was on the screen last time (its state's +0, +4,
  * kept with byte 9) to where it is now, half way between scaled by
  * [0x54982c]; quads of 0x80 bytes (flags 1 at +4 and +6), a respawned
- * particle also handed to sub_414f90, [0x54981c] the scatter and the
+ * particle also handed to 0x414f90, [0x54981c] the scatter and the
  * streak's width. */
-nfs::u32 streaks(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x4de700's work for the view `view`, `count` particles, the live ones counted to `liveCount`, the two words to
+ * `list`. */
+void streaksOf(App* app, u32 view, u32 count, u32* liveCount, u32* list)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 result = g.esi, view = g.eax, count = g.edx, liveCount = g.ebx;
-    // push ecx, edi, ebp; mov ebp, esp; sub esp, 0x60
-    const u32 frame = entry.esp - 12;
-    const u32 records = frame - 0x38, none = frame - 0x60;  // handed to sub_4bbe40, sub_4bbe70
-    Calls out(app, ts, frame - 0x60);
+    // The records' slot (rendercars's arenaHere and arenaTake write it) and an empty list (emptyList).
+    u32 records = 0;
+    u32 none[2] = {};
     const u32 group = m.word(view + 4);
     u32 colour = effectGrey(app);
     u32 first = 0, last = 0, quads = 0;
-    m.word(liveCount, 0);
-    if (!out.go<0x4bbe40, frontend::rendd::arenaHere>(records))
-        return g.eax;
-    if (out.result())
+    *liveCount = 0;
+    const u32 here = frontend::rendercars::host::arenaHere(app, &records);
+    if (here)
     {
-        u32 record = m.word(records);
+        u32 record = records;
         colour = glareDarkened(app, colour, 0x54980c);
-        out.push(kParticlePoints);
-        if (!out.go<0x4bf4c0, vertices::objectVerticesOf>(count, kParticlePositions + group * kParticleGroupBytes, view + 0x44, view + 0x38))
-            return g.eax;
+        wordCall<vertices::objectVerticesOf>(app, count, kParticlePositions + group * kParticleGroupBytes, view + 0x44, view + 0x38, kParticlePoints);
         u32 live = 0;
         for (u32 i = 0; i32(i) < i32(count); ++i)
         {
@@ -4276,8 +3399,7 @@ nfs::u32 streaks(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             auto lost = [&]() { m.byte(state + 9, 0); };
             if (fcomAbove(m.load(v + 8), m.loadDouble(0x549814)) && fcomAbove(0.0, m.load(v + 8)))
             {
-                if (!respawnParticle(out, view, position, 0x54981c))
-                    return g.eax;
+                respawnParticle(app, view, position, 0x54981c);
                 lost();
                 continue;
             }
@@ -4288,16 +3410,12 @@ nfs::u32 streaks(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             }
             if (fcomBelow(m.load(v + 8), m.loadDouble(0x549824)))
             {
-                out.push(m.word(position + 8));
-                out.push(m.word(position + 4));
-                out.push(m.word(position));
-                if (!out.go<0x4dd930, frontend::rende::smokeEmit>(view))
-                    return g.eax;
-                if (out.result())
+                const u32 emitted = wordCall<frontend::rendereffects::smokeEmit>(app, view, m.word(position), m.word(position + 4), m.word(position + 8));
+                if (emitted)
                 {
-                    g.edi = m.word(position + 4);  // as the code has it: sub_414f90 reads edi
-                    if (!out.go<0x414f90, port::crowdEffectOf>(out.esp - 4, group, 0xffffffff) || !respawnParticle(out, view, position, 0x54981c))
-                        return g.eax;
+                    // (the code has the position's y in a register here, which 0x414f90's core does not take)
+                    wordCall<port::crowdEffectOf>(app, group, 0xffffffff);
+                    respawnParticle(app, view, position, 0x54981c);
                     lost();
                     continue;
                 }
@@ -4347,58 +3465,62 @@ nfs::u32 streaks(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             ++quads;
             record += 0x80;
         }
-        m.word(liveCount, live);
+        *liveCount = live;
         if (quads)
         {
             last = record - 0x80;
-            if (!out.go<0x4bbde0, frontend::rendd::arenaTake>(records, quads << 7))
-                return g.eax;
-            first = m.word(records);
+            frontend::rendercars::host::arenaTake(app, &records, quads << 7);
+            first = records;
             m.word(last, 0);
         }
     }
     if (!quads)
     {
-        if (!out.go<0x4bbe70, frontend::rendd::emptyList>(none))
-            return g.eax;
-        first = m.word(none);
-        last = m.word(none + 4);
+        frontend::rendercars::host::emptyList(none);
+        first = none[0];
+        last = none[1];
     }
-    m.word(result, first);
-    m.word(result + 4, last);
-    g.esi = frame - 0x58;  // as the code's copy of the two words leaves it
-    entry.restore(ts, Entry::kEcx | Entry::kEdi | Entry::kEbp);
-    return g.eax;
+    list[0] = first;
+    list[1] = last;
 }
 
+}
 
-/* sub_41d620: the views' distances for View Distance ([0x6fbc28], 0 Full):
+/* 0x41d620: the views' distances for View Distance ([0x6fbc28], 0 Full):
  * the far, fog-near and fog-far distances of the main view (or both split
  * halves) times the multiplier for the setting from 0x41a8b0 (reduced,
  * [0x6fd4c8]) or 0x41a8bc, in 16.16; at Full the fog to the far distance.
  * Ports: at Full the far distance stays whole and a split view's reaches
  * 500, and the mirror takes the main view's distances.  Then every view's
  * distances as floats times [0x536ce4]. */
-nfs::u32 viewDistances(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x41d620's work; its result, as below.
+u32 viewDistancesOf(App* app)
+{
     const Memory m{app};
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x18
-    const u32 frame = ts.sp - 24;
+    /* The code's frame (six pushes, then 0x18 bytes) as twelve words: a setting past the multipliers' three reads
+     * on past them, what the frame holds there (zeros; past the frame, none). */
+    u32 frame[12] = {};
     const i32 setting = i32(gameSettings(app).viewDistance - 1);
     const u32 row = (setting < 0 ? 0u : u32(setting)) * 4;
     // port (apply_view_distance): Full leaves the far distance whole
     const u32 reduced = viewDistanceReduced(app, gameSettings(app).night);
     // the multipliers copied to the frame, read there by the setting (a large one reads past them)
-    const u32 table = reduced ? frame - 0x18 : frame - 0xc;
-    copyWords(app, table, reduced ? 0x41a8b0 : 0x41a8bc, 3);
+    const u32 table = reduced ? 0 : 3;
+    // The multipliers (nfs3.exe 0x41a8b0 reduced, 0x41a8bc), 16.16.
+    constexpr u32 kReducedMultipliers[3] = { 0xc000, 0x68f5, 0x4ccc };
+    constexpr u32 kFullMultipliers[3] = { 0x10000, 0x8ccc, 0x6666 };
+    for (u32 k = 0; k < 3; ++k)
+        frame[table + k] = (reduced ? kReducedMultipliers : kFullMultipliers)[k];
     // 16.16 times 16.16, rounded at bit 15 (imul, shl, shr, adc)
     auto scale = [&](u32 distance) {
-        const std::uint64_t product = std::uint64_t(nfs::s64(nfs::s32(distance)) * nfs::s32(m.word(table + row)));
+        const std::uint64_t product = std::uint64_t(nfs::s64(nfs::s32(distance)) * nfs::s32(table + row / 4 < 12 ? frame[table + row / 4] : 0));
         const u32 low = u32(product), high = u32(product >> 32) << 16;
         return (low >> 16) + high + ((low >> 15) & 1);
     };
-    // eax as the code leaves it, which a caller reads: the fog's far distance, at Full the far
+    // the result as the code leaves it, which a caller reads: the fog's far distance, at Full the far
     // distance, then the last view's record number times 21
     u32 left;
     if (gameSettings(app).playMode == 1)
@@ -4451,9 +3573,9 @@ nfs::u32 viewDistances(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.store(record + 0x44, e);
         m.store(record + 0x40, f);
     }
-    g.eax = left;
-    ts.sp += 4;
-    return g.eax;
+    return left;
+}
+
 }
 
 namespace
@@ -4462,65 +3584,43 @@ namespace
 // port (apply_transform_buffer): four times the original's transform buffer.
 constexpr u32 kTransformBufferBytes = 4u * 799744u;
 constexpr u32 kTransformBuffer = 0x53ec28;
-constexpr u32 kAllocate = 0x4e1620;  // the game's allocator: edx bytes for the block eax names, ebx its kind
 
-/* 0x4b56e0's work: the transform buffer's size to `size` and the buffer allocated (kAllocate) from
- * a frame three words below the return address.  The allocator's eax; nullopt when the game
- * stopped. */
-std::optional<u32> allocateTransformBuffer(App* app, ThreadState& ts, u32 size)
+/* 0x4b56e0's work: the transform buffer's size to `size` and the buffer allocated (kAllocate).  The allocator's
+ * result. */
+u32 allocateTransformBuffer(App* app, u32 size)
 {
-    Calls out(app, ts, ts.sp - 12);  // push ebx, edx, ebp; mov ebp, esp
     put(app, size, kTransformBufferBytes);
-    if (!out.go<kAllocate, ea::reserved>(kTransformBuffer, kTransformBufferBytes, 0))
-        return std::nullopt;
-    return out.result();
+    return wordCall<ea::reserved>(app, kTransformBuffer, kTransformBufferBytes, 0);
 }
 
 }
 
-/* sub_4b56e0: allocateTransformBuffer for eax, the allocator's eax left in eax. */
-nfs::u32 transformBuffer(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    const Entry entry(ts);
-    const std::optional<u32> allocated = allocateTransformBuffer(app, ts, g.eax);
-    if (!allocated)
-        return g.eax;
-    g.eax = *allocated;
-    entry.restore(ts, Entry::kEbx | Entry::kEdx | Entry::kEbp);
-    return g.eax;
-}
-
-/* sub_4bef50: a screen mode (eax, at least 1) from the driver's list
+/* 0x4bef50: a screen mode (eax, at least 1) from the driver's list
  * (THRASH_about's +0x3c count, +0x40 the 40-byte entries): the same as now
- * only refreshes 0x7cdae0 and sub_4bebb0's rectangle; another within the
+ * only refreshes 0x7cdae0 and 0x4bebb0's rectangle; another within the
  * list is set by THRASH_setvideomode (16 bits at most, triple buffered when
  * the entry allows) between clears and flips, then the same refresh, the
  * window and [0x7a3a68] by the buffering. */
-nfs::u32 screenMode(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4bef50's work for the mode `mode`.
+void screenModeOf(App* app, u32 mode)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 mode = g.eax;
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 8
-    Calls out(app, ts, entry.esp - 24 - 8);
-    auto leave = [&]() -> nfs::u32 { entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp); return g.eax; };
-    // sub_4bebb0 with the mode's size, its rectangle copied to 0x7cdac0
+    // 0x4bebb0 with the mode's size, its rectangle copied to 0x7cdac0
     auto refresh = [&]() {
-        if (!out.go<0x4bebb0, frontend::simd::setClipRect>(0, 0, m.word(0x7cdae0), m.word(0x7cdae4)))
-            return false;
+        wordCall<frontend::simcameras::setClipRect>(app, 0, 0, m.word(0x7cdae0), m.word(0x7cdae4));
         copyWords(app, 0x7cdac0, 0x7cda60, 8);
-        return true;
     };
     // window 2, the 2D state, clear and flip twice
     auto clearTwice = [&]() {
-        out.push(2);
-        return out.driver<thrash::kThrashWindow, &port::driver::window>() && out.go<0x431900, graphics::sendState>(3, 0xff000000)
-               && out.driver<thrash::kThrashClearWindow, &port::driver::clearWindow>()
-               && out.driver<thrash::kThrashPageFlip, &port::driver::pageFlip>()
-               && out.driver<thrash::kThrashClearWindow, &port::driver::clearWindow>()
-               && out.driver<thrash::kThrashPageFlip, &port::driver::pageFlip>();
+        port::driver::window(app, 2);
+        wordCall<graphics::stateAnswer>(app, 3, 0xff000000);
+        port::driver::clearWindow(app);
+        port::driver::pageFlip(app);
+        port::driver::clearWindow(app);
+        port::driver::pageFlip(app);
     };
 
     /* port (Dynamic Fullscreen): the screen measured again as a race opens the
@@ -4528,122 +3628,99 @@ nfs::u32 screenMode(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
      * changed opens the mode afresh rather than only refreshing it. */
     if (dynamicFullscreenMode(mode) && dynamicFullscreenRefresh(app) && m.word(0x55fec0) == mode)
         m.word(0x55fec0, 0);
-    if (!out.driver<thrash::kThrashAbout, &port::driver::about>())
-        return g.eax;
-    const u32 about = out.result();
+    const u32 about = port::driver::about(app);
     const u32 wanted = i32(mode) < 1 ? 1 : mode;
     if (wanted == m.word(0x55fec0))
     {
         copyWords(app, 0x7cdae0, wanted * 40 + m.word(about + 0x40), 10);
-        if (refresh())
-            leave();
-        return g.eax;
+        refresh();
+        return;
     }
     if (i32(wanted) > i32(m.word(about + 0x3c)))
-        return leave();
+        return;
     // 16 bits at most; triple buffered when the entry allows that depth
     const u32 allowed = m.word(m.word(about + 0x40) + wanted * 40 + 0x14);
     const u32 depth = i32(allowed) <= 2 ? allowed : 2;
     const u32 triple = i32(depth) > i32(m.word(m.word(about + 0x40) + wanted * 40 + 0x18)) ? 0 : 1;
-    if (!out.driver<thrash::kThrashFlushWindow, &port::driver::flushWindow>()
-        || !out.driver<thrash::kThrashPageFlip, &port::driver::pageFlip>() || !clearTwice())
-        return g.eax;
-    out.push(triple);
-    out.push(depth);
-    out.push(wanted);
-    if (!out.driver<thrash::kThrashSetVideoMode, &port::driver::setVideoMode>())
-        return g.eax;
-    if (out.result())
+    port::driver::flushWindow(app);
+    port::driver::pageFlip(app);
+    clearTwice();
+    const u32 videoModeSet = port::driver::setVideoMode(app, wanted, depth, triple);
+    if (videoModeSet)
     {
         const u32 from = m.word(about + 0x40) + wanted * 40;
         m.word(0x55fec0, wanted);
         copyWords(app, 0x7cdae0, from, 10);
         m.word(0x7a3a68, triple);
-        if (!out.go<0x431900, graphics::sendState>(4, triple) || !refresh())
-            return g.eax;
+        wordCall<graphics::stateAnswer>(app, 4, triple);
+        refresh();
     }
-    if (clearTwice())
-        leave();
-    return g.eax;
+    clearTwice();
+}
+
 }
 
 /* The listing memory Dynamic Fullscreen needs: 32 MB lists modes up to
  * 8 million pixels, 2600x1080 and more. */
 constexpr nfs::u32 kListingMemory = 0x2000000;
 
-/* sub_4b59c0: the driver eax (0..10) started (edx the window's message
- * when it cannot be): its library (0x55fd68) loaded by sub_4f87e0,
- * sub_4f8830, sub_4f8930 (sub_4f2a7d without [0x564364]), the renderer's
+/* 0x4b59c0: the driver eax (0..10) started (edx the window's message
+ * when it cannot be): its library (0x55fd68) loaded by 0x4f87e0,
+ * 0x4f8830, 0x4f8930 (0x4f2a7d without [0x564364]), the renderer's
  * states set as each driver wants, [0x55fed0], [0x7a3a60], [0x7a3a64],
  * [0x7a3a68], [0x7a3a6c], [0x7a3a70]; the 2D one only on a screen of 8 bits
- * or more, those not built in with a message and sub_4f2a7d. */
-nfs::u32 startDriver(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * or more, those not built in with a message and 0x4f2a7d. */
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x4b59c0's work for the driver `driver`, `message` the window's message. */
+void startDriverOf(App* app, u32 driver, u32 message)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 driver = g.eax, message = g.edx, kept = g.ecx;
-    // push ebx, ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0x1c
-    const u32 frame = entry.esp - 20;
-    Calls out(app, ts, frame - 0x1c);
-    auto setState = [&](u32 a, u32 b) {
-        out.push(b);
-        out.push(a);
-        return out.driver<thrash::kThrashSetState, &port::driver::setState>();
-    };
-    /* sub_4f2a7d, the game's exit, reads no register (its
-     * code runs on into data), and is called with eax as the last callee leaves it and the others as the code has
-     * them -- ebx the message (1 after sub_4f8b50), edx 0 (sub_4f8b50's), ecx as the caller's; and
-     * edi, which its code would read, as the code has it. */
-    // the registers the host calls below are handed, as the code has them
-    u32 edx = 0, ebx = message, ecx = kept;
-    auto quit = [&]() { return out.go<0x4f2a7d, frontend::eab::exitGameNow>(); };
+    /* The code's frame (five pushes, then 0x1c bytes) as twelve words: the messages' table and the driver after
+     * it, which the message indexes (one past the table reads the driver, further zeros). */
+    u32 frame[12] = {};
+    auto setState = [&](u32 a, u32 b) { port::driver::setState(app, a, b); };
+    // 0x4f2a7d, the game's exit, reads no register (its code runs on into data).
+    auto quit = [&]() { wordCall<frontend::ealibrary::exitGameNow>(app); };
     // The driver's library: load, link, start, and quit if that failed.
     auto load = [&](u32 library) {
-        if (!out.go<0x4f87e0, frontend::wata::thrashOpenByName>(library) || !out.go<0x4f8830, graphics::screenFunctionsSet>() || !out.go<0x4f8930, frontend::wata::graphicsStart>())
-            return false;
-        return m.word(0x564364) != 0 || quit();
+        wordCall<frontend::appfiles::thrashOpenByName>(app, library);
+        wordCall<graphics::screenFunctionsSet>(app);
+        wordCall<frontend::appfiles::graphicsStart>(app);
+        if (m.word(0x564364) == 0)
+            quit();
     };
 
-    m.word(frame - 4, driver);  // the frame's last word, after the messages' table
+    frame[6] = driver;  // the frame's word after the messages' table
     m.word(0x7a3a6c, 0);
     m.word(0x7a3a70, 0);
     if (driver > 0xa)
     {
-        if (out.go<0x4b5e50, frontend::wina::fatalMessage>(message) && quit())
-            entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-        return g.eax;
+        wordCall<frontend::appwindow::fatalMessage>(app, message);
+        quit();
+        return;
     }
     const u32 library = m.word(driver * 4 + 0x55fd68);
     switch (driver)
     {
     case 0:
-        if (!load(library))
-            return g.eax;
+        load(library);
         m.word(0x7a3a70, 1);
         break;
     case 3:
     case 4:
     {
-        edx = 0x53fd34;
-        ebx = 1;
-        if (!out.go<0x4f8b50, watcom::clib::setenv>(0x53fd38, edx, ebx) || !load(m.word(driver * 4 + 0x55fd68)))
-            return g.eax;
+        wordCall<crt::setenv>(app, 0x53fd38, 0x53fd34, 1);
+        load(m.word(driver * 4 + 0x55fd68));
         for (const u32 name : {0x53fd48u, 0x53fd54u, 0x53fd60u, 0x53fd6cu, 0x53fd78u, 0x53fd88u, 0x53fd98u, 0x53fda8u})
-            if (!out.go<0x4f8b50, watcom::clib::setenv>(name, 0x53ec28, 1))
-                return g.eax;
-        if (!setState(0xa, 2) || !out.driver<thrash::kThrashClearWindow, &port::driver::clearWindow>())
-            return g.eax;
-        out.push(1);
-        out.push(4);
-        if (!out.driver<thrash::kThrashSetState, &port::driver::setState>())
-            return g.eax;
-        out.push(0);
-        out.push(2);
+            wordCall<crt::setenv>(app, name, 0x53ec28, 1);
+        setState(0xa, 2);
+        port::driver::clearWindow(app);
+        port::driver::setState(app, 4, 1);
         m.word(0x7a3a68, 1);
         m.word(0x7a3a60, 1);
-        if (!out.driver<thrash::kThrashSetState, &port::driver::setState>())
-            return g.eax;
+        port::driver::setState(app, 2, 0);
         m.word(0x55fed0, 0x800000);
         m.word(0x7a3a70, 1);
         m.word(0x7a3a64, 4);
@@ -4651,19 +3728,14 @@ nfs::u32 startDriver(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     }
     case 5:
         m.word(0x7a3a6c, 1);
-        if (!load(library) || !setState(0xa, 2)
-            || !out.driver<thrash::kThrashClearWindow, &port::driver::clearWindow>() || !setState(4, 1))
-            return g.eax;
-        out.push(1);
-        out.push(6);
+        load(library);
+        setState(0xa, 2);
+        port::driver::clearWindow(app);
+        setState(4, 1);
         m.word(0x7a3a68, 1);
         m.word(0x7a3a60, 1);
-        if (!out.driver<thrash::kThrashSetState, &port::driver::setState>())
-            return g.eax;
-        out.push(0);
-        out.push(2);
-        if (!out.driver<thrash::kThrashSetState, &port::driver::setState>())
-            return g.eax;
+        port::driver::setState(app, 6, 1);
+        port::driver::setState(app, 2, 0);
         m.word(0x7a3a64, 0);
         m.word(0x55fed0, 0x200000);
         break;
@@ -4671,94 +3743,77 @@ nfs::u32 startDriver(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     {
         /* The desktop's bits a pixel, asked of its window's device: the port has no desktop to ask,
          * and what it has always answered (-1) is under 8. */
-        out.ts.sp = out.esp;
         constexpr i32 kDesktopBits = -1;
         if (kDesktopBits < 8)
         {
             // the messages' table copied to the frame, read there by the message
-            copyWords(app, frame - 0x1c, 0x4b55b0, 6);
-            ecx = 0;
-            out.ts.sp = out.esp;
-            os::messageBox(guest::text(app, m.word(frame - 0x1c + message * 4)), guest::text(app, 0x53ec28),
+            // nfs3.exe 0x4b55b0: the messages' texts (arena addresses of data).
+            constexpr u32 kMessages[6] = { 0x53ef7c, 0x53efbc, 0x53f008, 0x53ef7c, 0x53ef7c, 0x53ef7c };
+            std::copy(kMessages, kMessages + 6, frame);
+            os::messageBox(arena::text(app, message < 12 ? frame[message] : 0), arena::text(app, 0x53ec28),
                            os::Box::plain);
-            if (!quit())
-                return g.eax;
+            quit();
         }
-        if (!load(m.word(m.word(frame - 4) * 4 + 0x55fd68)))
-            return g.eax;
-        out.push(m.word(0x55fdbc));
-        if (!out.driver<thrash::kThrashSelectDisplay, &port::driver::selectDisplay>())
-            return g.eax;
-        out.push(1);
-        out.push(2);
-        out.push(1);
-        if (!out.driver<thrash::kThrashSetVideoMode, &port::driver::setVideoMode>() || !out.go<0x4b5940, frontend::rendd::readDriverFeatures>(g.eax)
-            || !setState(0xa, 2) || !setState(0x68, 0)
-            || !out.driver<thrash::kThrashClearWindow, &port::driver::clearWindow>() || !setState(4, 1))
-            return g.eax;
-        out.push(1);
-        out.push(6);
+        load(m.word(frame[6] * 4 + 0x55fd68));
+        port::driver::selectDisplay(app, m.word(0x55fdbc));
+        const u32 videoModeSet = port::driver::setVideoMode(app, 1, 2, 1);
+        wordCall<frontend::rendercars::readDriverFeatures>(app, videoModeSet);
+        setState(0xa, 2);
+        setState(0x68, 0);
+        port::driver::clearWindow(app);
+        setState(4, 1);
         m.word(0x7a3a68, 1);
         m.word(0x7a3a60, 1);
-        if (!out.driver<thrash::kThrashSetState, &port::driver::setState>())
-            return g.eax;
-        out.push(0);
-        out.push(2);
-        if (!out.driver<thrash::kThrashSetState, &port::driver::setState>())
-            return g.eax;
+        port::driver::setState(app, 6, 1);
+        port::driver::setState(app, 2, 0);
         m.word(0x7a3a64, 0);
         m.word(0x55fed0, 0x200000);
         break;
     }
     case 7:
     case 8:
-        if (!load(library) || !setState(0xa, 2)
-            || !out.driver<thrash::kThrashClearWindow, &port::driver::clearWindow>() || !setState(4, 2))
-            return g.eax;
-        out.push(0);
-        out.push(2);
+        load(library);
+        setState(0xa, 2);
+        port::driver::clearWindow(app);
+        setState(4, 2);
         m.word(0x7a3a68, 2);
         m.word(0x7a3a60, 2);
-        if (!out.driver<thrash::kThrashSetState, &port::driver::setState>() || !setState(0xce, 1) || !setState(6, 1))
-            return g.eax;
-        out.push(2);
-        out.push(0xc9);
-        if (!out.driver<thrash::kThrashSetState, &port::driver::setState>())
-            return g.eax;
+        port::driver::setState(app, 2, 0);
+        setState(0xce, 1);
+        setState(6, 1);
+        port::driver::setState(app, 0xc9, 2);
         m.word(0x7a3a64, 0);
         m.word(0x55fed0, 0x200000);
         m.word(0x7a3a70, 1);
         break;
     default:
-        out.ts.sp = out.esp;
-        os::messageBox(guest::text(app, 0x53fdb4), guest::text(app, 0x53ec28), os::Box::plain);
-        if (!quit())
-            return g.eax;
+        os::messageBox(arena::text(app, 0x53fdb4), arena::text(app, 0x53ec28), os::Box::plain);
+        quit();
         m.word(0x7a3a70, 1);
         break;
     }
-    /* port (Dynamic Fullscreen): the memory sub_4bed90 lists a mode by -- twice
+    /* port (Dynamic Fullscreen): the memory 0x4bed90 lists a mode by -- twice
      * its frame, 16-bit, within half of this -- big enough for a race at the
      * screen's own size; nothing else reads it. */
     if (m.word(0x55fed0) < kListingMemory)
         m.word(0x55fed0, kListingMemory);
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-    return g.eax;
 }
 
-/* sub_47f650: the frame around a HUD element, eight textured quads at eax
+}
+
+/* 0x47f650: the frame around a HUD element, eight textured quads at eax
  * (0x80 bytes each, four 0x20-byte corners: x, y at +0, +4, s, t at +0x18,
  * +0x1c) -- the corners and the edges of a 9-slice, the middle left out --
  * from the element's inside, x ebx to [esp+4], y edx to ecx, and a border
  * of hudBorder outside it.  ret 4. */
-nfs::u32 hudFrame(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x47f650's work: the eight quads to `quads` around the box; its result, the last corner's y.
+u32 hudFrameOf(App* app, u32 quads, u32 left, u32 top, u32 right, u32 bottom)
+{
     const Memory m{app};
-    const nfs::u32 entry = ts.sp;
-    const nfs::u32 quads = g.eax;
-    const nfs::u32 border = hudBorder(app, ts, 0x53b4f8, 0x53b4fc);
-    const nfs::u32 left = g.ebx, right = m.word(entry + 4), top = g.edx, bottom = g.ecx;
+    const nfs::u32 border = hudBorder(app, 0x53b4f8, 0x53b4fc);
     const nfs::u32 x[4] = { left - border, left, right, right + border };
     const nfs::u32 y[4] = { top - border, top, bottom, bottom + border };
     struct Quad
@@ -4792,16 +3847,14 @@ nfs::u32 hudFrame(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             m.word(corner + 0x1c, tcs[c]);
         }
     }
-    g.eax = m.word(quads + 0x3e4);  // the last corner's y, as the code leaves it: a caller reads eax
-    ts.sp = entry + 8;
-    return g.eax;
+    return m.word(quads + 0x3e4);  // the last corner's y, as the code leaves it: a caller reads the result
+}
+
 }
 
 namespace
 {
 
-constexpr u32 kPlayerCar = 0x422bd0;  // the car of player eax's view, to eax
-constexpr u32 kHudFrame = 0x47f650;   // hudFrame, called by address
 // The HUD's rectangles in pixels: 23 of 16 bytes (left, top, right, bottom) a player.
 constexpr u32 kHudRects = 0x749758, kHudRectsBytes = 0x170;
 // A car's flags: bit 0x20 a cop's (Hot Pursuit), whose HUD has the other layout.
@@ -4820,40 +3873,31 @@ Edges insetBy(App* app, u32 rect, u32 border)
             at(app, rect + 0xc) - border};
 }
 
-// kPlayerCar for `player`: the car, or nullopt when the game stopped.
-std::optional<u32> playerCar(Calls& out, u32 player)
+// kPlayerCar for `player`: the car (the result it leaves).
+u32 playerCar(App* app, u32 player)
 {
-    if (!out.go<kPlayerCar, carstate::targetOfCamera>(player))
-        return std::nullopt;
-    return out.result();
+    return wordCall<carstate::targetOfCamera>(app, player);
 }
 
-/* kHudFrame: the frame's eight quads to `quads` around `inside`, its right edge pushed (ret 4).
- * False when the game stopped. */
-bool drawHudFrame(Calls& out, u32 quads, const Edges& inside)
+// kHudFrame: the frame's eight quads to `quads` around `inside`, its right edge pushed (ret 4).
+void drawHudFrame(App* app, u32 quads, const Edges& inside)
 {
-    out.push(inside.right);
-    return out.go<kHudFrame, render::hudFrameBuilt>(quads, inside.top, inside.left, inside.bottom);
+    wordCall<render::hudFrameBuilt>(app, quads, inside.top, inside.left, inside.bottom, inside.right);
 }
 
 // The HUD layout's records (gameSettings' hudAt): a row by split screen and player, two layouts.
 constexpr u32 kHudRowBytes = 0x348, kHudLayoutBytes = 0x1a4;
 
-
-
 /* 0x480910's work: HUD element `element`'s rectangle for `player` in pixels to kHudRects: its
  * layout's fractions (by split screen, the player's car's cop bit) times the width and the
  * height, each made whole toward 0 by __CHP and stored by fistp; then widescreenHudRect (a port,
- * the port's widescreen change).  False when the game stopped. */
-bool placeHudRect(App* app, ThreadState& ts, u32 player, u32 element, u32 width, u32 height)
+ * the port's widescreen change).  The result it leaves, the car kPlayerCar gave. */
+u32 placeHudRect(App* app, u32 player, u32 element, u32 width, u32 height)
 {
-    Calls out(app, ts, ts.sp - 12 - 12);  // push esi, edi, ebp; mov ebp, esp; sub esp, 0xc
     const u32 row = player + (gameSettings(app).playMode == 1 ? 1u : 0u);
-    const std::optional<u32> car = playerCar(out, player);
-    if (!car)
-        return false;
+    const u32 car = playerCar(app, player);
     const u32 offset = element << 4;
-    const u32 record = row * kHudRowBytes + ((byteAt(app, *car + kCarFlags) & kCarCop) ? kHudLayoutBytes : 0)
+    const u32 record = row * kHudRowBytes + ((byteAt(app, car + kCarFlags) & kCarCop) ? kHudLayoutBytes : 0)
                          + offset;
     const HudRect& fractions = gameSettings(app).hudAt(record).rects[0];
     const double across = double(i32(width)), down = double(i32(height));
@@ -4862,37 +3906,22 @@ bool placeHudRect(App* app, ThreadState& ts, u32 player, u32 element, u32 width,
     const double top = M::mul(down, double(fractions.top));
     const double bottom = M::mul(down, double(fractions.bottom));
     // the four chopped in this order
-    std::optional<nfs::Float> whole[4];
+    nfs::Float whole[4];
     const double values[4] = {left, right, top, bottom};
     for (int k = 0; k < 4; ++k)
-    {
-        whole[k] = chopped(out, nfs::Float(values[k]));
-        if (!whole[k])
-            return false;
-    }
+        whole[k] = chopped(app, nfs::Float(values[k]));
     const u32 slot = offset + player * kHudRectsBytes;
-    const u32 placed[4] = {u32(fp::toInteger<i32>(*whole[0])), u32(fp::toInteger<i32>(*whole[1])),
-                             u32(fp::toInteger<i32>(*whole[2])), u32(fp::toInteger<i32>(*whole[3]))};
+    const u32 placed[4] = {u32(fp::toInteger<i32>(whole[0])), u32(fp::toInteger<i32>(whole[1])),
+                             u32(fp::toInteger<i32>(whole[2])), u32(fp::toInteger<i32>(whole[3]))};
     put(app, kHudRects + slot, placed[0]);
     put(app, kHudRects + slot + 8, placed[1]);
     put(app, kHudRects + slot + 4, placed[2]);
     put(app, kHudRects + slot + 0xc, placed[3]);
     // port (apply_widescreen): pictures in the HUD keep their shape on a wide screen
     widescreenHudRect(app, slot);
-    return true;
+    return car;
 }
 
-}
-
-/* sub_480910: placeHudRect for player eax, element edx, width ebx, height ecx (no caller reads
- * what it leaves in eax). */
-nfs::u32 hudRect(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    const Entry entry(ts);
-    if (placeHudRect(app, ts, g.eax, g.edx, g.ebx, g.ecx))
-        entry.restore(ts, Entry::kEsi | Entry::kEdi | Entry::kEbp);
-    return g.eax;
 }
 
 namespace
@@ -4934,19 +3963,16 @@ constexpr u32 kPictureBorder = 0x53b518;  // two floats, the border's scale
 constexpr u32 kQuadCentre = 0xc0;          // the centre's x, y after the four corners
 
 /* 0x480fc0's work: HUD element 1 for `player`: its frame a border inside its rectangle, and the
- * picture in it the same inset, with its centre.  Returns the centre's y; nullopt when the game
- * stopped. */
-std::optional<u32> placeHudPicture(App* app, ThreadState& ts, u32 player)
+ * picture in it the same inset, with its centre.  Returns the centre's y. */
+u32 placeHudPicture(App* app, u32 player)
 {
     const Memory m{app};
-    Calls out(app, ts, ts.sp - 24 - 4);  // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 4
     const u32 rect = kHudRects + player * kHudRectsBytes + kPictureRect;
     // the border by fistp each time it is used: the same each time
-    const Edges inside = insetBy(app, rect, hudBorder(app, ts, kPictureBorder, kPictureBorder + 4));
-    if (!drawHudFrame(out, (player << 10) + at(app, kPictureFrames), inside))
-        return std::nullopt;
+    const Edges inside = insetBy(app, rect, hudBorder(app, kPictureBorder, kPictureBorder + 4));
+    drawHudFrame(app, (player << 10) + at(app, kPictureFrames), inside);
     // each edge read as it is written: the quad may lie over the rectangle
-    const u32 border = hudBorder(app, ts, kPictureBorder, kPictureBorder + 4);
+    const u32 border = hudBorder(app, kPictureBorder, kPictureBorder + 4);
     const u32 quad = at(app, kPictureQuads) + (player << 8);
     hudQuadLeft(app, quad, i32(border + at(app, rect)));
     hudQuadRight(app, quad, i32(at(app, rect + 8) - border));
@@ -4963,7 +3989,8 @@ std::optional<u32> placeHudPicture(App* app, ThreadState& ts, u32 player)
 // Element 3, the dial: its frame's quads (0x400 bytes a player) and its quad (0xe0).
 constexpr u32 kDialRect = 0x30, kDialFrames = 0x791b34, kDialQuads = 0x791b2c;
 constexpr u32 kDialBorder = 0x53b520;  // two floats, the border's scale
-constexpr u32 kDialWidthScale = 0x53b528, kDialCentreScale = 0x53b52c;
+constexpr float kDialWidthScale = 0.015625f;  // [0x53b528]
+constexpr float kDialCentreScale = 0.5f;  // [0x53b52c]
 constexpr u32 kDialWidths = 0x724760, kDialCentres = 0x724768;
 constexpr u32 kDialForm = 3;  // tachometerForm's dial with a centre
 
@@ -4975,22 +4002,17 @@ struct DialLayout
 
 /* 0x4812e0's work: HUD element 3 for `player`: its frame a border inside its rectangle, the dial's
  * quad laid over the frame's inside corners, its width times [kDialWidthScale] to kDialWidths
- * and, for the layout's dial with a centre, its centre times [kDialCentreScale] to kDialCentres.
- * nullopt when the game stopped. */
-std::optional<DialLayout> placeHudDial(App* app, ThreadState& ts, u32 player)
+ * and, for the layout's dial with a centre, its centre times [kDialCentreScale] to kDialCentres. */
+DialLayout placeHudDial(App* app, u32 player)
 {
     const Memory m{app};
-    Calls out(app, ts, ts.sp - 24 - 12);  // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0xc
     const u32 row = player + (gameSettings(app).playMode == 1 ? 1u : 0u);
-    const std::optional<u32> car = playerCar(out, player);
-    if (!car)
-        return std::nullopt;
-    const u32 layout = (byteAt(app, *car + kCarFlags) & kCarCop) ? kHudLayoutBytes : 0;
+    const u32 car = playerCar(app, player);
+    const u32 layout = (byteAt(app, car + kCarFlags) & kCarCop) ? kHudLayoutBytes : 0;
     const u32 rect = kHudRects + player * kHudRectsBytes + kDialRect;
-    const Edges inside = insetBy(app, rect, hudBorder(app, ts, kDialBorder, kDialBorder + 4));
-    if (!drawHudFrame(out, at(app, kDialFrames) + (player << 10), inside))
-        return std::nullopt;
-    const double border = double(i32(hudBorder(app, ts, kDialBorder, kDialBorder + 4)));
+    const Edges inside = insetBy(app, rect, hudBorder(app, kDialBorder, kDialBorder + 4));
+    drawHudFrame(app, at(app, kDialFrames) + (player << 10), inside);
+    const double border = double(i32(hudBorder(app, kDialBorder, kDialBorder + 4)));
     const u32 quad = at(app, kDialQuads) + player * 0xe0;
     // the frame drawn, its inside corners: [kDialFrames] read again each time
     auto frameAt = [&](u32 offset) { return m.load(at(app, kDialFrames) + (player << 10) + offset); };
@@ -5001,13 +4023,13 @@ std::optional<DialLayout> placeHudDial(App* app, ThreadState& ts, u32 player)
     place(M::add(border, frameAt(0)), 0x60, 0);
     place(M::add(border, frameAt(4)), 0x24, 4);
     place(M::sub(frameAt(0x240), border), 0x40, 0x20);
-    const double width = M::mul(M::sub(m.load(quad + 0x20), m.load(quad)), m.load(kDialWidthScale));
+    const double width = M::mul(M::sub(m.load(quad + 0x20), m.load(quad)), double(kDialWidthScale));
     place(M::sub(frameAt(0x244), border), 0x64, 0x44);
     const u32 form = gameSettings(app).hudAt(row * kHudRowBytes + layout).tachometerForm;
     m.store(player * 4 + kDialWidths, width);
     if (form == kDialForm)
     {
-        const double scale = m.load(kDialCentreScale);
+        const double scale = double(kDialCentreScale);
         m.store(player * 8 + kDialCentres, M::mul(M::add(m.load(quad), m.load(quad + 0x40)), scale));
         m.store(player * 8 + kDialCentres + 4, M::mul(scale, M::add(m.load(quad + 4), m.load(quad + 0x44))));
     }
@@ -5020,22 +4042,17 @@ constexpr u32 kPanelBorder = 0x53b58c;  // two floats, the border's scale
 constexpr u32 kPanelText = 0x700230;    // four words cleared
 
 /* 0x481aa0's work: HUD element 17 for `player` (22 for a cop's car): its frame a border inside its
- * rectangle, its quad the same inset, and kPanelText's four words cleared.  False when the game
- * stopped. */
-bool placeHudPanel(App* app, ThreadState& ts, u32 player)
+ * rectangle, its quad the same inset, and kPanelText's four words cleared. */
+void placeHudPanel(App* app, u32 player)
 {
     const Memory m{app};
-    Calls out(app, ts, ts.sp - 24 - 4);  // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 4
-    const std::optional<u32> car = playerCar(out, player);
-    if (!car)
-        return false;
+    const u32 car = playerCar(app, player);
     const u32 rect = kHudRects + player * kHudRectsBytes
-                       + ((byteAt(app, *car + kCarFlags) & kCarCop) ? kCopPanelRect : kPanelRect);
-    const Edges inside = insetBy(app, rect, hudBorder(app, ts, kPanelBorder, kPanelBorder + 4));
-    if (!drawHudFrame(out, at(app, kPanelFrames) + (player << 10), inside))
-        return false;
+                       + ((byteAt(app, car + kCarFlags) & kCarCop) ? kCopPanelRect : kPanelRect);
+    const Edges inside = insetBy(app, rect, hudBorder(app, kPanelBorder, kPanelBorder + 4));
+    drawHudFrame(app, at(app, kPanelFrames) + (player << 10), inside);
     // each edge read as it is written: the quad may lie over the rectangle
-    const u32 border = hudBorder(app, ts, kPanelBorder, kPanelBorder + 4);
+    const u32 border = hudBorder(app, kPanelBorder, kPanelBorder + 4);
     const u32 quad = (player << 7) + at(app, kPanelQuads);
     hudQuadLeft(app, quad, i32(border + at(app, rect)));
     hudQuadRight(app, quad, i32(at(app, rect + 8) - border));
@@ -5047,81 +4064,37 @@ bool placeHudPanel(App* app, ThreadState& ts, u32 player)
     m.store(quad + 0x64, double(bottom));
     put(app, kPanelText, 0);
     m.store(quad + 0x44, double(bottom));
-    return true;
 }
 
 }
 
-/* sub_480fc0: placeHudPicture for player eax, the centre's y left in eax. */
-nfs::u32 hudPicture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    const Entry entry(ts);
-    const std::optional<u32> centreY = placeHudPicture(app, ts, g.eax);
-    if (!centreY)
-        return g.eax;
-    g.eax = *centreY;
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-    return g.eax;
-}
-
-/* sub_4812e0: placeHudDial for player eax: the layout's offset left in eax. */
-nfs::u32 hudDial(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    const Entry entry(ts);
-    const std::optional<DialLayout> dial = placeHudDial(app, ts, g.eax);
-    if (!dial)
-        return g.eax;
-    g.eax = dial->layout;
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-    return g.eax;
-}
-
-/* sub_481aa0: placeHudPanel for player eax, eax 0. */
-nfs::u32 hudPanel(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const RegisterImage image(args);
-    const Entry entry(ts);
-    if (!placeHudPanel(app, ts, g.eax))
-        return g.eax;
-    g.eax = 0;
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-    return g.eax;
-}
-
-/* sub_481c50: the table of player eax -- the racers' standings, or with bit
- * 0x20 of its view (sub_422bd0) the cop's speeders -- as a panel as tall as
- * its rows (text size [0x791b4c], sub_4d1390): the cop's a row (sub_4d14f0,
- * sub_4d1540 at size 0x30, times 12.414/13 -- a port, the Modern Patch's
+/* 0x481c50: the table of player eax -- the racers' standings, or with bit
+ * 0x20 of its view (0x422bd0) the cop's speeders -- as a panel as tall as
+ * its rows (text size [0x791b4c], 0x4d1390): the cop's a row (0x4d14f0,
+ * 0x4d1540 at size 0x30, times 12.414/13 -- a port, the Modern Patch's
  * compact rows) for each of the [0x5efda0] entries at 0x725238 in use, the
  * racers' [0x7254f8] rows of the height (4:3, a port) times [0x53b5b0] and
- * [0x53b5b8] plus sub_4d1540's at 0x49; up from the box's bottom or down from
+ * [0x53b5b8] plus 0x4d1540's at 0x49; up from the box's bottom or down from
  * its top by bit 0x10 of the player's flags, to 0x724780 and 0x724788.  Then
- * its frame (sub_47f650 into 0x791b18) as wide as [0x7925c8] ([0x7925cc] for
+ * its frame (0x47f650 into 0x791b18) as wide as [0x7925c8] ([0x7925cc] for
  * the cop's), the quad at 0x791ad4 inside it, and hudTablePanel (a port). */
-nfs::u32 hudTable(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x481c50's work for the player `player`; its result, the quad's top edge.
+u32 hudTableOf(App* app, u32 player)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 player = g.eax;
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0xc
-    Calls out(app, ts, entry.esp - 24 - 12);
-    auto border = [&]() { return hudBorder(app, ts, 0x53b5a8, 0x53b5ac); };
+    // push ebx, ecx, edx, esi, edi, frameBase; mov frameBase, esp; sub esp, 0xc
+    auto border = [&]() { return hudBorder(app, 0x53b5a8, 0x53b5ac); };
     // a value through __CHP and fistp
-    auto truncate = [&](double value) -> std::optional<u32> {
-        const std::optional<nfs::Float> whole = chopped(out, nfs::Float(value));
-        if (!whole)
-            return std::nullopt;
-        return u32(fp::toInteger<nfs::s32>(double(*whole)));
+    auto truncate = [&](double value) {
+        const nfs::Float whole = chopped(app, nfs::Float(value));
+        return u32(fp::toInteger<nfs::s32>(double(whole)));
     };
-    const std::optional<u32> car = playerCar(out, player);
-    if (!car)
-        return g.eax;
-    const bool cops = m.word(*car + kCarFlags) & kCarCop;
-    if (!setTextScale(out, m.word(0x791b4c)))
-        return g.eax;
+    const u32 car = playerCar(app, player);
+    const bool cops = m.word(car + kCarFlags) & kCarCop;
+    setTextScale(app, m.word(0x791b4c));
     const u32 slot = player * 0x170;
     u32 top, bottom;
     if (cops)
@@ -5131,17 +4104,12 @@ nfs::u32 hudTable(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         for (u32 k = 0; i32(k) < i32(m.word(0x5efda0)); ++k)
             if (m.word(k * 4 + 0x725238))
                 ++speeders;
-        if (!out.go<0x4d14f0, frontend::hudx::characterDrop>(0x30))
-            return g.eax;
-        const u32 above = out.result();
-        if (!out.go<0x4d1540, port::text::characterHeight>(0x30))
-            return g.eax;
+        const u32 above = wordCall<frontend::hudrecords::characterDrop>(app, 0x30);
+        const u32 letter = wordCall<port::text::characterHeight>(app, 0x30);
         // port (apply_hud_scale): the cop's rows as close as the Modern Patch has them, was [0x53b598] = 20
-        const std::optional<u32> height =
-            truncate(M::mul(M::mul(double(i32(out.result() + above)), 12.414), m.loadDouble(0x53b5a0)));
-        if (!height)
-            return g.eax;
-        const u32 rows = *height * speeders;
+        const u32 height =
+            truncate(M::mul(M::mul(double(i32(letter + above)), 12.414), m.loadDouble(0x53b5a0)));
+        const u32 rows = height * speeders;
         if (m.byte(player * 92 + 0x7256e0) & 0x10)
         {
             const u32 i = border();
@@ -5163,10 +4131,9 @@ nfs::u32 hudTable(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         // port (apply_hud_scale): 4:3 proportions, was [0x7cdacc]
         const double size = M::mul(M::mul(double(nfs::s32(hudReferenceHeight(app))), m.loadDouble(0x53b5b0)),
                                    m.loadDouble(0x53b5b8));
-        const std::optional<u32> rowHeight = truncate(size);
-        if (!rowHeight || !out.go<0x4d1540, port::text::characterHeight>(0x49))
-            return g.eax;
-        const u32 rows = (*rowHeight + out.result()) * m.word(0x7254f8);
+        const u32 rowHeight = truncate(size);
+        const u32 letter = wordCall<port::text::characterHeight>(app, 0x49);
+        const u32 rows = (rowHeight + letter) * m.word(0x7254f8);
         if (m.byte(player * 92 + 0x7256c4) & 0x10)
         {
             const u32 i = border();
@@ -5189,8 +4156,7 @@ nfs::u32 hudTable(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     const u32 i = border();
     const Edges inside = {m.word(rect) + i, m.word(player * 4 + 0x724780) + i, m.word(width) + m.word(rect),
                           m.word(player * 4 + 0x724788)};
-    if (!drawHudFrame(out, (player << 10) + m.word(0x791b18), inside))
-        return g.eax;
+    drawHudFrame(app, (player << 10) + m.word(0x791b18), inside);
     const u32 j = border();
     const u32 quad = m.word(0x791ad4) + (player << 7);
     auto corner = [&](u32 value, u32 a, u32 b) {
@@ -5206,31 +4172,30 @@ nfs::u32 hudTable(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     m.store(quad + 0x44, bottomEdge);
     // port (apply_hud_editor): the table's rectangle is its panel
     hudTablePanel(app, player, cops);
-    g.eax = topEdge;  // as the code leaves it: a caller reads eax
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-    return g.eax;
+    return topEdge;  // as the code leaves it: a caller reads the result
 }
 
-/* sub_487210: the rectangle of floats at edx (x0, y0 at +0, +4, x1, y1 at +8,
- * +0xc) kept for player eax at 0x791b60 and, where sub_481f90 has a frame
+}
+
+/* 0x487210: the rectangle of floats at edx (x0, y0 at +0, +4, x1, y1 at +8,
+ * +0xc) kept for player eax at 0x791b60 and, where 0x481f90 has a frame
  * round it, moved in by a border (4:3, a port) at each side; then a right or
  * bottom edge on the screen's last column or row ([0x7cdac8], [0x7cdacc], not
  * ported: these are the screen's) is moved in by one. */
-nfs::u32 hudInset(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x487210's work for the player `player`, the rectangle `rect`; its result, 0x481f90's.
+u32 hudInsetOf(App* app, u32 player, u32 rect)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 player = g.eax;
     const u32 kept = player * 4 + 0x791b60;
-    // push ebx, ecx, ebp; mov ebp, esp; sub esp, 4
-    Calls out(app, ts, entry.esp - 12 - 4);
-    m.word(kept, g.edx);
-    if (!out.go<0x481f90, frontend::hudz::mapPaneIsSmall>(player))
-        return g.eax;
-    if (out.result())
+    // push ebx, ecx, frameBase; mov frameBase, esp; sub esp, 4
+    m.word(kept, rect);
+    const u32 framed = wordCall<frontend::hudlayout::mapPaneIsSmall>(app, player);
+    if (framed)
     {
-        const double border = double(i32(hudBorder(app, ts, 0x53b690, 0x53b694)));
+        const double border = double(i32(hudBorder(app, 0x53b690, 0x53b694)));
         // the rectangle's pointer read again for each edge: an edge may lie over it
         m.store(m.word(kept), M::add(border, m.load(m.word(kept))));
         m.store(m.word(kept) + 4, M::add(border, m.load(m.word(kept) + 4)));
@@ -5238,36 +4203,36 @@ nfs::u32 hudInset(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.store(m.word(kept) + 8, M::sub(m.load(m.word(kept) + 8), border));
     }
     // fcomp; fnstsw ax; sahf; je: the screen's size against the edge
-    u32 rect = m.word(kept);
-    if (fcomEqual(fild32(m, 0x7cdac8), m.load(rect + 0xc)))
-        m.store(rect + 0xc, double(i32(m.word(0x7cdac8) - 1)));
-    rect = m.word(kept);
-    if (fcomEqual(fild32(m, 0x7cdacc), m.load(rect + 8)))
-        m.store(rect + 8, double(i32(m.word(0x7cdacc) - 1)));
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEbp);
-    return g.eax;
+    u32 edges = m.word(kept);
+    if (fcomEqual(fild32(m, 0x7cdac8), m.load(edges + 0xc)))
+        m.store(edges + 0xc, double(i32(m.word(0x7cdac8) - 1)));
+    edges = m.word(kept);
+    if (fcomEqual(fild32(m, 0x7cdacc), m.load(edges + 8)))
+        m.store(edges + 8, double(i32(m.word(0x7cdacc) - 1)));
+    return framed;
 }
 
-/* sub_48c7c0: the three-light start (and finish) panel: the quads at
+}
+
+/* 0x48c7c0: the three-light start (and finish) panel: the quads at
  * 0x724790, 0x724810, 0x724890 drawn by THRASH_drawquad ([0x9ef94c]) with the
- * texture state (sub_431900) [0x749a38]; then the lamp at 0x724d10 lit (0xffdcdb58, unlit
+ * texture state (0x431900) [0x749a38]; then the lamp at 0x724d10 lit (0xffdcdb58, unlit
  * 0xff797c93) when [esp+4] is 0, the quads eax and edx (0x80 bytes each from
  * 0x724790) when it is 0 and 2, the lamp at 0x724c90, ebx and ecx when it is
  * 1, 1 and 3.  ret 4. */
-nfs::u32 startLights(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x48c7c0's work: the lamps' quads `first`..`fourth`, `lit` its stack word.  Its result, 0x431900's answer (THRASH_drawquad
+ * leaves none). */
+u32 startLightsOf(App* app, u32 first, u32 second, u32 third, u32 fourth, u32 lit)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 lights[4] = {g.eax, g.edx, g.ebx, g.ecx};
-    const u32 lit = m.word(entry.esp + 4);
-    // push esi, edi, ebp; mov ebp, esp; sub esp, 8
-    Calls out(app, ts, entry.esp - 12 - 8);
-    // push a+0x60, a+0x40, a+0x20, a; call [0x9ef94c]: a quad's four corners
+    const u32 lights[4] = {first, second, third, fourth};
+    // push esi, edi, frameBase; mov frameBase, esp; sub esp, 8
+    // THRASH_drawquad of a quad's four corners
     auto quad = [&](u32 corners) {
-        for (const u32 k : {0x60u, 0x40u, 0x20u, 0u})
-            out.push(corners + k);
-        return out.driver<thrash::kThrashDrawQuad, &port::driver::drawQuad>();
+        port::driver::drawQuad(app, corners, corners + 0x20, corners + 0x40, corners + 0x60);
     };
     // the four corners' colours
     auto colour = [&](u32 corners, u32 value) {
@@ -5278,59 +4243,64 @@ nfs::u32 startLights(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     // the quad of light `index`
     auto light = [&](u32 index, bool on) {
         colour((index << 7) + 0x724790, choose(on));
-        return quad((index << 7) + 0x724790);
+        quad((index << 7) + 0x724790);
     };
-    if (!out.go<0x431900, graphics::sendState>(1, m.word(0x749a38)))
-        return g.eax;
+    const u32 answer = wordCall<graphics::stateAnswer>(app, 1, m.word(0x749a38));
     for (const u32 corners : {0x724790u, 0x724810u, 0x724890u})
-        if (!quad(corners))
-            return g.eax;
+        quad(corners);
     for (const u32 at : {0x724d40u, 0x724d60u, 0x724d80u, 0x724d20u})
         m.word(at, choose(lit == 0));
-    if (!quad(0x724d10) || !light(lights[0], lit == 0) || !light(lights[1], lit == 2))
-        return g.eax;
+    quad(0x724d10);
+    light(lights[0], lit == 0);
+    light(lights[1], lit == 2);
     for (const u32 at : {0x724cc0u, 0x724ce0u, 0x724d00u, 0x724ca0u})
         m.word(at, choose(lit == 1));
-    if (!quad(0x724c90) || !light(lights[2], lit == 1) || !light(lights[3], lit == 3))
-        return g.eax;
-    // eax as the last callee leaves it: a caller reads eax
-    entry.restore(ts, Entry::kEsi | Entry::kEdi | Entry::kEbp, 4);
-    return g.eax;
+    quad(0x724c90);
+    light(lights[2], lit == 1);
+    light(lights[3], lit == 3);
+    return answer;
 }
 
-/* sub_4880b0: the cockpit's needles for the car at eax: the speedometer's
+}
+
+/* 0x4880b0: the cockpit's needles for the car at eax: the speedometer's
  * (when [0x7922d0]) at the angle [0x7922e0] times |the car's +0x4f4| plus
  * [0x7922f4], the tachometer's (when [0x7922e8]) at the car's +0x590 times
  * [0x7922ec] and [0x53b6ac] plus [0x7922f0]; each a quad (the template at
- * 0x488030, its colour sub_4206f0's, its texture [0x7922d8], [0x7922d4])
+ * 0x488030, its colour 0x4206f0's, its texture [0x7922d8], [0x7922d4])
  * from the dial's centre ([0x792040], [0x792044] or [0x792068], [0x79206c],
- * scaled to the cabin, a port: cabinRect) along the angle (sub_4ea970), drawn
- * by THRASH_drawquad under the texture state [0x7922e4] (sub_431900). */
-nfs::u32 needles(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * scaled to the cabin, a port: cabinRect) along the angle (0x4ea970), drawn
+ * by THRASH_drawquad under the texture state [0x7922e4] (0x431900). */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4880b0's work for the car `car`.
+void needlesOf(App* app, u32 car)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 car = g.eax;
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0xdc; sub ebp, 0x82
-    const u32 ebp = entry.esp - 24 - 0x82;
-    Calls out(app, ts, entry.esp - 24 - 0xdc);
+    /* The frame as the code has it (six pushes, then 0xdc bytes, frameBase 0x82 under them), in the arena: the
+     * driver's drawQuad (port_thrash, the vertices' cluster) takes its corners by address. */
+    const arena::Locals frame(app, 24 + 0xdc);
+    const u32 frameBase = frame.address() + 0xdc - 0x82;
     // the needle's quad, its four corners from the template at 0x488030 (rep movsd), on the frame
-    // for THRASH_drawquad; the angle, its sine and cosine there for sub_4ea970
-    const u32 corners = ebp - 0x5a, angle = ebp + 0x6a, sine = ebp + 0x66, cosine = ebp + 0x6e;
+    // for THRASH_drawquad; the angle, its sine and cosine (C++ floats) for 0x4ea970
+    const u32 corners = frameBase - 0x5a;
+    float angle = 0, sine = 0, cosine = 0;
     // port (apply_cabin): the cabin fitted to 4:3, was [0x7cdba0]
     const double k = single(M::mul(double(i32(cabinRect(app, 2))), m.load(0x53b69c)));
-    copyWords(app, corners, 0x488030, 0x20);
-    if (!out.go<0x4206f0, trackdata::placeColour>(car + 0xc, 1))
-        return g.eax;
+    // The four corners' template (nfs3.exe 0x488030): eight words each, a 1.0 and the colour white.
+    constexpr u32 kCornerTemplate[32] = {
+        0, 0, 0, 0x3f800000, 0xffffffff, 0, 0, 0, 0, 0, 0, 0x3f800000, 0xffffffff, 0, 0, 0,
+        0, 0, 0, 0x3f800000, 0xffffffff, 0, 0, 0, 0, 0, 0, 0x3f800000, 0xffffffff, 0, 0, 0 };
+    putWords(app, corners, kCornerTemplate, 0x20);
+    const u32 colour = wordCall<trackdata::placeColour>(app, car + 0xc, 1);
     for (const u32 at : {0x16u, 0xfffffff6u, 0xffffffd6u, 0xffffffb6u})
-        m.word(ebp + at, out.result());
-    /* A needle at the angle: sub_4ea970's sine and cosine; the dial's centre and the needle's ends
+        m.word(frameBase + at, colour);
+    /* A needle at the angle: 0x4ea970's sine and cosine; the dial's centre and the needle's ends
      * from the ints at `dial` (+0, +4 the centre, +8 its length) and 0x792038 (its width), [tail]
      * the tail's length; its sides half as wide at the tail. */
     auto needle = [&](u32 dial, u32 tail) {
-        if (!out.go<0x4ea970, frontend::simd::sineCosine>(angle, sine, cosine))
-            return false;
+        frontend::simcameras::host::sineCosine(app, &angle, &sine, &cosine);
         const double D = m.loadDouble(0x53b6a4);
         const double x = M::mul(fild32(m, dial), k);
         const double y = M::mul(fild32(m, dial + 4), k);
@@ -5339,17 +4309,17 @@ nfs::u32 needles(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         const double back = M::mul(k, m.load(tail));
         // port (apply_cabin): the cabin fitted to 4:3, was [0x7cdb98], [0x7cdb9c]
         const double centreX = single(M::add(x, double(i32(cabinRect(app, 0)))));
-        const double headX = M::mul(length, m.load(cosine));
-        const double headY = M::mul(length, m.load(sine));
+        const double headX = M::mul(length, double(cosine));
+        const double headY = M::mul(length, double(sine));
         const double centreY = single(M::add(y, double(i32(cabinRect(app, 1)))));
-        const double tailX = M::mul(back, m.load(cosine));
-        const double tailY = M::mul(back, m.load(sine));
-        const double sideX = M::mul(-m.load(sine), width);
-        const double sideY = M::mul(width, m.load(cosine));
+        const double tailX = M::mul(back, double(cosine));
+        const double tailY = M::mul(back, double(sine));
+        const double sideX = M::mul(-double(sine), width);
+        const double sideY = M::mul(width, double(cosine));
         for (const u32 at : {0x1eu, 0xfffffffeu, 0xffffffdeu, 0xffffffbeu})
-            m.word(ebp + at, m.word(0x7922d8));
+            m.word(frameBase + at, m.word(0x7922d8));
         for (const u32 at : {0x22u, 0x2u, 0xffffffe2u, 0xffffffc2u})
-            m.word(ebp + at, m.word(0x7922d4));
+            m.word(frameBase + at, m.word(0x7922d4));
         const double headEndX = single(M::add(headX, centreX)), headEndY = single(M::add(headY, centreY));
         const double tailEndX = single(M::add(tailX, centreX)), tailEndY = single(M::add(tailY, centreY));
         m.store(corners, M::add(headEndX, single(sideX)));
@@ -5361,50 +4331,47 @@ nfs::u32 needles(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.store(corners + 0x44, M::sub(tailEndY, halfY));
         m.store(corners + 0x60, M::add(tailEndX, halfX));
         m.store(corners + 0x64, M::add(tailEndY, halfY));
-        if (!out.go<0x431900, graphics::sendState>(1, m.word(0x7922e4)))
-            return false;
-        for (const u32 at : {0x60u, 0x40u, 0x20u, 0u})
-            out.push(corners + at);
-        return out.driver<thrash::kThrashDrawQuad, &port::driver::drawQuad>();
+        wordCall<graphics::stateAnswer>(app, 1, m.word(0x7922e4));
+        port::driver::drawQuad(app, corners, corners + 0x20, corners + 0x40, corners + 0x60);
     };
     if (m.word(0x7922d0))
     {
         // fldz; fcomp [car+0x4f4]; fnstsw ax; sahf; jae: the speed's size
         const double speed = fcomBelow(0.0, m.load(car + 0x4f4)) ? m.load(car + 0x4f4) : single(-m.load(car + 0x4f4));
-        m.store(angle, M::add(M::mul(m.load(0x7922e0), speed), m.load(0x7922f4)));
-        if (!needle(0x792040, 0x7922dc))
-            return g.eax;
+        angle = float(M::add(M::mul(m.load(0x7922e0), speed), m.load(0x7922f4)));
+        needle(0x792040, 0x7922dc);
     }
     if (m.word(0x7922e8))
     {
-        m.store(angle, M::add(M::mul(M::mul(fild32(m, car + 0x590), m.load(0x7922ec)), m.load(0x53b6ac)),
-                              m.load(0x7922f0)));
-        if (!needle(0x792068, 0x7922f8))
-            return g.eax;
+        angle = float(M::add(M::mul(M::mul(fild32(m, car + 0x590), m.load(0x7922ec)), m.load(0x53b6ac)),
+                             m.load(0x7922f0)));
+        needle(0x792068, 0x7922f8);
     }
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-    return g.eax;
 }
 
-/* sub_488470: the cockpit's bar gauges for the car at ecx (eax): how full
+}
+
+/* 0x488470: the cockpit's bar gauges for the car at ecx (eax): how full
  * (|speed| times [0x53b6b8], [0x53b6bc] off [0x53b6c4], times the car's
  * +0x51c and [0x53b6cc]; wrapped into 0..1, reversed when [0x6fd4c4]), then
  * each of the [0x792310] bars at 0x792090 (36 bytes: its texture state's
  * record, the texture's height, s, t, x, y, width, height, upright) as a quad
- * of four vertices (colour sub_4206f0's) bent by sub_496bf0, scaled to the
+ * of four vertices (colour 0x4206f0's) bent by 0x496bf0, scaled to the
  * cabin and placed in it (a port: cabinRect), clip-coded and drawn by
- * sub_4c12e0 between sub_4bed70's clip rectangles 0x7cdb88 and 0x7cdac0. */
-nfs::u32 barGauges(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * 0x4c12e0 between 0x4bed70's clip rectangles 0x7cdb88 and 0x7cdac0. */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x488470's work for the car `car`.
+void barGaugesOf(App* app, u32 car)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 car = g.eax;
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0xc8; sub ebp, 0x82
-    const u32 ebp = entry.esp - 24 - 0x82;
-    Calls out(app, ts, entry.esp - 24 - 0xc8);
-    // the quad's four vertices (0x20 bytes each) on the frame, for sub_496bf0 and sub_4c12e0
-    const u32 vertices = ebp - 0x46;
+    /* The frame as the code has it (six pushes, then 0xc8 bytes, frameBase 0x82 under them), in the arena: kept
+     * because the clipper (vertices::quadClipped, the vertices' cluster) takes its vertices by arena address. */
+    const arena::Locals frame(app, 24 + 0xc8);
+    const u32 frameBase = frame.address() + 0xc8 - 0x82;
+    // the quad's four vertices (0x20 bytes each) on the frame, for 0x496bf0 and 0x4c12e0
+    const u32 vertices = frameBase - 0x46;
     auto vertex = [&](u32 c) { return vertices + (c << 5); };
     // port (apply_cabin): the cabin fitted to 4:3, was [0x7cdba0], [0x7cdba4], [0x7cdb98], [0x7cdb9c]
     const u32 cabinX = cabinRect(app, 0);
@@ -5414,9 +4381,8 @@ nfs::u32 barGauges(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     // the four vertices: z 2^-16, 1/w 1, the colour, clip code 0
     for (u32 c = 0; c < 4; ++c)
     {
-        if (!out.go<0x4206f0, trackdata::placeColour>(car + 0xc, 1))
-            return g.eax;
-        m.word(vertex(c) + 0x10, out.result());
+        const u32 colour = wordCall<trackdata::placeColour>(app, car + 0xc, 1);
+        m.word(vertex(c) + 0x10, colour);
         m.word(vertex(c) + 0xc, 0x3f7fff00);
         m.word(vertex(c) + 0x14, 0);
         m.word(vertex(c) + 8, 0x37800080);
@@ -5429,8 +4395,7 @@ nfs::u32 barGauges(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         full = single(M::add(1.0, full));
     if (gameSettings(app).mirrored)
         full = single(M::sub(1.0, full));
-    u32 index = 0;
-    for (; i32(index) < i32(m.word(0x792310)); ++index)
+    for (u32 index = 0; i32(index) < i32(m.word(0x792310)); ++index)
     {
         const u32 bar = 0x792090 + index * 36;
         const u32 left = m.word(bar + 0x10) - m.word(0x792300);
@@ -5443,17 +4408,12 @@ nfs::u32 barGauges(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         const u32 far = floatOf(m.word(bar + (upright ? 0x18 : 0x1c)) + top);
         const u32 xs[4] = {floatOf(left), right, right, floatOf(left)};
         const u32 ys[4] = {upright ? far : near, upright ? far : near, upright ? near : far, upright ? near : far};
-        // each corner bent by how full (sub_496bf0), then scaled and placed in the cabin
+        // each corner bent by how full (0x496bf0), then scaled and placed in the cabin
         for (u32 c = 0; c < 4; ++c)
         {
             const u32 corner = vertex(c);
-            out.push(corner + 4);
-            out.push(corner);
-            out.push(asBits(float(full)));
-            out.push(ys[c]);
-            out.push(xs[c]);
-            if (!out.go<0x496bf0, frontend::rendc::rotatePlane>())
-                return g.eax;
+            frontend::renderobjects::host::rotatePlane(app, asFloat(xs[c]), asFloat(ys[c]), float(full),
+                                               vertices::vec::floats(app, corner), vertices::vec::floats(app, corner + 4));
             const double x = M::mul(M::add(fild32(m, 0x792304), m.load(corner)), scaleX);
             const double y = M::mul(M::add(fild32(m, 0x792308), m.load(corner + 4)), scaleY);
             m.store(corner, M::add(x, double(i32(cabinX))));
@@ -5493,47 +4453,42 @@ nfs::u32 barGauges(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             m.word(vertex(2) + 0x1c, m.word(vertex(3) + 0x1c));
         }
         // drawn under the bar's texture state between the cabin's clip rectangle and the screen's
-        if (!out.go<0x431900, graphics::sendState>(1, m.word(m.word(bar) + 4)) || !out.go<0x4bed70, frontend::loopb::useClip>(0x7cdb88))
-            return g.eax;
+        wordCall<graphics::sendState>(app, 1, m.word(m.word(bar) + 4));
+        wordCall<frontend::raceloop::useClip>(app, 0x7cdb88);
         for (u32 c = 0; c < 4; ++c)
             m.byte(vertex(c) + 0x14, screenCodeOf(app, vertex(c)));
-        if (!out.go<0x4c12e0, vertices::quadClipped>(vertex(0), vertex(1), vertex(2), vertex(3)) || !out.go<0x4bed70, frontend::loopb::useClip>(0x7cdac0))
-            return g.eax;
+        wordCall<vertices::quadClipped>(app, vertex(0), vertex(1), vertex(2), vertex(3));
+        wordCall<frontend::raceloop::useClip>(app, 0x7cdac0);
     }
-    g.eax = index;  // as the loop leaves it: a caller reads eax
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-    return g.eax;
 }
 
-/* sub_489240: the cockpit ([0x7922fc], not [0x7a3d10], sub_423b00(0) 1, not
+}
+
+/* 0x489240: the cockpit ([0x7922fc], not [0x7a3d10], 0x423b00(0) 1, not
  * [0x79c4a0], [0x6fbc4c]): the cabin (a port: cabinRect) tiled by the
  * textures at 0x791d74 (44 bytes each: the texture state's, then s and t at
  * the four corners) in steps of its size times [0x53b76c] and [0x53b774] /
  * [0x53b77c], each tile a quad cut at the cabin's right and bottom edges, in
- * the colour sub_4206f0 gives the player's view (sub_422bd0; at night
- * sub_4b97b0's through sub_4b9550); then the needles (sub_4880b0), the gear (when [0x55d6a4]: the
+ * the colour 0x4206f0 gives the player's view (0x422bd0; at night
+ * 0x4b97b0's through 0x4b9550); then the needles (0x4880b0), the gear (when [0x55d6a4]: the
  * view's +0x50b picks 0x791c10's 44-byte entry, a size and the texture) at
- * [0x55d69c], [0x55d6a0] of the cabin, and the bar gauges (sub_488470). */
-nfs::u32 cockpit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * [0x55d69c], [0x55d6a0] of the cabin, and the bar gauges (0x488470). */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x489240's work.
+void cockpitOf(App* app)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0xc4; sub ebp, 0x82
-    const u32 ebp = entry.esp - 24 - 0x82;
-    Calls out(app, ts, entry.esp - 24 - 0xc4);
-    // eax as the last callee leaves it (or as it came), which a caller reads
-    auto leave = [&]() -> nfs::u32 {
-        entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-        return g.eax; };
+    /* The frame as the code has it (six pushes, then 0xc4 bytes, frameBase 0x82 under them), in the arena: its
+     * vertices go to the driver and the clipper by address. */
+    const arena::Locals frame(app, 24 + 0xc4);
+    const u32 frameBase = frame.address() + 0xc4 - 0x82;
     // The quad on the frame for THRASH_drawquad: its corners from the top right, clockwise.
-    const u32 corner[4] = {ebp - 0x42, ebp - 0x22, ebp - 2, ebp + 0x1e};
+    const u32 corner[4] = {frameBase - 0x42, frameBase - 0x22, frameBase - 2, frameBase + 0x1e};
     auto drawQuad = [&](u32 state) {
-        if (!out.go<0x431900, graphics::sendState>(1, state))
-            return false;
-        for (const u32 c : {3, 2, 0, 1})
-            out.push(corner[c]);
-        return out.driver<thrash::kThrashDrawQuad, &port::driver::drawQuad>();
+        wordCall<graphics::sendState>(app, 1, state);
+        port::driver::drawQuad(app, corner[1], corner[0], corner[2], corner[3]);
     };
     // its s and t at the corners (+0x18, +0x1c), from eight ints at `from`
     auto texture = [&](u32 from) {
@@ -5553,27 +4508,27 @@ nfs::u32 cockpit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.word(corner[2] + 4, bottom);
     };
     if (!m.word(0x7922fc) || m.word(0x7a3d10))
-        return leave();
-    if (!out.go<0x423b00, carstate::modeOfCamera>(0))
-        return g.eax;
-    if (out.result() != 1 || m.word(0x79c4a0) || gameSettings(app).wideScreen)
-        return leave();
+        return;
+    const u32 cameraMode = wordCall<carstate::modeOfCamera>(app, 0);
+    if (cameraMode != 1 || m.word(0x79c4a0) || gameSettings(app).wideScreen)
+        return;
     // port (apply_cabin): the cabin fitted to 4:3, was [0x7cdb98], [0x7cdb9c], [0x7cdba0], [0x7cdba4]
     const double tiles = m.loadDouble(0x53b76c);
     const double width = single(M::mul(M::mul(double(i32(cabinRect(app, 2))), tiles), m.loadDouble(0x53b774)));
     const double height = single(M::mul(M::mul(tiles, double(i32(cabinRect(app, 3)))), m.loadDouble(0x53b77c)));
     const u32 left = cabinRect(app, 0), right = cabinRect(app, 2) + left;
     const u32 top = cabinRect(app, 1), bottom = cabinRect(app, 3) + top;
-    if (!out.go<0x422bd0, carstate::targetOfCamera>(0))
-        return g.eax;
-    const u32 view = out.result();
-    if (!out.go<0x4206f0, trackdata::placeColour>(view + 0xc, 1))
-        return g.eax;
-    if (gameSettings(app).night
-        && (!out.go<0x4b97b0, render::nightColourOf>(view, out.result()) || !out.go<0x4b9550, frontend::rendd::trackLitColour>(view, out.result())))
-        return g.eax;
+    const u32 cameraView = wordCall<carstate::targetOfCamera>(app, 0);
+    const u32 view = cameraView;
+    const u32 placedColour = wordCall<trackdata::placeColour>(app, view + 0xc, 1);
+    u32 colour = placedColour;
+    if (gameSettings(app).night)
+    {
+        const u32 night = wordCall<render::nightColourOf>(app, view, colour);
+        const u32 lit = wordCall<frontend::rendercars::trackLitColour>(app, view, night);
+        colour = lit;
+    }
     // the quad's corners: colour, z 2^-16, 1/w 1, +0x14 0
-    const u32 colour = out.result();
     for (const u32 c : {2, 0, 1, 3})
         m.word(corner[c] + 0x10, colour);
     for (const u32 c : {3, 2, 0, 1})
@@ -5601,15 +4556,13 @@ nfs::u32 cockpit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             const double toY = fcomBelow(nextY, bottomEdge) ? nextY : bottomEdge;
             edges(asBits(float(x)), asBits(float(toX)), asBits(float(y)), asBits(float(toY)));
             texture(tile * 44 + 0x791d78);
-            if (!drawQuad(m.word(tile * 44 + 0x791d74)))
-                return g.eax;
+            drawQuad(m.word(tile * 44 + 0x791d74));
             y = single(M::add(y, height));
             ++tile;
         }
         x = nextX;
     }
-    if (!out.go<0x4880b0, render::needlesDrawn>(view))
-        return g.eax;
+    wordCall<render::needlesDrawn>(app, view);
     if (m.word(0x55d6a4))
     {
         // the gear: the view's +0x50b picks the entry (44 bytes: its size, its texture state, s and t)
@@ -5624,15 +4577,14 @@ nfs::u32 cockpit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         const double toY = single(M::add(M::mul(down, double(app->getMemory<nfs::u16>(gear + 2))), fromY));
         edges(asBits(float(fromX)), asBits(float(toX)), asBits(float(fromY)), asBits(float(toY)));
         texture(gear + 8);
-        if (!drawQuad(m.word(gear + 4)))
-            return g.eax;
+        drawQuad(m.word(gear + 4));
     }
-    if (out.go<0x488470, render::barGaugesDrawn>(view))
-        leave();
-    return g.eax;
+    wordCall<render::barGaugesDrawn>(app, view);
 }
 
-/* sub_4c0b20: a line between the vertices at eax and edx (0x20 bytes: x, y,
+}
+
+/* 0x4c0b20: a line between the vertices at eax and edx (0x20 bytes: x, y,
  * z, 1/w, ..., clip code at +0x14) by THRASH_drawline ([0x9ef928]): none when
  * both are out past the same edge; as they are when neither is out, their
  * depth 1 - 1/w (0 past 1 or below 0) times [0x560094] plus [0x560098], and
@@ -5640,68 +4592,66 @@ nfs::u32 cockpit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
  * them, each cut where it leaves the view by every plane its code has (near
  * [0x7d34f0] on 1/w, then x [0x7d34f4], [0x7d34ec], then y [0x7d34e0],
  * [0x7d34dc]) against the other's original, codes cleared, depths as above. */
-nfs::u32 line(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4c0b20's work for the vertices `a` and `b` (eight words each, the caller's).
+void lineOf(App* app, u32* a, u32* b)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 a = g.eax, b = g.edx;
-    // push ebx, ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0xac; sub ebp, 0x82
-    const u32 ebp = entry.esp - 20 - 0x82;
-    Calls out(app, ts, entry.esp - 20 - 0xac);
-    // eax a, or as THRASH_drawline leaves it: a caller reads eax
-    auto leave = [&]() -> nfs::u32 { entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEsi | Entry::kEdi | Entry::kEbp); return g.eax; };
-    auto drawLine = [&](u32 from, u32 to) -> nfs::u32 {
-        out.push(to);
-        out.push(from);
-        if (out.driver<thrash::kThrashDrawLine, &port::driver::drawLine>())
-            leave();
-        return g.eax;
-    };
     // 1 - 1/w as a float, or 0 when 1/w is negative or past 1 (as an int compare does it)
-    auto nearness = [&](u32 v) {
-        if ((m.byte(v + 0xf) & 0x80) || i32(m.word(v + 0xc)) > 0x3f800000)
+    auto nearness = [&](const u32* v) {
+        if ((v[3] & 0x80000000) || i32(v[3]) > 0x3f800000)
             return 0u;
-        return asBits(float(M::sub(1.0, m.load(v + 0xc))));
+        return asBits(float(M::sub(1.0, double(asFloat(v[3])))));
     };
-    const u8 codeA = m.byte(a + 0x14), codeB = m.byte(b + 0x14);
+    const u8 codeA = u8(a[5]), codeB = u8(b[5]);
     if (codeA & codeB)
-        return leave();
+        return;
     if (!(codeA | codeB))
     {
         // each depth through its 1/w
-        for (const u32 v : {a, b})
+        for (u32* const v : {a, b})
         {
-            m.word(v + 8, nearness(v));
-            m.store(v + 8, M::mul(m.load(0x560094), m.load(v + 8)));
-            m.store(v + 8, M::add(m.load(0x560098), m.load(v + 8)));
+            v[2] = nearness(v);
+            v[2] = asBits(float(M::mul(m.load(0x560094), double(asFloat(v[2])))));
+            v[2] = asBits(float(M::add(m.load(0x560098), double(asFloat(v[2])))));
         }
         // none drawn with the indefinite in a coordinate
-        for (const u32 v : {a, b})
-            for (const u32 field : {0u, 4u, 8u, 0xcu, 0x18u, 0x1cu})
-                if ((m.word(v + field) | 0x80000000) == 0xffc00000)
-                    return leave();
-        return drawLine(a, b);
+        for (const u32* const v : {a, b})
+            for (const u32 field : {0u, 1u, 2u, 3u, 6u, 7u})
+                if ((v[field] | 0x80000000) == 0xffc00000)
+                    return;
+        port::driver::drawLine(app, a, b);
+        return;
     }
-    // the copies on the frame: the originals at ebp-0x2a, ebp-0xa, the clipped at ebp+0x16, ebp+0x36
-    const u32 original = ebp - 0x2a, clipped = ebp + 0x16;
-    copyWords(app, original, a, 8);
-    copyWords(app, original + 0x20, b, 8);
+    // the copies the code makes on its frame, as C++ vertices of eight words: the originals, the clipped
+    u32 original[16] = {}, clipped[16] = {};
+    for (u32 k = 0; k < 8; ++k)
+    {
+        original[k] = a[k];
+        original[8 + k] = b[k];
+    }
+    auto load = [](const u32* v, u32 field) { return double(asFloat(v[field >> 2])); };
+    auto store = [](u32* v, u32 field, double value) { v[field >> 2] = asBits(float(value)); };
     for (u32 k = 0; k < 2; ++k)
     {
-        const u32 v = original + (k << 5), other = original + (((k + 1) % 2) << 5), to = clipped + (k << 5);
-        copyWords(app, to, v, 8);
+        u32* const v = original + (k << 3);
+        const u32* const other = original + (((k + 1) % 2) << 3);
+        u32* const to = clipped + (k << 3);
+        for (u32 j = 0; j < 8; ++j)
+            to[j] = v[j];
         /* Where the line leaves through the plane `along` (0 x, 4 y, 0xc 1/w)
          * = `edge`: that, and the other two (x, y, 1/w) moved as far along. */
         auto cut = [&](u32 along, u32 first, u32 second, u32 edge) {
-            const double t = M::div(M::sub(m.load(v + along), m.load(edge)), M::sub(m.load(v + along), m.load(other + along)));
-            const double moveFirst = M::mul(M::sub(m.load(v + first), m.load(other + first)), t);
-            const double moveSecond = M::mul(t, M::sub(m.load(v + second), m.load(other + second)));
-            m.store(to + along, m.load(edge));
-            m.store(to + first, M::sub(m.load(v + first), moveFirst));
-            m.store(to + second, M::sub(m.load(v + second), moveSecond));
+            const double t = M::div(M::sub(load(v, along), m.load(edge)), M::sub(load(v, along), load(other, along)));
+            const double moveFirst = M::mul(M::sub(load(v, first), load(other, first)), t);
+            const double moveSecond = M::mul(t, M::sub(load(v, second), load(other, second)));
+            store(to, along, m.load(edge));
+            store(to, first, M::sub(load(v, first), moveFirst));
+            store(to, second, M::sub(load(v, second), moveSecond));
         };
-        const u8 code = m.byte(v + 0x14);
+        const u8 code = u8(v[5]);
         if (code & 0x10)
             cut(0xc, 0, 4, 0x7d34f0);
         if (code & 1)
@@ -5713,21 +4663,23 @@ nfs::u32 line(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         if (code & 4)
             cut(4, 0, 0xc, 0x7d34dc);
     }
-    // codes cleared, depths through 1/w
-    m.word(clipped + 0x34, 0);
-    m.word(clipped + 0x14, 0);
-    const u32 near0 = nearness(clipped);
-    m.word(clipped + 8, near0);
-    m.store(clipped + 8, M::add(M::mul(loaded(near0), m.load(0x560094)), m.load(0x560098)));
-    const u32 near1 = nearness(clipped + 0x20);
-    m.word(clipped + 0x28, near1);
-    m.store(clipped + 0x28, M::mul(loaded(near1), m.load(0x560094)));
-    m.store(clipped + 0x28, M::add(m.load(clipped + 0x28), m.load(0x560098)));
-    drawLine(clipped, clipped + 0x20);
-    return g.eax;
+    // codes cleared (the first vertex's +0x14 and the second's, +0x34), depths through 1/w
+    clipped[0xd] = 0;
+    clipped[5] = 0;
+    auto nearOf = nearness;
+    const u32 near0 = nearOf(clipped);
+    clipped[2] = near0;
+    store(clipped, 8, M::add(M::mul(loaded(near0), m.load(0x560094)), m.load(0x560098)));
+    const u32 near1 = nearOf(clipped + 8);
+    clipped[10] = near1;
+    store(clipped, 0x28, M::mul(loaded(near1), m.load(0x560094)));
+    store(clipped, 0x28, M::add(load(clipped, 0x28), m.load(0x560098)));
+    port::driver::drawLine(app, clipped, clipped + 8);
 }
 
-/* sub_48c0e0: a meter of segments at x edx, y ebx, ecx wide and [esp+4]
+}
+
+/* 0x48c0e0: a meter of segments at x edx, y ebx, ecx wide and [esp+4]
  * high, as quad meshes over the 84 vertices at 0x55d6e4 (0x20 bytes each:
  * x, y, ..., colour at +0x10): a frame of nine (the index lists at 0x55e164,
  * 0x55e1f4, drawn by THRASH_drawquadmesh under texture state [0x76da48]),
@@ -5736,22 +4688,21 @@ nfs::u32 line(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
  * 0xccff5050); [esp+0xc] the colour of two corners.
  * The x87 work follows the game's code's order (sym/ssa2native.py).
  * ret 0xc. */
-nfs::u32 segmentMeter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x48c0e0's work: the meter at (`x`, `y`) `width` by `height`, `lit` and `corner` its stack words.  Its result, the
+ * last 0x431900's answer (THRASH_drawquadmesh leaves none). */
+u32 segmentMeterOf(App* app, u32 x, u32 y, u32 width, u32 height, u32 lit, u32 corner)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 x = g.edx, y = g.ebx, width = g.ecx;
-    const u32 height = m.word(entry.esp + 4), lit = m.word(entry.esp + 8), corner = m.word(entry.esp + 0xc);
-    // push esi, edi, ebp; mov ebp, esp; sub esp, 0x1c
-    Calls out(app, ts, entry.esp - 12 - 0x1c);
+    // push esi, edi, frameBase; mov frameBase, esp; sub esp, 0x1c
     // THRASH_drawquadmesh(count, vertices, indices)
     auto mesh = [&](u32 count, u32 indices) {
-        for (const u32 v : {indices, 0x55d6e4u, count})
-            out.push(v);
-        return out.driver<thrash::kThrashDrawQuadMesh, &port::driver::drawQuadMesh>();
+        return port::driver::drawQuadMesh(app, count, 0x55d6e4u, indices);
     };
-    auto state = [&](u32 a, u32 d) { return out.go<0x431900, graphics::sendState>(a, d); };
+    u32 stateAnswer = 0;  // 0x431900's answer, which it hands back (graphics::stateAnswer): set by the first call
+    auto state = [&](u32 a, u32 d) { stateAnswer = wordCall<graphics::stateAnswer>(app, a, d); };
     // the frame's floats (each fstp dword there, read back by fld dword) and a float's bits copied
     double wide, high, x0, y0, gap, piece, step;
     u32 word;
@@ -5998,65 +4949,59 @@ nfs::u32 segmentMeter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                     m.word(at, 0xccff5050);
         }
     }
-    if (!state(1, 0) || !mesh(3, 0x55e284))
-        return g.eax;
-    if (!state(1, m.word(0x76da48)) || !mesh(9, 0x55e164))
-        return g.eax;
+    state(1, 0);
+    mesh(3, 0x55e284);
+    state(1, m.word(0x76da48));
+    mesh(9, 0x55e164);
     if (i32(lit) > -1)
     {
-        if (!state(0x68, 1) || !state(1, m.word(0x8b4844)) || !mesh(9, 0x55e1f4))
-            return g.eax;
-        if (!state(0x68, 0))
-            return g.eax;
+        state(0x68, 1);
+        state(1, m.word(0x8b4844));
+        mesh(9, 0x55e1f4);
+        state(0x68, 0);
     }
-    // eax as the last callee leaves it: a caller reads eax
-    entry.restore(ts, Entry::kEsi | Entry::kEdi | Entry::kEbp, 12);
-    return g.eax;
+    return stateAnswer;
 }
 
-/* sub_4800a0: the dark band behind player eax's HUD in split screen (with
- * bit 4 of the player's view, sub_422bd0; otherwise sub_4808b0 takes it
+}
+
+/* 0x4800a0: the dark band behind player eax's HUD in split screen (with
+ * bit 4 of the player's view, 0x422bd0; otherwise 0x4808b0 takes it
  * away): from the top of its half down past every element on the screen
- * (sub_47bc20; 0..9 and the racer's or the cop's 10..22) that reaches into it
+ * (0x47bc20; 0..9 and the racer's or the cop's 10..22) that reaches into it
  * within a gap (4:3, a port) of twice the border plus [0x7cdb64]; cut into
  * rectangles around element 3, element 1 (when their layouts are kinds 2, 3
- * and 4, 2, or [0x559264]) and the rear-view mirror (sub_422aa0, its pixel
- * rectangle at [0x791a90], truncated by sub_4dfd56), none at all when two of
+ * and 4, 2, or [0x559264]) and the rear-view mirror (0x422aa0, its pixel
+ * rectangle at [0x791a90], truncated by 0x4dfd56), none at all when two of
  * them overlap.  A new count of rectangles at 0x700240 rebuilds them
- * (sub_4808b0, sub_49bd30 from [0x791a88]); each is a quad at [0x791ac0]
+ * (0x4808b0, 0x49bd30 from [0x791a88]); each is a quad at [0x791ac0]
  * (0x380 bytes a player) shaded down the band by [0x53b508], [0x53b50c]. */
-nfs::u32 hudBand(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x4800a0's work for the player `player`; its result, which a caller reads: 0x4808b0's when there is no band, else
+ * the last quad's address. */
+u32 hudBandOf(App* app, u32 player)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 player = g.eax;
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0xf0; sub ebp, 0x82
-    const u32 ebp = entry.esp - 24 - 0x82;
-    Calls out(app, ts, entry.esp - 24 - 0xf0);
-    // eax as the code leaves it, which a caller reads: sub_4808b0's, or the last quad's address
-    auto leave = [&]() -> nfs::u32 {
-        entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-        return g.eax; };
-    // no band: sub_4808b0 for the player
-    auto none = [&]() -> nfs::u32 {
-        if (out.go<0x4808b0, frontend::hudz::unqueueViewQuads>(player))
-            leave();
-        return g.eax;
-    };
+    /* The frame as the code has it (six pushes, then 0xf0 bytes, frameBase 0x82 under them), in the arena: its
+     * vertices go to the driver and the clipper by address. */
+    const arena::Locals frame(app, 24 + 0xf0);
+    const u32 frameBase = frame.address() + 0xf0 - 0x82;
+    // no band: 0x4808b0 for the player
+    auto none = [&]() { return wordCall<frontend::hudlayout::unqueueViewQuads>(app, player); };
     auto lt = [](u32 a, u32 b) { return i32(a) < i32(b); };
     auto le = [](u32 a, u32 b) { return i32(a) <= i32(b); };
     /* The cuts: x0, x1, y0, y1 of rectangle k, the code's four arrays of seven on the frame, one
      * after the other (a count past seven runs on into the next, as the code's does). */
-    auto X0 = [&](u32 k) { return ebp - 0x6e + 4 * k; };
-    auto X1 = [&](u32 k) { return ebp - 0x36 + 4 * k; };
-    auto Y0 = [&](u32 k) { return ebp - 0x52 + 4 * k; };
-    auto Y1 = [&](u32 k) { return ebp - 0x1a + 4 * k; };
+    auto X0 = [&](u32 k) { return frameBase - 0x6e + 4 * k; };
+    auto X1 = [&](u32 k) { return frameBase - 0x36 + 4 * k; };
+    auto Y0 = [&](u32 k) { return frameBase - 0x52 + 4 * k; };
+    auto Y1 = [&](u32 k) { return frameBase - 0x1a + 4 * k; };
     const u32 quads = m.word(0x791ac0) + player * 0x380;
     const u32 row = player + (gameSettings(app).playMode == 1 ? 1u : 0u);
-    if (!out.go<0x422bd0, carstate::targetOfCamera>(player))
-        return g.eax;
-    const u32 view = out.result();
+    const u32 cameraView = wordCall<carstate::targetOfCamera>(app, player);
+    const u32 view = cameraView;
     const u32 cop = (m.byte(view + 0x200) & 0x20) ? 1 : 0;
     const u32 rects = player * 0x170 + kHudRects;
     const u32 three = rects + 0x30, one = rects + 0x10;  // elements 3 and 1
@@ -6073,9 +5018,8 @@ nfs::u32 hudBand(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     u32 bottom = top;
     for (u32 element = 0; lt(element, 0x17); ++element)
     {
-        if (!out.go<0x47bc20, frontend::rendb::kindIsText>(element))
-            return g.eax;
-        if (!out.result())
+        const u32 isText = wordCall<frontend::renderhud::kindIsText>(app, element);
+        if (!isText)
             continue;
         // 0..9, and the racer's 10..17 or the cop's 18..22
         if (!(lt(element, 10) || (!cop && lt(element, 0x12)) || (cop && !lt(element, 0x12))))
@@ -6083,7 +5027,7 @@ nfs::u32 hudBand(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         const u32 reach = (element << 4) + player * 0x170 + 0x749764;
         if (le(m.word(reach), bottom))
             continue;
-        const u32 i = hudBorder(app, ts, 0x53b500, 0x53b504);
+        const u32 i = hudBorder(app, 0x53b500, 0x53b504);
         if (le(m.word(reach), top + m.word(0x7cdb64) + (i + i)))
             bottom = m.word(reach);
     }
@@ -6098,14 +5042,11 @@ nfs::u32 hudBand(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     const u32 form1 = gameSettings(app).hudAt(layout).speedometerForm;
     const bool oneIn = (form1 == 4 || form1 == 2 || m.word(0x559264)) && !le(m.word(one + 0xc), top)
                        && lt(m.word(one + 4), bottom);
-    // the mirror in the band (the top view, its layout's rear view or [0x559264], sub_422aa0)
+    // the mirror in the band (the top view, its layout's rear view or [0x559264], 0x422aa0)
     bool mirrorIn = false;
     if (row == 0 && (gameSettings(app).hudAt(cop * kHudLayoutBytes).rearView || m.word(0x559264)))
     {
-        ts.sp = out.esp;
-        const bool inside = guest::direct<0x422aa0, carstate::insideView>(app, ts, 0);
-        if (ts.terminate)
-            return g.eax;
+        const bool inside = carstate::insideView(app, 0);
         if (inside)
         {
             const u32 mirror = m.word(0x791a90);
@@ -6263,10 +5204,8 @@ nfs::u32 hudBand(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         u32 whole[4];
         for (int i = 0; i < 4; ++i)
         {
-            const std::optional<nfs::Float> chop = chopped(out, nfs::Float(corners[i]));
-            if (!chop)
-                return g.eax;
-            whole[i] = u32(fp::toInteger<nfs::s32>(double(*chop)));
+            const nfs::Float chop = chopped(app, nfs::Float(corners[i]));
+            whole[i] = u32(fp::toInteger<nfs::s32>(double(chop)));
         }
         cutAround(whole[0], whole[1]);
         const u32 k = count;
@@ -6293,20 +5232,17 @@ nfs::u32 hudBand(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     // a new count: the quads rebuilt
     if (count != m.word(player * 4 + 0x700240))
     {
-        if (!out.go<0x4808b0, frontend::hudz::unqueueViewQuads>(player))
-            return g.eax;
+        wordCall<frontend::hudlayout::unqueueViewQuads>(app, player);
         m.word(player * 4 + 0x700240, count);
         u32 at = m.word(0x791a88) + player * 28;
         for (u32 n = count; n--;)
         {
-            out.push(at + 3);
-            if (!out.go<0x49bd30, port::text::quadQueued>(out.esp - 4, 0x749a38, at, at + 1, at + 2))
-                return g.eax;
+            wordCall<port::text::quadQueued>(app, 0x749a38, at, at + 1, at + 2, at + 3);
             at += 4;
         }
     }
     // the quads: corners from the cuts, shaded down the band
-    std::optional<u32> last;
+    u32 lastQuad = 0;
     for (u32 k = 0; lt(k, m.word(player * 4 + 0x700240)); ++k)
     {
         const u32 q = (k << 7) + quads;
@@ -6352,1767 +5288,675 @@ nfs::u32 hudBand(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             m.store(q + 0x7c, t1);
             m.store(q + 0x5c, t1);
         }
-        last = q;
+        lastQuad = q;
     }
     // (the loop runs at least once: the count is one or more)
-    g.eax = last ? *last : out.result();
-    leave();
-    return g.eax;
+    return lastQuad;
 }
 
-/* The HUD's calls out to typed cores: the registers it works with are in `r`, and a callee is handed the ones
- * it reads as parameters (the values in `r` at the call), then the words the code pushed since the last call,
- * the last pushed first.  Nothing is set in a register or written to the stack for it; esp goes where the
- * original has it before the words, ebp at the frame.  After the call r.eax is the callee's eax where the core
- * returns one -- the other registers are as they were, which every callee keeps. */
-class RegisterCalls
-{
-public:
-    RegisterCalls(App* app, ThreadState& ts, Registers& r, u32 ebp, u32& esp) : app(app), ts(ts), r(r), ebp(ebp), esp(esp) {}
-    void clear() { pending = 0; }
-    // The frame base of a callee called now: the return address's slot under the words pushed so far.
-    u32 frame() const { return esp - 4; }
-    void note(u32 value)
-    {
-        if (pending < 16)
-            pushed[pending] = value;
-        ++pending;
-    }
-    template <u32 Address, auto Core, typename... V>
-    bool go(V... values)
-    {
-        using Signature = CoreSignature<std::decay_t<decltype(Core)>>;
-        constexpr std::size_t count = Signature::count;
-        static_assert(sizeof...(V) <= count, "a call hands the callee no more than it takes");
-        // The callee's stack words are the last ones pushed, read where they lie as the callee reads them; the
-        // words pushed before them stay (a callee that takes none leaves every pushed word).
-        constexpr std::size_t stackWords = count - sizeof...(V);
-        u32 words[count + 1] = {u32(values)..., 0};
-        for (std::size_t k = 0; k < stackWords; ++k)
-            words[sizeof...(V) + k] = at(app, esp + 4 * u32(k));
-        const u32 before = esp + 4 * u32(stackWords);
-        pending = 0;
-        esp = before;
-        g.eax = r.eax;
-        if (!coreCallWords<Address, Core, true>(app, ts, ebp, before, words, std::make_index_sequence<count>{}))
-            return false;
-        r.eax = g.eax;
-        return true;
-    }
+}
 
-private:
-    App* const app;
-    ThreadState& ts;
-    Registers& r;
-    const u32 ebp;
-    u32& esp;
-    u32 pushed[16] = {};
-    std::size_t pending = 0;
-};
-
-/* sub_482b00: the HUD of the player in the record at eax (+4 the player): the
- * frame's whole sequence -- sub_4beb80's clip rectangle, the cockpit, the
+/* 0x482b00: the HUD of the player in the record at eax (+4 the player): the
+ * frame's whole sequence -- 0x4beb80's clip rectangle, the cockpit, the
  * wrong-way warning, the standings or the speeders' table, the map, the band
  * behind the HUD in split screen, the lap and race clocks, the position, the
- * laps, the gauges by the layout's kinds (the jump table at 0x482ae8), the
- * speedometer and gear, the pursuit's messages, the rear-view mirror's frame
- * -- each as the game's code calls it, with its registers and arguments;
- * nothing at all while the player's car is in the pit (+0x9a4) or before
- * frame 0x140 or for a driver of kind 0x10.  The registers every call is
- * handed are the ones the game's code leaves, stale ones too. */
-nfs::u32 hud(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * laps, the gauges by the layout's kinds, the
+ * speedometer and gear, the name of the car ahead, the rear-view mirror's
+ * band, the replay bar -- each callee handed the registers and the words its
+ * code reads; only the pit's message while the player's car is in the pit
+ * (+0x9a4), nothing before frame 0x140 or for a driver of kind 0x10. */
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x482b00's work for the record `record` (+4 the player).
+void hudOf(App* app, u32 record)
+{
     const Memory m{app};
-    const nfs::u32 entry = ts.sp;
-    const nfs::u32 saved[] = { g.ebx, g.ecx, g.edx, g.esi, g.edi, g.ebp };
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x5c
-    const nfs::u32 ebp = entry - 24;
-    nfs::u32 esp = ebp - 0x5c;
-    IntegerFlags flags;
-    Registers r{ g.eax, g.ebx, g.ecx, g.edx, g.eax, g.edi };
-    auto callTo = [&](nfs::u32 target) {
-        if (!callWithRegisters(app, ts, flags, r, ebp, esp, target))
-            return false;
-        esp = ts.sp;
-        return true;
-    };
-    auto push = [&](nfs::u32 value) {
-        esp -= 4;
-        m.word(esp, value);
-    };
-    auto leave = [&]() -> nfs::u32 {
-        flags.store(ts);
-        g.eax = r.eax;
-        g.ebx = saved[0];
-        g.ecx = saved[1];
-        g.edx = saved[2];
-        g.esi = saved[3];
-        g.edi = saved[4];
-        g.ebp = saved[5];
-        ts.sp = entry + 4;
-        return g.eax; };
-    // a value through sub_4dfd56 and fistp [ebp-0x40]
+    /* The frame as the code has it (six pushes, then 0x5c bytes), in the arena: the
+     * HUD's callees (hudelements's draw functions) are handed its words, and it keeps the code's scalars. */
+    const arena::Locals frame(app, 24 + 0x5c);
+    const u32 frameBase = frame.address() + 0x5c;
+    auto lt = [](u32 a, u32 b) { return i32(a) < i32(b); };
+    auto le = [](u32 a, u32 b) { return i32(a) <= i32(b); };
+    // the player at [esi+4], read where the code reads it
+    auto player = [&]() { return m.word(record + 4); };
+    // player * 23, as lea, sub, shl 3, sub leave it
+    auto times23 = [](u32 v) { return ((v * 4 - v) << 3) - v; };
+    /* The player's word at `base` of a table of a word an element (23 a player), and the address `base` in one of a
+     * rectangle an element (16 bytes, 0x170 a player) and the word there. */
+    auto element = [&](u32 base) { return m.word(times23(player()) * 4 + base); };
+    auto rectAt = [&](u32 base) { return (times23(player()) << 4) + base; };
+    auto rect = [&](u32 base) { return m.word(rectAt(base)); };
+    // the layout of the player's row ([frameBase-0xc]) in its form ([frameBase-4], the cop's)
+    auto layout = [&]() -> auto& { return gameSettings(app).hudAt(m.word(frameBase - 0xc) * 0x348 + m.word(frameBase - 4) * 0x1a4); };
+    // a value through 0x4dfd56, and fistp [frameBase-0x40]
     auto truncate = [&](double value) {
-        const std::optional<double> whole = chopValue(app, ts, flags, r, ebp, esp, value);
-        if (!whole)
-            return false;
-        m.word(ebp - 0x40, nfs::u32(fp::toInteger<nfs::s32>(*whole)));
-        return true;
+        const double whole = chopOf(app, value);
+        m.word(frameBase - 0x40, u32(fp::toInteger<nfs::s32>(whole)));
     };
-    // fcomp; fnstsw ax; sahf
-    auto sahfCompare = [&](double a, double b) {
-        const nfs::u16 status = fp::compare(a, b);
-        r.eax = (r.eax & 0xffff0000) | status;
-        // sahf: the flags' low byte from ah (cf, zf and sf; of stays)
-        const nfs::u8 lo = nfs::u8(0x02 | ((status >> 8) & 0xd7));
-        flags.cf = lo & 1;
-        flags.zf = (lo >> 6) & 1;
-        flags.sf = (lo >> 7) & 1;
-        flags.set = false;
-    };
-    auto lt = [](nfs::u32 a, nfs::u32 b) { return nfs::s32(a) < nfs::s32(b); };
-    auto le = [](nfs::u32 a, nfs::u32 b) { return nfs::s32(a) <= nfs::s32(b); };
-    // the player at [esi+4]
-    auto player = [&]() { return m.word(r.esi + 4); };
-    r.eax = player();
-    if (!callTo(0x422bd0))
-        return g.eax;
-    r.edx = r.eax;
-    r.edi = r.eax;  // the player's car
-    r.eax = 1;
-    if (!callTo(0x422bd0))
-        return g.eax;
-    m.word(ebp - 0x34, r.eax);
-    flags.logic8(m.byte(r.edx + 0x200) & 0x20);
-    r.eax = (m.byte(r.edx + 0x200) & 0x20) ? 1 : 0;
-    m.word(ebp - 4, r.eax);  // the cop's
-    r.eax = m.word(ebp - 0x34);
-    flags.logic8(m.byte(r.eax + 0x200) & 0x20);
-    r.edx = (m.byte(r.eax + 0x200) & 0x20) ? 1 : 0;
-    m.word(ebp - 0x3c, r.edx);
-    r.edx = gameSettings(app).playMode;
-    flags.compare(r.edx, 1);
-    r.eax = r.edx == 1 ? 1 : 0;
-    r.edx = player() + r.eax;
-    r.eax = player() << 2;
-    r.ecx = m.word(r.eax + 0x5e10b8);
-    m.word(ebp - 0xc, r.edx);  // the layout's row
-    flags.logic(r.ecx);
-    if (r.ecx)
-        r.eax = m.word(r.ecx);
+    const u32 playerCar = wordCall<carstate::targetOfCamera>(app, player());
+    const u32 car = playerCar;
+    const u32 secondCar = wordCall<carstate::targetOfCamera>(app, 1u);
+    m.word(frameBase - 0x34, secondCar);
+    m.word(frameBase - 4, (m.byte(car + 0x200) & 0x20) ? 1u : 0u);  // the cop's
+    m.word(frameBase - 0x3c, (m.byte(m.word(frameBase - 0x34) + 0x200) & 0x20) ? 1u : 0u);
+    // the layout's row: the player's, one on in split screen
+    const u32 row = player() + (gameSettings(app).playMode == 1 ? 1u : 0u);
+    // the driver's kind: at the player's word at 0x5e10b8, else at its word at 0x5e10b0, else none
+    const u32 kindAt = m.word((player() << 2) + 0x5e10b8);
+    m.word(frameBase - 0xc, row);
+    u32 kind = 0;
+    if (kindAt)
+        kind = m.word(kindAt);
     else
     {
-        r.edx = m.word(r.eax + 0x5e10b0);
-        flags.logic(r.edx);
-        r.eax = r.edx ? m.word(r.edx) : 0;
+        const u32 other = m.word((player() << 2) + 0x5e10b0);
+        kind = other ? m.word(other) : 0;
     }
-    flags.compare(r.eax, 0x10);
-    if (r.eax == 0x10)
-        return leave();
-    flags.compare(m.word(0x7d3684), 0x140);
-    if (lt(m.word(0x7d3684), 0x140))
-        return leave();
-    r.ebx = m.word(0x7a3d10);
-    flags.logic(r.ebx);
-    if (!r.ebx)
+    if (kind == 0x10 || lt(m.word(0x7d3684), 0x140))
+        return;
+    if (!m.word(0x7a3d10) && m.word(0x559264))
     {
-        flags.compare(m.word(0x559264), 0);
-        if (m.word(0x559264))
-        {
-            r.eax = 0xffffffff;
-            r.edx = 0;
-            m.word(0x559264, r.ebx);
-            if (!callTo(0x482030))
-                return g.eax;
-            r.edx = 1;
-            r.eax = 0xffffffff;
-            r.ebx = 0;
-            if (!callTo(0x482030))
-                return g.eax;
-            r.eax = 0;
-            if (!callTo(0x4844c0))
-                return g.eax;
-        }
+        // the grid's highlight off in both views, then view 0's pane set again
+        m.word(0x559264, 0);
+        wordCall<frontend::hudlayout::setGridHighlight>(app, 0xffffffffu, 0u, 0u);
+        wordCall<frontend::hudlayout::setGridHighlight>(app, 0xffffffffu, 1u, 0u);
+        port::hud::hudPaneSetOf(app, 0u);
     }
-    flags.compare(m.word(r.edi + 0x9a4), 0);
-    if (m.word(r.edi + 0x9a4))
+    if (m.word(car + 0x9a4))
     {
         // in the pit: its message only, for the racer with [0x7a3d10] clear
-        flags.compare(m.word(ebp - 4), 0);
-        if (m.word(ebp - 4))
-            return leave();
-        flags.compare(m.word(0x7a3d10), 0);
-        if (m.word(0x7a3d10))
-            return leave();
-        r.eax = gameSettings(app).pursuitOutCount - 1;
-        r.edx = m.word(r.edi + 0x2c8);
-        flags.compare(r.eax, r.edx);
-        r.eax = le(r.eax, r.edx) ? 0x1a7 : 0x1a6;
-        if (!callTo(0x4d1850))
-            return g.eax;
-        r.ecx = player();
-        r.edx = r.eax;
-        r.eax = r.ecx;
-        if (!callTo(0x482940))
-            return g.eax;
-        return leave();
+        if (m.word(frameBase - 4) || m.word(0x7a3d10))
+            return;
+        const u32 tickets = m.word(car + 0x2c8);
+        const u32 line = le(u32(gameSettings(app).pursuitOutCount - 1), tickets) ? 0x1a7u : 0x1a6u;
+        /* 0x4d1850 (edx the tickets, as the code has it), then 0x482940 for the player, the line (its result,
+         * which the code returns). */
+        const u32 message = u32(wordCall<port::text::lineText>(app, line, tickets));
+        wordCall<graphics::messageBoxDrawn>(app, player(), message);
+        return;
     }
-    r.ecx = ebp - 0x58;
-    r.ebx = ebp - 0x50;
-    r.edx = ebp - 0x54;
-    r.eax = ebp - 0x5c;
-    if (!callTo(0x4beb80))
-        return g.eax;
-    // the cop's arrests in a pursuit (kind 7) for game mode 3
-    flags.compare(gameSettings(app).raceType, 3);
-    if (gameSettings(app).raceType == 3)
+    // the screen's rectangle (0x4beb80): left, top, width and height
+    std::int32_t viewLeft = 0, viewTop = 0, viewWidth = 0, viewHeight = 0;
+    port::text::host::viewport(app, viewLeft, viewTop, viewWidth, viewHeight);
+    // the cop's arrests in a pursuit (kind 7) for game mode 3: the mark of the record's (0x47d580) on the row's car
+    if (gameSettings(app).raceType == 3 && m.word(frameBase - 4))
     {
-        flags.compare(m.word(ebp - 4), 0);
-        if (m.word(ebp - 4))
+        for (u32 i = 0; lt(i, m.word(0x5efda0)); ++i)
         {
-            for (r.edx = 0;; )
+            if (!m.word(i * 4 + 0x725238))
+                continue;
+            const u32 seat = player();
+            const u32 seatOffset = (seat * 4 + seat) << 6;
+            const u32 rowTimes5 = i * 4 + i;
+            if (m.word(seatOffset + rowTimes5 * 8 + 0x725278) == 7)
             {
-                flags.compare(r.edx, m.word(0x5efda0));
-                if (!lt(r.edx, m.word(0x5efda0)))
-                    break;
-                flags.compare(m.word(r.edx * 4 + 0x725238), 0);
-                if (m.word(r.edx * 4 + 0x725238))
-                {
-                    r.ecx = player();
-                    r.ebx = r.ecx * 4 + r.ecx;
-                    r.eax = r.edx * 4 + r.edx;
-                    r.ebx <<= 6;
-                    flags.compare(m.word(r.ebx + r.eax * 8 + 0x725278), 7);
-                    if (m.word(r.ebx + r.eax * 8 + 0x725278) == 7)
-                    {
-                        r.ebx = m.word(ebp - 0x50);
-                        r.eax = r.esi;
-                        if (!callTo(0x47d580))
-                            return g.eax;
-                        break;
-                    }
-                }
-                flags.inc(r.edx);
-                ++r.edx;
+                const u32 screenWidth = u32(viewWidth);
+                wordCall<frontend::renderhud::drawPursuitMark>(app, record, i, screenWidth);
+                break;
             }
         }
     }
-    if (!callTo(0x489240))
-        return g.eax;
-    // r.eax = player * 23, as lea, sub, shl 3, sub leave it (eax from edx)
-    auto times23 = [](nfs::u32 v) { return ((v * 4 - v) << 3) - v; };
-    // the frame's end: the mirror's rectangle (sub_482880) in split screen, sub_4d1340
+    wordCall<cockpitOf>(app);
+    /* The frame's end: the replay bar's lit quads (0x482880) in a replay with the pointer on, then the fonts drawn
+     * (0x4d1340), but in the top half of split screen.  The replay's camera and speed are always inside the bar's
+     * ranges (0..8, 0..3: every writer keeps them there), so the quads it falls back to past them are not used. */
     auto finish = [&]() {
-        flags.compare(m.word(0x7a3d10), 0);
-        if (!m.word(0x7a3d10))
-        {
-            flags.compare(m.word(ebp - 0xc), 1);
-            if (m.word(ebp - 0xc) != 1)
-            {
-                flags.compare(gameSettings(app).replayMode, 2);
-                if (gameSettings(app).replayMode == 2)
-                {
-                    flags.compare(m.word(0x55fe3c), 0);
-                    if (m.word(0x55fe3c) && !callTo(0x482880))
-                        return g.eax;
-                }
-            }
-        }
-        flags.compare(m.word(ebp - 0xc), 1);
-        if (m.word(ebp - 0xc) != 1 && !callTo(0x4d1340))
-            return g.eax;
-        leave();
-        return g.eax;
+        if (!m.word(0x7a3d10) && m.word(frameBase - 0xc) != 1 && gameSettings(app).replayMode == 2 && m.word(0x55fe3c))
+            wordCall<frontend::hudlayout::drawReplayBar>(app);
+        if (m.word(frameBase - 0xc) != 1)
+            wordCall<port::text::fontsDrawn>(app);
     };
-    // the speeders' table (the cop's): sub_481c50, then its rows (sub_48a660)
+    // the speeders' table (the cop's): 0x481c50, then its rows (0x48a660)
     auto copTable = [&]() {
-        r.eax = player();
-        if (!callTo(0x481c50))
-            return false;
-        r.eax = player();
-        r.edx = m.word(r.eax * 4 + 0x724780);
-        push(r.edx);
-        r.edx = r.eax;
-        r.eax = times23(r.eax);
-        flags.shl(r.eax, 4);
-        r.eax <<= 4;
-        r.ecx = m.word(r.eax + 0x7498a0);
-        push(r.ecx);
-        r.ebx = m.word(r.eax + 0x749898);
-        push(r.ebx);
-        r.eax = r.edx;
-        push(m.word(0x791b4c));
-        return callTo(0x48a660);
+        wordCall<hudTableOf>(app, player());
+        wordCall<port::hud::labelRowsOf>(app, player(), m.word(0x791b4c), rect(0x749898), rect(0x7498a0),
+                                         m.word(player() * 4 + 0x724780));
+    };
+    // the racers' standings: their gaps from the car (0x47ee80), 0x481c50, then the rows (0x48ae70)
+    auto standings = [&]() {
+        wordCall<frontend::renderhud::prepareStandings>(app, car);
+        wordCall<hudTableOf>(app, player());
+        wordCall<port::hud::standingsOf>(app, m.word(0x791b4c), rect(0x749828), m.word(player() * 4 + 0x724780),
+                                         player());
     };
     // the map and the band behind the HUD (layout +0x6fbc70)
     auto map = [&]() {
-        r.edx = r.edi;
-        r.eax = player();
-        if (!callTo(0x48d4c0))
-            return false;
-        r.eax = player();
-        if (!callTo(0x481f90))
-            return false;
-        flags.logic(r.eax);
-        if (!r.eax)
-            return true;
-        flags.compare(gameSettings(app).playMode, 1);
-        if (gameSettings(app).playMode == 1)
-            return true;
-        r.eax = (player() << 5) + m.word(0x791b48);
-        r.edx = m.word(0x791b48);
-        if (!callTo(0x47fbe0))
-            return false;
-        r.eax = player();
-        if (!callTo(0x4808b0))
-            return false;
-        r.eax = 0x749a38;
-        if (!callTo(0x49be40))
-            return false;
-        r.eax = player();
-        if (!callTo(0x4800a0))
-            return false;
-        r.eax = player();
-        r.ecx = m.word(0x791b48);
-        r.eax = (r.eax << 5) + r.ecx;
-        return callTo(0x47fcb0);
+        wordCall<port::hud::mapPointsOf>(app, player(), car);
+        const u32 paneIsSmall = wordCall<frontend::hudlayout::mapPaneIsSmall>(app, player());
+        if (!paneIsSmall || gameSettings(app).playMode == 1)
+            return;
+        wordCall<frontend::renderhud::queueEightQuads>(app, (player() << 5) + m.word(0x791b48));
+        wordCall<frontend::hudlayout::unqueueViewQuads>(app, player());
+        wordCall<port::text::quadsFlushed>(app, 0x749a38u);
+        wordCall<hudBandOf>(app, player());
+        wordCall<frontend::renderhud::unqueueEightQuads>(app, (player() << 5) + m.word(0x791b48));
     };
-    // the 2D layers drawn: 0x725748, 0x76da48, 0x749a38 (each test of bit 2 of [0x7a3a58] finds it clear)
+    // the 2D layers drawn: 0x725748, the lines, 0x76da48, 0x749a38 (each test of bit 2 of [0x7a3a58] finds it clear),
+    // then the fonts
     auto layers = [&]() {
-        r.eax = 0x725748;
-        if (!callTo(0x49be40) || !callTo(0x48e770))
-            return false;
-        flags.logic8(0);
-        r.eax = 0x76da48;
-        if (!callTo(0x49be40))
-            return false;
-        flags.logic8(0);
-        r.eax = 0x749a38;
-        return callTo(0x49be40) && callTo(0x4d1340);
+        wordCall<port::text::quadsFlushed>(app, 0x725748u);
+        wordCall<frontend::hudelements::flushLines>(app);
+        wordCall<port::text::quadsFlushed>(app, 0x76da48u);
+        wordCall<port::text::quadsFlushed>(app, 0x749a38u);
+        wordCall<port::text::fontsDrawn>(app);
     };
     // the wrong-way warning: +0x998 in 0x40..0xbf, blinking past 0x94
-    flags.compare(m.word(0x7a3d10), 0);
-    if (!m.word(0x7a3d10))
+    if (!m.word(0x7a3d10) && !m.word(frameBase - 4))
     {
-        flags.compare(m.word(ebp - 4), 0);
-        if (!m.word(ebp - 4))
+        const u32 wrong = m.word(car + 0x998);
+        if (!lt(wrong, 0x40) && lt(wrong, 0xc0))
         {
-            r.edx = m.word(r.edi + 0x998);
-            flags.compare(r.edx, 0x40);
-            if (!lt(r.edx, 0x40))
-            {
-                flags.compare(r.edx, 0xc0);
-                if (lt(r.edx, 0xc0))
-                {
-                    flags.compare(r.edx, 0x94);
-                    bool red = false;
-                    if (lt(r.edx, 0x94))
-                    {
-                        r.eax = r.edx & 0x1f;
-                        flags.compare(r.eax, 0x10);
-                        red = lt(r.eax, 0x10);
-                    }
-                    r.ecx = red ? 0x9fff0000 : 0x9ffafa00;
-                    r.edx = player();
-                    r.eax = times23(r.edx) << 4;
-                    push(4);
-                    r.edx = m.word(r.eax + 0x74984c);
-                    push(r.edx);
-                    r.ebx = m.word(r.eax + 0x749850);
-                    push(r.ebx);
-                    r.edx = m.word(r.eax + 0x749848);
-                    push(r.edx);
-                    push(r.ecx);
-                    r.eax = 0x151;
-                    push(m.word(0x791b3c));
-                    if (!callTo(0x4d1850) || !callTo(0x4897f0))
-                        return g.eax;
-                }
-            }
+            const bool red = lt(wrong, 0x94) && lt(wrong & 0x1f, 0x10);
+            const u32 left = rect(0x749848);
+            // line 0x151 (edx the left edge, as the code has it), drawn aligned
+            const u32 warning = u32(wordCall<port::text::lineText>(app, 0x151u, left));
+            wordCall<port::hud::textAlignedOf>(app, warning, m.word(0x791b3c), red ? 0x9fff0000u : 0x9ffafa00u, left,
+                                               rect(0x749850), rect(0x74984c), 4u);
         }
     }
-    flags.compare(m.word(0x7a3d10), 0);
+    // without the full HUD: the layout shown, but neither bit 2 of the car's +0x200 nor bit 0 of [0x55eb30], and with
+    // [0x791b1c] clear not in a replay
     bool compact = false;
     if (!m.word(0x7a3d10))
     {
-        r.edx = m.word(ebp - 4) * 0x1a4;
-        r.eax = m.word(ebp - 0xc) * 0x348;
-        flags.compare(gameSettings(app).hudAt(r.edx + r.eax).shown, 0);
-        if (gameSettings(app).hudAt(r.edx + r.eax).shown)
-        {
-            flags.logic8(m.byte(r.edi + 0x200) & 4);
-            if (!(m.byte(r.edi + 0x200) & 4))
-            {
-                flags.logic8(m.byte(0x55eb30) & 1);
-                if (!(m.byte(0x55eb30) & 1))
-                {
-                    flags.compare(m.word(0x791b1c), 0);
-                    compact = true;
-                    if (!m.word(0x791b1c))
-                    {
-                        flags.compare(gameSettings(app).replayMode, 2);
-                        compact = gameSettings(app).replayMode != 2;
-                    }
-                }
-            }
-        }
+        if (layout().shown && !(m.byte(car + 0x200) & 4) && !(m.byte(0x55eb30) & 1))
+            compact = m.word(0x791b1c) || gameSettings(app).replayMode != 2;
     }
     if (compact)
     {
-        // without the full HUD (bit 4 of the car's +0x200, bit 0 of [0x55eb30]): the tables, the map, the layers
-        r.eax = player();
-        r.edx = m.word(0x791acc) + (r.eax << 2);
-        r.eax = r.edx + 3;
-        push(r.eax);
-        r.ecx = r.edx + 2;
-        r.eax = 0x749a38;
-        r.ebx = r.edx + 1;
-        if (!callTo(0x49bdc0))
-            return g.eax;
-        r.edx = m.word(ebp - 0xc) * 0x348;
-        r.eax = player();
-        r.ecx = m.word(0x791ac8);
-        r.eax = (r.eax << 5) + r.ecx;
-        r.ecx = m.word(ebp - 4);
-        if (!callTo(0x47fcb0))
-            return g.eax;
-        r.eax = r.ecx * 0x1a4;
-        r.ebx = gameSettings(app).hudAt(r.edx + r.eax).opponentList;
-        flags.logic(r.ebx);
-        if (r.ebx)
+        // the quad at [0x791acc] off the queue (0x49bdc0), the eight at [0x791ac8] out of it; the tables, the map,
+        // the layers
+        const u32 quad = m.word(0x791acc) + (player() << 2);
+        wordCall<port::text::quadUnqueued>(app, 0x749a38u, quad, quad + 1, quad + 2, quad + 3);
+        const u32 rowAt = m.word(frameBase - 0xc) * 0x348;
+        const u32 first = (player() << 5) + m.word(0x791ac8);
+        const u32 cop = m.word(frameBase - 4);
+        wordCall<frontend::renderhud::unqueueEightQuads>(app, first);
+        const u32 opponents = gameSettings(app).hudAt(rowAt + cop * 0x1a4).opponentList;
+        if (opponents)
         {
-            flags.logic(r.ecx);
-            if (r.ecx)
-            {
-                if (!copTable())
-                    return g.eax;
-            }
-            else
-            {
-                flags.compare(m.word(0x5efda0), 1);
-                if (!le(m.word(0x5efda0), 1))
-                {
-                    r.edx = r.edi;
-                    r.eax = player();
-                    if (!callTo(0x47ee80))
-                        return g.eax;
-                    r.eax = player();
-                    if (!callTo(0x481c50))
-                        return g.eax;
-                    r.edx = player();
-                    r.eax = (r.edx * 4 - r.edx) << 3;
-                    r.ecx = m.word(r.edx * 4 + 0x724780);
-                    r.eax -= r.edx;
-                    push(r.edx);
-                    r.eax <<= 4;
-                    push(r.ecx);
-                    r.eax = m.word(r.eax + 0x749828);
-                    push(r.eax);
-                    push(m.word(0x791b4c));
-                    if (!callTo(0x48ae70))
-                        return g.eax;
-                }
-            }
+            if (cop)
+                copTable();
+            else if (!le(m.word(0x5efda0), 1))
+                standings();
         }
-        r.eax = m.word(ebp - 4) * 0x1a4;
-        r.edx = m.word(ebp - 0xc) * 0x348;
-        flags.compare(gameSettings(app).hudAt(r.edx + r.eax).mapStyle, 0);
-        if (gameSettings(app).hudAt(r.edx + r.eax).mapStyle && !map())
-            return g.eax;
-        if (!layers())
-            return g.eax;
-        return finish();
+        if (layout().mapStyle)
+            map();
+        layers();
+        finish();
+        return;
     }
     // the full HUD
-    flags.compare(m.word(0x7a3d10), 0);
     if (m.word(0x7a3d10))
-        return finish();
-    r.edx = m.word(ebp - 0xc) * 0x348;
-    r.eax = m.word(ebp - 4) * 0x1a4;
-    flags.compare(gameSettings(app).hudAt(r.edx + r.eax).shown, 0);
-    if (!gameSettings(app).hudAt(r.edx + r.eax).shown)
-        return finish();
-    flags.compare(m.word(0x791b1c), 0);
-    if (!m.word(0x791b1c))
     {
-        flags.compare(gameSettings(app).replayMode, 2);
-        if (gameSettings(app).replayMode == 2)
-            return finish();
+        finish();
+        return;
     }
-    flags.logic8(m.byte(r.edi + 0x200) & 4);
-    if (!(m.byte(r.edi + 0x200) & 4))
+    if (!layout().shown || (!m.word(0x791b1c) && gameSettings(app).replayMode == 2)
+        || (!(m.byte(car + 0x200) & 4) && !(m.byte(0x55eb30) & 1)))
     {
-        flags.logic8(m.byte(0x55eb30) & 1);
-        if (!(m.byte(0x55eb30) & 1))
-            return finish();
+        finish();
+        return;
     }
-    r.ecx = 0x7fffffff;
-    r.ebx = m.word(ebp - 4);
-    r.eax = player();
-    r.edx = m.word(0x791acc);
-    r.eax <<= 2;
-    m.word(ebp - 0x14, r.ecx);  // the best lap
-    r.edx += r.eax;
-    r.eax = r.edi;
-    m.word(ebp - 0x18, r.edx);
-    if (!callTo(0x4cded0))
-        return g.eax;
-    m.word(0x725234, r.eax);
+    m.word(frameBase - 0x14, 0x7fffffff);  // the best lap
+    m.word(frameBase - 0x18, m.word(0x791acc) + (player() << 2));  // the HUD's quads
+    const u32 placeOfCar = wordCall<frontend::raceloop::placeOf>(app, car);
+    m.word(0x725234, placeOfCar);
     // the car the HUD follows: none for the cop, else the leader or the one ahead
-    flags.logic(r.ebx);
-    if (r.ebx)
-    {
-        r.eax = 0;
-        flags.logic(0);
-        m.word(0x725210, r.eax);
-    }
+    if (m.word(frameBase - 4))
+        m.word(0x725210, 0);
     else
     {
-        r.edx = player();
-        flags.compare(m.word(r.edx * 4 + 0x79c4a0), 0);
         bool call = true;
-        if (m.word(r.edx * 4 + 0x79c4a0))
+        u32 followedPlace = placeOfCar;
+        if (m.word(player() * 4 + 0x79c4a0))
         {
-            flags.compare(r.eax, gameSettings(app).entryCount);
-            if (!lt(r.eax, gameSettings(app).entryCount))
+            if (!lt(followedPlace, gameSettings(app).entryCount))
             {
-                r.eax = 0;
+                followedPlace = 0;
                 call = false;
             }
             else
-            {
-                flags.add(r.eax, 2);
-                r.eax += 2;
-            }
+                followedPlace += 2;
         }
-        if (call && !callTo(0x4cdef0))
-            return g.eax;
-        m.word(0x725210, r.eax);
-        flags.compare(r.edi, m.word(0x725210));
-        if (r.edi == m.word(0x725210))
+        u32 followedCar = 0;
+        if (call)
         {
-            r.ecx = 0;
-            m.word(0x725210, r.ecx);
+            const u32 inPlace = wordCall<frontend::raceloop::carInPlace>(app, followedPlace);
+            followedCar = inPlace;
         }
+        m.word(0x725210, call ? followedCar : followedPlace);
+        if (car == m.word(0x725210))
+            m.word(0x725210, 0);
     }
     // the best lap among the car's laps, for lap layouts 2 and 3
-    r.eax = m.word(ebp - 4) * 0x1a4;
-    r.edx = m.word(ebp - 0xc) * 0x348;
-    r.eax += r.edx;
-    r.ebx = gameSettings(app).hudAt(r.eax).splitTimeForm;
-    flags.compare(r.ebx, 2);
-    bool laps = r.ebx == 2;
-    if (!laps)
+    const u32 splitForm = layout().splitTimeForm;
+    if (splitForm == 2 || splitForm == 3)
     {
-        flags.compare(r.ebx, 3);
-        laps = r.ebx == 3;
-    }
-    if (laps)
-    {
-        for (r.eax = 0;; )
+        for (u32 lap = 0; lt(lap, m.word(car + 0x234)); ++lap)
         {
-            flags.compare(r.eax, m.word(r.edi + 0x234));
-            if (!lt(r.eax, m.word(r.edi + 0x234)))
-                break;
-            r.edx = r.eax * 4 + r.edi;
-            r.ebx = m.word(ebp - 0x14);
-            r.ecx = m.word(r.edx + 0x240);
-            flags.compare(r.ecx, r.ebx);
-            if (lt(r.ecx, r.ebx))
-                m.word(ebp - 0x14, r.ecx);
-            flags.inc(r.eax);
-            ++r.eax;
+            const u32 time = m.word(lap * 4 + car + 0x240);
+            if (lt(time, m.word(frameBase - 0x14)))
+                m.word(frameBase - 0x14, time);
         }
     }
     // the lap clock: [0x72522c], and [0x725218] its blinking
-    r.eax = m.word(0x7d3684);
-    flags.compare(r.eax, 0x200);
-    if (lt(r.eax, 0x200))
+    if (lt(m.word(0x7d3684), 0x200))
     {
-        r.edx = 0;
-        flags.logic(0);
-        m.word(0x725218, r.edx);
-        m.word(0x72522c, r.edx);
+        m.word(0x725218, 0);
+        m.word(0x72522c, 0);
     }
     else
     {
         bool lastLap = false;
-        flags.compare(m.word(r.edi + 0x234), 0);
-        if (m.word(r.edi + 0x234))
+        if (m.word(car + 0x234))
         {
-            r.eax -= m.word(r.edi + 0x238);
-            flags.compare(r.eax, 0xc0);
-            if (lt(r.eax, 0xc0))
+            if (lt(m.word(0x7d3684) - m.word(car + 0x238), 0xc0))
                 lastLap = true;
-            else
-            {
-                flags.logic8(m.byte(r.edi + 0x200) & 1);
-                if (m.byte(r.edi + 0x200) & 1)
-                {
-                    flags.compare(m.word(r.edi + 0x2c4), 3);
-                    lastLap = m.word(r.edi + 0x2c4) == 3;
-                }
-            }
+            else if (m.byte(car + 0x200) & 1)
+                lastLap = m.word(car + 0x2c4) == 3;
         }
         if (lastLap)
         {
-            r.edx = m.word(ebp - 0xc) * 0x348;
-            r.eax = m.word(r.edi + 0x234);
-            r.eax = m.word(r.edi + r.eax * 4 + 0x23c);
-            r.ecx = m.word(ebp - 4);
-            m.word(0x72522c, r.eax);
-            r.eax = r.ecx * 0x1a4;
+            m.word(0x72522c, m.word(car + m.word(car + 0x234) * 4 + 0x23c));
             bool blink = false;
-            flags.compare(gameSettings(app).hudAt(r.edx + r.eax).splitTimeForm, 3);
-            if (gameSettings(app).hudAt(r.edx + r.eax).splitTimeForm == 3)
-            {
-                r.edx = gameSettings(app).recordsHolder;
-                flags.compare(r.edx, m.word(0x72522c));
-                blink = !lt(r.edx, m.word(0x72522c));
-            }
-            if (!blink)
-            {
-                r.eax = m.word(ebp - 4) * 0x1a4;
-                r.edx = m.word(ebp - 0xc) * 0x348;
-                flags.compare(gameSettings(app).hudAt(r.edx + r.eax).splitTimeForm, 2);
-                if (gameSettings(app).hudAt(r.edx + r.eax).splitTimeForm == 2)
-                {
-                    r.ebx = m.word(ebp - 0x14);
-                    flags.compare(r.ebx, m.word(0x72522c));
-                    blink = !lt(r.ebx, m.word(0x72522c));
-                }
-            }
-            if (blink)
-                m.word(0x725218, 1);
-            else
-            {
-                r.edx = 0;
-                flags.logic(0);
-                m.word(0x725218, r.edx);
-            }
+            if (layout().splitTimeForm == 3)
+                blink = !lt(gameSettings(app).recordsHolder, m.word(0x72522c));
+            if (!blink && layout().splitTimeForm == 2)
+                blink = !lt(m.word(frameBase - 0x14), m.word(0x72522c));
+            m.word(0x725218, blink ? 1u : 0u);
         }
         else
         {
-            r.eax = m.word(0x7d3684);
-            r.ecx = m.word(r.edi + 0x238);
-            r.ebx = 0;
-            r.eax -= r.ecx;
-            m.word(0x725218, r.ebx);
-            m.word(0x72522c, r.eax);
+            m.word(0x725218, 0);
+            m.word(0x72522c, m.word(0x7d3684) - m.word(car + 0x238));
         }
     }
-    // the last lap's flash: [0x72521c]
-    r.ecx = m.word(r.edi + 0x234) + 1;
-    r.eax = gameSettings(app).laps;
-    flags.compare(r.ecx, r.eax);
-    if (!le(r.ecx, r.eax))
-        r.ecx = r.eax;
-    r.eax = m.word(0x7d3684) - m.word(r.edi + 0x238);
-    flags.compare(r.eax, 0x140);
-    bool flash = false;
-    if (lt(r.eax, 0x140))
-    {
-        flags.compare(r.ecx, gameSettings(app).laps);
-        flash = r.ecx == gameSettings(app).laps;
-    }
-    if (flash)
-        m.word(0x72521c, 1);
+    // the lap the car is on, at most the race's laps; the last lap's flash: [0x72521c]
+    u32 lap = m.word(car + 0x234) + 1;
+    if (!le(lap, gameSettings(app).laps))
+        lap = gameSettings(app).laps;
+    const bool flash = lt(m.word(0x7d3684) - m.word(car + 0x238), 0x140) && lap == gameSettings(app).laps;
+    m.word(0x72521c, flash ? 1u : 0u);
+    // the text colour [frameBase-8]: grey, or blinking red and white for the wrong way
+    if (m.word(frameBase - 4) || lt(m.word(car + 0x998), 0x94))
+        m.word(frameBase - 8, 0xffa0a0a0);
     else
+        m.word(frameBase - 8, lt(m.word(car + 0x998) & 0x1f, 0x10) ? 0x9fff0000u : 0x9ffafa00u);
+    wordCall<frontend::renderhud::turnMatrixToRoad>(app, car);
+    setTextScale(app, m.word(0x791b3c));
+    if (m.word(frameBase - 4))
     {
-        r.edx = 0;
-        m.word(0x72521c, r.edx);
-    }
-    // the text colour [ebp-8]: grey, or blinking red and white for the wrong way
-    flags.compare(m.word(ebp - 4), 0);
-    if (m.word(ebp - 4))
-        m.word(ebp - 8, 0xffa0a0a0);
-    else
-    {
-        r.edx = m.word(r.edi + 0x998);
-        flags.compare(r.edx, 0x94);
-        if (lt(r.edx, 0x94))
-            m.word(ebp - 8, 0xffa0a0a0);
-        else
-        {
-            r.eax = r.edx & 0x1f;
-            flags.compare(r.eax, 0x10);
-            m.word(ebp - 8, lt(r.eax, 0x10) ? 0x9fff0000 : 0x9ffafa00);
-        }
-    }
-    r.eax = r.edi;
-    if (!callTo(0x47f090))
-        return g.eax;
-    push(m.word(0x791b3c));
-    r.ebx = m.word(ebp - 4);
-    if (!textScalePushed(app, ts, flags, r, ebp, esp))
-        return g.eax;
-    flags.logic(r.ebx);
-    if (r.ebx)
-    {
-        // the cop's arrests (element 8)
-        r.edx = player();
-        r.eax = times23(r.edx);
-        r.edx = r.eax;
-        r.eax = player();
-        m.word(ebp - 0x40, r.eax);
-        r.ebx = m.word(ebp - 0x40);
-        r.eax = times23(r.eax);
-        r.ebx = m.word(r.eax * 4 + 0x7256dc);
-        r.edx <<= 4;
-        push(r.ebx);
-        r.eax = m.word(r.edx + 0x74988c);
-        push(r.eax);
-        r.eax = m.word(r.edx + 0x749890);
-        push(r.eax);
-        r.ebx = m.word(r.edx + 0x749888);
-        push(r.ebx);
-        r.eax = m.word(ebp - 8);
-        push(r.eax);
-        r.edx = gameSettings(app).pursuitWinCount;
-        r.eax = m.word(r.edi + 0x2cc);
-        push(m.word(0x791b3c));
-        if (!callTo(0x489a50))
-            return g.eax;
+        // the cop's arrests (element 8): the car's of those to win
+        m.word(frameBase - 0x40, player());
+        wordCall<frontend::hudelements::drawRatio>(app, m.word(car + 0x2cc), gameSettings(app).pursuitWinCount, m.word(0x791b3c), m.word(frameBase - 8), rect(0x749888), rect(0x749890), rect(0x74988c), element(0x7256dc));
     }
     // the lap clock (element 5)
-    r.edx = player();
-    r.eax = times23(r.edx);
-    r.edx = m.word(r.eax * 4 + 0x7256a4);
-    push(r.edx);
-    r.edx = player();
-    r.eax = times23(r.edx) << 4;
-    r.ebx = m.word(r.eax + 0x7497ac);
-    push(r.ebx);
-    r.edx = m.word(r.eax + 0x7497b0);
-    push(r.edx);
-    r.ebx = m.word(r.eax + 0x7497a8);
-    push(r.ebx);
-    r.eax = m.word(ebp - 8);
-    push(r.eax);
-    r.eax = m.word(0x72522c);
-    push(m.word(0x791b3c));
-    if (!callTo(0x4898b0))
-        return g.eax;
-    // the percentage done (element 7) after frame 0x200
-    flags.compare(gameSettings(app).raceOptionCones, 0);
-    if (gameSettings(app).raceOptionCones)
+    wordCall<frontend::hudelements::drawTime>(app, m.word(0x72522c), m.word(0x791b3c), m.word(frameBase - 8), rect(0x7497a8), rect(0x7497b0), rect(0x7497ac), element(0x7256a4));
+    // the percentage done (element 7) after frame 0x200, and the count beside it
+    if (gameSettings(app).raceOptionCones && !le(m.word(0x7d3684), 0x200))
     {
-        flags.compare(m.word(0x7d3684), 0x200);
-        if (!le(m.word(0x7d3684), 0x200))
+        u32 percent = 100;
+        const u32 parts = m.word(car + 0x2dc) + m.word(car + 0x2e0);
+        if (parts)
         {
-            r.ebx = m.word(r.edi + 0x2dc);
-            r.eax = m.word(r.edi + 0x2e0);
-            flags.add(r.ebx, r.eax);
-            r.ebx += r.eax;
-            if (r.ebx)
-            {
-                r.edx = m.word(r.edi + 0x2dc);
-                r.eax = (r.edx * 4 - r.edx) << 3;
-                r.edx = (r.edx + r.eax) << 2;
-                r.eax = r.edx;
-                const nfs::s64 n = nfs::s64(nfs::s32(r.edx));
-                r.eax = nfs::u32(n / nfs::s32(r.ebx));
-                r.edx = nfs::u32(n % nfs::s32(r.ebx));
-                r.ebx = r.eax;
-            }
-            else
-                r.ebx = 100;
-            r.eax = player();
-            m.word(ebp - 0x40, r.eax);
-            r.edx = m.word(ebp - 0x40);
-            r.eax = times23(r.eax);
-            r.edx = m.word(r.eax * 4 + 0x7256ac);
-            r.eax = player();
-            m.word(ebp - 0x40, r.eax);
-            push(r.edx);
-            r.edx = m.word(ebp - 0x40);
-            r.eax = times23(r.eax) << 4;
-            r.edx = m.word(r.eax + 0x7497cc);
-            push(r.edx);
-            r.edx = m.word(r.eax + 0x7497d0);
-            push(r.edx);
-            r.edx = m.word(r.eax + 0x7497c8);
-            push(r.edx);
-            r.eax = m.word(ebp - 8);
-            push(r.eax);
-            r.edx = m.word(r.edi + 0x2d8);
-            r.eax = r.ebx;
-            push(m.word(0x791b3c));
-            if (!callTo(0x489900))
-                return g.eax;
+            const u32 done = m.word(car + 0x2dc);
+            percent = idiv((done + ((done * 4 - done) << 3)) << 2, parts).quotient;
+        }
+        m.word(frameBase - 0x40, player());
+        wordCall<frontend::hudelements::drawPercentAndCount>(app, percent, m.word(car + 0x2d8), m.word(0x791b3c), m.word(frameBase - 8), rect(0x7497c8), rect(0x7497d0), rect(0x7497cc), element(0x7256ac));
+    }
+    // the laps (element 4): the lap the car is on, the cop's the lowest any car not out (+0x2c4 4) is on
+    u32 shownLap = lap;
+    if (m.word(frameBase - 4))
+    {
+        shownLap = gameSettings(app).laps;
+        for (u32 i = 0; lt(i, m.word(0x5efda0)); ++i)
+        {
+            const u32 other = m.word(i * 4 + 0x5efc48);
+            m.word(frameBase - 0x30, m.word(other + 0x234) + 1);
+            if (!le(shownLap, m.word(frameBase - 0x30)) && m.word(other + 0x2c4) != 4)
+                shownLap = m.word(frameBase - 0x30);
         }
     }
-    // the laps (element 4): the cop's by the most any car has done
-    flags.compare(m.word(ebp - 4), 0);
-    if (m.word(ebp - 4))
+    m.store(frameBase - 0x38, fild32(m, rectAt(0x74979c)));
+    // (the last lap's flash hides them by bit 4 of the clock)
+    if (!m.word(0x72521c) || !(m.byte(0x7d3684) & 0x10))
     {
-        r.ecx = gameSettings(app).laps;
-        for (r.eax = 0;; )
+        const u32 alignment = element(0x7256a0);
+        truncate(m.load(frameBase - 0x38));
+        wordCall<frontend::hudelements::drawLaps>(app, shownLap, gameSettings(app).laps, m.word(0x791b3c), m.word(frameBase - 8), rect(0x749798), rect(0x7497a0), m.word(frameBase - 0x40), alignment);
+    }
+    // the position (element 14), for the racer with [0x725234]: among 0x4cdee0's count, the language's letters
+    // (0x48a3a0, at [0x791b54] for them) in English
+    if (!m.word(frameBase - 4) && m.word(0x725234))
+    {
+        const bool small = gameSettings(app).language != 0;
+        const u32 racers = wordCall<frontend::raceloop::racerCount>(app);
+        const u32 among = racers;
+        if (small)
         {
-            flags.compare(r.eax, m.word(0x5efda0));
-            if (!lt(r.eax, m.word(0x5efda0)))
-                break;
-            r.edx = m.word(r.eax * 4 + 0x5efc48);
-            r.ebx = m.word(r.edx + 0x234) + 1;
-            m.word(ebp - 0x30, r.ebx);
-            flags.compare(r.ecx, r.ebx);
-            if (!le(r.ecx, r.ebx))
-            {
-                flags.compare(m.word(r.edx + 0x2c4), 4);
-                if (m.word(r.edx + 0x2c4) != 4)
-                    r.ecx = m.word(ebp - 0x30);
-            }
-            flags.inc(r.eax);
-            ++r.eax;
-        }
-    }
-    r.edx = player();
-    r.eax = times23(r.edx) << 4;
-    m.store(ebp - 0x38, fild32(m, r.eax + 0x74979c));
-    r.eax = m.word(0x72521c);
-    flags.logic(r.eax);
-    bool hideLaps = false;
-    if (r.eax)
-    {
-        flags.logic8(m.byte(0x7d3684) & 0x10);
-        hideLaps = m.byte(0x7d3684) & 0x10;
-    }
-    if (!hideLaps)
-    {
-        r.edx = player();
-        r.eax = times23(r.edx);
-        r.edx = m.word(r.eax * 4 + 0x7256a0);
-        push(r.edx);
-        r.edx = player();
-        r.eax = r.edx * 4;
-        r.eax -= r.edx;
-        if (!truncate(m.load(ebp - 0x38)))
-            return g.eax;
-        r.eax <<= 3;
-        r.eax -= r.edx;
-        r.ebx = m.word(ebp - 0x40);
-        r.eax <<= 4;
-        push(r.ebx);
-        r.edx = m.word(r.eax + 0x7497a0);
-        push(r.edx);
-        r.ebx = m.word(r.eax + 0x749798);
-        push(r.ebx);
-        r.eax = m.word(ebp - 8);
-        push(r.eax);
-        r.edx = gameSettings(app).laps;
-        r.eax = r.ecx;
-        push(m.word(0x791b3c));
-        if (!callTo(0x4899d0))
-            return g.eax;
-    }
-    // the position (element 14), for the racer with [0x725234]
-    flags.compare(m.word(ebp - 4), 0);
-    if (!m.word(ebp - 4))
-    {
-        flags.compare(m.word(0x725234), 0);
-        if (m.word(0x725234))
-        {
-            r.edx = player();
-            r.eax = times23(r.edx);
-            r.edx = r.eax;
-            r.ebx = gameSettings(app).language;
-            r.edx <<= 4;
-            flags.logic(r.ebx);
-            r.ecx = player();
-            r.eax = (r.ecx * 4 - r.ecx) << 3;
-            if (r.ebx)
-                flags.compare(r.eax, r.ecx);
-            r.eax -= r.ecx;
-            r.ecx = m.word(r.eax * 4 + 0x7256b8);
-            push(r.ecx);
-            r.ebx = m.word(r.edx + 0x7497fc);
-            push(r.ebx);
-            r.eax = m.word(r.edx + 0x749800);
-            push(r.eax);
-            r.ecx = m.word(r.edx + 0x7497f8);
-            push(r.ecx);
-            r.ebx = m.word(ebp - 8);
-            push(r.ebx);
-            push(m.word(0x791b3c));
-            const bool small = gameSettings(app).language != 0;
-            if (!small)
-                push(m.word(0x791b54));
-            if (!callTo(0x4cdee0))
-                return g.eax;
-            r.ecx = m.word(0x725234);
-            r.edx = r.eax;
-            r.eax = r.ecx;
-            if (!callTo(small ? 0x48a320 : 0x48a3a0))
-                return g.eax;
-        }
-    }
-    // the race-mode meter (game mode 3, the racer): sub_48c0e0 lit by the place (sub_4013b0)
-    flags.compare(gameSettings(app).raceType, 3);
-    if (gameSettings(app).raceType == 3)
-    {
-        flags.compare(m.word(ebp - 4), 0);
-        if (!m.word(ebp - 4))
-        {
-            r.eax = r.edi;
-            if (!callTo(0x4013b0))
-                return g.eax;
-            r.edx = r.eax - 0xf;
-            r.ecx = 10;
-            r.eax = r.edx;
-            {
-                const nfs::s64 n = nfs::s64(nfs::s32(r.edx));
-                r.eax = nfs::u32(n / 10);
-                r.edx = nfs::u32(n % 10);
-            }
-            r.ecx = 4 - r.eax;
-            flags.logic(r.ecx);
-            if (nfs::s32(r.ecx) < 0)
-            {
-                r.ecx = 0;
-                flags.logic(0);
-            }
-            else
-            {
-                flags.compare(r.ecx, 4);
-                if (!le(r.ecx, 4))
-                    r.ecx = 4;
-            }
-            bool off;
-            flags.compare(m.word(0x7d3684), 0x200);
-            if (lt(m.word(0x7d3684), 0x200))
-                off = true;
-            else
-            {
-                off = false;
-                flags.logic8(m.byte(r.edi + 0x200) & 1);
-                if (m.byte(r.edi + 0x200) & 1)
-                {
-                    flags.compare(m.word(r.edi + 0x2c4), 3);
-                    off = m.word(r.edi + 0x2c4) == 3;
-                }
-                if (!off)
-                {
-                    flags.logic8(m.byte(r.edi + 0x200) & 1);
-                    if (m.byte(r.edi + 0x200) & 1)
-                    {
-                        flags.compare(m.word(r.edi + 0x2c4), 4);
-                        off = m.word(r.edi + 0x2c4) == 4;
-                    }
-                }
-            }
-            if (off)
-                r.ecx = 0xffffffff;
-            else
-            {
-                flags.compare(r.ecx, 0xffffffff);
-                if (r.ecx != 0xffffffff)
-                {
-                    r.eax = r.ecx;
-                    r.edx = player();
-                    if (!callTo(0x418990))
-                        return g.eax;
-                }
-            }
-            r.edx = player();
-            r.eax = times23(r.edx);
-            push(0xff151f1f);
-            r.eax <<= 4;
-            push(r.ecx);
-            r.edx = m.word(r.eax + 0x749864) - m.word(r.eax + 0x74985c);
-            r.ebx = m.word(r.eax + 0x749858);
-            push(r.edx);
-            r.ecx = m.word(r.eax + 0x749860);
-            r.edx = m.word(r.eax + 0x749858);
-            r.ecx -= r.ebx;
-            r.ebx = m.word(r.eax + 0x74985c);
-            r.eax = player();
-            if (!callTo(0x48c0e0))
-                return g.eax;
-        }
-    }
-    // the opponents' count (element 2 of the racer's, game mode 3)
-    flags.compare(gameSettings(app).raceType, 3);
-    if (gameSettings(app).raceType == 3)
-    {
-        flags.compare(m.word(ebp - 4), 0);
-        if (!m.word(ebp - 4))
-        {
-            r.edx = player();
-            r.eax = times23(r.edx);
-            r.ecx = player();
-            r.edx = r.eax;
-            r.eax = times23(r.ecx);
-            r.ecx = m.word(r.eax * 4 + 0x7256c8);
-            r.edx <<= 4;
-            push(r.ecx);
-            r.eax = m.word(r.edx + 0x74983c);
-            push(r.eax);
-            r.ebx = m.word(r.edx + 0x749840);
-            push(r.ebx);
-            r.eax = m.word(r.edx + 0x749838);
-            push(r.eax);
-            r.edx = m.word(ebp - 8);
-            push(r.edx);
-            r.eax = m.word(r.edi + 0x2c8);
-            r.edx = gameSettings(app).pursuitOutCount;
-            push(m.word(0x791b3c));
-            if (!callTo(0x489a50))
-                return g.eax;
-        }
-    }
-    // the tables (layout +0x6fbc58)
-    r.ebx = m.word(ebp - 4);
-    r.eax = r.ebx * 0x1a4;
-    r.edx = m.word(ebp - 0xc) * 0x348;
-    flags.compare(gameSettings(app).hudAt(r.edx + r.eax).opponentList, 0);
-    if (gameSettings(app).hudAt(r.edx + r.eax).opponentList)
-    {
-        flags.logic(r.ebx);
-        if (r.ebx)
-        {
-            if (!copTable())
-                return g.eax;
+            wordCall<frontend::hudelements::drawPlaceAmong>(app, m.word(0x725234), among, m.word(0x791b3c), m.word(frameBase - 8), rect(0x7497f8), rect(0x749800), rect(0x7497fc), element(0x7256b8));
         }
         else
-        {
-            flags.compare(m.word(0x5efda0), 1);
-            if (!le(m.word(0x5efda0), 1))
-            {
-                r.edx = r.edi;
-                r.eax = player();
-                if (!callTo(0x47ee80))
-                    return g.eax;
-                r.eax = player();
-                if (!callTo(0x481c50))
-                    return g.eax;
-                r.edx = player();
-                r.eax = (r.edx * 4 - r.edx) << 3;
-                r.ecx = player();
-                r.eax -= r.edx;
-                push(r.ecx);
-                r.edx = r.eax;
-                r.ebx = m.word(r.ecx * 4 + 0x724780);
-                r.edx <<= 4;
-                push(r.ebx);
-                r.eax = m.word(r.edx + 0x749828);
-                push(r.eax);
-                push(m.word(0x791b4c));
-                if (!callTo(0x48ae70))
-                    return g.eax;
-            }
-        }
+            wordCall<port::hud::rankTextOf>(app, m.word(0x725234), among, m.word(0x791b54), m.word(0x791b3c),
+                                            m.word(frameBase - 8), rect(0x7497f8), rect(0x749800), rect(0x7497fc),
+                                            element(0x7256b8));
     }
-    flags.compare(m.word(ebp - 4), 0);
-    if (m.word(ebp - 4))
+    // the race-mode meter (game mode 3, the racer): 0x48c0e0 lit by the nearest cop's gap (0x4013b0), the chase
+    // raised to its level (0x418990)
+    if (gameSettings(app).raceType == 3 && !m.word(frameBase - 4))
     {
-        r.edx = r.edi;
-        r.eax = player();
-        if (!callTo(0x47d480))
-            return g.eax;
+        const u32 copGap = u32(wordCall<airace::nearestCopGapOf>(app, car));
+        u32 lit = 4 - idiv(copGap - 0xf, 10).quotient;
+        if (i32(lit) < 0)
+            lit = 0;
+        else if (!le(lit, 4))
+            lit = 4;
+        bool off = lt(m.word(0x7d3684), 0x200);
+        if (!off)
+        {
+            off = (m.byte(car + 0x200) & 1) && m.word(car + 0x2c4) == 3;
+            if (!off)
+                off = (m.byte(car + 0x200) & 1) && m.word(car + 0x2c4) == 4;
+        }
+        if (off)
+            lit = 0xffffffff;
+        else if (lit != 0xffffffff)
+            wordCall<render::chaseLevelRaised>(app, lit, player());
+        // x, y and the width in edx, ebx and ecx; the height, the lit count and the corners' colour pushed
+        const u32 at = rectAt(0);
+        wordCall<segmentMeterOf>(app, m.word(at + 0x749858), m.word(at + 0x74985c), m.word(at + 0x749860) - m.word(at + 0x749858), m.word(at + 0x749864) - m.word(at + 0x74985c), lit, 0xff151f1f);
     }
-    r.eax = m.word(ebp - 0xc) * 0x348;
-    r.edx = m.word(ebp - 4) * 0x1a4;
-    flags.compare(gameSettings(app).hudAt(r.edx + r.eax).mapStyle, 0);
-    if (gameSettings(app).hudAt(r.edx + r.eax).mapStyle && !map())
-        return g.eax;
+    // the opponents' count (element 2 of the racer's, game mode 3): the car's tickets of those that take it out
+    if (gameSettings(app).raceType == 3 && !m.word(frameBase - 4))
+    {
+        wordCall<frontend::hudelements::drawRatio>(app, m.word(car + 0x2c8), gameSettings(app).pursuitOutCount, m.word(0x791b3c), m.word(frameBase - 8), rect(0x749838), rect(0x749840), rect(0x74983c), element(0x7256c8));
+    }
+    // the tables (layout +0x6fbc58): the cop's speeders, else the racers' standings past one car
+    if (layout().opponentList)
+    {
+        if (m.word(frameBase - 4))
+            copTable();
+        else if (!le(m.word(0x5efda0), 1))
+            standings();
+    }
+    if (m.word(frameBase - 4))
+        wordCall<frontend::renderhud::updateCopMarkers>(app, player(), car);
+    if (layout().mapStyle)
+        map();
     // the rev counter by its kind (layout +0x6fbc6c): 1 the digital one, else the dial
-    r.eax = m.word(ebp - 4) * 0x1a4;
-    r.edx = m.word(ebp - 0xc) * 0x348;
-    r.eax += r.edx;
-    r.ebx = gameSettings(app).hudAt(r.eax).tachometerForm;
-    flags.logic(r.ebx);
-    if (r.ebx)
+    const u32 tachometer = layout().tachometerForm;
+    if (tachometer == 1)
     {
-        flags.compare(r.ebx, 1);
-        if (r.ebx == 1)
-        {
-            r.edx = player();
-            r.eax = times23(r.edx) << 4;
-            const double x = fild32(m, r.eax + 0x749780);
-            const double y = fild32(m, r.eax + 0x74977c);
-            r.eax = m.word(r.edi + 0x528);
-            r.edx = m.word(r.eax + 0x1c4);
-            r.eax = r.edx * 4;
-            r.edx += r.eax;
-            r.ecx = 6;
-            {
-                const nfs::s64 n = nfs::s64(nfs::s32(r.edx));
-                r.eax = nfs::u32(n / 6);
-                r.edx = nfs::u32(n % 6);
-            }
-            m.store(ebp - 0x20, y);
-            r.ecx = m.word(r.edi + 0x590);
-            m.store(ebp - 0x24, x);
-            flags.compare(r.eax, r.ecx);
-            const bool redline = lt(r.eax, r.ecx);
-            // both through sub_4dfd56: y first, then x (both loaded first)
-            const double yValue = m.load(ebp - 0x20), xValue = m.load(ebp - 0x24);
-            const std::optional<double> yWhole = chopValue(app, ts, flags, r, ebp, esp, yValue);
-            if (!yWhole)
-                return g.eax;
-            m.word(ebp - 0x40, nfs::u32(fp::toInteger<nfs::s32>(*yWhole)));
-            if (redline)
-                r.ebx = m.word(ebp - 0x40);
-            else
-                r.edx = m.word(ebp - 0x40);
-            const std::optional<double> xWhole = chopValue(app, ts, flags, r, ebp, esp, xValue);
-            if (!xWhole)
-                return g.eax;
-            if (redline)
-            {
-                push(r.ebx);
-                m.word(ebp - 0x40, nfs::u32(fp::toInteger<nfs::s32>(*xWhole)));
-                r.eax = m.word(ebp - 0x40);
-                push(r.eax);
-                push(0xffa01010);
-                push(m.word(0x791b54));
-                r.eax = r.ecx;
-            }
-            else
-            {
-                push(r.edx);
-                m.word(ebp - 0x40, nfs::u32(fp::toInteger<nfs::s32>(*xWhole)));
-                r.ecx = m.word(ebp - 0x40);
-                push(r.ecx);
-                r.ebx = m.word(ebp - 8);
-                push(r.ebx);
-                push(m.word(0x791b54));
-                r.eax = m.word(r.edi + 0x590);
-            }
-            push(m.word(0x791b50));
-            if (!callTo(0x489c40))
-                return g.eax;
-        }
-        else
-        {
-            r.eax = m.word(r.edi + 0x528);
-            r.ecx = 0xffffffff;
-            r.edx = m.word(r.edi + 0x590);
-            r.ebx = m.word(r.eax + 0x1c4);
-            r.eax = player();
-            if (!callTo(0x489e00))
-                return g.eax;
-        }
+        // the revs (+0x590) as a time, red past five sixths of the limit, at the rectangle's x and y chopped
+        const u32 at = rectAt(0);
+        const double x = fild32(m, at + 0x749780);
+        const double y = fild32(m, at + 0x74977c);
+        const u32 limit = m.word(m.word(car + 0x528) + 0x1c4);
+        const u32 high = idiv(limit + limit * 4, 6).quotient;
+        m.store(frameBase - 0x20, y);
+        const u32 revs = m.word(car + 0x590);
+        m.store(frameBase - 0x24, x);
+        const bool redline = lt(high, revs);
+        // both through 0x4dfd56: y first, then x (both loaded first)
+        const double yValue = m.load(frameBase - 0x20), xValue = m.load(frameBase - 0x24);
+        truncate(yValue);
+        const u32 top = m.word(frameBase - 0x40);
+        truncate(xValue);
+        const u32 time = redline ? revs : m.word(car + 0x590);
+        wordCall<port::hud::timeTextOf>(app, time, m.word(0x791b50), m.word(0x791b54), redline ? 0xffa01010u : m.word(frameBase - 8), m.word(frameBase - 0x40), top);
     }
-    // the speedometer by its kind (layout +0x6fbc68): 4 and 2 digital, 3 and 1 the dial
-    r.eax = m.word(ebp - 0xc) * 0x348;
-    r.edx = m.word(ebp - 4) * 0x1a4;
-    r.eax += r.edx;
-    r.ebx = gameSettings(app).hudAt(r.eax).speedometerForm;
-    // |speed| to [ebp+at]: fldz; fcomp; jae, fchs
-    auto speed = [&](nfs::u32 at) {
-        sahfCompare(0.0, m.load(r.edi + 0x4f4));
-        if (flags.cf)
-        {
-            r.eax = m.word(r.edi + 0x4f4);
-            m.word(ebp + at, r.eax);
-        }
+    else if (tachometer)
+    {
+        // the dial: the player's, the revs of the limit, the needle's colour -1
+        wordCall<port::hud::indicatorQuadOf>(app, player(), m.word(car + 0x590), m.word(m.word(car + 0x528) + 0x1c4), 0xffffffffu);
+    }
+    /* |speed| to `at`: fldz; fcomp; fnstsw ax; sahf; jb: the float as it is above 0, else fchs (the status word the
+     * code leaves in ax nothing reads). */
+    auto speed = [&](u32 at) {
+        if (fp::compare(0.0, m.load(car + 0x4f4)) & 0x100)
+            m.word(at, m.word(car + 0x4f4));
         else
-            m.store(ebp + at, -m.load(r.edi + 0x4f4));
+            m.store(at, -m.load(car + 0x4f4));
     };
-    flags.compare(r.ebx, 4);
-    bool digital = r.ebx == 4;
-    if (!digital)
+    // the speedometer by its kind (layout +0x6fbc68): 4 and 2 digital, 3 and 1 the dial
+    const u32 speedometer = layout().speedometerForm;
+    if (speedometer == 4 || speedometer == 2)
     {
-        flags.compare(r.ebx, 2);
-        digital = r.ebx == 2;
+        // the player's indicator at the speed's angle, its colour -1
+        speed(frameBase - 0x2c);
+        wordCall<port::hud::indicatorGeometryOf>(app, player(), m.word(frameBase - 0x2c), 0xffffffff);
     }
-    if (digital)
+    else if (speedometer == 3 || speedometer == 1)
     {
-        push(0xffffffff);
-        speed(0xffffffd4);
-        r.eax = player();
-        push(m.word(ebp - 0x2c));
-        if (!callTo(0x48a220))
-            return g.eax;
+        /* The speed as a percentage, the first unit's line where the player's layout (its row by playMode and the
+         * player, as the code works it out) is of kind 1 or 2. */
+        const u32 top = rect(0x74975c), x = rect(0x749760), ink = m.word(frameBase - 8), scale = m.word(0x791b50);
+        auto seatAt = [&]() { return ((gameSettings(app).playMode == 1 ? 1u : 0u) + player()) * 0x348; };
+        bool firstUnit = gameSettings(app).hudAt(seatAt() + m.word(frameBase - 4) * 0x1a4).speedometerForm == 1;
+        if (!firstUnit)
+            firstUnit = gameSettings(app).hudAt(seatAt() + m.word(frameBase - 4) * 0x1a4).speedometerForm == 2;
+        speed(frameBase - 0x28);
+        wordCall<port::hud::percentTextOf>(app, m.word(frameBase - 0x28), firstUnit ? 1u : 0u, scale, ink, x, top);
     }
-    else
+    /* The gear (element 3's kinds) listed by 0x489b30: for a manual gearbox 0x4a8bb9's choice, blinking by bit 4
+     * of the clock (the code's ebx and edx), else none; in the digital speedometer's corner, or in the dial's: its
+     * right edge less [0x53b5f0] of its width. */
+    const u32 model = m.word(car + 0x1f0);
+    const u32 twelve = (model * 4 - model) << 2;
+    u32 colour = 0, choice = 0;
+    if (!gameSettings(app).entryAt(twelve + twelve * 8).transmission)
     {
-        flags.compare(r.ebx, 3);
-        bool dial = r.ebx == 3;
-        if (!dial)
-        {
-            flags.compare(r.ebx, 1);
-            dial = r.ebx == 1;
-        }
-        if (dial)
-        {
-            r.edx = player();
-            r.eax = times23(r.edx) << 4;
-            r.edx = m.word(r.eax + 0x74975c);
-            push(r.edx);
-            r.ecx = m.word(r.eax + 0x749760);
-            push(r.ecx);
-            r.ebx = m.word(ebp - 8);
-            push(r.ebx);
-            r.eax = gameSettings(app).playMode;
-            push(m.word(0x791b50));
-            auto split = [&]() {
-                flags.compare(r.eax, 1);
-                if (r.eax != 1)
-                    r.eax = 0;
-                r.eax += player();
-            };
-            split();
-            r.edx = r.eax * 0x348;
-            r.eax = m.word(ebp - 4) * 0x1a4;
-            flags.compare(gameSettings(app).hudAt(r.edx + r.eax).speedometerForm, 1);
-            bool big = gameSettings(app).hudAt(r.edx + r.eax).speedometerForm == 1;
-            if (!big)
-            {
-                r.eax = gameSettings(app).playMode;
-                split();
-                r.eax = r.eax * 0x348;
-                r.edx = m.word(ebp - 4) * 0x1a4;
-                flags.compare(gameSettings(app).hudAt(r.edx + r.eax).speedometerForm, 2);
-                big = gameSettings(app).hudAt(r.edx + r.eax).speedometerForm == 2;
-            }
-            if (big)
-                r.eax = 1;
-            else
-            {
-                r.eax = 0;
-                flags.logic(0);
-            }
-            push(r.eax);
-            speed(0xffffffd8);
-            push(m.word(ebp - 0x28));
-            if (!callTo(0x489d70))
-                return g.eax;
-        }
+        const u32 gear = wordCall<handling::gearChoice>(app, car);
+        choice = gear;
+        colour = (m.byte(0x7d3684) & 0x10) ? 0x9fff0000u : 0x9ffafa00u;
     }
-    // the gear (element 3's kinds): sub_4a8bb9's, red with the limiter on +0x1f0
-    r.edx = m.word(r.edi + 0x1f0);
-    r.eax = (r.edx * 4 - r.edx) << 2;
-    r.edx = r.eax;
-    flags.compare(gameSettings(app).entryAt(r.edx + r.eax * 8).transmission, 0);
-    if (!gameSettings(app).entryAt(r.edx + r.eax * 8).transmission)
-    {
-        r.eax = r.edi;
-        if (!callTo(0x4a8bb9))
-            return g.eax;
-        setByte(r.ecx, 0, m.byte(0x7d3684));
-        r.ebx = r.eax;
-        flags.logic8(m.byte(0x7d3684) & 0x10);
-        r.edx = (m.byte(0x7d3684) & 0x10) ? 0x9fff0000 : 0x9ffafa00;
-    }
-    else
-    {
-        r.edx ^= r.eax;
-        r.ebx = 0;
-    }
-    r.eax = m.word(ebp - 0xc) * 0x348;
-    r.ecx = m.word(ebp - 4) * 0x1a4;
-    r.eax += r.ecx;
-    r.ecx = gameSettings(app).hudAt(r.eax).speedometerForm;
-    flags.compare(r.ecx, 4);
-    bool gear = r.ecx == 4;
-    if (!gear)
-    {
-        flags.compare(r.ecx, 2);
-        gear = r.ecx == 2;
-    }
+    const u32 gearForm = layout().speedometerForm;
     bool drawGear = true;
-    if (gear)
+    u32 gearTop = 0, gearBottom = 0, gearX = 0;  // where the list goes
+    if (gearForm == 4 || gearForm == 2)
     {
-        r.eax = player();
-        m.word(ebp - 0x40, r.eax);
-        r.ecx = m.word(ebp - 0x40);
-        r.eax = times23(r.eax);
-        flags.shl(r.eax, 4);
-        r.eax <<= 4;
-        r.ecx = m.word(r.eax + 0x749774);
-        push(r.ecx);
-        r.ecx = m.word(r.eax + 0x749770);
-        push(r.ecx);
-        r.ecx = m.word(r.eax + 0x749768);
-        push(r.ecx);
+        m.word(frameBase - 0x40, player());
+        gearX = rect(0x749774);
+        gearBottom = rect(0x749770);
+        gearTop = rect(0x749768);
+    }
+    else if (gearForm == 3 || gearForm == 1)
+    {
+        m.word(frameBase - 0x40, player());
+        const u32 at = rectAt(0);
+        const double x0 = fild32(m, at + 0x749758);
+        const double x1 = fild32(m, at + 0x749760);
+        const double inset = M::mul(M::sub(x1, x0), m.loadDouble(0x53b5f0));
+        gearX = m.word(at + 0x749764);
+        gearBottom = m.word(at + 0x749760);
+        truncate(M::sub(x1, inset));
+        gearTop = m.word(frameBase - 0x40);
     }
     else
-    {
-        flags.compare(r.ecx, 3);
-        bool dial = r.ecx == 3;
-        if (!dial)
-        {
-            flags.compare(r.ecx, 1);
-            dial = r.ecx == 1;
-        }
-        if (dial)
-        {
-            // in the dial's corner: its right edge less [0x53b5f0] of its width
-            r.eax = player();
-            m.word(ebp - 0x40, r.eax);
-            r.ecx = m.word(ebp - 0x40);
-            r.eax = times23(r.eax) << 4;
-            const double x0 = fild32(m, r.eax + 0x749758);
-            const double x1 = fild32(m, r.eax + 0x749760);
-            r.ecx = m.word(r.eax + 0x749764);
-            const double inset = M::mul(M::sub(x1, x0), m.loadDouble(0x53b5f0));
-            push(r.ecx);
-            r.eax = m.word(r.eax + 0x749760);
-            push(r.eax);
-            if (!truncate(M::sub(x1, inset)))
-                return g.eax;
-            r.eax = m.word(ebp - 0x40);
-            push(r.eax);
-        }
-        else
-            drawGear = false;
-    }
+        drawGear = false;
     if (drawGear)
     {
-        push(r.edx);
-        r.eax = m.word(r.edi + 0x528);
-        push(0xffa0a0a0);
-        r.eax = m.word(r.eax + 8);
-        r.edx = 0;
-        push(0xff707070);
-        r.eax -= 2;
-        setByte(r.edx, 0, m.byte(r.edi + 0x50b));
-        push(m.word(0x791b54));
-        if (!callTo(0x489b30))
-            return g.eax;
+        wordCall<port::hud::listRowsOf>(app, m.word(m.word(car + 0x528) + 8) - 2, u32(m.byte(car + 0x50b)), choice, m.word(0x791b54), 0xff707070u, 0xffa0a0a0u, colour, gearTop, gearBottom, gearX);
     }
-    // the clocks for the racer, by the lap clock's kind (layout +0x6fbc64, the jump table at 0x482ae8)
-    flags.compare(m.word(ebp - 4), 0);
-    if (!m.word(ebp - 4))
+    // the clocks for the racer, by the lap clock's kind (layout +0x6fbc64): 0 the gap, 1 the best lap, 2 the race clock, 3 the last lap, 4 the race's time
+    if (!m.word(frameBase - 4))
     {
-        r.ecx = m.word(ebp - 0xc) * 0x348;
-        r.edx = player();
-        r.eax = times23(r.edx);
-        r.ebx = m.word(ebp - 4);
-        r.edx = r.eax;
-        r.eax = r.ebx * 0x1a4;
-        r.edx <<= 4;
-        r.eax = gameSettings(app).hudAt(r.ecx + r.eax).splitTimeForm;
-        m.store(ebp - 0x10, fild32(m, r.edx + 0x74980c));
-        --r.eax;
-        flags.compare(r.eax, 4);
-        if (r.eax <= 4)
+        const u32 at = rectAt(0);
+        const u32 kind = layout().splitTimeForm - 1;
+        m.store(frameBase - 0x10, fild32(m, at + 0x74980c));
+        /* A time by 0x4898b0: element 17's alignment, x the chopped [frameBase-0x10], the rectangle's +0x749810 and
+         * +0x749808, `ink`, the size [0x791b3c]. */
+        auto drawClock = [&](u32 ink, u32 time) {
+            const u32 alignment = element(0x7256bc);
+            truncate(m.load(frameBase - 0x10));
+            wordCall<frontend::hudelements::drawTime>(app, time, m.word(0x791b3c), ink, m.word(at + 0x749808),
+                                               m.word(at + 0x749810), m.word(frameBase - 0x40), alignment);
+        };
+        if (kind <= 4)
         {
-            const nfs::u32 target = m.word(0x482ae8 + r.eax * 4);
-            if (target == 0x483ab8)
+            // the lap clock's blinking off (bit 4 of the clock)
+            const bool blinkedOff = m.word(0x725218) && (m.byte(0x7d3684) & 0x10);
+            switch (kind)
             {
-                // the race clock: the leader's time, or the best lap
-                bool shown = true;
-                flags.compare(m.word(0x725218), 0);
-                if (m.word(0x725218))
+            case 2:
+            {
+                // the race clock: the records' time, at most the best lap once a lap is done; else the best lap
+                if (!blinkedOff)
                 {
-                    flags.logic8(m.byte(0x7d3684) & 0x10);
-                    shown = !(m.byte(0x7d3684) & 0x10);
-                }
-                if (shown)
-                {
-                    flags.compare(gameSettings(app).recordsHolder, 0);
                     if (gameSettings(app).recordsHolder)
                     {
-                        flags.compare(m.word(r.edi + 0x234), 0);
-                        if (m.word(r.edi + 0x234))
-                        {
-                            r.edx = player();
-                            r.eax = times23(r.edx);
-                            r.ebx = m.word(r.eax * 4 + 0x7256bc);
-                            if (!truncate(m.load(ebp - 0x10)))
-                                return g.eax;
-                            push(r.ebx);
-                            r.eax = m.word(ebp - 0x40);
-                            push(r.eax);
-                            r.eax = times23(r.edx) << 4;
-                            r.edx = m.word(r.eax + 0x749810);
-                            push(r.edx);
-                            r.ecx = m.word(r.eax + 0x749808);
-                            push(r.ecx);
-                            r.ebx = m.word(ebp - 8);
-                            push(r.ebx);
-                            r.eax = gameSettings(app).recordsHolder;
-                            r.edx = m.word(ebp - 0x14);
-                            push(m.word(0x791b3c));
-                            flags.compare(r.eax, r.edx);
-                            if (!lt(r.eax, r.edx))
-                                r.eax = r.edx;
-                        }
-                        else
-                        {
-                            r.edx = player();
-                            r.eax = times23(r.edx);
-                            r.ecx = m.word(r.eax * 4 + 0x7256bc);
-                            r.eax = r.edx * 4;
-                            if (!truncate(m.load(ebp - 0x10)))
-                                return g.eax;
-                            r.eax -= r.edx;
-                            r.eax <<= 3;
-                            r.ebx = m.word(ebp - 0x40);
-                            r.eax -= r.edx;
-                            push(r.ecx);
-                            flags.shl(r.eax, 4);
-                            r.eax <<= 4;
-                            push(r.ebx);
-                            r.edx = m.word(r.eax + 0x749810);
-                            push(r.edx);
-                            r.ecx = m.word(r.eax + 0x749808);
-                            push(r.ecx);
-                            r.ebx = m.word(ebp - 8);
-                            push(r.ebx);
-                            r.eax = gameSettings(app).recordsHolder;
-                            push(m.word(0x791b3c));
-                        }
-                        if (!callTo(0x4898b0))
-                            return g.eax;
+                        u32 time = gameSettings(app).recordsHolder;
+                        if (m.word(car + 0x234) && !lt(time, m.word(frameBase - 0x14)))
+                            time = m.word(frameBase - 0x14);
+                        drawClock(m.word(frameBase - 8), time);
                     }
-                    else
-                    {
-                        flags.compare(m.word(r.edi + 0x234), 0);
-                        if (m.word(r.edi + 0x234))
-                        {
-                            r.edx = player();
-                            r.eax = times23(r.edx);
-                            r.edx = m.word(r.eax * 4 + 0x7256bc);
-                            push(r.edx);
-                            r.edx = player();
-                            r.eax = r.edx * 4;
-                            r.eax -= r.edx;
-                            if (!truncate(m.load(ebp - 0x10)))
-                                return g.eax;
-                            r.eax <<= 3;
-                            r.eax -= r.edx;
-                            r.ecx = m.word(ebp - 0x40);
-                            flags.shl(r.eax, 4);
-                            r.eax <<= 4;
-                            push(r.ecx);
-                            r.ebx = m.word(r.eax + 0x749810);
-                            push(r.ebx);
-                            r.edx = m.word(r.eax + 0x749808);
-                            push(r.edx);
-                            r.ecx = m.word(ebp - 8);
-                            push(r.ecx);
-                            r.eax = m.word(ebp - 0x14);
-                            push(m.word(0x791b3c));
-                            if (!callTo(0x4898b0))
-                                return g.eax;
-                        }
-                    }
+                    else if (m.word(car + 0x234))
+                        drawClock(m.word(frameBase - 8), m.word(frameBase - 0x14));
                 }
+                break;
             }
-            else if (target == 0x483c13)
+            case 0:
             {
-                // the gap to the cop or to the racer ahead (sub_485a60), red when ahead
-                flags.compare(m.word(0x5efda0), 1);
+                // the gap to the cop or to the racer ahead (0x485a60), red when ahead
                 if (!le(m.word(0x5efda0), 1))
                 {
-                    r.eax = m.word(r.edi + 0x2bc);
-                    flags.compare(r.eax, 1);
-                    if (r.eax == 1)
+                    if (m.word(car + 0x2bc) == 1)
                     {
-                        for (r.eax = 0;; )
+                        for (u32 i = 0; lt(i, m.word(0x5efda0)); ++i)
                         {
-                            flags.compare(r.eax, m.word(0x5efda0));
-                            if (!lt(r.eax, m.word(0x5efda0)))
-                                break;
-                            r.edx = m.word(r.eax * 4 + 0x5efc48);
-                            flags.compare(m.word(r.edx + 0x2bc), 2);
-                            if (m.word(r.edx + 0x2bc) == 2)
+                            const u32 other = m.word(i * 4 + 0x5efc48);
+                            if (m.word(other + 0x2bc) == 2)
                             {
-                                r.eax = r.edi;
-                                if (!callTo(0x485a60))
-                                    return g.eax;
-                                r.ebx = r.eax;
-                                m.word(ebp - 0x1c, r.eax);
-                                flags.compare(0, r.ebx);
-                                r.ebx = 0 - r.ebx;
-                                m.word(ebp - 0x1c, r.ebx);
+                                const u32 gap = wordCall<port::hud::standingsGapOf>(app, car, other);
+                                m.word(frameBase - 0x1c, gap);
+                                m.word(frameBase - 0x1c, 0 - gap);
                                 break;
                             }
-                            flags.inc(r.eax);
-                            ++r.eax;
                         }
                     }
                     else
                     {
-                        for (r.eax = 0;; )
+                        for (u32 i = 0; lt(i, m.word(0x5efda0)); ++i)
                         {
-                            flags.compare(r.eax, m.word(0x5efda0));
-                            if (!lt(r.eax, m.word(0x5efda0)))
-                                break;
-                            r.ecx = m.word(r.eax * 4 + 0x5efc48);
-                            flags.compare(m.word(r.ecx + 0x2bc), 1);
-                            if (m.word(r.ecx + 0x2bc) == 1)
+                            const u32 other = m.word(i * 4 + 0x5efc48);
+                            if (m.word(other + 0x2bc) == 1)
                             {
-                                r.edx = r.edi;
-                                r.eax = r.ecx;
-                                if (!callTo(0x485a60))
-                                    return g.eax;
-                                m.word(ebp - 0x1c, r.eax);
+                                const u32 gap = wordCall<port::hud::standingsGapOf>(app, other, car);
+                                m.word(frameBase - 0x1c, gap);
                                 break;
                             }
-                            flags.inc(r.eax);
-                            ++r.eax;
                         }
                     }
-                    flags.compare(m.word(ebp - 0x1c), 0);
-                    r.ecx = le(m.word(ebp - 0x1c), 0) ? 0xff008c00 : 0xffff0000;
-                    r.edx = player();
-                    r.eax = times23(r.edx);
-                    r.edx = m.word(r.eax * 4 + 0x7256bc);
-                    push(r.edx);
-                    r.edx = player();
-                    r.eax = r.edx * 4;
-                    r.eax -= r.edx;
-                    if (!truncate(m.load(ebp - 0x10)))
-                        return g.eax;
-                    r.eax <<= 3;
-                    r.eax -= r.edx;
-                    r.ebx = m.word(ebp - 0x40);
-                    flags.shl(r.eax, 4);
-                    r.eax <<= 4;
-                    push(r.ebx);
-                    r.edx = m.word(r.eax + 0x749810);
-                    push(r.edx);
-                    r.ebx = m.word(r.eax + 0x749808);
-                    push(r.ebx);
-                    push(r.ecx);
-                    r.eax = m.word(ebp - 0x1c);
-                    push(m.word(0x791b3c));
-                    if (!callTo(0x4898b0))
-                        return g.eax;
+                    // ([frameBase-0x1c] as the frame has it where no car was found)
+                    drawClock(le(m.word(frameBase - 0x1c), 0) ? 0xff008c00u : 0xffff0000u, m.word(frameBase - 0x1c));
                 }
+                break;
             }
-            else if (target == 0x483cf6)
-            {
+            case 1:
                 // the best lap
-                flags.compare(m.word(r.edi + 0x234), 0);
-                if (m.word(r.edi + 0x234))
-                {
-                    bool shown = true;
-                    flags.compare(m.word(0x725218), 0);
-                    if (m.word(0x725218))
-                    {
-                        flags.logic8(m.byte(0x7d3684) & 0x10);
-                        shown = !(m.byte(0x7d3684) & 0x10);
-                    }
-                    if (shown)
-                    {
-                        r.edx = player();
-                        r.eax = times23(r.edx);
-                        r.ecx = m.word(r.eax * 4 + 0x7256bc);
-                        r.eax = r.edx * 4;
-                        if (!truncate(m.load(ebp - 0x10)))
-                            return g.eax;
-                        r.eax -= r.edx;
-                        r.eax <<= 3;
-                        r.ebx = m.word(ebp - 0x40);
-                        r.eax -= r.edx;
-                        push(r.ecx);
-                        flags.shl(r.eax, 4);
-                        r.eax <<= 4;
-                        push(r.ebx);
-                        r.edx = m.word(r.eax + 0x749810);
-                        push(r.edx);
-                        r.ecx = m.word(r.eax + 0x749808);
-                        push(r.ecx);
-                        r.ebx = m.word(ebp - 8);
-                        push(r.ebx);
-                        r.eax = m.word(ebp - 0x14);
-                        push(m.word(0x791b3c));
-                        if (!callTo(0x4898b0))
-                            return g.eax;
-                    }
-                }
-            }
-            else if (target == 0x483d77 || target == 0x483dd8)
-            {
-                // the last lap's time, or the race's from frame 0x200
-                const bool last = target == 0x483d77;
-                bool shown = true;
-                if (last)
-                {
-                    flags.compare(m.word(r.edi + 0x234), 0);
-                    shown = m.word(r.edi + 0x234) != 0;
-                }
-                if (shown)
-                {
-                    r.ecx = player();
-                    r.eax = (r.ecx * 4 - r.ecx) << 3;
-                    if (last)
-                        flags.compare(r.eax, r.ecx);
-                    r.eax -= r.ecx;
-                    r.ecx = m.word(r.eax * 4 + 0x7256bc);
-                    if (!truncate(m.load(ebp - 0x10)))
-                        return g.eax;
-                    push(r.ecx);
-                    r.ebx = m.word(ebp - 0x40);
-                    push(r.ebx);
-                    r.eax = m.word(r.edx + 0x749810);
-                    push(r.eax);
-                    r.ecx = m.word(r.edx + 0x749808);
-                    if (last)
-                    {
-                        push(r.ecx);
-                        r.ebx = m.word(ebp - 8);
-                        r.eax = m.word(r.edi + 0x234);
-                        push(r.ebx);
-                        r.eax = m.word(r.edi + r.eax * 4 + 0x23c);
-                    }
-                    else
-                    {
-                        r.ebx = m.word(0x7d3684);
-                        push(r.ecx);
-                        flags.compare(r.ebx, 0x200);
-                        r.eax = le(r.ebx, 0x200) ? 0xffff0000 : m.word(ebp - 8);
-                        push(r.eax);
-                        r.eax = m.word(0x7d3684) - 0x200;
-                    }
-                    push(m.word(0x791b3c));
-                    if (!callTo(0x4898b0))
-                        return g.eax;
-                }
+                if (m.word(car + 0x234) && !blinkedOff)
+                    drawClock(m.word(frameBase - 8), m.word(frameBase - 0x14));
+                break;
+            case 3:
+                // the last lap's time
+                if (m.word(car + 0x234))
+                    drawClock(m.word(frameBase - 8), m.word(car + m.word(car + 0x234) * 4 + 0x23c));
+                break;
+            case 4:
+                // the race's time from frame 0x200, red before it
+                drawClock(le(m.word(0x7d3684), 0x200) ? 0xffff0000u : m.word(frameBase - 8), m.word(0x7d3684) - 0x200);
+                break;
             }
         }
     }
-    // the pursuit's message (layout +0x6fbc54) about the followed car's +0x220
-    flags.compare(m.word(0x725210), 0);
-    if (m.word(0x725210))
+    // the name of the car ahead (layout +0x6fbc54): the followed car's +0x220's text at +0x34
+    if (m.word(0x725210) && layout().opponentName)
     {
-        r.eax = m.word(ebp - 0xc) * 0x348;
-        r.edx = m.word(ebp - 4) * 0x1a4;
-        flags.compare(gameSettings(app).hudAt(r.edx + r.eax).opponentName, 0);
-        if (gameSettings(app).hudAt(r.edx + r.eax).opponentName)
+        const u32 driver = m.word(m.word(0x725210) + 0x220);
+        if (driver && driver + 0x34)
         {
-            r.eax = m.word(0x725210);
-            r.edx = m.word(r.eax + 0x220);
-            flags.logic(r.edx);
-            if (r.edx)
-            {
-                flags.add(r.edx, 0x34);
-                r.edx += 0x34;
-                if (r.edx)
-                {
-                    r.ecx = player();
-                    r.eax = times23(r.ecx);
-                    r.ecx = m.word(r.eax * 4 + 0x7256c0);
-                    push(r.ecx);
-                    r.ecx = player();
-                    r.eax = times23(r.ecx) << 4;
-                    r.ebx = m.word(r.eax + 0x74981c);
-                    push(r.ebx);
-                    r.ecx = m.word(r.eax + 0x749820);
-                    push(r.ecx);
-                    r.ebx = m.word(r.eax + 0x749818);
-                    push(r.ebx);
-                    r.eax = m.word(ebp - 8);
-                    push(r.eax);
-                    r.eax = r.edx;
-                    push(m.word(0x791b54));
-                    if (!callTo(0x4897f0))
-                        return g.eax;
-                }
-            }
+            wordCall<port::hud::textAlignedOf>(app, driver + 0x34, m.word(0x791b54), m.word(frameBase - 8), rect(0x749818), rect(0x749820), rect(0x74981c), element(0x7256c0));
         }
     }
-    // the HUD's quads: sub_49bd30 for the cop on a track without +0x7dd850, else sub_49bdc0
-    r.ecx = m.word(ebp - 0x18) + 2;
-    r.edx = m.word(ebp - 0x18) + 3;
-    r.ebx = m.word(ebp - 0x18) + 1;
-    r.eax = m.word(ebp - 4);
-    flags.logic(r.eax);
-    nfs::u32 quads = 0x49bdc0;
-    if (r.eax)
+    // the HUD's quads at [frameBase-0x18]: queued (0x49bd30) for the cop on a node without +0x7dd850, else taken off (0x49bdc0)
+    bool queue = false;
+    if (m.word(frameBase - 4))
     {
-        r.eax = m.word(r.edi + 0x714);
-        m.word(ebp - 0x40, r.eax);
-        r.edi = m.word(ebp - 0x40);
-        r.eax = ((r.eax << 2) + r.edi) << 4;
-        flags.compare(m.word(r.eax + 0x7dd850), 0);
-        if (!m.word(r.eax + 0x7dd850))
-            quads = 0x49bd30;
+        const u32 node = m.word(car + 0x714);
+        m.word(frameBase - 0x40, node);
+        queue = !m.word((((node << 2) + m.word(frameBase - 0x40)) << 4) + 0x7dd850);
     }
-    push(r.edx);
-    r.eax = 0x749a38;
-    r.edx = m.word(ebp - 0x18);
-    if (!callTo(quads))
-        return g.eax;
-    // the mirror's view: the band rebuilt (sub_4800a0) when it comes or goes
-    r.eax = 0;
-    r.edx = m.word(ebp - 0xc);
-    if (!callTo(0x422aa0))
-        return g.eax;
-    flags.logic(r.edx);
-    if (!r.edx)
-    {
-        flags.compare(r.eax, m.word(0x55d444));
-        if (r.eax != m.word(0x55d444))
-        {
-            m.word(0x55d444, r.eax);
-            r.eax = player();
-            if (!callTo(0x4800a0))
-                return g.eax;
-        }
-    }
-    // the layers, but in the top half of split screen with the other car's HUD off
-    r.ebx = m.word(ebp - 0xc);
-    bool layersOnly = false;
-    flags.compare(r.ebx, 1);
-    if (r.ebx == 1)
-    {
-        r.eax = m.word(ebp - 0x34);
-        flags.compare(m.word(r.eax + 0x9a4), 0);
-        if (!m.word(r.eax + 0x9a4))
-        {
-            r.eax = m.word(ebp - 0x3c) * 0x1a4;
-            flags.compare(gameSettings(app).hudAt(4 * 0x1a4 + r.eax).shown, 0);
-            layersOnly = gameSettings(app).hudAt(4 * 0x1a4 + r.eax).shown != 0;
-        }
-    }
-    if (!layersOnly)
-    {
-        if (!layers())
-            return g.eax;
-    }
+    const u32 quads = m.word(frameBase - 0x18);
+    if (queue)
+        wordCall<port::text::quadQueued>(app, 0x749a38u, quads, quads + 1, quads + 2, quads + 3);
     else
-        flags.logic8(0);  // test byte [0x7a3a58], 2: clear
+        wordCall<port::text::quadUnqueued>(app, 0x749a38u, quads, quads + 1, quads + 2, quads + 3);
+    // the mirror's view (0x422aa0, player 0's): the band rebuilt (0x4800a0) when it comes or goes, in row 0
+    const bool inside = carstate::insideView(app, 0u);
+    const u32 insideFlag = inside ? 1 : 0;
+    if (!m.word(frameBase - 0xc) && insideFlag != m.word(0x55d444))
+    {
+        m.word(0x55d444, insideFlag);
+        wordCall<hudBandOf>(app, player());
+    }
+    /* The layers, but in the top half of split screen while the bottom half's HUD is on (its car not in the pit, its
+     * layout shown): it draws them. */
+    const u32 seatRow = m.word(frameBase - 0xc);
+    bool theirs = false;
+    if (seatRow == 1)
+    {
+        const u32 theirCar = m.word(frameBase - 0x34);
+        if (!m.word(theirCar + 0x9a4))
+        {
+            const u32 theirRow = m.word(frameBase - 0x3c) * 0x1a4;
+            theirs = gameSettings(app).hudAt(4 * 0x1a4 + theirRow).shown != 0;
+        }
+    }
+    if (!theirs)
+        layers();
     finish();
-    return g.eax;
 }
 
-/* sub_4b7d30: the textures of the car at eax (edx the 3D shape's): the name
- * sub_439300 gives its model (0x6fd540, 108 bytes a model) copied to the
+}
+
+/* 0x4b7d30: the textures of the car at eax (edx the 3D shape's): the name
+ * 0x439300 gives its model (0x6fd540, 108 bytes a model) copied to the
  * stack; another car of the same model's (+0x220's +0x14) textures shared
- * through sub_4b7ba0, else loaded by sub_4b7a60 -- a pursuit car (model
+ * through 0x4b7ba0, else loaded by 0x4b7a60 -- a pursuit car (model
  * 0..0x31, not the cop) with the model's own palette at 0x6fd54c -- at 256
  * for the player's car and 128 for the rest (256 for all: the port's car
  * detail change); the player's shared to [0x55fe24] as well
  * when [0x55d000] is 1. */
-nfs::u32 carTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4b7d30's work for the car `car`, its 3D shape `shape`.
+void carTexturesOf(App* app, u32 car, u32 shape)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 car = g.eax, shape = g.edx;
-    // push ebx, ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0x108
-    const u32 frame = entry.esp - 20;
-    Calls out(app, ts, frame - 0x108);
-    auto leave = [&]() -> nfs::u32 { entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEsi | Entry::kEdi | Entry::kEbp); return g.eax; };
-    const u32 name = frame - 0x108;  // the model's name, on the frame for the loaders
+    // The model's name for load's vivModelLoaded and vivModelCopied.
+    char name[0x108] = {};
     auto isPlayer = [&]() { return car == m.word(gameSettings(app).localPlayer * 4 + 0x5efa48); };
     // port (the car detail change): every car at the player's texture size, not 128
     const u32 size = 256u;
-    if (!out.go<0x439300, load::prefixOf>(gameSettings(app).entryAt(m.word(car + 0x1f0) * 108).car))
-        return g.eax;
+    const u32 prefix = wordCall<load::prefixOf>(app, gameSettings(app).entryAt(m.word(car + 0x1f0) * 108).car);
     // the model's name, as the inline strcpy copies it
-    for (u32 k = 0;; ++k)
+    for (u32 k = 0; k < sizeof name - 1; ++k)
     {
-        const u8 c = m.byte(out.result() + k);
-        m.byte(name + k, c);
+        const u8 c = m.byte(prefix + k);
+        name[k] = char(c);
         if (!c)
             break;
     }
+    u32 textures;
     // a pursuit car with its own palette
-    const i32 model = i32(m.word(m.word(car + 0x220) + 0x14));
+    const i32 model = i32(placeAt<nfs::u32>(app, m.word(car + 0x220) + 0x14));
     if (model >= 0 && model <= 0x31 && !(m.byte(car + 0x200) & 0x20))
     {
-        out.push(shape);
-        if (!out.go<0x4b7a60, load::vivModelLoaded>(car, name, size, SETTINGS_ADDRESS(entries) + m.word(car + 0x1f0) * 108 + 0x20))
-            return g.eax;
+        textures = load::vivModelLoaded(app, car, name, size, SETTINGS_ADDRESS(entries) + m.word(car + 0x1f0) * 108 + 0x20, shape);
     }
     else
     {
@@ -8121,203 +5965,108 @@ nfs::u32 carTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         {
             const u32 other = m.word(k * 4 + 0x5efac8);
             if (m.word(other + 0x8a4)
-                && m.word(m.word(other + 0x220) + 0x14) == m.word(m.word(car + 0x220) + 0x14))
+                && placeAt<nfs::u32>(app, m.word(other + 0x220) + 0x14) == placeAt<nfs::u32>(app, m.word(car + 0x220) + 0x14))
             {
-                if (!out.go<0x4b7ba0, load::vivModelCopied>(other, name, shape))
-                    return g.eax;
-                m.word(car + 0x8a4, out.result());
-                return leave();
+                const u32 shared = load::vivModelCopied(app, other, name, shape);
+                m.word(car + 0x8a4, shared);
+                return;
             }
         }
-        out.push(shape);
-        if (!out.go<0x4b7a60, load::vivModelLoaded>(car, name, size, 0))
-            return g.eax;
+        textures = load::vivModelLoaded(app, car, name, size, 0, shape);
     }
-    m.word(car + 0x8a4, out.result());
+    m.word(car + 0x8a4, textures);
     if (!isPlayer() || m.word(0x55d000) != 1)
-        return leave();
-    if (!out.go<0x4b7ba0, load::vivModelCopied>(car, name, shape))
-        return g.eax;
-    m.word(0x55fe24, out.result());
-    leave();
-    return g.eax;
+        return;
+    const u32 shared = load::vivModelCopied(app, car, name, shape);
+    m.word(0x55fe24, shared);
 }
 
-/* sub_494cb0: the loading screen: the picture at eax (sub_4f09c0 into an
- * off-screen buffer, sub_4ef190/sub_4ead90/sub_4ef1b0 around it) drawn as 32x32
- * tiles (sub_4f2cb0's texture, sub_4d4080), each from floor to ceil
- * (sub_4f1c30, sub_4f2d78) of its corners scaled to the window (sub_4beb20's
- * size of 0x7cdac0 times [0x53bddc], [0x53bde0], [0x53bde8]) by sub_4d79b0;
+}
+
+/* 0x494cb0: the loading screen: the picture at eax scaled to the window
+ * (0x4beb20's size of 0x7cdac0 times [0x53bddc], [0x53bde0]) -- the port's
+ * one texture of it by one quad (0x4d79b0), not the code's 32x32 tiles;
  * then the "loading" text (string 0x18c) at its place and [0x79f280],
- * [0x79f284] set from its width (sub_4d1000) for the progress bar.  The
+ * [0x79f284] set from its width (0x4d1000) for the progress bar.  The
  * whole picture is fitted to 4:3 first (a port: loadingScreenFit). */
-nfs::u32 loadingScreen(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x494cb0's work for the picture `picture`.
+void loadingScreenOf(App* app, u32 picture)
+{
     // port (apply_loading_screen): the loading screen at 4:3
-    loadingScreenFit(app, ts, true);
+    loadingScreenFit(app, true);
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 picture = g.eax;
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x184; sub ebp, 0x82
-    const u32 ebp = entry.esp - 24 - 0x82;
-    Calls out(app, ts, entry.esp - 24 - 0x184);
-    // sub_4f1c30 (floor) and sub_4f2d78 (ceil) of the double the code pushes for them: what they leave on st(0);
-    // nullopt when the game stopped
-    auto floorOf = [&](double value) -> std::optional<double> {
-        const Kept kept(ts);
-        ts.sp = out.esp;
-        const nfs::Float whole = guest::direct<0x4f1c30, watcom::floored>(app, ts, nfs::Float(value));
-        if (ts.terminate)
-            return std::nullopt;
+    // 0x4f2d78 (ceil) of the double the code pushes for it: what it leaves on st(0)
+    auto ceilOf = [&](double value) {
+        const nfs::Float whole = crt::ceiled(app, nfs::Float(value));
         return double(whole);
     };
-    auto ceilOf = [&](double value) -> std::optional<double> {
-        const Kept kept(ts);
-        ts.sp = out.esp;
-        const nfs::Float whole = guest::direct<0x4f2d78, watcom::ceiled>(app, ts, nfs::Float(value));
-        if (ts.terminate)
-            return std::nullopt;
-        return double(whole);
+    // a value through __CHP and fistp
+    auto truncate = [&](double value) {
+        const nfs::Float whole = chopped(app, nfs::Float(value));
+        return u32(fp::toInteger<nfs::s32>(double(whole)));
     };
-    // a value through __CHP and fistp; nullopt when the game stopped
-    auto truncate = [&](double value) -> std::optional<u32> {
-        const std::optional<nfs::Float> whole = chopped(out, nfs::Float(value));
-        if (!whole)
-            return std::nullopt;
-        return u32(fp::toInteger<nfs::s32>(double(*whole)));
-    };
-    /* The calls hand on what the code has in eax, edx, ebx and ecx, stale values too: sub_4ef190
-     * and sub_4f09c0 pass them on to the functions they call, sub_4ef1b0 pushes eax, and the
-     * check compares those of sub_4d4080, sub_4d79b0 and sub_4ead90. */
-    // the window's rectangle (sub_4beb20 of 0x7cdac0) to the frame
-    const u32 rect = ebp + 0x42;
+    // the window's rectangle (0x4beb20 of 0x7cdac0)
+    u32 rect[4];
     m.word(0x79f288, 1);
-    out.push(rect + 0xc);
-    if (!out.go<0x4beb20, frontend::pause::readRect>(0x7cdac0, rect, rect + 4, rect + 8))
-        return g.eax;
+    frontend::pause::readRectTo(app, 0x7cdac0u, rect[0], rect[1], rect[2], rect[3]);
     // the picture's scale to the window
-    const double across = single(M::mul(fild32(m, rect + 8), m.load(0x53bddc)));
-    const double down = single(M::mul(fild32(m, rect + 0xc), m.load(0x53bde0)));
-    // the picture into a buffer of 32x32 tiles, 20 rows of 15
-    const u32 rows = 0x14, columns = 0xf;
-    if (!out.go<0x431bc0, collide::screenStates>() || !out.go<0x4ef190, frontend::eab::windowBitmapCreateDefault>(0x20, 0x20, 0x10, 0x10))
-        return g.eax;
-    const u32 tiles = out.result();
-    if (!out.go<0x4eada0, frontend::eaa::bitmapDrawInto>(tiles) || !out.go<0x4ef760, frontend::eab::colourPack>(0xff000000)
-        || !out.go<0x4ef1b0, frontend::eab::drawClearClip>(out.result())
-        || !out.go<0x4ef190, frontend::eab::windowBitmapCreateDefault>(0x280, 0x1e0, 0x10, 0x10))
-        return g.eax;
-    const u32 screen = out.result();
-    if (!out.go<0x4eada0, frontend::eaa::bitmapDrawInto>(screen)
-        || !out.go<0x4ef1b0, frontend::eab::drawClearClip>(m.byte(0x565010) == 8 ? 0xffu : 0u)
-        || !out.go<0x4f09c0, frontend::wata::blitDispatchAt>(picture, 0, 0))
-        return g.eax;
-    u32 edx = 0;  // as the code leaves it for sub_4ead90
-    for (u32 row = 0; i32(row) < i32(rows); ++row)
-        for (u32 column = 0; i32(column) < i32(columns); ++column)
-        {
-            const u32 texture = ebp - 2;  // sub_4f2cb0's on the frame
-            if (!out.go<0x4f2cb0, frontend::eab::shapeMoveWithSpot>(m.word(tiles + 0x20), row << 5, column << 5))
-                return g.eax;
-            out.push(0);
-            if (!out.go<0x4d4080, frontend::rende::loadShapeTexture>(0, m.word(tiles + 0x20), 0x20, texture))
-                return g.eax;
-            // the tile's corners: floor of its top left, ceil of its bottom right
-            const double D = m.loadDouble(0x53bde8);
-            const std::optional<double> firstFloor = floorOf(M::mul(M::mul(double(i32(row)), D), across));
-            if (!firstFloor)
-                return g.eax;
-            const double x = M::mul(double(i32(column)), D);
-            const std::optional<double> secondFloor = floorOf(M::mul(x, down));
-            if (!secondFloor)
-                return g.eax;
-            const double floorY = single(*firstFloor);  // fstp dword, read back by fld dword
-            const std::optional<double> firstCeil = ceilOf(M::mul(across, D));
-            if (!firstCeil)
-                return g.eax;
-            const double floorX = single(*secondFloor);
-            const std::optional<double> secondCeil = ceilOf(M::mul(down, D));
-            if (!secondCeil)
-                return g.eax;
-            const double ceilY = single(*firstCeil);
-            // the last ceil as it returned it, and the three stored before, each through __CHP in
-            // the order the code's fxch's take them, then stored by fistp
-            const double ceilX = *secondCeil;
-            out.push(0xffffffff);
-            const u32 eax = m.word(ebp + 2);
-            const double corners[4] = {ceilY, floorX, floorY, ceilX};
-            u32 whole[4];
-            for (int i = 0; i < 4; ++i)
-            {
-                const std::optional<u32> w = truncate(corners[i]);
-                if (!w)
-                    return g.eax;
-                whole[i] = *w;
-            }
-            out.push(whole[3]);
-            edx = whole[2];
-            if (!out.go<0x4d79b0, port::obj3d::drawLogoOf>(out.esp - 4, eax, edx, whole[1], whole[0]))
-                return g.eax;
-        }
-    if (!out.go<0x4eff00, frontend::eab::windowBitmapFree>(tiles) || !out.go<0x4ead90, frontend::eaa::bitmapDrawToScreen>() || !out.go<0x4eff00, frontend::eab::windowBitmapFree>(screen))
-        return g.eax;
+    const double across = single(M::mul(double(i32(rect[2])), m.load(0x53bddc)));
+    const double down = single(M::mul(double(i32(rect[3])), m.load(0x53bde0)));
+    wordCall<collide::screenStates>(app);
+    /* port: the picture one texture of its own, drawn whole by one quad over the window -- not
+     * drawn into a 16-bit screen of 640 by 480 and cut into 300 tiles of 32, each a texture and a
+     * quad of its own (port_thrash.cpp, pictureTexture, which takes every kind of shape). */
+    const u32 whole = port::driver::pictureTexture(app, picture);
+    if (whole != 0)
+    {
+        const double wide = ceilOf(M::mul(across, 640.0));
+        const double high = ceilOf(M::mul(down, 480.0));
+        const u32 width = truncate(wide);
+        const u32 height = truncate(high);
+        wordCall<port::obj3d::drawLogoOf>(app, whole, 0u, 0u, width, height, 0xffffffff);
+    }
+    else
+        SDL_Log("[ART] not a picture: the loading screen's, kind %02x", unsigned(m.byte(picture)));
     // the text: its size, "loading" at its place
-    if (!setTextScale(out, m.word(0x791b54)))
-        return g.eax;
+    setTextScale(app, m.word(0x791b54));
     m.word(0x561b34, 0xffffffff);
     m.word(0x561b3c, 0);
-    if (!out.go<0x4d1850, port::text::lineText>(out.esp - 4, 0x18c, 0))
-        return g.eax;
-    const u32 text = ebp - 0x102;
-    if (!sprintfAt(app, ts, g.ebp, out.esp - 12, text, 0x53bdd8, guest::Words({ out.result() })))
-        return g.eax;
+    const u32 loading = u32(wordCall<port::text::lineText>(app, 0x18c, 0));
+    char text[0x144];
+    crt::host::sprintf(app, text, 0x53bdd8, arena::Words({ loading }));
     const double textY = M::mul(down, m.load(0x53bdf0));
     const double textX = M::mul(across, m.load(0x53bdf4));
-    const std::optional<u32> y = truncate(textY);
-    if (!y)
-        return g.eax;
-    const std::optional<u32> x = truncate(textX);
-    if (!x)
-        return g.eax;
-    double drawnWidth;  // what the text's drawing leaves on the x87's top
-    {
-        const Kept kept(ts);
-        ts.sp = out.esp;
-        const port::text::WidthResult drawn = guest::direct<0x4d1000, port::text::textDrawn>(app, ts, out.esp - 4, text, i32(*x), i32(*y));
-        if (!drawn)
-            return g.eax;
-        g.eax = drawn->eax;
-        drawnWidth = double(drawn->value);
-    }
+    const u32 y = truncate(textY);
+    const u32 x = truncate(textX);
+    // what the text's drawing leaves on the x87's top
+    const port::text::Width drawn = port::text::host::textDrawn(app, text, i32(x), i32(y));
+    const double drawnWidth = double(drawn.value);
     // the progress bar: from the text's right edge, over [0x53bdfc] of the width
     const double scale = M::div(m.load(0x53bdfc), fild32(m, 0x7cdac8));
     m.store(0x79f284, drawnWidth);
     m.store(0x79f280, M::add(M::add(single(textX), m.load(0x79f284)), m.load(0x53bdf8)));
     m.store(0x79f280, M::mul(scale, m.load(0x79f280)));
-    if (!out.go<0x4d1340, port::text::fontsDrawn>(out.esp - 4))
-        return g.eax;
-    entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-    return g.eax;
+    wordCall<port::text::fontsDrawn>(app);
 }
 
-/* sub_4d0a10: the 2D picture at [0x56727c] (+4, +6 its width and height) made
+}
+
+/* 0x4d0a10: the 2D picture at [0x56727c] (+4, +6 its width and height) made
  * texture [0x840184] (44 bytes each from 0x83f6a8: its size twice, the THRASH
- * handle): one over 0x8000 pixels by sub_4d4080 at 256; else decoded
- * (sub_4d37a0, its format to [ebp-0x34]) and copied into a square of 64, 128
- * or 256 by its depth (sub_4d18b0: 8, 16 or 32 bits), cut or padded to it,
+ * handle): one over 0x8000 pixels by 0x4d4080 at 256; else decoded
+ * (0x4d37a0, its format to [frameBase-0x34]) and copied into a square of 64, 128
+ * or 256 by its depth (0x4d18b0: 8, 16 or 32 bits), cut or padded to it,
  * then THRASH_talloc and THRASH_tupdate. */
-nfs::u32 pictureTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4d0a10's work.
+void pictureTextureOf(App* app)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    // push ebx, ecx, edx, esi, edi, ebp; mov ebp, esp; sub esp, 0x34
-    const u32 frame = entry.esp - 24;
-    Calls out(app, ts, frame - 0x34);
-    auto leave = [&]() -> nfs::u32 {
-        entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEdx | Entry::kEsi | Entry::kEdi | Entry::kEbp);
-        return g.eax; };
     // the picture's width and height (+4, +6), read afresh each time: a copy may lie over them
     auto width = [&]() { return u32(i32(m.word(m.word(0x56727c) + 2)) >> 16); };
     auto height = [&]() { return u32(i32(m.word(m.word(0x56727c) + 4)) >> 16); };
@@ -8325,19 +6074,15 @@ nfs::u32 pictureTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     const u32 picture = m.word(0x56727c);
     if (i32((i32(m.word(picture + 4)) >> 16) * (i32(m.word(picture + 2)) >> 16)) > 0x8000)
     {
-        // a big one: sub_4d4080 at 256
-        out.push(3);
-        if (!out.go<0x4d4080, frontend::rende::loadShapeTexture>(0, picture, 0x100, 0x83f6a8 + m.word(0x840184) * 44))
-            return g.eax;
+        // a big one: 0x4d4080 at 256
+        wordCall<frontend::rendereffects::loadShapeTexture>(app, 0, picture, 0x100, 0x83f6a8 + m.word(0x840184) * 44, 3);
         const u32 texture = m.word(0x840184) * 44;
         app->getMemory<nfs::u16>(texture + 0x83f6aa) = 0x100;
         app->getMemory<nfs::u16>(texture + 0x83f6a8) = 0x100;
-        return leave();
+        return;
     }
-    // the format (sub_4d37a0's) and its flag on the frame, 3 and 1 till it sets them
-    const u32 format = frame - 0x34;
-    m.word(format, 3);
-    m.word(format + 4, 1);
+    // the format and its flag, 3 and 1 till port_shapes' shapeToPixelsOf sets them
+    u32 format = 3, formatFlag = 1;
     // its size: 64 or 128 when it fits, else 256
     u32 size = 0x100;
     if (half(picture + 4) < 0x40 && half(picture + 6) < 0x40)
@@ -8345,15 +6090,12 @@ nfs::u32 pictureTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     else if (half(m.word(0x56727c) + 4) < 0x80 && half(m.word(0x56727c) + 6) < 0x80)
         size = 0x80;
     const u32 bytes = ((size * size) << 2) + 0x14;
-    if (!out.go<kAllocate, ea::reserved>(0x540b90, bytes, 0))
-        return g.eax;
-    const u32 decoded = out.result();
-    if (!out.go<kAllocate, ea::reserved>(0x540b90, bytes, 0))
-        return g.eax;
-    const u32 square = out.result();
-    out.push(format);
-    if (!out.go<0x4d37a0, port::shapes::shapeToPixelsOf>(out.esp - 4, decoded, m.word(0x56727c), format + 4, 0) || !out.go<0x4d18b0, frontend::rende::formatBits>(m.word(format)))
-        return g.eax;
+    const u32 decodedBlock = wordCall<ea::reserved>(app, 0x540b90, bytes, 0);
+    const u32 decoded = decodedBlock;
+    const u32 squareBlock = wordCall<ea::reserved>(app, 0x540b90, bytes, 0);
+    const u32 square = squareBlock;
+    port::shapes::shapeToPixelsOf(app, decoded, m.word(0x56727c), &formatFlag, 0, &format);
+    const u32 depthBits = wordCall<frontend::rendereffects::formatBits>(app, format);
     /* The rows copied, `bytes` a pixel, from the decoded picture to the square, each min(size,
      * width) pixels, the square or the picture stepped past the rest. */
     auto copy = [&](u32 pixel) {
@@ -8384,7 +6126,7 @@ nfs::u32 pictureTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                 from += (across - size) * pixel;
         }
     };
-    const u32 depth = out.result();
+    const u32 depth = depthBits;
     if (depth == 0x10)
         copy(2);
     else if (depth == 8)
@@ -8393,65 +6135,47 @@ nfs::u32 pictureTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         copy(4);
     // the texture: its size, THRASH_talloc, THRASH_tupdate
     const u32 texture = m.word(0x840184) * 44;
-    out.push(0);
     app->getMemory<nfs::u16>(texture + 0x83f6aa) = nfs::u16(size);
-    out.push(0);
     app->getMemory<nfs::u16>(texture + 0x83f6a8) = nfs::u16(size);
-    out.push(m.word(format));
-    out.push(size);
-    out.push(size);
-    if (!out.driver<thrash::kThrashTAlloc, &port::driver::tAlloc>())
-        return g.eax;
-    const u32 handle = out.result();
-    out.push(0);
-    out.push(square + 0x10);
-    out.push(handle);
+    const u32 allocated = port::driver::tAlloc(app, size, size, format, 0, 0);
+    const u32 handle = allocated;
     m.word(m.word(0x840184) * 44 + 0x83f6ac, handle);
-    if (!out.driver<thrash::kThrashTUpdate, &port::driver::tUpdate>() || !out.go<0x4e1890, ea::purgeBlock>(decoded)
-        || !out.go<0x4e1890, ea::purgeBlock>(square))
-        return g.eax;
-    leave();
-    return g.eax;
+    port::driver::tUpdate(app, handle, square + 0x10, 0);
+    wordCall<ea::purgeBlock>(app, decoded);
+    wordCall<ea::purgeBlock>(app, square);
 }
 
-/* sub_4d3f50: a texture of ecx x ecx from the picture at eax (sub_4d37a0
+}
+
+/* 0x4d3f50: a texture of ecx x ecx from the picture at eax (0x4d37a0
  * decodes it, edx its palette, its format to [esp+4]): THRASH_talloc of its
  * width and height (the format 2 with flag 4 and the palette [0x563a84]),
  * THRASH_tupdate; the handle to eax, and at ebx the texture's corners inset
  * by half a texel ([0x549438] times its size): s, t at +8..+0x24, +0x28 0.
  * ret 4. */
-nfs::u32 squareTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x4d3f50's work: the picture `picture`, `palette` the word its conversion sets, the corners to `corners`, `asked` the side asked
+ * for, `formatWord` the format's stack word; the handle. */
+u32 squareTextureOf(App* app, u32 picture, u32* palette, u32 corners, u32 asked,
+                                   u32 formatWord)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 picture = g.eax, palette = g.edx, corners = g.ebx;
-    const u32 format = entry.esp + 4;  // the caller's word, sub_4d37a0's to write
-    // push esi, edi, ebp; mov ebp, esp; sub esp, 0x20
-    Calls out(app, ts, entry.esp - 12 - 0x20);
+    // The format's word, which port_shapes' shapeToPixelsOf writes.
+    u32 format = formatWord;
     // port: a picture of 512 a side or more at 512 (port_thrash.h)
-    const u32 side = u32(port::driver::texture512Side(i32(g.ecx), nfs::s16(app->getMemory<nfs::u16>(picture + 4))));
-    if (!out.driver<thrash::kThrashAbout, &port::driver::about>()
-        || !out.go<kAllocate, ea::reserved>(0x549434, ((side * side) << 2) + 0x14, 0))
-        return g.eax;
-    const u32 buffer = out.result();
-    out.push(format);
-    if (!out.go<0x4d37a0, port::shapes::shapeToPixelsOf>(out.esp - 4, buffer, picture, palette, side))
-        return g.eax;
-    const bool paletted = m.word(format) == 2;
-    out.push(0);
-    out.push(paletted ? 4 : 0);
-    out.push(m.word(format));
-    out.push(u32(i32(m.word(buffer + 4)) >> 16));
-    out.push(u32(i32(m.word(buffer + 2)) >> 16));
-    if (!out.driver<thrash::kThrashTAlloc, &port::driver::tAlloc>())
-        return g.eax;
-    const u32 handle = out.result();
-    out.push(paletted ? m.word(0x563a84) : 0);
-    out.push(buffer + 0x10);
-    out.push(handle);
-    if (!out.driver<thrash::kThrashTUpdate, &port::driver::tUpdate>())
-        return g.eax;
+    const u32 side = u32(port::driver::texture512Side(i32(asked), nfs::s16(app->getMemory<nfs::u16>(picture + 4))));
+    port::driver::about(app);
+    const u32 block = wordCall<ea::reserved>(app, 0x549434, ((side * side) << 2) + 0x14, 0);
+    const u32 buffer = block;
+    port::shapes::shapeToPixelsOf(app, buffer, picture, palette, i32(side), &format);
+    const bool paletted = format == 2;
+    const u32 allocated = port::driver::tAlloc(
+        app, u32(i32(m.word(buffer + 2)) >> 16), u32(i32(m.word(buffer + 4)) >> 16), format,
+        paletted ? 4u : 0u, 0u);
+    const u32 handle = allocated;
+    port::driver::tUpdate(app, handle, buffer + 0x10, paletted ? m.word(0x563a84) : 0);
     // the corners half a texel in, each a float
     const double half = m.load(0x549438);
     const u32 s0 = asBits(float(M::div(1.0, M::mul(double(nfs::s16(app->getMemory<nfs::u16>(buffer + 4))), half))));
@@ -8467,32 +6191,30 @@ nfs::u32 squareTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     m.word(corners + 0x20, s0);
     m.word(corners + 0x24, t1);
     m.byte(corners + 0x28, 0);
-    if (!out.go<0x4e1890, ea::purgeBlock>(buffer))
-        return g.eax;
-    g.eax = handle;  // a caller reads eax
-    entry.restore(ts, Entry::kEsi | Entry::kEdi | Entry::kEbp, 4);
-    return g.eax;
+    wordCall<ea::purgeBlock>(app, buffer);
+    return handle;  // a caller reads the result
 }
 
-/* sub_4d41a0: the paletted picture at eax as a texture into the record at
+}
+
+/* 0x4d41a0: the paletted picture at eax as a texture into the record at
  * edx (+0, +2 its size, +4 the THRASH handle, +8..+0x24 its corners' s, t,
- * +0x28 flags): resized to a power of two (sub_4d4120, sub_4d1ce0), its
- * 1555 palette (sub_4fd1c0) to ARGB at palette [0x563a98] of 0x8401a0 (400
- * of 1 KB, round robin); then with sub_4f24e0's name in sub_4e0820's list
- * ("0x54943c") expanded to 16 bits (sub_4d3380, format 7), else paletted
+ * +0x28 flags): resized to a power of two (0x4d4120, 0x4d1ce0), its
+ * 1555 palette (0x4fd1c0) to ARGB at palette [0x563a98] of 0x8401a0 (400
+ * of 1 KB, round robin); then with 0x4f24e0's name in 0x4e0820's list
+ * ("0x54943c") expanded to 16 bits (0x4d3380, format 7), else paletted
  * (format 2 with flag 4). */
-nfs::u32 paletteTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+// 0x4d41a0's work for the picture `picture`, the record `record`.
+void paletteTextureOf(App* app, u32 picture, u32 record)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 picture = g.eax, record = g.edx;
-    // push ebx, ecx, esi, edi, ebp; mov ebp, esp; sub esp, 0x1c
-    const u32 frame = entry.esp - 20;
-    Calls out(app, ts, frame - 0x1c);
+    // The alpha flag port_shapes' pixelsConverted8 writes.
+    u32 flag = 0;
     auto half = [&](u32 at) { return nfs::u16(app->getMemory<nfs::u16>(at)); };
     auto putHalf = [&](u32 at, nfs::u16 value) { app->getMemory<nfs::u16>(at) = value; };
-    auto leave = [&]() -> nfs::u32 { entry.restore(ts, Entry::kEbx | Entry::kEcx | Entry::kEsi | Entry::kEdi | Entry::kEbp); return g.eax; };
     // the record: the picture's size, its corners 0..1
     putHalf(record, half(picture + 4));
     const nfs::u16 tall = half(picture + 6);
@@ -8502,22 +6224,15 @@ nfs::u32 paletteTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         m.word(record + 8 + 4 * k, corners[k]);
     m.byte(record + 0x29, 0);
     putHalf(record + 2, tall);
-    if (!out.go<0x4d4120, frontend::rende::fitPowerOfTwo>(u32(i32(m.word(picture + 4)) >> 16), u32(i32(m.word(picture + 2)) >> 16)))
-        return g.eax;
+    const u32 fitted = wordCall<frontend::rendereffects::fitPowerOfTwo>(app, u32(i32(m.word(picture + 4)) >> 16), u32(i32(m.word(picture + 2)) >> 16));
     // resized to that
-    const u32 size = out.result();
-    out.push(frame - 0x14);  // a word on the frame for sub_4d1ce0
-    out.push(size);
-    out.push(size);
-    if (!out.go<0x4d1ce0, port::shapes::pixelsConverted8>(picture + 0x10, picture + 0x10, u32(i32(m.word(picture + 2)) >> 16),
-                                                          u32(i32(m.word(picture + 4)) >> 16)))
-        return g.eax;
+    const u32 size = fitted;
+    port::shapes::pixelsConverted8(app, picture + 0x10, picture + 0x10, i32(m.word(picture + 2)) >> 16, i32(m.word(picture + 4)) >> 16, i32(size), i32(size), &flag);
     putHalf(record, nfs::u16(size));
     putHalf(record + 2, nfs::u16(size));
-    if (!out.go<0x4fd1c0, frontend::watb::shapeClut>(picture))
-        return g.eax;
+    const u32 clut = wordCall<frontend::eashapes::shapeClut>(app, picture);
     // the palette: 1555 to ARGB, alpha 0 or 0xff, into the round robin's slot
-    const u32 from = out.result() + 0x10;
+    const u32 from = clut + 0x10;
     for (u32 k = 0; k < 0x100; ++k)
     {
         const u32 alpha = (m.byte(from + k * 2 + 1) & 0x80) ? 0xff : 0;
@@ -8526,99 +6241,69 @@ nfs::u32 paletteTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         const u32 blue = half(from + k * 2) & 0x1f;
         m.word((m.word(0x563a98) << 10) + k * 4 + 0x8401a0, (green << 8) | (alpha << 24) | (red << 16) | (blue << 3));
     }
-    if (!out.go<0x4f24e0, frontend::eab::shapeFindHotspot>(picture))
-        return g.eax;
-    bool expand = out.result() != 0;
+    const u32 name = wordCall<frontend::ealibrary::shapeFindHotspot>(app, picture);
+    bool expand = name != 0;
     if (expand)
     {
-        if (!out.go<0x4e0820, watcom::clib::strstr>(out.result(), 0x54943c))
-            return g.eax;
-        expand = out.result() != 0;
+        const u32 listed = wordCall<crt::strstr>(app, name, 0x54943c);
+        expand = listed != 0;
     }
     if (expand)
     {
         // expanded to 16 bits through the palette
         const u32 pixels = u32(half(record)) * u32(half(record + 2));
         m.byte(record + 0x28, m.byte(record + 0x28) | 6);
-        if (!out.go<kAllocate, ea::reserved>(0x549434, pixels * 2, 0x10))
-            return g.eax;
-        const u32 buffer = out.result();
-        if (!out.go<0x4d3380, frontend::rende::expandPalettedShape>(picture, buffer, 0x8401a0 + (m.word(0x563a98) << 10)))
-            return g.eax;
-        out.push(0);
-        out.push(0);
-        out.push(7);
-        out.push(half(record + 2));
-        out.push(half(record));
-        if (!out.driver<thrash::kThrashTAlloc, &port::driver::tAlloc>())
-            return g.eax;
-        out.push(0);
-        out.push(buffer);
-        out.push(out.result());
-        m.word(record + 4, out.result());
-        if (!out.driver<thrash::kThrashTUpdate, &port::driver::tUpdate>() || !out.go<0x4e1890, ea::purgeBlock>(buffer))
-            return g.eax;
-        return leave();
+        const u32 block = wordCall<ea::reserved>(app, 0x549434, pixels * 2, 0x10);
+        const u32 buffer = block;
+        wordCall<frontend::rendereffects::expandPalettedShape>(app, picture, buffer, 0x8401a0 + (m.word(0x563a98) << 10));
+        const u32 handle = port::driver::tAlloc(app, half(record), half(record + 2), 7, 0, 0);
+        m.word(record + 4, handle);
+        port::driver::tUpdate(app, handle, buffer, 0);
+        wordCall<ea::purgeBlock>(app, buffer);
+        return;
     }
     // paletted
-    out.push(0);
-    out.push(4);
-    out.push(2);
-    out.push(half(record + 2));
+    const u32 height = half(record + 2);
     const u8 flags = m.byte(record + 0x28) | 0x10;
-    out.push(half(record));
+    const u32 width = half(record);
     m.byte(record + 0x28, flags);
-    if (!out.driver<thrash::kThrashTAlloc, &port::driver::tAlloc>())
-        return g.eax;
-    m.word(record + 4, out.result());
-    out.push((m.word(0x563a98) << 10) + 0x8401a0);
-    out.push(picture + 0x10);
-    out.push(m.word(record + 4));
-    if (!out.driver<thrash::kThrashTUpdate, &port::driver::tUpdate>())
-        return g.eax;
+    const u32 handle = port::driver::tAlloc(app, width, height, 2, 4, 0);
+    m.word(record + 4, handle);
+    port::driver::tUpdate(app, m.word(record + 4), picture + 0x10, (m.word(0x563a98) << 10) + 0x8401a0);
     m.word(0x563a98, m.word(0x563a98) + 1);
     if (i32(m.word(0x563a98)) >= 0x190)
         m.word(0x563a98, 0);
-    leave();
-    return g.eax;
 }
 
-/* sub_4d4580: a piece of the picture at eax -- from x ecx, y [esp+4], at
- * most 256 pixels each way, ebx its format (sub_4d18b0 its bits) -- as a
+}
+
+/* 0x4d4580: a piece of the picture at eax -- from x ecx, y [esp+4], at
+ * most 256 pixels each way, ebx its format (0x4d18b0 its bits) -- as a
  * texture of 256 x 256 for the record at edx: the rows copied into a new
  * buffer 256 pixels wide; a piece narrower or shorter than 256 is also laid
- * out as bars at 0x792090 ([0x792310] of them, 36 bytes each, sub_4d4440 with
+ * out as bars at 0x792090 ([0x792310] of them, 36 bytes each, 0x4d4440 with
  * [esp+8]) where the cabin's strip has room ([0x8b441c] up to [0x8b4418]);
  * then THRASH_talloc (format 2 with the palette [0x563a84]), THRASH_tupdate
  * and the record's corners (+8..+0x24 by [0x549450], [0x549454], +0x28 4).
- * eax 1 when no texture could be had, else 0.  ret 8. */
-nfs::u32 pieceTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * The result 1 when no texture could be had, else 0.  ret 8. */
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x4d4580's work: the picture `picture`, the record `record`, the format `format`, x `x`, y `y` and the bars'
+ * argument `barArgument` (its two stack words).  The result 1 when no texture could be had, else 0: a caller reads it. */
+u32 pieceTextureOf(App* app, u32 picture, u32 record, u32 format, u32 x, u32 y,
+                                  u32 barArgument)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 picture = g.eax, record = g.edx, format = g.ebx, x = g.ecx;
-    const u32 y = m.word(entry.esp + 4), barArgument = m.word(entry.esp + 8);
-    // push esi, edi, ebp; mov ebp, esp; sub esp, 0x48
-    Calls out(app, ts, entry.esp - 12 - 0x48);
-    // eax 1 when no texture could be had, else 0: a caller reads it
-    auto leave = [&](u32 result) -> nfs::u32 {
-        g.eax = result;
-        entry.restore(ts, Entry::kEsi | Entry::kEdi | Entry::kEbp, 8);
-        return g.eax;
-    };
     // n / 8 toward 0 (sar, shl, sbb, sar)
     auto eighth = [](u32 n) { return u32(i32(n + (u32(i32(n) >> 31) & 7)) >> 3); };
-    // a value through __CHP and fistp; nullopt when the game stopped
-    auto truncate = [&](double value) -> std::optional<u32> {
-        const std::optional<nfs::Float> whole = chopped(out, nfs::Float(value));
-        if (!whole)
-            return std::nullopt;
-        return u32(fp::toInteger<nfs::s32>(double(*whole)));
+    // a value through __CHP and fistp
+    auto truncate = [&](double value) {
+        const nfs::Float whole = chopped(app, nfs::Float(value));
+        return u32(fp::toInteger<nfs::s32>(double(whole)));
     };
-    if (!out.go<0x4d18b0, frontend::rende::formatBits>(format))
-        return g.eax;
-    const u32 bits = out.result();
+    const u32 formatBits = wordCall<frontend::rendereffects::formatBits>(app, format);
+    const u32 bits = formatBits;
     // where the piece starts, its size to 256 (each a float)
     const u32 wide = u32(i32(m.word(picture + 2)) >> 16);
     u32 from = picture + 0x10 + eighth(y * wide * bits);
@@ -8629,18 +6314,17 @@ nfs::u32 pieceTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     const u32 pieceHeight = i32(high - y) > 0x100 ? 0x100 : high - y;
     const double rowBytes = M::mul(M::mul(double(i32(bits)), across), m.load(0x549448));
     const double down = single(double(i32(pieceHeight)));
-    const std::optional<u32> rowSize = truncate(rowBytes);
-    if (!rowSize || !out.go<kAllocate, ea::reserved>(0x549434, 0x40000, 0))
-        return g.eax;
-    const u32 buffer = out.result();
+    const u32 rowSize = truncate(rowBytes);
+    const u32 block = wordCall<ea::reserved>(app, 0x549434, 0x40000, 0);
+    const u32 buffer = block;
     // the rows: rep movsd, rep movsb, the destination 256 pixels on
     u32 to = buffer;
     for (u32 row = 0; fcomBelow(double(i32(row)), down); ++row)
     {
         u32 source = from, target = to;
-        for (u32 n = *rowSize >> 2; n; --n, target += 4, source += 4)
+        for (u32 n = rowSize >> 2; n; --n, target += 4, source += 4)
             m.word(target, m.word(source));
-        for (u32 n = *rowSize & 3; n; --n, ++target, ++source)
+        for (u32 n = rowSize & 3; n; --n, ++target, ++source)
             m.byte(target, m.byte(source));
         to += eighth(bits << 8);
         from += eighth((u32(i32(m.word(picture + 2)) >> 16)) * bits);
@@ -8658,27 +6342,22 @@ nfs::u32 pieceTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             // narrow and short: beside the strip, as wide as fits
             const u32 strip = m.word(0x8b441c);
             const u32 at = bar(m.word(0x792310));
-            const std::optional<u32> width = truncate(across);
-            if (!width)
-                return g.eax;
+            const u32 width = truncate(across);
             m.word(at + 0x792090, record);
             const double rest = single(M::sub(K, across));
-            m.word(at + 0x792098, *width);
+            m.word(at + 0x792098, width);
             m.word(at + 0x7920a0, m.word(0x8b441c));
             const u32 room = m.word(0x8b4418) - strip;
             m.word(at + 0x79209c, 0);
             m.word(at + 0x7920a4, 0);
             const double roomFloat = single(double(i32(room)));
-            const std::optional<u32> height = truncate(fcomBelow(rest, roomFloat) ? rest : roomFloat);
-            if (!height)
-                return g.eax;
+            const u32 height = truncate(fcomBelow(rest, roomFloat) ? rest : roomFloat);
             const u32 next = bar(m.word(0x792310));
-            m.word(next + 0x7920a8, *height);
+            m.word(next + 0x7920a8, height);
             m.word(next + 0x7920ac, 0x100);
             m.word(next + 0x792094, 0x100);
             m.word(next + 0x7920b0, 0);
-            if (!out.go<0x4d4440, frontend::rende::copyCabinBar>(m.word(0x792310), barArgument, buffer))
-                return g.eax;
+            wordCall<frontend::rendereffects::copyCabinBar>(app, m.word(0x792310), barArgument, buffer);
             const double left = M::sub(K, across);
             const u32 count = m.word(0x792310) + 1;
             const double stripStart0 = fild32(m, 0x8b441c);
@@ -8693,26 +6372,21 @@ nfs::u32 pieceTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             if (fcomBelow(across, K))
             {
                 // narrow, tall: its whole height
-                const std::optional<u32> width = truncate(across);
-                if (!width)
-                    return g.eax;
+                const u32 width = truncate(across);
                 m.word(at + 0x7920a0, strip);
                 const double roomFloat = single(double(i32(room)));
                 m.word(at + 0x792090, record);
                 m.word(at + 0x79209c, 0);
-                m.word(at + 0x792098, *width);
+                m.word(at + 0x792098, width);
                 const double rest = single(M::sub(K, across));
                 m.word(at + 0x7920a4, 0);
-                const std::optional<u32> height = truncate(fcomBelow(rest, roomFloat) ? rest : roomFloat);
-                if (!height)
-                    return g.eax;
+                const u32 height = truncate(fcomBelow(rest, roomFloat) ? rest : roomFloat);
                 const u32 next = bar(m.word(0x792310));
-                m.word(next + 0x7920a8, *height);
+                m.word(next + 0x7920a8, height);
                 m.word(next + 0x7920ac, 0x100);
                 m.word(next + 0x7920b0, 0);
                 m.word(next + 0x792094, 0x100);
-                if (!out.go<0x4d4440, frontend::rende::copyCabinBar>(m.word(0x792310), barArgument, buffer))
-                    return g.eax;
+                wordCall<frontend::rendereffects::copyCabinBar>(app, m.word(0x792310), barArgument, buffer);
                 const double left = M::sub(K, across);
                 const u32 count = m.word(0x792310) + 1;
                 const double stripStart0 = fild32(m, 0x8b441c);
@@ -8724,57 +6398,39 @@ nfs::u32 pieceTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                 // wide, short: lying on its side
                 m.word(at + 0x7920a0, strip);
                 m.word(at + 0x792090, record);
-                const std::optional<u32> height = truncate(down);
-                if (!height)
-                    return g.eax;
+                const u32 height = truncate(down);
                 m.word(at + 0x7920a4, 0);
                 m.word(at + 0x792098, 0);
-                m.word(at + 0x79209c, *height);
+                m.word(at + 0x79209c, height);
                 const u32 widthLimit = i32(room) > 0x100 ? 0x100 : room;
                 const u32 next = bar(m.word(0x792310));
                 const double rest = single(M::sub(K, down));
-                const std::optional<u32> width = truncate(rest);
-                if (!width)
-                    return g.eax;
+                const u32 width = truncate(rest);
                 m.word(next + 0x7920a8, widthLimit);
                 m.word(next + 0x7920b0, 1);
                 m.word(next + 0x792094, 0x100);
-                m.word(next + 0x7920ac, *width);
-                if (!out.go<0x4d4440, frontend::rende::copyCabinBar>(m.word(0x792310), barArgument, buffer))
-                    return g.eax;
+                m.word(next + 0x7920ac, width);
+                wordCall<frontend::rendereffects::copyCabinBar>(app, m.word(0x792310), barArgument, buffer);
                 const double stripStart0 = fild32(m, 0x8b441c);
                 m.word(0x792310, m.word(0x792310) + 1);
                 stripStart = M::add(stripStart0, rest);
             }
         }
         // fstp st(1), the strip dropped: the strip's new start, through __CHP
-        const std::optional<u32> start = truncate(stripStart);
-        if (!start)
-            return g.eax;
-        m.word(0x8b441c, *start);
+        const u32 start = truncate(stripStart);
+        m.word(0x8b441c, start);
     }
     // the texture
     const bool paletted = format == 2;
-    out.push(0);
-    out.push(paletted ? 4 : 0);
-    out.push(format);
-    out.push(0x100);
-    out.push(0x100);
-    if (!out.driver<thrash::kThrashTAlloc, &port::driver::tAlloc>())
-        return g.eax;
-    const u32 handle = out.result();
+    const u32 allocated = port::driver::tAlloc(app, 0x100, 0x100, format, paletted ? 4 : 0, 0);
+    const u32 handle = allocated;
     m.word(record + 4, handle);
     if (!handle)
     {
-        if (out.go<0x4e1890, ea::purgeBlock>(buffer))
-            leave(1);
-        return g.eax;
+        wordCall<ea::purgeBlock>(app, buffer);
+        return 1;
     }
-    out.push(paletted ? m.word(0x563a84) : 0);
-    out.push(buffer);
-    out.push(handle);
-    if (!out.driver<thrash::kThrashTUpdate, &port::driver::tUpdate>())
-        return g.eax;
+    port::driver::tUpdate(app, handle, buffer, paletted ? m.word(0x563a84) : 0);
     // its corners: half a texel in, out to the piece's size over 256
     const double scale = m.load(0x549450);
     const double s1 = M::mul(across, scale);
@@ -8791,37 +6447,33 @@ nfs::u32 pieceTexture(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     m.word(record + 0x1c, t);
     m.word(record + 0x24, t);
     m.byte(record + 0x28, 4);
-    if (out.go<0x4e1890, ea::purgeBlock>(buffer))
-        leave(0);
-    return g.eax;
+    wordCall<ea::purgeBlock>(app, buffer);
+    return 0;
 }
 
-/* sub_4d4ae0: a picture as cabin textures -- eax a compressed picture (or 0
+}
+
+/* 0x4d4ae0: a picture as cabin textures -- eax a compressed picture (or 0
  * for edx, uncompressed, with ebx), ecx the records (44 bytes each) and
  * [esp+4] its format, [esp+8] where its piece of 256 x 256 goes.  The picture
- * at edx/ebx (sub_4ef1e0 unpacks both) gives the cabin's size ([0x792300..
- * 0x79230c]); pieces of 256 x 256 become textures through sub_4d4580, and the
+ * at edx/ebx (0x4ef1e0 unpacks both) gives the cabin's size ([0x792300..
+ * 0x79230c]); pieces of 256 x 256 become textures through 0x4d4580, and the
  * rest of the cabin's strip ([0x8b441c] up to [0x8b4418], [0x8b4414] high) is
- * packed, as bars at 0x792090 (sub_4d4440), into one square texture of the
+ * packed, as bars at 0x792090 (0x4d4440), into one square texture of the
  * least power of two that holds it: THRASH_talloc, THRASH_tupdate.  eax the
  * number of records used, 0 when a texture could not be had.  ret 8. */
-nfs::u32 cabinTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+namespace
 {
-    const RegisterImage image(args);
+
+/* 0x4d4ae0's work: the compressed picture `compressed` (or 0), the plain ones `plain`, `plainSecond`, the records
+ * `records`, `formatWord` the format's stack word and `first` the piece's address (its two stack words).  The result 0 when
+ * a texture could not be had, else the records used: a caller reads it. */
+u32 cabinTexturesOf(App* app, u32 compressed, u32 plain, u32 plainSecond, u32 records,
+                                   u32 formatWord, u32* first)
+{
     const Memory m{app};
-    const Entry entry(ts);
-    const u32 compressed = g.eax, plain = g.edx, plainSecond = g.ebx, records = g.ecx;
-    const u32 format = entry.esp + 4;  // the caller's word, sub_4d37a0's to write
-    const u32 first = m.word(entry.esp + 8);
-    // push esi, edi, ebp; mov ebp, esp; sub esp, 0x48
-    const u32 frame = entry.esp - 12;
-    Calls out(app, ts, frame - 0x48);
-    // eax 0 when a texture could not be had, else the records used: a caller reads it
-    auto leave = [&](u32 result) -> nfs::u32 {
-        g.eax = result;
-        entry.restore(ts, Entry::kEsi | Entry::kEdi | Entry::kEbp, 8);
-        return g.eax;
-    };
+    // The format's word and the alpha flag, which port_shapes' shapeToPixelsOf writes.
+    u32 format = formatWord, flag = 0;
     auto half = [](u32 v) { return u32(i32(v) >> 16); };
     auto less = [](u32 a, u32 b) { return i32(a) < i32(b); };
     auto least = [&](u32 a, u32 b) { return less(a, b) ? a : b; };
@@ -8840,17 +6492,15 @@ nfs::u32 cabinTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     u32 second;
     if (compressed)
     {
-        if (!out.go<0x4ef1e0, frontend::eab::shapeFileFind>(compressed, plain))
-            return g.eax;
-        m.word(first, out.result());
-        if (!out.go<0x4ef1e0, frontend::eab::shapeFileFind>(compressed, plainSecond))
-            return g.eax;
-        second = out.result();
+        const u32 found = wordCall<frontend::ealibrary::shapeFileFind>(app, compressed, plain);
+        *first = found;
+        const u32 foundSecond = wordCall<frontend::ealibrary::shapeFileFind>(app, compressed, plainSecond);
+        second = foundSecond;
     }
     else
     {
         second = plainSecond;
-        m.word(first, plain);
+        *first = plain;
     }
     // the cabin
     m.word(0x792300, half(m.word(second + 6)));
@@ -8858,20 +6508,15 @@ nfs::u32 cabinTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     m.word(0x792304, u32(i32(m.word(second + 0xc) << 20) >> 20));
     m.word(0x792308, u32(i32(m.word(second + 0xc) << 4) >> 20));
     // buffers for both pictures, unpacked
-    const u32 shape = m.word(first);
-    if (!out.go<kAllocate, ea::reserved>(0x549434, ((half(m.word(shape + 2)) * half(m.word(shape + 4))) << 2) + 0x14, 0))
-        return g.eax;
-    const u32 pieces = out.result();
-    if (!out.go<kAllocate, ea::reserved>(0x549434, ((half(m.word(second + 2)) * half(m.word(second + 4))) << 2) + 0x14, 0))
-        return g.eax;
-    const u32 strip = out.result();
-    const u32 flag = frame - 0x48;  // sub_4d37a0's on the frame
-    out.push(format);
-    if (!out.go<0x4d37a0, port::shapes::shapeToPixelsOf>(out.esp - 4, pieces, m.word(first), flag, 0))
-        return g.eax;
-    out.push(format);
-    if (!out.go<0x4d37a0, port::shapes::shapeToPixelsOf>(out.esp - 4, strip, second, flag, 0))
-        return g.eax;
+    const u32 shape = *first;
+    const u32 piecesBlock =
+        wordCall<ea::reserved>(app, 0x549434, ((half(m.word(shape + 2)) * half(m.word(shape + 4))) << 2) + 0x14, 0);
+    const u32 pieces = piecesBlock;
+    const u32 stripBlock =
+        wordCall<ea::reserved>(app, 0x549434, ((half(m.word(second + 2)) * half(m.word(second + 4))) << 2) + 0x14, 0);
+    const u32 strip = stripBlock;
+    port::shapes::shapeToPixelsOf(app, pieces, *first, &flag, 0, &format);
+    port::shapes::shapeToPixelsOf(app, strip, second, &flag, 0, &format);
     m.word(0x792310, 0);
     m.word(0x8b441c, 0);
     m.word(0x8b4418, half(m.word(second + 2)));
@@ -8880,21 +6525,18 @@ nfs::u32 cabinTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     for (u32 x = 0; less(x, half(m.word(pieces + 2))); x += 0x100)
         for (u32 y = 0; less(y, half(m.word(pieces + 4))); y += 0x100)
         {
-            out.push(strip);
-            out.push(y);
             const u32 record = used * 44 + records;
             ++used;
-            if (!out.go<0x4d4580, render::pieceTextureMade>(pieces, record, m.word(format), x))
-                return g.eax;
-            if (out.result())
+            const u32 refused =
+                wordCall<render::pieceTextureMade>(app, pieces, record, format, x, y, strip);
+            if (refused)
             {
-                if (out.go<0x4e1890, ea::purgeBlock>(strip) && out.go<0x4e1890, ea::purgeBlock>(pieces))
-                    leave(0);
-                return g.eax;
+                wordCall<ea::purgeBlock>(app, strip);
+                wordCall<ea::purgeBlock>(app, pieces);
+                return 0;
             }
         }
-    if (!out.go<0x4e1890, ea::purgeBlock>(pieces))
-        return g.eax;
+    wordCall<ea::purgeBlock>(app, pieces);
     // the strip's area, and the least square of 16 << n holding it
     u32 area = (m.word(0x8b4414) - 0x100) * m.word(0x8b4418);
     if (less(m.word(0x8b441c), m.word(0x8b4418)))
@@ -8902,9 +6544,8 @@ nfs::u32 cabinTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     u32 side = 0x10;
     while (less(side * side, area))
         side += side;
-    if (!out.go<kAllocate, ea::reserved>(0x549434, (side * side) << 2, 0))
-        return g.eax;
-    const u32 square = out.result();
+    const u32 squareBlock = wordCall<ea::reserved>(app, 0x549434, (side * side) << 2, 0);
+    const u32 square = squareBlock;
     // the part 256 high above: bars down each column of the square
     const u32 step = least(side, m.word(0x8b4418));
     u32 right;  // [0x8b4418] as the loop's test last read it
@@ -8919,8 +6560,7 @@ nfs::u32 cabinTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             m.word(at + 0x7920ac, least(tall, m.word(0x8b4414) - y));
             m.word(at + 0x7920b0, 0);
             m.word(at + 0x792094, side);
-            if (!out.go<0x4d4440, frontend::rende::copyCabinBar>(count, strip, square))
-                return g.eax;
+            wordCall<frontend::rendereffects::copyCabinBar>(app, count, strip, square);
             m.word(0x792310, m.word(0x792310) + 1);
             if (less(tall, step))
                 fullHeight += tall;
@@ -8945,8 +6585,7 @@ nfs::u32 cabinTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
                 m.word(at + 0x7920ac, height);
                 m.word(at + 0x792094, side);
                 m.word(at + 0x7920b0, 0);
-                if (!out.go<0x4d4440, frontend::rende::copyCabinBar>(count, strip, square))
-                    return g.eax;
+                wordCall<frontend::rendereffects::copyCabinBar>(app, count, strip, square);
                 m.word(0x792310, m.word(0x792310) + 1);
                 if (less(high, wide))
                     fullHeight += high;
@@ -8958,306 +6597,257 @@ nfs::u32 cabinTextures(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
     }
     // the square's texture, in the next record
     const u32 record = records + used * 44;
-    const u32 kind = m.word(format);
+    const u32 kind = format;
     const bool paletted = kind == 2;
-    out.push(0);
-    out.push(paletted ? 4 : 0);
-    out.push(kind);
-    out.push(side);
-    out.push(side);
-    if (!out.driver<thrash::kThrashTAlloc, &port::driver::tAlloc>())
-        return g.eax;
-    const u32 handle = out.result();
+    const u32 allocated = port::driver::tAlloc(app, side, side, kind, paletted ? 4 : 0, 0);
+    const u32 handle = allocated;
     m.word(record + 4, handle);
-    auto drop = [&]() { return out.go<0x4e1890, ea::purgeBlock>(square) && out.go<0x4e1890, ea::purgeBlock>(strip); };
+    auto drop = [&]() {
+        wordCall<ea::purgeBlock>(app, square);
+        wordCall<ea::purgeBlock>(app, strip);
+    };
     if (!handle)
     {
-        if (drop())
-            leave(0);
-        return g.eax;
+        drop();
+        return 0;
     }
-    out.push(paletted ? m.word(0x563a84) : 0);
-    out.push(square);
-    out.push(handle);
-    if (out.driver<thrash::kThrashTUpdate, &port::driver::tUpdate>() && drop())
-        leave(used);
-    return g.eax;
+    port::driver::tUpdate(app, handle, square, paletted ? m.word(0x563a84) : 0);
+    drop();
+    return used;
 }
 
 }
 
 }
 
+}
 
 namespace nfs3hp
 {
 namespace render
 {
 
-namespace
+/* The functions of native_render.h: each runs its typed core. */
+u32 viewDistancesSet(nfs::App* app)
 {
-
-/* The one place the typed cores of native_render.h meet the registers: a thunk run with `registers` in eax,
- * edx, ebx and ecx in turn, esi `list` when given and `stack` words on the stack; what it leaves in eax, nullopt
- * when the game stopped.  Without stack words the thunk pops the return address's slot guest::direct leaves
- * under esp; with them that slot is taken back, so the words lie where a call's push puts them, and given again. */
-std::optional<u32> runAsThunk(nfs::App* app, nfs::ThreadState& ts,
-                                nfs::u32 (*thunk)(nfs::App*, nfs::ThreadState&, nfs::Args&),
-                                std::initializer_list<u32> registers, std::initializer_list<u32> stack = {},
-                                const u32* list = nullptr)
-{
-    u32* const into[] = {&g.eax, &g.edx, &g.ebx, &g.ecx};
-    unsigned i = 0;
-    for (const u32 value : registers)
-        *into[i++] = value;
-    if (list)
-        g.esi = *list;
-    if (stack.size() == 0)
-    {
-        thunk(app, ts, g);
-    }
-    else
-    {
-        ts.sp += 4;
-        const u32 esp = ts.sp;
-        u32 slot = esp - 4 * u32(stack.size());
-        ts.sp = slot - 4;
-        for (const u32 word : stack)
-        {
-            put(app, slot, word);
-            slot += 4;
-        }
-        thunk(app, ts, g);
-        const bool done = !ts.terminate;
-        if (done)
-            ts.sp = esp;
-        ts.sp -= 4;
-        if (!done)
-            return std::nullopt;
-    }
-    if (ts.terminate)
-        return std::nullopt;
-    return g.eax;
+    return viewDistancesOf(app);
 }
 
-/* runAsThunk for a thunk of another file, by its address (guest::pointerCall): `registers` in eax, edx, ebx and ecx in
- * turn, `stack` words pushed; what it leaves in eax, nullopt when the game stopped. */
-std::optional<u32> runAt(nfs::App* app, nfs::ThreadState& ts, u32 address, std::initializer_list<u32> registers,
-                           std::initializer_list<u32> stack = {})
+u32 detailSettingsSet(nfs::App* app)
 {
-    u32* const into[] = {&g.eax, &g.edx, &g.ebx, &g.ecx};
-    unsigned i = 0;
-    for (const u32 value : registers)
-        *into[i++] = value;
-    ts.sp += 4;  // the return address's slot guest::direct leaves under esp: the pointer call makes its own
-    const std::optional<u32> eax = guest::pointerCall(app, ts, address, g, stack);
-    ts.sp -= 4;
-    if (!eax)
-        return std::nullopt;
-    g.eax = *eax;
-    return eax;
+    return detailSettingsOf(app);
 }
 
-}  // namespace
-
-/* The cores of native_render.h: each runs the thunk's body (the registers and frames line by line) as C++. */
-std::optional<u32> viewDistancesSet(nfs::App* app, nfs::ThreadState& ts)
+void screenModeSet(nfs::App* app, u32 mode)
 {
-    return runAsThunk(app, ts, viewDistances, {});
+    screenModeOf(app, mode);
 }
 
-std::optional<u32> detailSettingsSet(nfs::App* app, nfs::ThreadState& ts)
+void pictureTextured(nfs::App* app)
 {
-    return runAsThunk(app, ts, detailSettings, {});
+    pictureTextureOf(app);
 }
 
-bool screenModeSet(nfs::App* app, nfs::ThreadState& ts, u32 mode)
+void paletteTextured(nfs::App* app, u32 picture, u32 record)
 {
-    return runAsThunk(app, ts, screenMode, {mode}).has_value();
+    paletteTextureOf(app, picture, record);
 }
 
-bool pictureTextured(nfs::App* app, nfs::ThreadState& ts)
+void smokeDrawn(nfs::App* app, u32 view, u32 count, u32* list)
 {
-    return runAsThunk(app, ts, pictureTexture, {}).has_value();
+    smokeOf(app, view, count, list);
 }
 
-bool paletteTextured(nfs::App* app, nfs::ThreadState& ts, u32 picture, u32 record)
+void streaksDrawn(nfs::App* app, u32 view, u32 count, u32* liveCount, u32* list)
 {
-    return runAsThunk(app, ts, paletteTexture, {picture, record}).has_value();
+    streaksOf(app, view, count, liveCount, list);
 }
 
-bool smokeDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view, u32 count, u32 list)
+void polygonDrawersSet(nfs::App* app)
 {
-    return runAsThunk(app, ts, smoke, {view, count}, {}, &list).has_value();
+    choosePolygonDrawers(app);
 }
 
-bool streaksDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view, u32 count, u32 liveCount, u32 list)
+void driverStarted(nfs::App* app, u32 driver, u32 message)
 {
-    return runAsThunk(app, ts, streaks, {view, count, liveCount}, {}, &list).has_value();
+    startDriverOf(app, driver, message);
 }
 
-bool polygonDrawersSet(nfs::App* app, nfs::ThreadState& ts)
+void carTexturesMade(nfs::App* app, u32 car, u32 shape)
 {
-    return runAsThunk(app, ts, polygonDrawers, {}).has_value();
+    carTexturesOf(app, car, shape);
 }
 
-bool driverStarted(nfs::App* app, nfs::ThreadState& ts, u32 driver, u32 message)
+void viewSkyMade(nfs::App* app, u32 view, u32* to)
 {
-    return runAsThunk(app, ts, startDriver, {driver, message}).has_value();
+    viewSkyOf(app, view, to);
 }
 
-bool carTexturesMade(nfs::App* app, nfs::ThreadState& ts, u32 car, u32 shape)
+void raceViewsSet(nfs::App* app)
 {
-    return runAsThunk(app, ts, carTextures, {car, shape}).has_value();
+    raceViewsOf(app);
 }
 
-bool viewSkyMade(nfs::App* app, nfs::ThreadState& ts, u32 view, u32 to)
+void loadingPictureShown(nfs::App* app, u32 picture)
 {
-    return runAsThunk(app, ts, viewSky, {view}, {}, &to).has_value();
+    loadingScreenOf(app, picture);
 }
 
-bool raceViewsSet(nfs::App* app, nfs::ThreadState& ts)
+void viewPassDrawn(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, raceViews, {}).has_value();
+    viewPassOf(app, view);
 }
 
-bool loadingPictureShown(nfs::App* app, nfs::ThreadState& ts, u32 picture)
+void hudDrawn(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, loadingScreen, {picture}).has_value();
+    hudOf(app, view);
 }
 
-std::optional<u32> sunLightingReset(nfs::App* app, nfs::ThreadState& ts)
+void countdownDrawn(nfs::App* app)
 {
-    return runAt(app, ts, 0x49d640, {});
+    countdownOf(app);
 }
 
-std::optional<u32> viewPassDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view, u32 esi)
+void quadByZDrawn(nfs::App* app, u32 a, u32 b, u32 c, u32 d)
 {
-    return runAsThunk(app, ts, viewPass, {view}, {}, &esi);
+    quadByZOf(app, a, b, c, d);
 }
 
-std::optional<u32> hudDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view, u32 esi)
+void chaseLevelRaised(nfs::App* app, u32 level, u32 player)
 {
-    return runAsThunk(app, ts, hud, {view}, {}, &esi);
+    // port_sound_pursuit.cpp's core
+    port::chaseLevelSet(app, i32(level), i32(player));
 }
 
-std::optional<u32> countdownDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view, u32 esi)
+u32 viewRecordMade(nfs::App* app, u32 kind, u32 size, u32 record)
 {
-    return runAsThunk(app, ts, countdown, {view}, {}, &esi);
+    viewRecordOf(app, kind, size, record);
+    return kind;
 }
 
-std::optional<u32> quadByZDrawn(nfs::App* app, nfs::ThreadState& ts, u32 a, u32 b, u32 c, u32 d)
+void solidTextDrawn(nfs::App* app, const nfs::u8* text, u32 x, u32 y, u32 scale, u32 size, u32 texture,
+                    const float* matrix)
 {
-    return runAsThunk(app, ts, quadByZ, {a, b, c, d});
+    solidTextOf(app, text, x, y, scale, size, texture, matrix);
 }
 
-std::optional<u32> chaseLevelRaised(nfs::App* app, nfs::ThreadState& ts, u32 level, u32 player)
+u32 roadLightDrawn(nfs::App* app, u32 view, u32 x, u32 y, u32 z, u32 colour,
+                                  u32 segment, u32 size, u32 axes, u32 streak)
 {
-    return runAt(app, ts, 0x418990, {level, player});
+    return roadLightOf(app, view, {x, y, z, colour, segment, size, axes, streak});
 }
 
-std::optional<u32> viewRecordMade(nfs::App* app, nfs::ThreadState& ts, u32 kind, u32 size, u32 record)
+u32 glowDrawn(nfs::App* app, u32 view, u32 x, u32 y, u32 z, u32 kind)
 {
-    return runAsThunk(app, ts, viewRecord, {kind, size, record});
+    return glowOf(app, view, x, y, z, kind);
 }
 
-std::optional<u32> solidTextDrawn(nfs::App* app, nfs::ThreadState& ts, u32 text, u32 x, u32 y, u32 scale,
-                                    u32 size, u32 texture, u32 matrix)
+u32 cabinTexturesMade(nfs::App* app, u32 compressed, u32 plain, u32 plainSecond,
+                                     u32 records, u32 format, u32* piece)
 {
-    return runAsThunk(app, ts, solidText, {text, x, y}, {scale, size, texture, matrix});
+    return cabinTexturesOf(app, compressed, plain, plainSecond, records, format, piece);
 }
 
-std::optional<u32> skyDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view)
+void skyDrawn(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, sky, {view});
+    skyOf(app, view);
 }
 
-std::optional<u32> flatSkyDrawn(nfs::App* app, nfs::ThreadState& ts)
+u32 flatSkyDrawn(nfs::App* app)
 {
-    return runAsThunk(app, ts, flatSky, {});
+    return flatSkyOf(app);
 }
 
-std::optional<u32> glareVerticesSet(nfs::App* app, nfs::ThreadState& ts, u32 count, u32 vertices)
+u32 glareVerticesSet(nfs::App* app, u32 count, u32 vertices)
 {
-    return runAsThunk(app, ts, glareVertices, {count, vertices});
+    glareVertexColours(app, count, vertices);
+    return count;
 }
 
-std::optional<u32> skyDomeDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view)
+void skyDomeDrawn(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, skyDome, {view});
+    skyDomeOf(app, view);
 }
 
-std::optional<u32> lightningDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view)
+void lightningDrawn(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, lightning, {view});
+    lightningOf(app, view);
 }
 
-std::optional<u32> needlesDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view)
+void needlesDrawn(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, needles, {view});
+    needlesOf(app, view);
 }
 
-std::optional<u32> barGaugesDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view)
+void barGaugesDrawn(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, barGauges, {view});
+    barGaugesOf(app, view);
 }
 
-std::optional<u32> cockpitDrawn(nfs::App* app, nfs::ThreadState& ts)
+void clippedByZ(nfs::App* app, const u32* corners, const u8* codes, u32 any)
 {
-    return runAsThunk(app, ts, cockpit, {});
+    clipByZOf(app, corners, u8(any), codes);
 }
 
-std::optional<u32> clippedByZ(nfs::App* app, nfs::ThreadState& ts, u32 list, u32 codes, u32 any)
+u32 pieceTextureMade(nfs::App* app, u32 pieces, u32 record, u32 format, u32 x, u32 y,
+                     u32 barArgument)
 {
-    return runAsThunk(app, ts, clipByZ, {list, codes, any});
+    return pieceTextureOf(app, pieces, record, format, x, y, barArgument);
 }
 
-std::optional<u32> pieceTextureMade(nfs::App* app, nfs::ThreadState& ts, u32 pieces, u32 record, u32 format,
-                                      u32 x)
+void bouncersDrawn(nfs::App* app)
 {
-    return runAsThunk(app, ts, pieceTexture, {pieces, record, format, x});
+    bouncersOf(app);
 }
 
-std::optional<u32> hudBandBuilt(nfs::App* app, nfs::ThreadState& ts, u32 player)
+u32 hudBandBuilt(nfs::App* app, u32 player)
 {
-    return runAsThunk(app, ts, hudBand, {player});
+    return hudBandOf(app, player);
 }
 
-bool hudRectPlaced(nfs::App* app, nfs::ThreadState& ts, u32 view, u32 element, u32 width, u32 height)
+u32 hudInsetSet(nfs::App* app, u32 player, u32 rect)
 {
-    return runAsThunk(app, ts, hudRect, {view, element, width, height}).has_value();
+    return hudInsetOf(app, player, rect);
 }
 
-std::optional<u32> hudPicturePlaced(nfs::App* app, nfs::ThreadState& ts, u32 view)
+void hudRectPlaced(nfs::App* app, u32 view, u32 element, u32 width, u32 height)
 {
-    return runAsThunk(app, ts, hudPicture, {view});
+    placeHudRect(app, view, element, width, height);
 }
 
-std::optional<u32> hudDialPlaced(nfs::App* app, nfs::ThreadState& ts, u32 view)
+u32 hudPicturePlaced(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, hudDial, {view});
+    return placeHudPicture(app, view);
 }
 
-std::optional<u32> hudPanelPlaced(nfs::App* app, nfs::ThreadState& ts, u32 view)
+u32 hudDialPlaced(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, hudPanel, {view});
+    const DialLayout dial = placeHudDial(app, view);
+    return dial.layout;
 }
 
-std::optional<u32> hudTablePlaced(nfs::App* app, nfs::ThreadState& ts, u32 view)
+u32 hudPanelPlaced(nfs::App* app, u32 view)
 {
-    return runAsThunk(app, ts, hudTable, {view});
+    placeHudPanel(app, view);
+    return 0;
 }
 
-std::optional<u32> meterDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view, u32 x, u32 y, u32 width,
+u32 hudTablePlaced(nfs::App* app, u32 view)
+{
+    return hudTableOf(app, view);
+}
+
+// (`view` is an argument the code does not read)
+u32 meterDrawn(nfs::App* app, u32, u32 x, u32 y, u32 width,
                                 u32 height, u32 lit, u32 corner)
 {
-    return runAsThunk(app, ts, segmentMeter, {view, x, y, width}, {height, lit, corner});
+    return segmentMeterOf(app, x, y, width, height, lit, corner);
 }
 
-std::optional<u32> startLightsDrawn(nfs::App* app, nfs::ThreadState& ts, u32 first, u32 second, u32 third,
+u32 startLightsDrawn(nfs::App* app, u32 first, u32 second, u32 third,
                                       u32 fourth, u32 lit)
 {
-    return runAsThunk(app, ts, startLights, {first, second, third, fourth}, {lit});
+    return startLightsOf(app, first, second, third, fourth, lit);
 }
 
 void glareColoursSet(nfs::App* app, u32 first, u32 second)
@@ -9265,53 +6855,59 @@ void glareColoursSet(nfs::App* app, u32 first, u32 second)
     setGlareColours(app, first, second);
 }
 
-std::optional<u32> transformBufferAllocated(nfs::App* app, nfs::ThreadState& ts, u32 size)
+u32 transformBufferAllocated(nfs::App* app, u32 size)
 {
-    return allocateTransformBuffer(app, ts, size);
+    return allocateTransformBuffer(app, size);
 }
 
-std::optional<u32> nightColourOf(nfs::App* app, nfs::ThreadState& ts, u32 car, u32 colour)
+u32 nightColourOf(nfs::App* app, u32 car, u32 colour)
 {
-    return runAsThunk(app, ts, nightColour, {car, colour});
+    return nightColourOfCar(app, car, colour);
 }
 
-bool carLightsDrawn(nfs::App* app, nfs::ThreadState& ts, u32 car, u32 view)
+void carLightsDrawn(nfs::App* app, u32 car, u32 view)
 {
-    return runAsThunk(app, ts, carLights, {car, view}).has_value();
+    carLightsOf(app, car, view);
 }
 
-bool mediumCarLightsDrawn(nfs::App* app, nfs::ThreadState& ts, u32 car, u32 view)
+void mediumCarLightsDrawn(nfs::App* app, u32 car, u32 view)
 {
-    return runAsThunk(app, ts, mediumCarLights, {car, view}).has_value();
+    mediumCarLightsOf(app, car, view);
 }
 
-std::optional<u32> lineDrawn(nfs::App* app, nfs::ThreadState& ts, u32 first, u32 second)
+void detailedCarLightsDrawn(nfs::App* app, u32 car, u32 view)
 {
-    return runAsThunk(app, ts, line, {first, second});
+    detailedCarLightsOf(app, car, view);
 }
 
-bool sparksDrawn(nfs::App* app, nfs::ThreadState& ts, u32 view)
+// `first`, as it came: THRASH_drawline leaves none
+u32 lineDrawn(nfs::App* app, u32 first, u32 second)
 {
-    return runAsThunk(app, ts, sparks, {view}).has_value();
+    lineOf(app, &app->getMemory<u32>(first), &app->getMemory<u32>(second));
+    return first;
 }
 
-std::optional<u32> squareTextureMade(nfs::App* app, nfs::ThreadState& ts, u32 picture, u32 palette,
+void lineDrawnOn(nfs::App* app, u32* first, u32* second)
+{
+    lineOf(app, first, second);
+}
+
+void sparksDrawn(nfs::App* app, u32 view)
+{
+    sparksOf(app, view);
+}
+
+u32 squareTextureMade(nfs::App* app, u32 picture, u32* palette,
                                        u32 corners, u32 side, u32 format)
 {
-    return runAsThunk(app, ts, squareTexture, {picture, palette, corners, side}, {format});
+    return squareTextureOf(app, picture, palette, corners, side, format);
 }
 
-std::optional<u32> hudFrameBuilt(nfs::App* app, nfs::ThreadState& ts, u32 quads, u32 top, u32 left,
+u32 hudFrameBuilt(nfs::App* app, u32 quads, u32 top, u32 left,
                                    u32 bottom, u32 right)
 {
-    return runAsThunk(app, ts, hudFrame, {quads, top, left, bottom}, {right});
+    return hudFrameOf(app, quads, left, top, right, bottom);
 }
 
 }  // namespace render
 }  // namespace nfs3hp
-
-nfs::Args& nfs3hp::guest::registerImage()
-{
-    thread_local nfs::Args image;
-    return image;
-}

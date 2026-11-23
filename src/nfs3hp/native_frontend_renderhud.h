@@ -1,0 +1,59 @@
+#ifndef NFS3HP_NATIVE_FRONTEND_RENDB_H
+#define NFS3HP_NATIVE_FRONTEND_RENDB_H
+
+#include "native_frontend.h"
+#include "native_arena.h"
+
+/* native_frontend_renderhud.cpp's typed functions (the race's HUD under what port_hud.cpp draws: its
+ * vertices and pictures, the quads of a group, the frame of element 9, the standings' rows, the
+ * cop's markers and mark, a box, the road's turn), which other files call as C++
+ *.  Each gives back what the game's function leaves in eax. */
+namespace nfs3hp
+{
+namespace frontend
+{
+namespace renderhud
+{
+
+using App = nfs::App;
+using u32 = nfs::u32;
+
+// The game's 0x47bc20: 1 when an element's kind is drawn as text, 0 for the rest and past the 23.
+u32 kindIsText(App* app, u32 kind);
+// The game's 0x47bc40: the HUD's vertices as a race starts, their batches taken from the queues.
+u32 setUpHudVertices(App* app);
+// The game's 0x47d1d0: a box of four corners in screen numbers, filled or as four lines, in a colour.
+void drawBox(App* app, u32 x0, u32 y0, u32 x1, u32 y1, u32 x2, u32 y2, u32 x3, u32 y3,
+             u32 filled, u32 colour);
+// The game's 0x47d480: the cop's markers of the view for its car, set or taken out of the queue.
+void updateCopMarkers(App* app, u32 view, u32 car);
+// The game's 0x47d580: the mark around the car of the view's row in pursuit, for the screen's width.
+void drawPursuitMark(App* app, u32 view, u32 row, u32 screenWidth);
+// The game's 0x47ee80: the standings' rows, the gaps from the car `from`.
+void prepareStandings(App* app, u32 from);
+// The game's 0x47f090: the look for the HUD's mode, and the road's turn at the car in its matrix.
+void turnMatrixToRoad(App* app, u32 car);
+// The game's 0x47f2e0: a rectangle of 32-bit pixels from one picture into another, a row at a time.
+u32 copyRectangle(App* app, u32 from, u32 to, u32 fromX, u32 fromY, u32 toX, u32 toY,
+                    u32 fromPitch, u32 toPitch, u32 width, u32 height);
+// The game's 0x47f340: each view's car's speedometer scale laid into the picture "4444" of `file`.
+u32 layScalesIntoHud(App* app, u32 file);
+// The game's 0x47f590: hud98.fsh's pictures made textures, the scales laid in, the cabin's loaded.
+u32 loadHudPictures(App* app);
+// The game's 0x47fbe0: a group's eight quads, numbered on from `first`, queued on the dials' queue.
+u32 queueEightQuads(App* app, u32 first);
+// The game's 0x47fcb0: the same eight quads taken out of it.
+u32 unqueueEightQuads(App* app, u32 first);
+// The game's 0x47fd80: the frame of element 9 set, queued, and fitted to the screen.
+u32 fitFrameToScreen(App* app);
+
+}  // namespace renderhud
+}  // namespace frontend
+
+namespace arena
+{
+
+}  // namespace arena
+}  // namespace nfs3hp
+
+#endif

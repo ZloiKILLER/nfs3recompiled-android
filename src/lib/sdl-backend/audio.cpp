@@ -61,7 +61,7 @@ AudioDevice::~AudioDevice()
         SDL_CloseAudioDevice(m_device);
 }
 
-/* The list of playing buffers is changed here, on a guest thread, and walked by
+/* The list of playing buffers is changed here, on a arena thread, and walked by
  * audioCallback22050 on SDL's audio thread, which SDL calls with the stream
  * locked; so the list changes under that lock.  Pausing and resuming the device
  * stay outside it: the audio thread takes the device's lock before the
@@ -169,36 +169,6 @@ void AudioBuffer::audioCallback22050(nfs::u8* stream, int len)
     return;
 }
 
-/*void AudioBuffer::audioCallback44100(void *userdata, nfs::u8 *stream, int len)
-{
-    AudioBuffer* audio = reinterpret_cast<AudioBuffer*>(userdata);
-    nfs::s16* destData = reinterpret_cast<nfs::s16*>(stream);
-    NFS2_ASSERT((len/4) % s_sampleSize == 0);
-    for (nfs::u32 chunk = 0; chunk < (len/4) / s_sampleSize; ++chunk)
-    {
-        nfs::ThreadState ts;
-        ts.edx = s_sampleCount;
-        ts.eax = audio->m_memmap->getBlockStart();
-        ts.sp = audio->m_memmap->getBlockStart() + audio->m_memmap->getBlockSize() - 4;
-        audio->m_app->runThread(ts, audio->m_bufferCallback);
-
-        nfs::s16* srcData = audio->m_buffer;
-        destData[0] = srcData[0];
-        destData[1] = srcData[1];
-        destData[2] = (srcData[0] + srcData[2]) / 2;
-        destData[3] = (srcData[1] + srcData[3]) / 2;
-        for (nfs::u32 i = 1; i < s_sampleCount; i ++)
-        {
-            destData[i * 4 + 0] = srcData[i * 2];
-            destData[i * 4 + 1] = srcData[i * 2 + 1];
-            destData[i * 4 + 2] = (srcData[i * 2 - 2] + srcData[i * 2]) / 2;
-            destData[i * 4 + 3] = (srcData[i * 2 - 1] + srcData[i * 2 + 1]) / 2;
-        }
-        destData += s_sampleSize * 2;
-    }
-    NFS2_ASSERT(reinterpret_cast<nfs::u8*>(destData) == stream + len);
-    return;
-}*/
 
 nfs::u32 AudioBuffer::lock()
 {

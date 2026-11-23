@@ -616,6 +616,8 @@ private fun TouchScreen(a: LauncherActivity) {
                     IntSetting(preferences, GamePreferences.TOUCH_OPACITY, 65, 20..100, stringResource(R.string.opacity_label), { "$it%" }) { refresh() }
                     IntSetting(preferences, GamePreferences.TOUCH_SIZE, 100, 70..115, stringResource(R.string.size_label), { "$it%" }) { refresh() }
                     IntSetting(preferences, GamePreferences.TOUCH_EDGE, 0, 0..32, stringResource(R.string.touch_edge_label), { "$it dp" }) { refresh() }
+                    BooleanSetting(preferences, GamePreferences.TOUCH_NOTCH_SAFE, true,
+                        stringResource(R.string.touch_notch_safe), stringResource(R.string.touch_notch_safe_note)) { refresh() }
                     BooleanSetting(preferences, GamePreferences.TOUCH_AUTO_HIDE, false,
                         stringResource(R.string.touch_dim_label), stringResource(R.string.touch_dim_note)) { refresh() }
                     val delayLabel = stringResource(R.string.auto_hide_delay)
@@ -952,10 +954,10 @@ private fun DisplayScreen(a: LauncherActivity) {
         mutableIntStateOf(GamePreferences.indexOf(orientations,
             preferences.getString(GamePreferences.ORIENTATION, GamePreferences.ORIENTATION_AUTO)).coerceAtLeast(0))
     }
-    /* 30, 60, or 0 for no cap but the display's own refresh. */
-    val fpsCaps = intArrayOf(30, 60, 0)
+    /* Normal (64 a second, the race's ticks) or Unlimited (the display's refresh). */
+    val fpsCaps = intArrayOf(GamePreferences.FPS_NORMAL, GamePreferences.FPS_UNLIMITED)
     var fps by remember {
-        mutableIntStateOf(fpsCaps.indexOf(preferences.getInt(GamePreferences.FPS_CAP, 30)).coerceAtLeast(0))
+        mutableIntStateOf(fpsCaps.indexOf(GamePreferences.frameRate(preferences)).coerceAtLeast(0))
     }
     ScreenFrame(stringResource(R.string.display_settings), onBack = { a.go(LauncherActivity.Screen.Main) }) {
         TwoPanes(
@@ -980,13 +982,12 @@ private fun DisplayScreen(a: LauncherActivity) {
             second = { modifier, _ ->
                 Panel(modifier) {
                     Label(stringResource(R.string.fps_cap_label))
-                    /* Offered rather than typed: the display is asked for the
-                     * same rate the game keeps (NFS3Activity), and 30 and 60
-                     * are the ones every panel runs at or divides into.  No
-                     * cap leaves the pace to the display's own refresh. */
+                    /* Normal draws a frame for each of the race's 64 ticks a
+                     * second, as the game did; Unlimited one for every refresh
+                     * of the display, the ones between two ticks drawn in
+                     * between (the race itself is the same). */
                     ChoiceList(
-                        listOf(stringResource(R.string.fps_30), stringResource(R.string.fps_60),
-                            stringResource(R.string.fps_unlimited)),
+                        listOf(stringResource(R.string.fps_normal), stringResource(R.string.fps_unlimited)),
                         fps,
                     ) { index ->
                         fps = index

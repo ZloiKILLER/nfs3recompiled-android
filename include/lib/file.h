@@ -17,7 +17,7 @@ struct FileEntry
     nfs::u32 size = 0;
 };
 
-class FileEnumerator : public GenericResource
+class FileEnumerator
 {
 public:
     FileEnumerator(const char* filename);
@@ -31,7 +31,7 @@ private:
     int                             m_index;
 };
 
-class File : public GenericResource
+class File
 {
 public:
     /* What a file is opened for. */

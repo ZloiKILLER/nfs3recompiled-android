@@ -17,7 +17,7 @@ struct Colour
     nfs::u8 flags;
 };
 
-class Palette : public GenericResource
+class Palette
 {
 public:
     Palette(Renderer* renderer, const Colour* entries, nfs::u32 entryCount);

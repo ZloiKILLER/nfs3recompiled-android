@@ -1,14 +1,13 @@
 #include "os_system.h"
+#include "os_files.h"
+#include "os_net.h"
+#include "os_threads.h"
 #include "os_window.h"
 
 #include <SDL3/SDL.h>
 #include <cctype>
 #include <cstring>
-#include <lib/file.h>
-#include <lib/library.h>
 #include <lib/memmap.h>
-#include <lib/process.h>
-#include <lib/settings.h>
 #include <new>
 
 namespace nfs3hp
@@ -16,18 +15,14 @@ namespace nfs3hp
 namespace os
 {
 
-void release(App* app, Handle handle)
+void exitProcess(App* app, nfs::u32 code)
 {
-    if (handle != 0)
-        app->freeResource(handle);
-}
-
-void exitProcess(App* app, nfs::ThreadState& ts, nfs::u32 code)
-{
-    // Said, with the game's code that asked for it (the window's quit has the same).
-    SDL_Log("[EXIT] exitProcess(%u) from 0x%x", unsigned(code), unsigned(app->getMemory<nfs::u32>(ts.sp)));
+    // Said (the window's quit has the same).
+    NFS2_USE(app);
+    SDL_Log("[EXIT] exitProcess(%u)", unsigned(code));
     window::quit();  // the window's thread told to stop
-    ts.terminate = true;
+    nfs::thisThread().stopAsked = true;
+    throw nfs::Stopped();
 }
 
 void debugBreak()
@@ -35,60 +30,12 @@ void debugBreak()
     NFS2_ASSERT(false);
 }
 
-nfs::u32 commandLine(App* app)
-{
-    return app->getAppName();
-}
-
-nfs::u32 environment(App* app)
-{
-    return app->getEnv();
-}
-
-std::string programPath(App* app)
-{
-    return std::string("C:\\") + app->getAppNameRaw();
-}
-
-Handle currentProcess(App* app)
-{
-    return app->allocateResource(new nfs::Process());
-}
-
 Handle standardStream(App* app, int stream)
 {
-    static const char* const kNames[] = {"stdin", "stdout", "stderr"};
-    return app->allocateResource(new nfs::File(stream, kNames[stream]));
+    NFS2_USE(app);
+    return files::standard(stream);
 }
 
-namespace modules
-{
-
-std::optional<Handle> load(App* app, const char* name)
-{
-    SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION, "Loading library %s", name);
-    nfs::LibraryHandle* library = new nfs::LibraryHandle(name);
-    if (!*library)
-    {
-        delete library;
-        return std::nullopt;
-    }
-    return app->allocateResource(library);
-}
-
-nfs::u32 symbol(App* app, Handle library, const char* name)
-{
-    nfs::LibraryHandle* handle = dynamic_cast<nfs::LibraryHandle*>(app->getResource(library));
-    nfs::Library* built = handle ? handle->getLibrary() : nullptr;
-    if (!built)
-        return 0;
-    const nfs::Library::Symbol found = (*built)[name];
-    if (!found.first)
-        SDL_Log("GetProcAddress: no %s in the port", name);
-    return found.first;
-}
-
-}  // namespace modules
 
 namespace memory
 {
@@ -180,113 +127,7 @@ void debugText(const char* text)
     SDL_Log("%s", text);
 }
 
-namespace settings
-{
 
-namespace
-{
-
-nfs::SettingsRoot rootKey(Root root)
-{
-    switch (root)
-    {
-    case Root::classes:
-        return nfs::SettingsRoot::classes;
-    case Root::currentUser:
-        return nfs::SettingsRoot::currentUser;
-    case Root::localMachine:
-        break;
-    }
-    return nfs::SettingsRoot::localMachine;
-}
-
-nfs::SettingsKey* keyOf(App* app, Root root, const char* path)
-{
-    nfs::SettingsKey* key = dynamic_cast<nfs::SettingsKey*>(app->getResource(nfs::u32(rootKey(root))));
-    for (const char* part = path; key && *part;)
-    {
-        const char* end = part;
-        while (*end && *end != '\\')
-            ++end;
-        key = key->getChild(std::string(part, end));
-        part = *end ? end + 1 : end;
-    }
-    return key;
-}
-
-}  // namespace
-
-bool has(App* app, Root root, const char* key)
-{
-    return keyOf(app, root, key) != nullptr;
-}
-
-std::optional<Setting> find(App* app, Root root, const char* key, const char* name)
-{
-    nfs::SettingsKey* found = keyOf(app, root, key);
-    nfs::SettingValue* value = found ? found->getValue(name) : nullptr;
-    if (!value)
-        return std::nullopt;
-    Setting setting;
-    setting.number = value->isNumber();
-    if (setting.number)
-        setting.value = value->number();
-    else
-        setting.text = value->text();
-    return setting;
-}
-
-nfs::u32 copyTo(App* app, const Setting& setting, nfs::u32 to, nfs::u32 room)
-{
-    if (setting.number)
-    {
-        if (room >= 4)
-            std::memcpy(&app->getMemory<char>(to), &setting.value, 4);
-        return 4;
-    }
-    const nfs::u32 bytes = nfs::u32(setting.text.size() + 1);
-    if (room >= bytes)
-        std::memcpy(&app->getMemory<char>(to), setting.text.c_str(), bytes);
-    return bytes;
-}
-
-}  // namespace settings
-
-namespace
-{
-
-/* What the version string can hold, its ending with it. */
-constexpr nfs::u32 kVersionRoom = kVersionBytes - kVersionText;
-
-std::string& versionString()
-{
-    static std::string value;
-    return value;
-}
-
-}  // namespace
-
-void setFileVersion(const char* value)
-{
-    versionString() = value ? value : "";
-    if (versionString().size() >= kVersionRoom)
-        versionString().resize(kVersionRoom - 1);
-}
-
-const std::string& fileVersion()
-{
-    return versionString();
-}
-
-std::optional<std::string> versionValue(const char* key)
-{
-    static const char kFileVersion[] = "\\FileVersion";
-    const size_t length = key ? std::strlen(key) : 0;
-    const size_t suffix = sizeof(kFileVersion) - 1;
-    if (versionString().empty() || length < suffix || SDL_strcasecmp(key + length - suffix, kFileVersion) != 0)
-        return std::nullopt;
-    return versionString();
-}
 
 }  // namespace os
 }  // namespace nfs3hp

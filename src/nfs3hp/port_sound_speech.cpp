@@ -2,7 +2,10 @@
 #include "native_ea_memory.h"
 #include "native_ea_support.h"
 #include "native_load_cardb.h"
-#include "native_watcom.h"
+#include "crt.h"
+#include "native_frontend_hudlayout.h"
+#include "port_hud.h"
+#include "port_menus.h"
 #include "port_snd_speech.h"
 #include "port_snd_stream_calls.h"
 #include "port_sound_calls.h"
@@ -11,6 +14,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 /* The race's speech, rewritten (port.h says how): what the cops' radio and the
  * race's voices say, each player's (two in the split screen) played in turn
@@ -19,15 +23,11 @@
  * of a track or a car spoken over the menus' music (but for loading its
  * bank, native_snd_speech.cpp's).
  *
- * Each function is here twice: as C++ with arguments and a result, and as the
- * game's entry, by the name the game's code knows, a thunk around the
- * first (port_snd.h says how).  The integer arithmetic is the game's to the
- * bit (its multiplications by 127 and 63, its divisions toward 0); the
- * co-driver's floating point is the game's too, in doubles, with the
- * integer conversions the x87 makes.  The rewrites of SND and the speech
- * itself are called as C++; what is not rewritten yet (the effects, the
- * music, the files) is called as the game's code calls it, by address -- with
- * esi and edi as the code has them (SND's errors push them).
+ * Each function is C++ with arguments and a result.  The integer arithmetic
+ * is the game's to the bit (its multiplications by 127 and 63, its divisions
+ * toward 0); the co-driver's floating point is the game's too, in doubles,
+ * with the integer conversions the x87 makes.  What it calls is called as
+ * C++.
  *
  * The game's state, per player: kSaid (8 apart) a line said, kToTell one to
  * tell the game of, kPlaying a line playing, kRadioSound the radio's sound,
@@ -73,11 +73,6 @@ constexpr u32 kCarsFolder = 0x7a28b4;
 constexpr Table<u32> kCarNames{0x560b50}, kMenuTracks{0x560afc}, kCarTracks{0x560b18};
 
 // What is not rewritten yet.
-constexpr u32 kPlayEffect = 0x4182b0, kPlaySpeech = 0x4184f0, kTellGame = 0x482030, kStreamVolume = 0x4e7470;
-constexpr u32 kFree = 0x4e1890, kSprintf = 0x4df690;
-constexpr u32 kPathEnd = 0x4529a0, kTrackName = 0x4392b0, kLoadQuietly = 0x4e0fe0;
-constexpr u32 kLoadBank = 0x410b50, kTimersRun = 0x4e7630, kSettle = 0x418c60;
-constexpr u32 kLeaderGap = 0x485a60, kDescriptionLoad = 0x4c9240;
 constexpr u32 kDescriptionFormat = 0x54030c, kScriptFolder = 0x7a27b4;
 constexpr u32 kSecondPlayerSuffix = 0x540354;
 
@@ -108,111 +103,82 @@ u32 queueOf(int32_t player) { return player != 0 ? kQueueSecond : kQueueFirst; }
 }  // namespace
 
 /* 0x4c8ac0: each player's line said, when its sound is done: marked over (the
- * line lock cleared).  eax as the code leaves it: the second player's status,
- * 0, or 8. */
-static Result linesSaidMarked(App* app, ThreadState& ts, u32 esp)
+ * line lock cleared). */
+static void linesSaidMarked(App* app)
 {
-    const u32 frame = esp - 5 * 4;
-    u32 eax = 0;
     for (int32_t p = 0; p < 2; ++p)
     {
-        const Result status = soundStatus(app, ts, frame - 4, u32(kOtherSound(app, p)));
-        if (!status)
-            return {};
-        eax = u32(*status);
-        if (eax == 0)
+        const int32_t status = soundStatus(app, u32(kOtherSound(app, p)));
+        if (status == 0)
             continue;
-        eax = u32(p * 8);
         if (kSaid(app, p) == 0)
             continue;
         kLineLock.set(app, 0);
         kSaid.set(app, p, 0);
         kToClear.set(app, p, 0);
     }
-    return int32_t(eax);
 }
 
-/* 0x4c85a0: line `line` said, or queued (16 at most) while the player's line
+/* 0x4c85a0: line `l` said, or queued (16 at most) while the player's line
  * plays; held back while a line is being said (the line lock), silent over the
- * radio for kind 5.  eax as the code leaves it: the player's place in the
- * tables (times 4), the told game's answer, or the line's place in the queue
- * (times 9). */
-Result speechLineSaid(App* app, ThreadState& ts, u32 esp, u32 line)
+ * radio for kind 5.  The result: the player's place in the tables (times 4),
+ * the told game's answer, or the line's place in the queue (times 9). */
+int32_t lineSaid(App* app, const SpeechLine& l)
 {
-    const u32 frame = esp - 6 * 4;
-    SpeechLine& l = record<SpeechLine>(app, line);
     const int32_t p = l.player > 1 ? 0 : l.player;
-    u32 eax = u32(p) * 4;
+    const int32_t placeInTables = p * 4;
     if (kPlaying(app, p) == 0)
     {
         if (kLineLock(app) != 0)
-            return int32_t(eax);
+            return placeInTables;
         // Over the radio a line of kind 5 plays at no volume.
         const int32_t volume = kRadioOn(app, 0) != 0 && l.kind == 5 ? 0 : l.volume;
-        ts.sp = frame;
-        const Result handle =
-            guest::direct<kPlayEffect, bankEffect>(app, ts, frame - 8, l.bank, l.effect, volume, l.pan, uint8_t(l.pitch));
-        if (!handle)
-            return {};
-        kLineSound.set(app, p, *handle);
+        const int32_t handle = bankEffect(app, l.bank, l.effect, volume, l.pan, uint8_t(l.pitch));
+        kLineSound.set(app, p, handle);
         kPlaying.set(app, p, 1);
         if (l.kind == 2)
         {
             kToTell.set(app, p, 1);
-            const Result told = callAt(app, ts, frame, kTellGame, {u32(l.delay), u32(p), 0});
-            if (!told)
-                return {};
-            eax = u32(*told);
+            return int32_t(frontend::hudlayout::setGridHighlight(app, u32(l.delay), u32(p), 0));
         }
         if (l.kind == 4 || l.kind == 3)
             kLineKind.set(app, p, l.kind);
-        return int32_t(eax);
+        return placeInTables;
     }
     const int32_t count = kQueued(app, p);
     if (count >= 0x10)
-        return int32_t(eax);
+        return placeInTables;
     kQueued.set(app, p, count + 1);
     const u32 to = queueOf(l.player) + u32(count) * 9 * 4;
-    for (u32 k = 0; k < 0x24; k += 4)
-        app->getMemory<u32>(to + k) = app->getMemory<u32>(line + k);
+    std::memcpy(&app->getMemory<uint8_t>(to), &l, sizeof(SpeechLine));
     return int32_t(u32(count) * 9);
 }
 
 /* 0x4c86d0: player's speech tick: a line done ended (the game told, where it
- * asked), the next of the queue played and the queue moved up.  eax as the
- * code leaves it. */
-Result playerSpeechTicked(App* app, ThreadState& ts, u32 esp, int32_t player)
+ * asked), the next of the queue played and the queue moved up. */
+void playerSpeechTicked(App* app, int32_t player)
 {
-    const u32 frame = esp - 6 * 4;
-    if (!linesSaidMarked(app, ts, frame - 4))
-        return {};
+    linesSaidMarked(app);
     const int32_t p = player > 1 ? 0 : player;
     if (kPlaying(app, p) != 0)
     {
-        const Result status = soundStatus(app, ts, frame - 4, u32(kLineSound(app, p)));
-        if (!status)
-            return {};
-        if (*status != 0)
+        const int32_t status = soundStatus(app, u32(kLineSound(app, p)));
+        if (status != 0)
         {
             const int32_t toTell = kToTell(app, p);
             kPlaying.set(app, p, 0);
             if (toTell != 0)
             {
                 kToTell.set(app, p, 0);
-                if (!callAt(app, ts, frame, kTellGame, {0xffffffff, u32(p), 0}))
-                    return {};
+                frontend::hudlayout::setGridHighlight(app, 0xffffffff, u32(p), 0);
             }
             if (kLineKind(app, p) == 4)
                 kLineKind.set(app, p, 0);
         }
     }
-    u32 eax = u32(p) * 4;
     if (kQueued(app, p) != 0 && kPlaying(app, p) == 0)
     {
-        Result said = speechLineSaid(app, ts, frame - 4, queueOf(p));
-        if (!said)
-            return {};
-        eax = u32(*said);
+        lineSaid(app, record<SpeechLine>(app, queueOf(p)));
         const int32_t left = kQueued(app, p) - 1;
         kQueued.set(app, p, left);
         if (left != 0)
@@ -221,25 +187,19 @@ Result playerSpeechTicked(App* app, ThreadState& ts, u32 esp, int32_t player)
                 const u32 to = queueOf(p) + u32(b) * 0x24;
                 for (u32 k = 0; k < 0x24; k += 4)
                     app->getMemory<u32>(to + k) = app->getMemory<u32>(to + 0x24 + k);
-                eax = to;
             }
     }
-    return int32_t(eax);
 }
 
 /* 0x4c8810's: the radio's sound of `player` ticked: when it is done, its
  * line's volume back; else, the speaker still the one, at `distance`, `pitch`
- * and `pan`: its volume, pitch and place set. */
-Result radioSoundTicked(App* app, ThreadState& ts, u32 esp, u32 speaker, u32 pan, int32_t pitch, int32_t distance,
+ * and `pan`: its volume, pitch and place set.  (SNDvol takes no frame pointer here.) */
+int32_t radioSoundTicked(App* app, u32 speaker, u32 pan, int32_t pitch, int32_t distance,
                         int32_t player)
 {
-    const u32 frame = esp - 3 * 4;
-    const u32 sp = frame - 8;
     const u32 sound = u32(kRadioSound(app, player));
-    const Result done = soundStatus(app, ts, sp - 4, sound);
-    if (!done)
-        return {};
-    if (*done != 0 && kRadioOn(app, player) != 0)
+    const int32_t done = soundStatus(app, sound);
+    if (done != 0 && kRadioOn(app, player) != 0)
     {
         kRadioOn.set(app, player, 0);
         if (kPlaying(app, player) == 0)
@@ -247,31 +207,27 @@ Result radioSoundTicked(App* app, ThreadState& ts, u32 esp, u32 speaker, u32 pan
         // The setting times 127 times 127 over 2^14.
         const uint32_t setting = uint32_t(gameSettings(app).speechVolume);
         const int32_t volume = int32_t(setting + (((setting << 6) - setting) << 8)) >> 14;
-        return setVolumeFrom(app, ts, sp - 4, u32(kLineSound(app, player)), volume, frame);
+        return setVolume(app, u32(kLineSound(app, player)), volume);
     }
     if (kRadioOn(app, player) == 0 || speaker != u32(kRadioSpeaker(app, player)))
         return player * 8;
     const int32_t level = distance < 0x15f9 ? distanceVolume(distance) : 0;
     const int32_t volume = imul(level, int32_t((uint32_t(gameSettings(app).speechVolume) << 7) - uint32_t(gameSettings(app).speechVolume))) >> 14;
-    if (!setVolumeFrom(app, ts, sp - 4, sound, volume, frame))
-        return {};
+    setVolume(app, sound, volume);
     const int32_t bend = int32_t(uint32_t(pitch) << 6) / 0x10000;
-    // SND's bend's error text reads ebx, esi and edi as the code has them: the player, the pan, the sound.
-    if (!setBendFrom(app, ts, sp - 4, sound, bend, u32(player), pan, sound))
-        return {};
+    // SND's bend's error text names the player, the pan and the sound.
+    setBendFrom(app, sound, bend, u32(player), pan, sound);
     if (kSurround(app) != 0)
-        return placeSound(app, ts, sp - 4, sound, kStereo(app) != 0 ? pan : 0, 0);
-    return panSound(app, ts, sp - 4, sound, kStereo(app) != 0 ? stereoPanOf(pan) : 0x40);
+        return placeSound(app, sound, kStereo(app) != 0 ? pan : 0, 0);
+    return panSound(app, sound, kStereo(app) != 0 ? stereoPanOf(pan) : 0x40);
 }
 
 /* 0x4c89b0's: the radio of `player`, if it is off, on: `speaker` at `distance`,
  * `pitch`, `pan` -- a chatter of 10 at random, not the last one -- the lines
  * playing lowered for it.  The chatter's sound (its handle), or the player. */
-Result radioStarted(App* app, ThreadState& ts, u32 esp, u32 speaker, int32_t distance, int32_t pitch, u32 pan,
+int32_t radioStarted(App* app, u32 speaker, int32_t distance, int32_t pitch, u32 pan,
                     int32_t player)
 {
-    const u32 frame = esp - 3 * 4;
-    const u32 sp = frame - 8;
     if (kRadioOn(app, player) != 0)
         return player;
     u32 chatter = nextRandom(app) % 10;
@@ -282,17 +238,14 @@ Result radioStarted(App* app, ThreadState& ts, u32 esp, u32 speaker, int32_t dis
     const int32_t volume = distanceVolume(distance);
     const int32_t bend = int32_t(uint32_t(pitch) << 6) / 0x10000;
     const int32_t pitchOf = bend > 0x7f ? 0x7f : bend;
-    if (kPlaying(app, 0) != 0 && player == 0 && !setVolumeFrom(app, ts, sp - 4, u32(kLineSound(app, 0)), 0, frame))
-        return {};
-    if (kPlaying(app, 1) != 0 && player == 0 && !setVolumeFrom(app, ts, sp - 4, u32(kLineSound(app, 1)), 0, frame))
-        return {};
-    ts.sp = sp;
-    const Result handle = guest::direct<kPlayEffect, bankEffect>(app, ts, sp - 8, bankHandle(app, kSpeechBankCopRadio),
+    if (kPlaying(app, 0) != 0 && player == 0)
+        setVolume(app, u32(kLineSound(app, 0)), 0);
+    if (kPlaying(app, 1) != 0 && player == 0)
+        setVolume(app, u32(kLineSound(app, 1)), 0);
+    const int32_t handle = bankEffect(app, bankHandle(app, kSpeechBankCopRadio),
                                                                  int32_t(chatter), volume, pan, uint8_t(pitchOf));
-    if (!handle)
-        return {};
     kLastChatter.set(app, int32_t(chatter));
-    kRadioSound.set(app, player, *handle);
+    kRadioSound.set(app, player, handle);
     return handle;
 }
 
@@ -300,10 +253,8 @@ Result radioStarted(App* app, ThreadState& ts, u32 esp, u32 speaker, int32_t dis
  * `distance`, unless the race is replayed: a line of its kind at random, not
  * the last one, at the distance's volume -- the lines playing lowered for it.
  * The line (its effect); the distance when replayed. */
-Result copRadioStarted(App* app, ThreadState& ts, u32 esp, int32_t player, int32_t kind, int32_t distance)
+int32_t copRadioStarted(App* app, int32_t player, int32_t kind, int32_t distance)
 {
-    const u32 frame = esp - 4 * 4;
-    const u32 sp = frame - 8;
     if (gameSettings(app).replayMode != 0)
         return distance;
     int32_t choices, first;
@@ -323,33 +274,27 @@ Result copRadioStarted(App* app, ThreadState& ts, u32 esp, int32_t player, int32
     const u32 pan = gameSettings(app).playMode == 1 ? (player != 0 ? kSideRight : kSideLeft) : 0;
     const int32_t playing = kPlaying(app, 0);
     kSaid.set(app, player, 1);
-    if (playing != 0 && player == 0 && !setVolumeFrom(app, ts, sp - 4, u32(kLineSound(app, 0)), 0, frame))
-        return {};
-    if (kPlaying(app, 1) != 0 && player == 0 && !setVolumeFrom(app, ts, sp - 4, u32(kLineSound(app, 1)), 0, frame))
-        return {};
+    if (playing != 0 && player == 0)
+        setVolume(app, u32(kLineSound(app, 0)), 0);
+    if (kPlaying(app, 1) != 0 && player == 0)
+        setVolume(app, u32(kLineSound(app, 1)), 0);
     kLineLock.set(app, 1);
-    ts.sp = sp;
-    const Result handle = guest::direct<kPlayEffect, bankEffect>(app, ts, sp - 8, bankHandle(app, kSpeechBankCopRadio),
+    const int32_t handle = bankEffect(app, bankHandle(app, kSpeechBankCopRadio),
                                                                  line, volume, pan, uint8_t(0x40));
-    if (!handle)
-        return {};
-    kOtherSound.set(app, player, *handle);
+    kOtherSound.set(app, player, handle);
     if (first == 0x20)
         kToClear.set(app, player, 1);
-    ts.sp = sp;
-    if (!guest::direct<kSettle, musicEventResumed>(app, ts, sp - 4, 0u, 0u))
-        return {};
+    musicEventResumed(app);
     kLastCopLine.set(app, line);
     return line;
 }
 
 /* 0x4c8ca0's: a line of the speech bank queued: `effect`, kind 2, `delay`, for
- * player `player` (its side in the split screen). */
-static Result speechLineQueued(App* app, ThreadState& ts, u32 esp, u32 effect, u32 delay, u32 player)
+ * player `player` (its side in the split screen).  Its ninth word, which the
+ * code never writes and nothing reads, 0. */
+static void speechLineQueued(App* app, u32 effect, u32 delay, u32 player)
 {
-    const u32 frame = esp - 4 * 4;
-    const u32 line = frame - 0x24, sp = line;
-    SpeechLine& l = record<SpeechLine>(app, line);
+    SpeechLine l{};
     l.pitch = 0x40;
     l.volume = 0x7f;
     l.pan = gameSettings(app).playMode == 1 ? (player != 0 ? kSideRight : kSideLeft) : 0;
@@ -358,16 +303,14 @@ static Result speechLineQueued(App* app, ThreadState& ts, u32 esp, u32 effect, u
     l.delay = int32_t(delay);
     l.bank = bankHandle(app, kSpeechBankSpeech);
     l.kind = 2;
-    return speechLineSaid(app, ts, sp - 4, line);
+    lineSaid(app, l);
 }
 
 /* 0x4c8370's: the speech set up for the race: each player's lines, radio and
  * description cleared, the co-driver's script of the track (by its number, its
- * direction's file) loaded.  eax: the script, as loaded. */
-Result speechSetUp(App* app, ThreadState& ts, u32 esp)
+ * direction's file) loaded.  The script, as loaded. */
+Result speechSetUp(App* app)
 {
-    const u32 frame = esp - 5 * 4;
-    const u32 name = frame - 0x64, sp = name;
     for (int32_t p = 0; p < 2; ++p)
     {
         kPlaying.set(app, p, 0);
@@ -379,16 +322,11 @@ Result speechSetUp(App* app, ThreadState& ts, u32 esp)
     kLineLock.set(app, 0);
     kDescriptionLoaded.set(app, 0);
     kDescriptionOn.set(app, 0);
-    ts.sp = sp;
-    guest::direct<kSprintf, watcom::clib::sprintf>(app, ts, name, kDescriptionFormat, guest::Words{kScriptFolder, track, track});
-    if (ts.terminate)
-        return {};
-    appendText(app, name, gameSettings(app).backwards != 0 ? 0x540320 : 0x540328);
-    ts.sp = sp;
-    const std::optional<u32> loaded = guest::direct<kLoadQuietly, ea::loadQuietly>(app, ts, name, 0u);
-    if (!loaded)
-        return {};
-    const Result script = int32_t(*loaded);
+    // The script's file name.
+    std::string name = crt::host::format(app, kDescriptionFormat, arena::Words{kScriptFolder, track, track});
+    name += arena::text(app, gameSettings(app).backwards != 0 ? 0x540320 : 0x540328);
+    const u32 loaded = ea::host::loadQuietly(app, name.c_str(), 0u);
+    const Result script = int32_t(loaded);
     kScriptStart.set(app, u32(*script));
     kScript.set(app, 1, u32(*script));
     kScript.set(app, 0, u32(*script));
@@ -398,33 +336,27 @@ Result speechSetUp(App* app, ThreadState& ts, u32 esp)
 }
 
 /* 0x4c8440's: the co-driver's script freed. */
-Result speechScriptFreed(App* app, ThreadState& ts, u32 esp, u32 eax)
+void speechScriptFreed(App* app)
 {
-    const u32 frame = esp - 3 * 4;
     const u32 script = kScriptStart(app);
     if (script == 0)
-        return int32_t(eax);
-    ts.sp = frame;
-    const std::optional<u32> r = guest::direct<kFree, ea::purgeBlock>(app, ts, script);
-    if (!r)
-        return {};
+        return;
+    ea::purgeBlock(app, script);
     kScriptStart.set(app, 0);
     kScript.set(app, 1, 0);
     kScript.set(app, 0, 0);
-    return int32_t(*r);
 }
 
 /* 0x4c8f90's: a line of the race voice's bank queued -- `effect`, `kind`, for
  * `player` -- once the race is under way (0x200 ticks): the line's kind kept
- * as the player's.  eax as the code leaves it: the line's answer, or the
- * effect as it came. */
-Result raceLineQueued(App* app, ThreadState& ts, u32 esp, u32 effect, u32 kind, u32 player)
+ * as the player's.  The line's delay and ninth word, which the code never
+ * writes and nothing reads (the delay only for kind 2, which no caller asks
+ * for), 0. */
+void raceLineQueued(App* app, u32 effect, u32 kind, u32 player)
 {
-    const u32 frame = esp - 4 * 4;
     if (kRaceTime(app) < 0x200)
-        return int32_t(effect);
-    const u32 line = frame - 0x24;
-    SpeechLine& l = record<SpeechLine>(app, line);
+        return;
+    SpeechLine l{};
     l.pitch = 0x40;
     l.volume = 0x7f;
     l.pan = gameSettings(app).playMode == 1 ? (player != 0 ? kSideRight : kSideLeft) : 0;
@@ -433,16 +365,15 @@ Result raceLineQueued(App* app, ThreadState& ts, u32 esp, u32 effect, u32 kind, 
     l.kind = int32_t(kind);
     l.bank = bankHandle(app, kSpeechBankLines);
     kLineKind.set(app, int32_t(player), int32_t(kind));
-    return speechLineSaid(app, ts, line - 4, line);
+    lineSaid(app, l);
 }
 
 /* 0x4c9010's: `player`'s race voice for `event`, unless one is queued: for 1,
- * line 1 mostly, else 10 or 11; for 8, 8 or 9; else the event's own.  eax as the code leaves it: the event when one is queued. */
-Result raceEventLineQueued(App* app, ThreadState& ts, u32 esp, u32 player, u32 event)
+ * line 1 mostly, else 10 or 11; for 8, 8 or 9; else the event's own. */
+void raceEventLineQueued(App* app, u32 player, u32 event)
 {
-    const u32 frame = esp - 3 * 4;
     if (kLineKind(app, int32_t(player)) != 0)
-        return int32_t(event);
+        return;
     u32 effect;
     if (event == 1)
     {
@@ -455,72 +386,58 @@ Result raceEventLineQueued(App* app, ThreadState& ts, u32 esp, u32 player, u32 e
         effect = (nextRandom(app) & 1) + 8;
     else
         effect = event;
-    return raceLineQueued(app, ts, frame - 4, effect, 4, player);
+    return raceLineQueued(app, effect, 4, player);
 }
 
 /* 0x4c9090's: the race voice's line for `player` about `car`'s gap to the
  * leader (`toSay`: to be said): the gap (0x485a60's, or 0x380 with none).
- * eax as the code leaves it: the gap; `ecx` is what the code has in it when no
- * car is first. */
-Result gapLineQueued(App* app, ThreadState& ts, u32 esp, u32 car, u32 player, u32 toSay, u32 ecx)
+ * With no car first the gap stays as the code has it, the car's own address
+ * (every caller passes the car there). */
+void gapLineQueued(App* app, u32 car, u32 player, u32 toSay)
 {
-    const u32 frame = esp - 4 * 4;
-    const u32 sp = frame - 4;
     if ((load<uint8_t>(app, car + 0x200) & 1) != 0 && load<u32>(app, car + 0x2c4) == 3)
-        return 0;
-    u32 gap = ecx;
+        return;
+    u32 gap = car;
     for (int32_t i = 0; i < kRaceCarCount(app); ++i)
     {
         const u32 other = kRaceCars(app, i);
         if (load<int32_t>(app, other + 0x2bc) == 1)
         {
-            const Result measured = callAt(app, ts, sp, kLeaderGap, {other, car});
-            if (!measured)
-                return {};
-            gap = u32(*measured);
+            // 0x485a60 (port_hud.cpp's), which only reads the cars.
+            gap = hud::standingsGapOf(app, other, car);
             break;
         }
     }
     if (kLineKind(app, int32_t(player)) != 0)
-        return int32_t(gap);
+        return;
     if (load<int32_t>(app, car + 8) == 0)
         gap = 0x380;
     if (toSay == 0)
-        return int32_t(gap);
+        return;
     if (int32_t(gap) < 0x40)
     {
         if (load<int32_t>(app, car + 0x2bc) != 1)
             gap = 0x40;
         else
         {
-            if (!raceLineQueued(app, ts, sp - 4, (nextRandom(app) & 1) + 0xa, 4, player))
-                return {};
-            return int32_t(gap);
+            return raceLineQueued(app, (nextRandom(app) & 1) + 0xa, 4, player);
         }
     }
     if (int32_t(gap) > 0x300)
-    {
-        if (!raceLineQueued(app, ts, sp - 4, (nextRandom(app) & 1) + 0x1d, 4, player))
-            return {};
-        return int32_t(gap);
-    }
+        return raceLineQueued(app, (nextRandom(app) & 1) + 0x1d, 4, player);
     // The code takes the random number's low bit after a shift by 4: always 0.
     (void)nextRandom(app);
     const u32 effect = u32(int32_t(gap) / 64) + 0x11 - 1;
-    if (!raceLineQueued(app, ts, sp - 4, effect, 4, player))
-        return {};
-    return int32_t(gap);
+    return raceLineQueued(app, effect, 4, player);
 }
 
 /* 0x4c91a0's: `player`'s race voice for a lap time (`seconds` less 3), unless
- * one is queued: by tens of seconds where the voice has them, else line 0x4a.
- * eax as the code leaves it. */
-Result lapTimeLineQueued(App* app, ThreadState& ts, u32 esp, u32 player, int32_t seconds)
+ * one is queued: by tens of seconds where the voice has them, else line 0x4a. */
+void lapTimeLineQueued(App* app, u32 player, int32_t seconds)
 {
-    const u32 frame = esp - 4 * 4;
     seconds = int32_t(uint32_t(seconds) + 3);
     if (kLineKind(app, int32_t(player)) != 0 || seconds < 0x32)
-        return int32_t(player);
+        return;
     const int32_t language = gameSettings(app).hud[0].speedometerForm;
     const bool metric = gameSettings(app).language == 0;
     // By tens of seconds: as the code's two tests of the voice's language
@@ -537,23 +454,19 @@ Result lapTimeLineQueued(App* app, ThreadState& ts, u32 esp, u32 player, int32_t
     else
         tens = !metric;
     const u32 effect = tens ? u32(seconds / 10 + 0x2b) : 0x4a;
-    return raceLineQueued(app, ts, frame - 4, effect, 4, player);
+    return raceLineQueued(app, effect, 4, player);
 }
 
 /* 0x4c8d10's: `player`'s co-driver (the game's option on): along the track's
  * script of calls, as the car comes up to each -- by its speed, a little ahead
  * -- the call queued; the script started over on a new lap, or when the car
- * stops or goes backwards.  The code leaves the compare's bits in ax: the x87's
- * status word, whose other bits nothing sets (0). */
-Result coDriverTicked(App* app, ThreadState& ts, u32 esp, int32_t player)
+ * stops or goes backwards. */
+void coDriverTicked(App* app, int32_t player)
 {
-    const u32 frame = esp - 6 * 4;
-    const u32 sp = frame - 0x14;
-    const u32 slot = u32(player) * 4;
     if (kScript(app, player) == 0 || gameSettings(app).raceOptionCopRadio == 0)
-        return int32_t(slot);
+        return;
     if (player == 0 && std::int32_t(gameSettings(app).laps) <= kScriptLap(app, 0))
-        return int32_t(slot);
+        return;
     const u32 car = player == 0 && gameSettings(app).playMode != 1 ? kCars(app, std::int32_t(gameSettings(app).localPlayer)) : kCars(app, player);
     uint32_t speedBits = load<uint32_t>(app, car + 0x7c0);
     const int32_t ahead = load<int32_t>(app, car + 0x224);
@@ -582,13 +495,12 @@ Result coDriverTicked(App* app, ThreadState& ts, u32 esp, int32_t player)
     const u32 low = u32(product), high = u32(uint64_t(product) >> 32);
     const int32_t rounded = int32_t((low >> 16) + (high << 16) + ((low >> 15) & 1));
     int32_t lead = rounded / 0x10000 / 6;
-    const uint16_t compared = comparedStatus(0, 0.0, double(speed));
     // The speed below 0 (a NaN is not); or the car goes backwards.
     if (double(speed) < 0.0 || load<int32_t>(app, car + 0x998) != 0)
     {
         kScriptLap.set(app, player, load<int32_t>(app, kCars(app, player) + 0x204));
         kScript.set(app, player, kScriptStart(app));
-        return int32_t((u32(lead) & 0xffff0000u) | compared);
+        return;
     }
     position = int32_t(u32(position) + u32(length) * u32(kScriptLap(app, player)));
     lead = int32_t(u32(lead) + u32(ahead));
@@ -633,8 +545,7 @@ Result coDriverTicked(App* app, ThreadState& ts, u32 esp, int32_t player)
                 delay = u32(int32_t(int8_t(load<uint8_t>(app, code + kCallEffects + 3))));
             if (code == 0xc && revsScaled <= 0x3c)
                 continue;
-            if (!speechLineQueued(app, ts, sp - 4, code, delay, u32(player)))
-                return {};
+            speechLineQueued(app, code, delay, u32(player));
         }
         passed = true;
     }
@@ -646,428 +557,216 @@ Result coDriverTicked(App* app, ThreadState& ts, u32 esp, int32_t player)
         kScript.set(app, player, kScriptStart(app));
         kScriptLap.set(app, player, kScriptLap(app, player) + 1);
     }
-    return int32_t(slot);
 }
 
-/* 0x4c9340's: the description's part `part` spoken.  The sound's handle. */
-static Result descriptionSpoken(App* app, ThreadState& ts, u32 esp, u32 part)
+/* 0x4c9340's: the description's part `part` spoken. */
+static void descriptionSpoken(App* app, u32 part)
 {
-    const u32 frame = esp - 5 * 4;
-    ts.sp = frame;
-    const Result handle = guest::direct<kPlaySpeech, speechEffect>(app, ts, frame - 8, kDescriptionBank(app),
+    const int32_t handle = speechEffect(app, kDescriptionBank(app),
                                                                    int32_t(part), 0x7f, 0u, uint8_t(0x40));
-    if (!handle)
-        return {};
-    kSpokenSound.set(app, *handle);
+    kSpokenSound.set(app, handle);
     kDescriptionPart.set(app, int32_t(part));
     kDescriptionOn.set(app, 1);
-    return handle;
 }
 
-/* The music's stream to `volume` (0x4e7470's answer), from `sp`. */
-static Result musicTo(App* app, ThreadState& ts, u32 sp, int32_t volume)
+/* The music's stream to `volume` (0x4e7470's answer). */
+static int32_t musicTo(App* app, int32_t volume)
 {
-    ts.sp = sp;
-    return guest::direct<kStreamVolume, stream::fadeStream>(app, ts, sp - 4, 0x64, volume);
+    return stream::fadeStream(app, 0x64, volume);
 }
 
 /* The music up to its volume again, as the description ends (0x4e7470's
  * answer). */
-static Result musicBackUp(App* app, ThreadState& ts, u32 sp)
+static int32_t musicBackUp(App* app)
 {
     kDescriptionStopped.set(app, 0);
-    return musicTo(app, ts, sp, gameSettings(app).menuMusicVolume);
+    return musicTo(app, gameSettings(app).menuMusicVolume);
 }
 
-/* A block of the game's freed (0x4e1890), from `sp`: its answer. */
-static Result blockFreed(App* app, ThreadState& ts, u32 sp, u32 block)
+/* A block of the game's freed (0x4e1890): its answer. */
+static int32_t blockFreed(App* app, u32 block)
 {
-    ts.sp = sp;
-    const std::optional<u32> r = guest::direct<kFree, ea::purgeBlock>(app, ts, block);
-    if (!r)
-        return {};
-    return int32_t(*r);
+    const u32 r = ea::purgeBlock(app, block);
+    return int32_t(r);
 }
 
 /* 0x4c9380's: the description's tick: the next part spoken when one is done;
- * when they are (or it is stopped), the bank removed and the music back up.
- * `eax` is what the code has in it when there is nothing to do. */
-static Result descriptionTicked(App* app, ThreadState& ts, u32 esp, u32 eax)
+ * when they are (or it is stopped), the bank removed and the music back up. */
+static void descriptionTicked(App* app)
 {
-    const u32 frame = esp - 5 * 4;
-    const HeldEbp ebp(ts, frame);
     if (kDescriptionOn(app) == 0)
-        return int32_t(eax);
+        return;
     if (kDescriptionKind(app) == 0x33)
     {
         if (kDescriptionStopped(app) == 0)
         {
-            const Result status = soundStatus(app, ts, frame - 4, u32(kSpokenSound(app)));
-            if (!status)
-                return {};
-            if (*status == 0)
-                return 0;
+            const int32_t status = soundStatus(app, u32(kSpokenSound(app)));
+            if (status == 0)
+                return;
         }
-        if (!fadeSound(app, ts, frame - 4, u32(kSpokenSound(app)), 0, -1))
-            return {};
+        fadeSound(app, u32(kSpokenSound(app)), 0, -1);
         kDescriptionOn.set(app, 0);
-        return musicBackUp(app, ts, frame);
+        musicBackUp(app);
+        return;
     }
     if (kDescriptionStopped(app) != 0)
     {
-        if (!fadeSound(app, ts, frame - 4, u32(kSpokenSound(app)), 0, -1)
-            || !removeEveryBank(app, ts, frame - 4, kDescriptionBank(app)))
-            return {};
+        fadeSound(app, u32(kSpokenSound(app)), 0, -1);
+        removeEveryBank(app, kDescriptionBank(app));
         const u32 header = kDescriptionHeader(app);
         if (header != 0)
         {
-            if (!blockFreed(app, ts, frame, header))
-                return {};
+            blockFreed(app, header);
             kDescriptionHeader.set(app, 0);
         }
         kDescriptionOn.set(app, 0);
         kDescriptionLoaded.set(app, 0);
-        return musicBackUp(app, ts, frame);
+        musicBackUp(app);
+        return;
     }
-    const Result status = soundStatus(app, ts, frame - 4, u32(kSpokenSound(app)));
-    if (!status)
-        return {};
-    if (*status == 0)
-        return 0;
+    const int32_t status = soundStatus(app, u32(kSpokenSound(app)));
+    if (status == 0)
+        return;
     const int32_t part = kDescriptionPart(app) + 1;
     kDescriptionPart.set(app, part);
-    const Result has = bankHasPatch(app, ts, frame - 4, kDescriptionBank(app), part);
-    if (!has)
-        return {};
-    if (*has != 0)
-        return descriptionSpoken(app, ts, frame - 4, u32(kDescriptionPart(app)));
+    const int32_t has = bankHasPatch(app, kDescriptionBank(app), part);
+    if (has != 0)
+        return descriptionSpoken(app, u32(kDescriptionPart(app)));
     kDescriptionStopped.set(app, 1);
-    return *has;
 }
 
 /* 0x4c9490's: the description, if it is spoken, stopped: its tick once more,
- * the music back up.  `eax` as the code has it with nothing to stop. */
-Result descriptionStopped(App* app, ThreadState& ts, u32 esp, u32 eax)
+ * the music back up. */
+void descriptionStopped(App* app)
 {
-    const u32 frame = esp - 2 * 4;
     if (kDescriptionOn(app) == 0)
-        return int32_t(eax);
+        return;
     kDescriptionStopped.set(app, 1);
-    if (!descriptionTicked(app, ts, frame - 4, eax))
-        return {};
-    return musicTo(app, ts, frame, gameSettings(app).menuMusicVolume);
+    descriptionTicked(app);
+    musicTo(app, gameSettings(app).menuMusicVolume);
 }
 
 /* 0x4c95f0's: a description spoken -- track `track` of the menus' (kind 0x32)
  * or of the cars' (0x34) in language `language`, or (0x33) part `track` of
  * the one loaded -- the music lowered to half for it. */
-Result descriptionStarted(App* app, ThreadState& ts, u32 esp, u32 track, u32 kind, u32 language)
+int32_t descriptionStarted(App* app, u32 track, u32 kind, u32 language)
 {
-    const u32 frame = esp - 4 * 4;
-    const u32 name = frame - 0x104, sp = name;
-    u32 eax = track;
     if (kDescriptionOn(app) != 0)
     {
-        const Result stopped = descriptionStopped(app, ts, sp - 4, eax);
-        if (!stopped)
-            return {};
-        eax = u32(*stopped);
+        descriptionStopped(app);
     }
     const auto musicDown = [&]() {
         const int32_t volume = gameSettings(app).menuMusicVolume;
-        const Result r = musicTo(app, ts, sp, volume / 2);
-        if (r)
-            kDescriptionKind.set(app, int32_t(kind));
+        const int32_t r = musicTo(app, volume / 2);
+        kDescriptionKind.set(app, int32_t(kind));
         return r;
     };
     if (kind == 0x33)
     {
         if (kDescriptionLoaded(app) == 0)
-            return int32_t(eax);
-        if (!musicDown())
-            return {};
-        return descriptionSpoken(app, ts, sp - 4, track);
+            return 0;
+        musicDown();
+        descriptionSpoken(app, track);
+        return 0;
     }
     if ((kind != 0x32 && kind != 0x34) || int32_t(track) < 0 || int32_t(track) > 0x31)
-        return int32_t(eax);
-    const Table<u32>& names = kind == 0x32 ? kMenuTracks : kCarTracks;
-    copyText(app, name, kCarsFolder);
-    // 0x4529a0 (port_menus.cpp's, with no typed function yet) by its address: the name in eax.
-    if (!callAt(app, ts, sp, kPathEnd, {name}))
-        return {};
-    ts.sp = sp;
-    const std::optional<u32> trackName = guest::direct<kTrackName, load::folderOf>(app, ts, track);
-    if (!trackName)
-        return {};
-    appendText(app, name, *trackName);
-    if (!callAt(app, ts, sp, kPathEnd, {name}))
-        return {};
-    appendText(app, name, load<u32>(app, names.address(int32_t(language))));
-    // The description bank loaded (0x4c9240, the speech's one register-level native, with no typed function: it
-    // asks SND to add the bank) by its address, as the code loads the registers.
-    const Result loaded = callAt(app, ts, sp, kDescriptionLoad, {name, language, language, track});
-    if (!loaded)
-        return {};
-    if (*loaded == 0)
         return 0;
-    if (!musicDown())
-        return {};
-    return descriptionSpoken(app, ts, sp - 4, 0);
+    const Table<u32>& names = kind == 0x32 ? kMenuTracks : kCarTracks;
+    // The bank file's name, a backslash after each folder (0x4529a0).
+    std::string name = arena::text(app, kCarsFolder);
+    const auto backslashed = [&] {
+        if (name.empty() || name.back() != '\\')
+            name += '\\';
+    };
+    backslashed();
+    name += arena::text(app, load::folderOf(app, track));
+    backslashed();
+    name += arena::text(app, load<u32>(app, names.address(int32_t(language))));
+    // The description bank loaded (0x4c9240, native_snd_speech.cpp's: it asks SND to add the bank).
+    const int32_t loaded = descriptionLoaded(app, name.c_str());
+    if (loaded == 0)
+        return 0;
+    musicDown();
+    descriptionSpoken(app, 0);
+    return 0;
 }
 
-/* 0x4c9860's: the system tasks run, then the description's tick. */
-Result descriptionServed(App* app, ThreadState& ts, u32 esp)
+/* 0x4c9860's: the system tasks run, then the description's tick.  Its callers read no result: 0. */
+int32_t descriptionServed(App* app)
 {
-    const u32 frame = esp - 4;
-    // The tasks read ebp unset: the code's frame pointer.
-    const HeldEbp ebp(ts, frame);
-    ts.sp = frame;
-    const Result tasks = guest::direct<kTimersRun, stream::runDueTasks>(app, ts, frame - 4, 0u);
-    if (!tasks)
-        return {};
-    return descriptionTicked(app, ts, frame - 4, u32(*tasks));
+    stream::runDueTasks(app, 0u);
+    descriptionTicked(app);
+    return 0;
 }
 
 /* 0x4c9890's: the race voice bank `index` loaded -- from the units' folder
  * (one of five), "2" more in the split screen -- as bank 2 (the description's
- * loaded mark set) or 1. */
-Result raceVoiceBankLoaded(App* app, ThreadState& ts, u32 esp, u32 index)
+ * loaded mark set) or 1.  Nothing reads what the code gave back (the bank's handle, or
+ * the file name's address with the effects off). */
+void raceVoiceBankLoaded(App* app, u32 index)
 {
-    const u32 frame = esp - 6 * 4;
-    const u32 name = frame - 0x100, sp = name;
+    std::string name;
     const u32 units = u32(gameSettings(app).language);
     if (units <= 5)
-        copyText(app, name, kSpeechUnitFolders[units]);
-    appendText(app, name, load<u32>(app, kCarNames.address(int32_t(index))));
+        name = arena::text(app, kSpeechUnitFolders[units]);
+    name += arena::text(app, load<u32>(app, kCarNames.address(int32_t(index))));
     if (gameSettings(app).playMode == 1)
-        appendText(app, name, kSecondPlayerSuffix);
+        name += arena::text(app, kSecondPlayerSuffix);
     const bool second = index != 0;
-    ts.sp = sp;
-    const Result r = guest::direct<kLoadBank, bankLoaded>(app, ts, sp - 4, name, second ? 2 : 1, 0u, name);
-    if (!r)
-        return {};
+    bankLoaded(app, name.c_str(), second ? 2 : 1, 0u);
     if (second)
         kDescriptionLoaded.set(app, 1);
-    return r;
 }
 
 /* 0x4c9990's: effect `group` * 16 + `index` of the car bank (index above 4) or the
  * scenery bank, spoken at full volume.  The sound's handle. */
-Result carLineSpoken(App* app, ThreadState& ts, u32 esp, u32 index, u32 group)
+int32_t carLineSpoken(App* app, u32 index, u32 group)
 {
-    const u32 frame = esp - 3 * 4;
     const int32_t bank = bankHandle(app, int32_t(index) > 4 ? kSpeechBankCar : kSpeechBankScenery);
-    ts.sp = frame;
-    const Result handle = guest::direct<kPlaySpeech, speechEffect>(app, ts, frame - 8, bank,
+    const int32_t handle = speechEffect(app, bank,
                                                                    int32_t((group << 4) + index), 0x7f, 0u,
                                                                    uint8_t(0x40));
-    if (!handle)
-        return {};
-    kSpokenSound.set(app, *handle);
+    kSpokenSound.set(app, handle);
     return handle;
 }
 
-/* 0x4c9a00's: the race voice banks removed and their header copies freed. */
-Result raceVoiceBanksFreed(App* app, ThreadState& ts, u32 esp)
+/* 0x4c9a00's: the race voice banks removed and their header copies freed.
+ */
+int32_t raceVoiceBanksFreed(App* app)
 {
-    const u32 frame = esp - 5 * 4;
-    const HeldEbp ebp(ts, frame);
     const auto removed = [&](int32_t bank) {
-        return removeEveryBank(app, ts, frame - 4, bankHandle(app, bank));
+        return removeEveryBank(app, bankHandle(app, bank));
     };
     const auto freed = [&](Var<u32> pointer) {
         const u32 block = pointer(app);
         if (block != 0)
         {
-            if (!blockFreed(app, ts, frame, block))
-                return false;
+            blockFreed(app, block);
             pointer.set(app, 0);
         }
-        return true;
     };
-    if (!removed(kSpeechBankScenery) || !removed(kSpeechBankCar))
-        return {};
-    if (!freed(Var<u32>{0x571138}))
-        return {};
+    removed(kSpeechBankScenery);
+    removed(kSpeechBankCar);
+    freed(Var<u32>{0x571138});
     if (kDescriptionLoaded(app) != 0)
     {
-        if (!removed(kSpeechBankCar) || !freed(Var<u32>{0x571144}))
-            return {};
+        removed(kSpeechBankCar);
+        freed(Var<u32>{0x571144});
     }
     kDescriptionLoaded.set(app, 0);
     return 0;
 }
 
-/* The speech's entries -- each its thunk (the game's registers and stack in,
- * the result in eax out) around what it does. */
-
-nfs::u32 speechInit(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x4c95e0's, 0x4c99f0's: the spoken line's status. */
+int32_t spokenStatusOf(App* app)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, speechSetUp(app, ts, e.esp));
+    return soundStatus(app, u32(kSpokenSound(app)));
 }
 
-nfs::u32 speechFree(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x4c99d0's: the spoken line faded out. */
+int32_t spokenStopOf(App* app)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, speechScriptFreed(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 speechLine(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, speechLineSaid(app, ts, e.esp, e.eax));
-}
-
-/* 0x4c8d10: player eax's co-driver. */
-nfs::u32 coDriverTick(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, coDriverTicked(app, ts, e.esp, int32_t(e.eax)));
-}
-
-nfs::u32 descriptionSpeak(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, descriptionSpoken(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 descriptionTick(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, descriptionTicked(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 descriptionStop(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, descriptionStopped(app, ts, e.esp, e.eax));
-}
-
-/* 0x4c95e0's, 0x4c99f0's: the spoken line's status, the game's code's frame
- * (a word pushed) below `esp`. */
-Result spokenStatusOf(App* app, ThreadState& ts, u32 esp)
-{
-    return soundStatus(app, ts, esp - 4 - 4, u32(kSpokenSound(app)));
-}
-
-/* 0x4c95e0, 0x4c99f0: the spoken line's status. */
-nfs::u32 spokenStatus(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, spokenStatusOf(app, ts, e.esp));
-}
-
-nfs::u32 descriptionStart(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, descriptionStarted(app, ts, e.esp, e.eax, e.edx, e.ebx));
-}
-
-nfs::u32 descriptionService(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, descriptionServed(app, ts, e.esp));
-}
-
-nfs::u32 raceVoiceLoad(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, raceVoiceBankLoaded(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 carLineSpeak(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, carLineSpoken(app, ts, e.esp, e.eax, e.edx));
-}
-
-/* 0x4c99d0's: the spoken line faded out, the game's code's frame (3 words
- * pushed) below `esp`. */
-Result spokenStopOf(App* app, ThreadState& ts, u32 esp)
-{
-    return fadeSound(app, ts, esp - 3 * 4 - 4, u32(kSpokenSound(app)), 0, -1);
-}
-
-/* 0x4c99d0: the spoken line faded out. */
-nfs::u32 spokenStop(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, spokenStopOf(app, ts, e.esp));
-}
-
-nfs::u32 raceVoiceFree(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, raceVoiceBanksFreed(app, ts, e.esp));
-}
-
-nfs::u32 speechTick(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playerSpeechTicked(app, ts, e.esp, int32_t(e.eax)));
-}
-
-/* 0x4c8810 (stdcall 4): player [esp+4]'s radio sound. */
-nfs::u32 radioTick(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             radioSoundTicked(app, ts, e.esp, e.eax, e.edx, int32_t(e.ebx), int32_t(e.ecx),
-                              int32_t(e.arg(app, 0))),
-             4);
-    return args.eax;
-}
-
-/* 0x4c89b0 (stdcall 4): player [esp+4]'s radio started. */
-nfs::u32 radioStart(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             radioStarted(app, ts, e.esp, e.eax, int32_t(e.ecx), int32_t(e.ebx), e.edx, int32_t(e.arg(app, 0))), 4);
-    return args.eax;
-}
-
-nfs::u32 speechSaid(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, linesSaidMarked(app, ts, e.esp));
-}
-
-nfs::u32 copRadio(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, copRadioStarted(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx)));
-}
-
-nfs::u32 queueSpeechLine(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, speechLineQueued(app, ts, e.esp, e.eax, e.edx, e.ebx));
-}
-
-nfs::u32 queueRaceLine(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, raceLineQueued(app, ts, e.esp, e.eax, e.ebx, e.edx));
-}
-
-nfs::u32 raceEventLine(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, raceEventLineQueued(app, ts, e.esp, e.eax, e.edx));
-}
-
-nfs::u32 gapLine(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, gapLineQueued(app, ts, e.esp, e.eax, e.edx, e.ebx, e.ecx));
-}
-
-nfs::u32 lapTimeLine(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, lapTimeLineQueued(app, ts, e.esp, e.eax, int32_t(e.edx)));
+    return fadeSound(app, u32(kSpokenSound(app)), 0, -1);
 }
 
 }  // namespace port

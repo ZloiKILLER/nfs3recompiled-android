@@ -12,12 +12,11 @@ class App;
 namespace nfs3hp
 {
 
-/* voodoo2a's malloc and free (native_watcom_heap.cpp): Watcom's near heap on
+/* voodoo2a's malloc and free (crt_heap.cpp): Watcom's near heap on
  * voodoo2a's variables, growing by VirtualAlloc through its imports -- what
- * the driver's texture and lock records come from.  After a call,
- * ts.terminate says whether the game stopped in one. */
-nfs::u32 thrashMalloc(nfs::App* app, nfs::ThreadState& ts, nfs::u32 amount);
-void thrashFree(nfs::App* app, nfs::ThreadState& ts, nfs::u32 pointer);
+ * the driver's texture and lock records come from. */
+nfs::u32 thrashMalloc(nfs::App* app, nfs::u32 amount);
+void thrashFree(nfs::App* app, nfs::u32 pointer);
 
 }
 

@@ -4,15 +4,11 @@
 #include <game_types.h>
 #include <lib/app.h>
 
-#include <optional>
-#include <string>
-
 /* The port's own system services, as the game's code needs them: the objects it holds by handle,
  * the process (leaving, its name, its command line and environment, the standard streams), the
- * memory pages it takes, the modules it loads by name, its text (capitals, the code page, wide
- * characters), message boxes and the debugger's log, the settings it reads (what was the
- * registry), and its executable's version.  Plain C++ on src/lib's application, MemMap, Library
- * and SettingsKey; the game's code keeps in its own memory only what it stores there itself. */
+ * memory pages it takes, its text (capitals, the code page, wide characters), message boxes and
+ * the debugger's log.  Plain C++ on src/lib's application and MemMap; the game's code keeps in its
+ * own memory only what it stores there itself. */
 namespace nfs3hp
 {
 namespace os
@@ -20,53 +16,32 @@ namespace os
 
 using App = nfs::App;
 
-/* An object the port holds for the game -- a file, a search, a file's copy in memory, a thread,
- * an event, a library -- by its place in the application's table: the number the game keeps in
- * its memory. */
+/* An object the port holds for the game -- a thread, an event or a named lock by os::threads' own
+ * number (os_threads.h); a file or a search by os::files' (os_files.h); a socket by os::net's; a window by
+ * os::window's, a display, surface or palette by os::video's -- the number the game keeps in its memory.
+ * Each kind has a table and a close of its own: a number means nothing to another's. */
 using Handle = nfs::u32;
-
-/* The object `handle` let go; 0 is none. */
-void release(App* app, Handle handle);
 
 /* ---- The process ---- */
 
-/* The game ends: said in the log with the code that asked, and the game's thread stops
- * (ts.terminate). */
-void exitProcess(App* app, nfs::ThreadState& ts, nfs::u32 code);
+/* The game ends: said in the log with its exit code, the window's thread asked to stop, and the
+ * thread that asks ends here (nfs::Stopped, caught at its top). */
+[[noreturn]] void exitProcess(App* app, nfs::u32 code);
 
 /* A stop for a debugger: the port logs it and goes on. */
 void debugBreak();
 
-/* The command line, the program's name, in the game's memory: its address. */
-nfs::u32 commandLine(App* app);
-
-/* The environment's block in the game's memory: its address. */
-nfs::u32 environment(App* app);
-
-/* The path the game is given for its own executable: C:\ and its name. */
-std::string programPath(App* app);
+/* The path the game is given for its own executable: C:\ and its name.  Its command line is that name alone (no
+ * arguments) and its environment is empty. */
+constexpr const char* kProgramPath = "C:\\nfs3.exe";
 
 /* The module handle the game is given for its own executable. */
 constexpr Handle kProgramModule = 1;
 
-/* A handle of the process itself, a new one each time. */
-Handle currentProcess(App* app);
-
-/* The standard streams, 0 input, 1 output, 2 errors: a file handle of a copy of each. */
+/* The standard streams, 0 input, 1 output, 2 errors: a file of os::files' of a copy of each
+ * (files::standard). */
 Handle standardStream(App* app, int stream);
 
-/* ---- Modules ---- */
-
-namespace modules
-{
-
-/* The library `name`, as the port has it built in; nullopt when it has none of that name. */
-std::optional<Handle> load(App* app, const char* name);
-
-/* The address of `name` in the library `library` (load's); 0 when either is not there. */
-nfs::u32 symbol(App* app, Handle library, const char* name);
-
-}  // namespace modules
 
 /* ---- Memory ---- */
 
@@ -133,56 +108,7 @@ void messageBox(const char* text, const char* caption, Box look);
 /* `text` to the debugger: the log. */
 void debugText(const char* text);
 
-/* ---- Settings: what the game reads from the registry ---- */
 
-namespace settings
-{
-
-/* The keys the settings are under. */
-enum class Root
-{
-    classes,
-    currentUser,
-    localMachine,
-};
-
-/* A setting: a number or a text. */
-struct Setting
-{
-    bool number = false;
-    nfs::u32 value = 0;
-    std::string text;
-};
-
-/* The setting `name` under `key` of `root` (its parts split by \, each found whatever its case);
- * nullopt when the key or the setting is not there. */
-std::optional<Setting> find(App* app, Root root, const char* key, const char* name);
-
-/* Whether the key `key` of `root` is there. */
-bool has(App* app, Root root, const char* key);
-
-/* The setting `setting` to the `room` bytes at `to` in the game's memory, as the registry hands
- * one: a number's four bytes or a text with its ending, written only if it fits.  The bytes it
- * takes. */
-nfs::u32 copyTo(App* app, const Setting& setting, nfs::u32 to, nfs::u32 room);
-
-}  // namespace settings
-
-/* ---- The executable's version ---- */
-
-/* The FileVersion string of the game's executable (its resources are not in the game's memory,
- * so the port names it): the version a network race compares between machines.  A joining
- * machine waits until it has one that is not empty. */
-void setFileVersion(const char* value);
-const std::string& fileVersion();
-
-/* The value the game's version block has under `key`: the FileVersion string, for a key that
- * names it (any case) once it is set; nullopt for any other. */
-std::optional<std::string> versionValue(const char* key);
-
-/* The version block's size, the game's copy of it: the version string at kVersionText in it. */
-constexpr nfs::u32 kVersionBytes = 64;
-constexpr nfs::u32 kVersionText = 4;
 
 }  // namespace os
 }  // namespace nfs3hp

@@ -1,7 +1,6 @@
 #include "native_mix.h"
 #include <algorithm>
 #include <cstring>
-#include <utility>
 
 /* EA SND's mixing routines, the MMX set (the only one the port's mixer is
  * given): adding a block into the accumulator at its volume, the accumulator
@@ -22,10 +21,10 @@ namespace mix
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u16;
 using nfs::u32;
 using nfs::u64;
@@ -69,12 +68,6 @@ s8 clamp8(s32 v)
 void addTo(nfs::App* app, u32 address, s32 amount)
 {
     put16(app, address, u16(clamp16(sample(app, address) + amount)));
-}
-
-/* A cdecl argument: the i-th dword above the return address. */
-u32 argument(nfs::App* app, const nfs::ThreadState& ts, unsigned i)
-{
-    return at(app, ts.sp + 4 + 4 * i);
 }
 
 /* Signed comparisons as the x86's jl and jg take them after a sub, or a cmp:
@@ -163,13 +156,11 @@ struct Weights
 
 }  // namespace
 
-/* 0x51f5dd: a mono block of 8-bit samples into the stereo accumulator, at
- * the two volumes', four frames at a time, then one at a time; cdecl (volumes,
- * count, source, accumulator). */
-nfs::u32 addMono8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x51f5dd's: a mono block of 8-bit samples into the stereo accumulator, at
+ * the two volumes', four frames at a time, then one at a time. */
+void mono8Added(nfs::App* app, u32 volumes, u32 count, u32 source, u32 target)
 {
-    const Volumes left(app, argument(app, ts, 0)), right(app, argument(app, ts, 0) + 8);
-    u32 count = argument(app, ts, 1), source = argument(app, ts, 2), target = argument(app, ts, 3);
+    const Volumes left(app, volumes), right(app, volumes + 8);
     bool tail = straightToTail(count, 4);
     if (!tail)
     {
@@ -207,16 +198,13 @@ nfs::u32 addMono8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             count += 1;
         } while (more);
     }
-    ts.sp += 4;
-    return args.eax;
 }
 
-/* 0x51f6c7: a stereo block of 8-bit samples into the accumulator, the same
- * way, four frames, then one; cdecl (volume, count, source, accumulator). */
-nfs::u32 addStereo8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x51f6c7's: a stereo block of 8-bit samples into the accumulator, the same
+ * way, four frames, then one. */
+void stereo8Added(nfs::App* app, u32 volumes, u32 count, u32 source, u32 target)
 {
-    const Volumes volume(app, argument(app, ts, 0));
-    u32 count = argument(app, ts, 1), source = argument(app, ts, 2), target = argument(app, ts, 3);
+    const Volumes volume(app, volumes);
     bool tail = straightToTail(count, 4);
     if (!tail)
     {
@@ -257,102 +245,13 @@ nfs::u32 addStereo8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
             count += 1;
         } while (more);
     }
-    ts.sp += 4;
-    return args.eax;
 }
 
-/* 0x51f7ad: a mono block of 16-bit samples into the stereo accumulator at the
- * two volumes', four frames at a time, then one; cdecl (volumes, count,
- * source, accumulator). */
-nfs::u32 addMono16(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x520830's: the accumulator's `count` frames at `source`, left and right
+ * added with saturation, into 8-bit unsigned mono at `target`, last frame
+ * first. */
+void mono8Output(nfs::App* app, u32 count, u32 source, u32 target)
 {
-    const Volumes left(app, argument(app, ts, 0)), right(app, argument(app, ts, 0) + 8);
-    u32 count = argument(app, ts, 1), source = argument(app, ts, 2), target = argument(app, ts, 3);
-    bool tail = straightToTail(count, 4);
-    if (!tail)
-    {
-        bool more;
-        do
-        {
-            for (unsigned i = 0; i < 4; ++i)
-            {
-                const s16 value = sample(app, source + 2 * i);
-                addTo(app, target + 4 * i, high(left.word[i], value));
-                addTo(app, target + 4 * i + 2, high(right.word[i], value));
-            }
-            source += 8;
-            target += 0x10;
-            more = greater(count, 4);
-            count -= 4;
-        } while (more);
-        tail = count != 0;
-    }
-    if (tail)
-    {
-        count = 0 - (count + 4);
-        bool more;
-        do
-        {
-            const s16 value = sample(app, source);
-            addTo(app, target, high(left.word[0], value));
-            addTo(app, target + 2, high(right.word[0], value));
-            source += 2;
-            target += 4;
-            more = less(count, -1);
-            count += 1;
-        } while (more);
-    }
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x51f897: a stereo block of 16-bit samples into the accumulator at its
- * volume, eight frames at a time, then one; cdecl (volume, count, source,
- * accumulator). */
-nfs::u32 addStereo16(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Volumes volume(app, argument(app, ts, 0));
-    u32 count = argument(app, ts, 1), source = argument(app, ts, 2), target = argument(app, ts, 3);
-    bool tail = straightToTail(count, 8);
-    if (!tail)
-    {
-        bool more;
-        do
-        {
-            for (unsigned i = 0; i < 16; ++i)
-                addTo(app, target + 2 * i, high(volume.word[i % 4], sample(app, source + 2 * i)));
-            source += 0x20;
-            target += 0x20;
-            more = greater(count, 8);
-            count -= 8;
-        } while (more);
-        tail = count != 0;
-    }
-    if (tail)
-    {
-        count = 0 - (count + 8);
-        bool more;
-        do
-        {
-            addTo(app, target, high(volume.word[0], sample(app, source)));
-            addTo(app, target + 2, high(volume.word[1], sample(app, source + 2)));
-            source += 4;
-            target += 4;
-            more = less(count, -1);
-            count += 1;
-        } while (more);
-    }
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x520830: the accumulator's frames, left and right added with saturation,
- * into 8-bit unsigned mono, last frame first; cdecl (count, accumulator,
- * output). */
-nfs::u32 outputMono8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    u32 count = argument(app, ts, 0);
-    const u32 source = argument(app, ts, 1), target = argument(app, ts, 2);
     bool more;
     do
     {
@@ -361,17 +260,14 @@ nfs::u32 outputMono8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         more = greater(count, 1);
         count -= 1;
     } while (more);
-    ts.sp += 4;
-    return args.eax;
 }
 
-/* 0x520870: the accumulator doubled with saturation into 8-bit unsigned
- * stereo -- the high bytes, the sign flipped by 0x56ad00's -- 32 bytes at a time
- * from the end; cdecl (frames, accumulator, output). */
-nfs::u32 outputStereo8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x520870's: the accumulator's `frames` at `source` doubled with saturation
+ * into 8-bit unsigned stereo at `target` -- the high bytes, the sign flipped
+ * by 0x56ad00's -- 32 bytes at a time from the end. */
+void stereo8Output(nfs::App* app, u32 frames, u32 source, u32 target)
 {
-    u32 count = argument(app, ts, 0) << 1;
-    const u32 source = argument(app, ts, 1), target = argument(app, ts, 2);
+    u32 count = frames << 1;
     bool more;
     do
     {
@@ -386,56 +282,19 @@ nfs::u32 outputStereo8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         more = greater(count, 0x20);
         count -= 0x20;
     } while (more);
-    ts.sp += 4;
-    return args.eax;
 }
 
-/* 0x520920: the accumulator doubled with saturation into 16-bit stereo, 64
- * bytes at a time from the end; cdecl (frames, accumulator, output). */
-nfs::u32 outputStereo16(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x5209a0's: `dwords` dwords at `target` cleared. */
+void accumulatorCleared(nfs::App* app, nfs::u32 target, nfs::s32 dwords)
 {
-    u32 count = argument(app, ts, 0) << 2;
-    const u32 source = argument(app, ts, 1), target = argument(app, ts, 2);
-    bool more;
-    do
-    {
-        u16 words[32];
-        for (unsigned i = 0; i < 32; ++i)
-            words[i] = u16(clamp16(2 * s32(sample(app, count + source - 64 + 2 * i))));
-        for (unsigned i = 32; i-- > 0;)
-            put16(app, count + target - 64 + 2 * i, words[i]);
-        more = greater(count, 0x40);
-        count -= 0x40;
-    } while (more);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x5209a0: the accumulator cleared; cdecl (accumulator, dwords). */
-nfs::u32 clear(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const s32 count = s32(argument(app, ts, 1));
-    const u32 target = argument(app, ts, 0);
-    for (s32 i = 0; i < count; ++i)
+    for (s32 i = 0; i < dwords; ++i)
         put(app, target + 4 * u32(i), 0);
-    ts.sp += 4;
-    return args.eax;
 }
 
-/* 0x520a00: what the game's mixing ends with, to give the MMX registers back. */
-nfs::u32 finished(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x520a10's: the accumulator's `count` frames at `source`, left and right
+ * added with saturation, into 16-bit mono at `target`, last frame first. */
+void mono16Output(nfs::App* app, u32 count, u32 source, u32 target)
 {
-    NFS2_USE(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x520a10: the accumulator's frames, left and right added with saturation,
- * into 16-bit mono, last frame first; cdecl (count, accumulator, output). */
-nfs::u32 outputMono16(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    u32 count = argument(app, ts, 0);
-    const u32 source = argument(app, ts, 1), target = argument(app, ts, 2);
     bool more;
     do
     {
@@ -444,29 +303,30 @@ nfs::u32 outputMono16(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
         more = greater(count, 1);
         count -= 1;
     } while (more);
-    ts.sp += 4;
-    return args.eax;
 }
 
 /* The interpolators' arguments: cdecl (frames, source, output, the whole
  * position's dword, the fraction's, the step's whole, its fraction); both
- * positions written back at the end. */
+ * positions written back at the end -- the fraction into `held` where the
+ * caller holds it (a.fractionAt not read then). */
 struct Interpolation
 {
     nfs::App* app;
     u32 wholeAt, fractionAt;
+    u32* held;
     u32 count, source, target, stepWhole, stepFraction, fraction, whole;
 
-    Interpolation(nfs::App* app, const Interpolate& a)
+    Interpolation(nfs::App* app, const Interpolate& a, u32* held)
         : app(app)
         , wholeAt(a.wholeAt)
         , fractionAt(a.fractionAt)
+        , held(held)
         , count(a.count)
         , source(a.source)
         , target(a.target)
         , stepWhole(a.stepWhole)
         , stepFraction(a.stepFraction)
-        , fraction(at(app, a.fractionAt))
+        , fraction(held != nullptr ? *held : at(app, a.fractionAt))
         , whole(at(app, a.wholeAt))
     {
     }
@@ -481,23 +341,22 @@ struct Interpolation
     /* The positions back where the arguments point. */
     void end()
     {
-        put(app, fractionAt, fraction);
+        if (held != nullptr)
+            *held = fraction;
+        else
+            put(app, fractionAt, fraction);
         put(app, wholeAt, whole);
     }
 };
 
-/* An interpolator's words where its cdecl caller pushed them. */
-Interpolate interpolateWords(nfs::App* app, const nfs::ThreadState& ts)
+namespace
 {
-    return {argument(app, ts, 0), argument(app, ts, 1), argument(app, ts, 2), argument(app, ts, 3),
-            argument(app, ts, 4), argument(app, ts, 5), argument(app, ts, 6)};
-}
 
 /* 0x5270f0: 8-bit mono interpolated between a frame and the next, by the
  * position's fraction, into 8 bits. */
-void interpolatedMono8(nfs::App* app, const Interpolate& a)
+void mono8(nfs::App* app, const Interpolate& a, u32* held)
 {
-    Interpolation s(app, a);
+    Interpolation s(app, a, held);
     Weights weights = Weights::of(s.fraction);
     const Weights by = Weights::byStep(s.stepFraction);
     u32 last = 0;
@@ -515,9 +374,9 @@ void interpolatedMono8(nfs::App* app, const Interpolate& a)
 
 /* 0x527170: 8-bit stereo, the same, into 8 bits with signed saturation; a
  * dword written for each two bytes, as the game's code does. */
-void interpolatedStereo8(nfs::App* app, const Interpolate& a)
+void stereo8(nfs::App* app, const Interpolate& a, u32* held)
 {
-    Interpolation s(app, a);
+    Interpolation s(app, a, held);
     Weights weights = Weights::of(s.fraction);
     const Weights by = Weights::byStep(s.stepFraction);
     u8 last[4] = {};
@@ -542,9 +401,9 @@ void interpolatedStereo8(nfs::App* app, const Interpolate& a)
 }
 
 /* 0x527210: 16-bit mono, the same, truncated into 16 bits. */
-void interpolatedMono16(nfs::App* app, const Interpolate& a)
+void mono16(nfs::App* app, const Interpolate& a, u32* held)
 {
-    Interpolation s(app, a);
+    Interpolation s(app, a, held);
     Weights weights = Weights::of(s.fraction);
     const Weights by = Weights::byStep(s.stepFraction);
     do
@@ -559,9 +418,9 @@ void interpolatedMono16(nfs::App* app, const Interpolate& a)
 }
 
 /* 0x527290: 16-bit stereo, the same, into 16 bits with signed saturation. */
-void interpolatedStereo16(nfs::App* app, const Interpolate& a)
+void stereo16(nfs::App* app, const Interpolate& a, u32* held)
 {
-    Interpolation s(app, a);
+    Interpolation s(app, a, held);
     Weights weights = Weights::of(s.fraction);
     const Weights by = Weights::byStep(s.stepFraction);
     do
@@ -576,6 +435,15 @@ void interpolatedStereo16(nfs::App* app, const Interpolate& a)
     } while (s.next(4));
     s.end();
 }
+
+}  // namespace
+
+/* The interpolators with the position's fraction in the caller's `*fraction`,
+ * read and written back there (a.fractionAt not read). */
+void interpolatedMono8With(nfs::App* app, const Interpolate& a, u32* fraction) { mono8(app, a, fraction); }
+void interpolatedStereo8With(nfs::App* app, const Interpolate& a, u32* fraction) { stereo8(app, a, fraction); }
+void interpolatedMono16With(nfs::App* app, const Interpolate& a, u32* fraction) { mono16(app, a, fraction); }
+void interpolatedStereo16With(nfs::App* app, const Interpolate& a, u32* fraction) { stereo16(app, a, fraction); }
 
 /* 0x52d1a0: mono XA -- [+0] samples, whole blocks of 28 of 15 bytes each from
  * [+8], a header's filter and shift then 14 bytes of nibbles -- into 16-bit
@@ -662,81 +530,12 @@ void xaStereoDecoded(nfs::App* app, u32 state)
     put(app, state + 0x10, target);
 }
 
-/* Their entries, the game's cdecl calls: the words where the caller pushed
- * them, the return address popped. */
-nfs::u32 interpolateMono8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x5033e5's and 0x5033e4's: the memmove's forward copy, `bytes` from `from`
+ * to `to`.  The eax it leaves: `to` past them. */
+u32 copiedForward(nfs::App* app, u32 to, u32 from, u32 bytes)
 {
-    interpolatedMono8(app, interpolateWords(app, ts));
-    ts.sp += 4;
-    return args.eax;
-}
-
-nfs::u32 interpolateStereo8(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    interpolatedStereo8(app, interpolateWords(app, ts));
-    ts.sp += 4;
-    return args.eax;
-}
-
-nfs::u32 interpolateMono16(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    interpolatedMono16(app, interpolateWords(app, ts));
-    ts.sp += 4;
-    return args.eax;
-}
-
-nfs::u32 interpolateStereo16(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    interpolatedStereo16(app, interpolateWords(app, ts));
-    ts.sp += 4;
-    return args.eax;
-}
-
-nfs::u32 xaMono(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    xaMonoDecoded(app, argument(app, ts, 0));
-    ts.sp += 4;
-    return args.eax;
-}
-
-nfs::u32 xaStereo(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    xaStereoDecoded(app, argument(app, ts, 0));
-    ts.sp += 4;
-    return args.eax;
-}
-
-namespace
-{
-
-/* The memmove's forward copy, eax to, edx from, ebx bytes, eax, edx and ebx left
- * past them as the game's code leaves them. */
-void copyForward(nfs::App* app, nfs::Args& args)
-{
-    const u32 bytes = args.ebx;
-    std::memmove(&app->getMemory<u8>(args.eax), &app->getMemory<u8>(args.edx), bytes);
-    args.eax += bytes;
-    args.edx += bytes;
-    args.ebx = 0;
-}
-
-}  // namespace
-
-/* 0x5033e5: the memmove's forward copy, eax to, edx from, ebx bytes. */
-nfs::u32 copy(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    copyForward(app, args);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x5033e4: the same, eax from and edx to (xchg first). */
-nfs::u32 copySwapped(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::swap(args.eax, args.edx);
-    copyForward(app, args);
-    ts.sp += 4;
-    return args.eax;
+    std::memmove(placeOf(app, to), placeOf(app, from), bytes);
+    return to + bytes;
 }
 
 }  // namespace mix

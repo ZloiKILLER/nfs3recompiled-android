@@ -1,19 +1,20 @@
 #include "game_settings.h"
 #include "native_ea_memory.h"
 #include "native_ea_support.h"
-#include "native_frontend_loada.h"
+#include "native_frontend_raceloading.h"
 #include "native_game.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "native_load_cardb.h"
 #include "native_load_carmodels.h"
 #include "native_load_saves.h"
 #include "native_load_track.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "port_menus.h"
 #include "os_files.h"
 #include "os_system.h"
 
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <optional>
 #include <type_traits>
@@ -40,18 +41,16 @@
  * and files are walked with FindFirstFileA's handles at 0x554f78 (folders,
  * their data at 0x5f3ac0) and 0x554f7c (files, at 0x5f3980).
  *
- * Each is a typed function of its own, with a thunk under the game's name
- * for the callers still on registers and the dispatch: it leaves eax, and the
- * registers the code does not keep, as the code does.  The code's frame stays
- * on the guest's stack, at its depth, where a callee is handed an address in
- * it (Frame); the rest of it is C++ locals.  The functions of this file that
+ * Each is a typed function of its own: it leaves eax as the code does.  Its
+ * locals are C++'s (paths in host buffers); the code's frame stays in the
+ * arena (arena::Locals), only where a callee still takes an
+ * address in it in the game's memory or where the code reads a word of it
+ * nothing wrote.  The functions of this file that
  * walk the folders and files are
- * called by address, as is every other function of the game's without a
- * typed core and Windows' through its imports, their arguments in registers
- * as the code hands them -- but the typed ones the headers declare (this
- * file's carRecord, carFolder, carIsPolice, loadCarList too), called as C++
- * (guest::direct, feCore), their arguments still loaded into the registers
- * and their answer left in eax as the call by address leaves them. */
+ * called as C++, as is every other function of the game's without a
+ * typed core and Windows' through its imports -- and the typed ones the
+ * headers declare (this file's carRecord, carFolder, carIsPolice,
+ * loadCarList too), their answer left in eax as the code leaves it. */
 namespace nfs3hp
 {
 namespace load
@@ -60,16 +59,15 @@ namespace load
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 
 // The list and its records.
 constexpr u32 kCarList = 0x554f70, kLastCar = 0x554f74, kCache = 0x5f3c00, kCount = 0x5f3cc8;
@@ -111,7 +109,7 @@ constexpr u32 kAllItems = 0x554fa8, kAllItemOn = 0x55500a, kAllColours = 0x55506
 constexpr u32 kWhite = 0xff649dfd, kGrey = 0x908080, kFirstItem = 0x7bd;
 // The classes' lists: 0xc8 bytes each, their counts, and how many cars are not in them.
 constexpr u32 kClassLists = 0x5552d8, kClassCounts = 0x5555f8, kNotListed = 0x554f50;
-constexpr u32 kClassListBytes = 0xc8, kClassCompare = 0x43a4d0;
+constexpr u32 kClassListBytes = 0xc8;
 // The game's strings.
 constexpr u32 kExistNam = 0x537658, kWriteBinary = 0x537664, kHexFolder = 0x537668, kPlayerFolder = 0x537670;
 constexpr u32 kAllFiles = 0x537684, kDot = 0x537688, kDotDot = 0x53768c, kEmpty = 0x537690, kCar = 0x537694;
@@ -128,13 +126,11 @@ constexpr u32 kBackslash = 0x5c, kWritableMode = 0x180, kSeekStart = 0, kSeekEnd
 // game's memory, a .viv's opening, look-up and closing, the runtime's others,
 // EA's fill and Error, the menus' file copied and language's name are the
 // other files' (native_load_carmodels.h, native_load_track.h,
-// native_ea_support.h, native_ea_memory.h, native_watcom.h, native_game.h,
-// native_frontend_loada.h), called as C++ (guest::direct, feCore).
-constexpr u32 kWriteWhole = 0x4eebb0;
-constexpr u32 kFwrite = 0x4eebd0;
+// native_ea_support.h, native_ea_memory.h, crt.h, native_game.h,
+// native_frontend_raceloading.h), called as C++.
 // This file's functions that walk the folders and files are called
-// by address; carFolder, carIsPolice and the carmodels' natives'
-// (carRecord, loadCarList) as C++ (typed).
+// as C++; carFolder, carIsPolice and the carmodels' natives'
+// (carRecord, loadCarList) as C++.
 
 s32 s(u32 value)
 {
@@ -157,176 +153,35 @@ u32 widen(u16 value)
     return u32(s32(std::int16_t(value)));
 }
 
-/* The code's frame on the guest's stack, where its callees see it: `pushed`
- * the bytes between the caller's esp and the code's ebp (the words pushed for
- * the call, the return address, the registers saved), `locals` those under
- * ebp; esp under them while the function runs, and as it was after. */
-class Frame
-{
-public:
-    Frame(ThreadState& ts, u32 pushed, u32 locals) : ts_(ts), esp_(ts.sp), base_(ts.sp - pushed)
-    {
-        ts.sp = base_ - locals;
-    }
-    ~Frame() { ts_.sp = esp_; }
-    u32 operator-(u32 offset) const { return base_ - offset; }
-    u32 base() const { return base_; }
-
-private:
-    ThreadState& ts_;
-    const u32 esp_;
-    const u32 base_;
-};
-
-
-/* `Core`, the game's `Address`, a typed function another file's header (or this one's) declares,
- * called as C++ (guest::direct).  Nullopt when the game stopped in it. */
-template <u32 Address, auto Core, typename... Args>
-std::optional<u32> typed(App* app, ThreadState& ts, Args... args)
-{
-    const auto answer = guest::direct<Address, Core>(app, ts, args...);
-    if (ts.terminate)
-        return std::nullopt;
-    if constexpr (std::is_same_v<std::decay_t<decltype(answer)>, std::optional<u32>>)
-    {
-        if (!answer)
-            return std::nullopt;
-        return *answer;
-    }
-    else
-        return answer;
-}
-
-/* A native_frontend_* file's typed core called as C++ (guest::direct): nothing (false) when the
- * game stopped in it (its calls into the game throw fe::Terminated). */
-template <u32 Address, auto Core, typename... Args>
-auto feCore(App* app, ThreadState& ts, Args... args)
-{
-    using Result = decltype(guest::direct<Address, Core>(app, ts, args...));
-    if constexpr (std::is_void_v<Result>)
-    {
-        try
-        {
-            guest::direct<Address, Core>(app, ts, args...);
-        }
-        catch (const fe::Terminated&)
-        {
-            return false;
-        }
-        return !ts.terminate;
-    }
-    else
-    {
-        try
-        {
-            const Result result = guest::direct<Address, Core>(app, ts, args...);
-            return ts.terminate ? std::optional<Result>() : std::optional<Result>(result);
-        }
-        catch (const fe::Terminated&)
-        {
-            return std::optional<Result>();
-        }
-    }
-}
-
-/* feCore, its answer in the code's eax (a u32): nothing when the game stopped. */
-template <u32 Address, auto Core, typename... Args>
-std::optional<u32> menuCall(App* app, ThreadState& ts, Args... args)
-{
-    return feCore<Address, Core>(app, ts, args...);
-}
-
 /* The runtime's sprintf (0x4df690): the buffer, the format, its arguments (cdecl). */
-std::optional<u32> printTo(App* app, ThreadState& ts, std::initializer_list<u32> words)
+u32 printTo(App* app, std::initializer_list<u32> words)
 {
     const u32* const word = words.begin();
-    guest::Words rest({});
+    arena::Words rest({});
     for (std::size_t i = 2; i < words.size(); ++i)
         rest.word[rest.count++] = word[i];
-    return typed<0x4df690, watcom::clib::sprintf>(app, ts, word[0], word[1], rest);
-}
-
-// The runtime's functions the code calls, Watcom's: their answer in eax.
-std::optional<u32> compareStrings(App* app, ThreadState& ts, u32 a, u32 b)  // strcmp
-{
-    return typed<0x4ee310, watcom::clib::strcmp>(app, ts, a, b);
-}
-
-std::optional<u32> compareNoCase(App* app, ThreadState& ts, u32 a, u32 b)  // stricmp
-{
-    return typed<0x4e9ec0, watcom::clib::stricmp>(app, ts, a, b);
-}
-
-std::optional<u32> lastOf(App* app, ThreadState& ts, u32 string, u32 c)  // strrchr
-{
-    return typed<0x4ee2f0, watcom::clib::strrchr>(app, ts, string, c);
-}
-
-std::optional<u32> fillBytes(App* app, ThreadState& ts, u32 to, u32 value, u32 bytes)  // memset
-{
-    return typed<0x4e0640, watcom::clib::memset>(app, ts, to, value, bytes);
-}
-
-std::optional<u32> openFile(App* app, ThreadState& ts, u32 path, u32 mode)
-{
-    return typed<0x4edfe8, watcom::clib::fopen>(app, ts, path, mode);
-}
-
-std::optional<u32> closeFile(App* app, ThreadState& ts, u32 file)
-{
-    return typed<0x4ee100, watcom::clib::fclose>(app, ts, file);
-}
-
-std::optional<u32> seekFile(App* app, ThreadState& ts, u32 file, u32 offset, u32 whence)
-{
-    return typed<0x4e9088, watcom::clib::fseek>(app, ts, file, offset, whence);
-}
-
-std::optional<u32> tellFile(App* app, ThreadState& ts, u32 file)
-{
-    return typed<0x4ee420, watcom::clib::ftell>(app, ts, file);
-}
-
-std::optional<u32> readFile(App* app, ThreadState& ts, u32 to, u32 size, u32 count, u32 file)
-{
-    return typed<0x4e9200, watcom::clib::fread>(app, ts, to, size, count, file);
-}
-
-std::optional<u32> writeFile(App* app, ThreadState& ts, u32 from, u32 size, u32 count, u32 file)
-{
-    return typed<0x4eebd0, watcom::clib::fwrite>(app, ts, from, size, count, file);
-}
-
-std::optional<u32> removeFile(App* app, ThreadState& ts, u32 path)
-{
-    return typed<0x4ee2e0, watcom::clib::remove>(app, ts, path);
+    return crt::sprintf(app, word[0], word[1], rest);
 }
 
 /* The game's memory handed out (0x4e1620, named ""), and given back. */
-std::optional<u32> allocate(App* app, ThreadState& ts, u32 bytes)
+u32 allocate(App* app, u32 bytes)
 {
-    return guest::direct<0x4e1620, ea::reserved>(app, ts, kEmpty, bytes, u32(0));
+    return ea::reserved(app, kEmpty, bytes, u32(0));
 }
 
-std::optional<u32> release(App* app, ThreadState& ts, u32 block)
+u32 release(App* app, u32 block)
 {
-    return guest::direct<0x4e1890, ea::purgeBlock>(app, ts, block);
+    return ea::purgeBlock(app, block);
 }
 
-// The carmodels' carRecord and this file's walkers, by their place in the list.
-std::optional<u32> carRecordAt(App* app, ThreadState& ts, u32 place)
+u32 carFolderAt(App* app, u32 place)
 {
-    return typed<0x439a50, recordAt>(app, ts, place);
+    return folderOf(app, place);
 }
 
-std::optional<u32> carFolderAt(App* app, ThreadState& ts, u32 place)
+u32 policeAt(App* app, u32 place)
 {
-    return typed<0x4392b0, folderOf>(app, ts, place);
-}
-
-std::optional<u32> policeAt(App* app, ThreadState& ts, u32 place)
-{
-    return typed<0x4396b0, policeFlag>(app, ts, place);
+    return policeFlag(app, place);
 }
 
 /* The string at `from`, its 0 too, to `to`, a byte at a time from the first,
@@ -404,50 +259,71 @@ namespace
 
 /* 0x438340's: the path ended with '\' (0x4529a0 adds one where it has none);
  * what that leaves in eax. */
-std::optional<u32> endPath(App* app, ThreadState& ts, u32 path)
+u32 endPath(App* app, u32 path)
 {
-    const Frame frame(ts, 4 + 4, 0);
-    return typed<0x4529a0, port::menus::backslashEnded>(app, ts, path);
+    return port::menus::backslashEnded(app, path);
+}
+
+// The game's "\" (port::menus' 0x4529a0 appends it).
+constexpr u32 kBackslashText = 0x539600;
+
+/* The string at `from` in the game's memory, its 0 too, to the host's `to` (copyString's bytes);
+ * appendText: after the string at `to` (appendString's). */
+void copyText(App* app, char* to, u32 from)
+{
+    for (;; ++to, ++from)
+    {
+        *to = char(byte(app, from));
+        if (*to == 0)
+            break;
+    }
+}
+
+void appendText(App* app, char* to, u32 from)
+{
+    copyText(app, to + std::strlen(to), from);
+}
+
+/* endPath on a host path: the game's "\" after it unless its last character is one, as 0x4529a0
+ * ends one. */
+void endHostPath(App* app, char* path)
+{
+    const std::size_t n = std::strlen(path);
+    if (n == 0 || path[n - 1] != '\\')
+        appendText(app, path, kBackslashText);
 }
 
 /* 0x438350's: whether the folder can be written to -- its exist.nam made
  * (fopen "wb"), closed and removed: 1, else fopen's 0. */
-std::optional<u32> writable(App* app, ThreadState& ts, u32 folder)
+u32 writable(App* app, const char* folder)
 {
-    const Frame frame(ts, 4 + 0x14, 0x12c);
-    const u32 path = frame - 0x12c;
-    copyString(app, path, folder);
-    if (!endPath(app, ts, path))
-        return std::nullopt;
-    appendString(app, path, kExistNam);
-    const auto file = openFile(app, ts, path, kWriteBinary);
-    if (!file || *file == 0)
+    char path[0x12c];
+    std::strcpy(path, folder);
+    endHostPath(app, path);
+    appendText(app, path, kExistNam);
+    const auto file = crt::host::fopen(app, path, arena::text(app, kWriteBinary));
+    if (file == 0)
         return file;
-    if (!closeFile(app, ts, *file) || !removeFile(app, ts, path))
-        return std::nullopt;
+    crt::fclose(app, file);
+    crt::host::remove(app, path);
     return 1;
 }
 
 /* 0x4383f0's and 0x4384f0's: the first name made of a count from 0 by
  * `format` into the buffer `name` whose folder under the path `under` cannot
- * be written to (is not there).  False when the game stopped. */
-bool freeFolderName(App* app, ThreadState& ts, u32 under, u32 name, u32 format)
+ * be written to (is not there). */
+void freeFolderName(App* app, const char* under, u32 name, u32 format)
 {
-    const Frame frame(ts, 4 + 0x14, 0x134);
-    const u32 path = frame - 0x134;
+    char path[0x134];
     for (u32 count = 0;; ++count)
     {
-        if (!printTo(app, ts, {name, format, count}))
-            return false;
-        copyString(app, path, under);
-        if (!endPath(app, ts, path))
-            return false;
-        appendString(app, path, name);
-        const auto free = writable(app, ts, path);
-        if (!free)
-            return false;
-        if (*free == 0)
-            return true;
+        printTo(app, {name, format, count});
+        std::strcpy(path, under);
+        endHostPath(app, path);
+        appendText(app, path, name);
+        const auto free = writable(app, path);
+        if (free == 0)
+            return;
     }
 }
 
@@ -455,26 +331,25 @@ bool freeFolderName(App* app, ThreadState& ts, u32 under, u32 name, u32 format)
 
 /* 0x4385a0's: the first "P%03d" folder not there in the carmodel folder, its
  * name into `name`. */
-bool freePlayerFolder(App* app, ThreadState& ts, u32 name)
+void freePlayerFolder(App* app, u32 name)
 {
-    const Frame frame(ts, 4 + 0x10, 0x12c);
-    const u32 path = frame - 0x12c;
-    copyString(app, path, kCarmodelPath);
-    return endPath(app, ts, path) && freeFolderName(app, ts, path, name, kPlayerFolder);
+    char path[0x12c];
+    copyText(app, path, kCarmodelPath);
+    endHostPath(app, path);
+    freeFolderName(app, path, name, kPlayerFolder);
 }
 
 namespace
 {
 
-/* The walks' search path, into `path`: the folder copied, strrchr'd for '\'
- * (its answer unused), ended with '\' and "*.*". */
-bool searchPath(App* app, ThreadState& ts, u32 path, u32 folder)
+/* The walks' search path, into `path`: the folder copied, ended with '\' and "*.*" (the code
+ * strrchr's it for '\' first, the answer unused).  The folder's text, the game's memory's or a
+ * host string: it is only copied. */
+void searchPath(App* app, char* path, const char* folder)
 {
-    copyString(app, path, folder);
-    if (!lastOf(app, ts, path, kBackslash) || !endPath(app, ts, path))
-        return false;
-    appendString(app, path, kAllFiles);
-    return true;
+    std::strcpy(path, folder);
+    endHostPath(app, path);
+    appendText(app, path, kAllFiles);
 }
 
 /* A walk: of the folders in a folder ("." and ".." passed over), or of its
@@ -491,67 +366,57 @@ constexpr Walk kFiles = {kFileFind, kFileData, kFileName, false};
 
 /* Whether what the walk found, `found` -- its name put where the walk keeps
  * it -- is what it looks for: a folder but "." and ".." (strcmp with each),
- * or a file.  Nullopt when the game stopped. */
-std::optional<bool> wanted(App* app, ThreadState& ts, const Walk& walk, const os::files::Found& found)
+ * or a file. */
+bool wanted(App* app, const Walk& walk, const os::files::Found& found)
 {
-    guest::putText(app, walk.name, found.name.c_str());
+    arena::putText(app, walk.name, found.name.c_str());
     const bool folder = found.directory;
     if (!walk.folders || !folder)
         return walk.folders == folder;
     for (const u32 dots : {kDot, kDotDot})
     {
-        const auto order = compareStrings(app, ts, dots, walk.name);
-        if (!order)
-            return std::nullopt;
-        if (*order == 0)
+        const auto order = crt::strcmp(app, dots, walk.name);
+        if (order == 0)
             return false;
     }
     return true;
 }
 
 /* The walk's search closed, 0 in its word. */
-bool closeSearch(App* app, ThreadState& ts, const Walk& walk)
+void closeSearch(App* app, const Walk& walk)
 {
-    NFS2_USE(ts);
-    os::release(app, at(app, walk.handle));
+    os::files::findClose(at(app, walk.handle));
     put(app, walk.handle, 0);
-    return true;
 }
 
 /* 0x4386b0's and 0x438870's: the walk's first in `folder` (a search of its
  * "*.*", kept in the walk's word): its name, or 0 -- the search closed --
- * where there is none. */
-std::optional<u32> firstFound(App* app, ThreadState& ts, const Walk& walk, u32 folder)
+ * where there is none.  The folder's text, as searchPath's. */
+u32 firstFound(App* app, const Walk& walk, const char* folder)
 {
-    const Frame frame(ts, 4 + 0x18, 0x12c);
-    const u32 path = frame - 0x12c;
-    if (!searchPath(app, ts, path, folder))
-        return std::nullopt;
+    char path[0x12c];
+    searchPath(app, path, folder);
     os::files::Found found;
-    const auto search = os::files::findFirst(app, guest::text(app, path), found);
+    const auto search = os::files::findFirst(app, path, found);
     put(app, walk.handle, search.value_or(0));
     if (!search)
         return 0;
     for (;;)
     {
-        const auto isWanted = wanted(app, ts, walk, found);
-        if (!isWanted)
-            return std::nullopt;
-        if (*isWanted)
+        const auto isWanted = wanted(app, walk, found);
+        if (isWanted)
             return walk.name;
         if (!os::files::findNext(app, at(app, walk.handle), found))
             break;
     }
-    if (!closeSearch(app, ts, walk))
-        return std::nullopt;
+    closeSearch(app, walk);
     return 0;
 }
 
 /* 0x4387e0's and 0x438970's: the walk's next: its name, or 0 -- the search
  * closed -- at its end (0 too where there is no search). */
-std::optional<u32> nextFound(App* app, ThreadState& ts, const Walk& walk)
+u32 nextFound(App* app, const Walk& walk)
 {
-    const Frame frame(ts, 4 + 0x14, 0);
     if (at(app, walk.handle) == 0)
         return 0;
     os::files::Found found;
@@ -559,137 +424,43 @@ std::optional<u32> nextFound(App* app, ThreadState& ts, const Walk& walk)
     {
         if (!os::files::findNext(app, at(app, walk.handle), found))
             break;
-        const auto isWanted = wanted(app, ts, walk, found);
-        if (!isWanted)
-            return std::nullopt;
-        if (*isWanted)
+        const auto isWanted = wanted(app, walk, found);
+        if (isWanted)
             return walk.name;
     }
-    if (!closeSearch(app, ts, walk))
-        return std::nullopt;
+    closeSearch(app, walk);
     return 0;
+}
+
+/* 0x438870's on the folder's text (firstFileIn's). */
+u32 firstFileOf(App* app, const char* folder)
+{
+    return firstFound(app, kFiles, folder);
 }
 
 /* 0x4389d0's: the folder removed: each file in it made writable (chmod
  * 0x180) and removed, then the folder itself (rmdir; not its folders):
- * rmdir's answer. */
-std::optional<u32> removeAll(App* app, ThreadState& ts, u32 folder)
+ * rmdir's answer.  The folder's text, the game's memory's or a host string:
+ * it is copied, and chmod and rmdir have it on the host. */
+u32 removeAll(App* app, const char* folder)
 {
-    const Frame frame(ts, 4 + 0x18, 0x12c);
-    const u32 path = frame - 0x12c;
-    for (auto name = guest::direct<0x438870, firstFileIn>(app, ts, folder);;
-         name = guest::direct<0x438970, nextFileFound>(app, ts))
+    char path[0x12c];
+    for (auto name = firstFileOf(app, folder);;
+         name = nextFileFound(app))
     {
-        if (!name)
-            return std::nullopt;
-        if (*name == 0)
+        if (name == 0)
             break;
-        copyString(app, path, folder);
-        if (!endPath(app, ts, path))
-            return std::nullopt;
-        appendString(app, path, *name);
-        if (!typed<0x4ee3c0, watcom::clib::chmod>(app, ts, path, kWritableMode) || !removeFile(app, ts, path))
-            return std::nullopt;
+        std::strcpy(path, folder);
+        endHostPath(app, path);
+        appendText(app, path, name);
+        crt::host::chmod(app, path, kWritableMode);
+        crt::host::remove(app, path);
     }
-    if (!typed<0x4ee3c0, watcom::clib::chmod>(app, ts, folder, kWritableMode))
-        return std::nullopt;
-    return typed<0x4ee400, watcom::clib::rmdir>(app, ts, folder);
+    crt::host::chmod(app, folder, kWritableMode);
+    return crt::host::rmdir(app, folder);
 }
 
 }  // namespace
-
-/* 0x438340: endPath for the path eax. */
-nfs::u32 endWithSlash(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    endPath(app, ts, args.eax);
-    return args.eax;
-}
-
-/* 0x438350: writable for the folder eax. */
-nfs::u32 folderWritable(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = writable(app, ts, args.eax))
-        args.eax = *answer;
-    return args.eax;
-}
-
-/* 0x4383f0: the first "%04X" name, into edx, of a folder not there under the
- * path eax (a new car's folder, copyCarAsNew's); eax 0. */
-nfs::u32 firstFreeHexFolder(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (freeFolderName(app, ts, args.eax, args.edx, kHexFolder))
-        args.eax = 0;
-    return args.eax;
-}
-
-/* 0x4384f0: the first "P%03d" name, into edx, of a folder not there under
- * the path eax; eax 0. */
-nfs::u32 firstFreePlayerFolder(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (freeFolderName(app, ts, args.eax, args.edx, kPlayerFolder))
-        args.eax = 0;
-    return args.eax;
-}
-
-/* 0x4385a0: freePlayerFolder into eax; eax 0.  No caller in the game. */
-nfs::u32 freePlayerCarFolder(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (freePlayerFolder(app, ts, args.eax))
-        args.eax = 0;
-    return args.eax;
-}
-
-/* 0x4386b0: the first folder in the folder eax (the handle kept at
- * 0x554f78): its name (0x5f3aec), or 0. */
-nfs::u32 firstSubfolder(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto name = firstFound(app, ts, kFolders, args.eax))
-        args.eax = *name;
-    return args.eax;
-}
-
-/* 0x4387e0: the next folder of firstSubfolder's search, or 0. */
-nfs::u32 nextSubfolder(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto name = nextFound(app, ts, kFolders))
-        args.eax = *name;
-    return args.eax;
-}
-
-/* 0x438870: the first file (not a folder) in the folder eax (the handle kept
- * at 0x554f7c): its name (0x5f39ac), or 0. */
-nfs::u32 firstFile(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto name = firstFound(app, ts, kFiles, args.eax))
-        args.eax = *name;
-    return args.eax;
-}
-
-/* 0x438970: the next file of firstFile's search, or 0. */
-nfs::u32 nextFile(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto name = nextFound(app, ts, kFiles))
-        args.eax = *name;
-    return args.eax;
-}
-
-/* 0x4389d0: removeAll for the folder eax. */
-nfs::u32 removeFolder(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = removeAll(app, ts, args.eax))
-        args.eax = *answer;
-    return args.eax;
-}
 
 namespace
 {
@@ -716,15 +487,13 @@ u32 nextCarAt(App* app, u32 cursor)
 
 }  // namespace
 
-/* 0x438ad0's: the id of the number `number` into the 16 bytes at `id`: zeros
- * (memset, whose eax and edx are left), the number first. */
-bool makeId(App* app, ThreadState& ts, u32 id, u32 number)
+/* 0x438ad0's: the id of the number `number` into the 16 bytes at `id`: zeros,
+ * the number first. */
+void makeId(App* app, char* id, u32 number)
 {
-    const Frame frame(ts, 4 + 0x10, 0);
-    if (!fillBytes(app, ts, id, 0, kIdBytes))
-        return false;
-    put(app, id, number);
-    return true;
+    static_cast<void>(app);
+    std::memset(id, 0, kIdBytes);
+    std::memcpy(id, &number, 4);
 }
 
 namespace
@@ -801,9 +570,8 @@ u32 unlink(App* app, u32 record)
 
 /* 0x438c50's: the record (its next 0 first) put into the list before the
  * first car whose name its own is below (strcmp), else at its end. */
-std::optional<CarList> insertByName(App* app, ThreadState& ts, CarList list, u32 record)
+CarList insertByName(App* app, CarList list, u32 record)
 {
-    const Frame frame(ts, 0xc + 4 + 0x14, 8);
     put(app, record + kRecNext, 0);
     if (list.head == 0)
     {
@@ -817,10 +585,8 @@ std::optional<CarList> insertByName(App* app, ThreadState& ts, CarList list, u32
         const u32 car = link == 0 ? list.head : nextOf(app, link);
         if (car == 0)
             break;
-        const auto order = compareStrings(app, ts, record + kRecName, car + kRecName);
-        if (!order)
-            return std::nullopt;
-        if (s(*order) < 0)
+        const auto order = crt::strcmp(app, record + kRecName, car + kRecName);
+        if (s(order) < 0)
         {
             put(app, record + kRecNext, car);
             if (link == 0)
@@ -871,9 +637,8 @@ CarList chainOf(App* app, u32 car, u32 tail)
  * no class) and 0x438e30's (the ordinary).  `saved` the bytes of
  * registers the code saves. */
 template <class Taken>
-std::optional<CarList> takeCars(App* app, ThreadState& ts, u32 saved, Taken taken)
+CarList takeCars(App* app, u32 saved, Taken taken)
 {
-    const Frame frame(ts, 4 + saved, 8);
     CarList list;
     u32 car = at(app, kCarList);
     while (car != 0)
@@ -884,62 +649,46 @@ std::optional<CarList> takeCars(App* app, ThreadState& ts, u32 saved, Taken take
             continue;
         }
         unlink(app, car);
-        const auto inserted = insertByName(app, ts, list, car);
-        if (!inserted)
-            return std::nullopt;
-        list = *inserted;
+        const auto inserted = insertByName(app, list, car);
+        list = inserted;
         car = at(app, kCarList);
     }
     return list;
 }
 
-std::optional<CarList> takePolice(App* app, ThreadState& ts)
+CarList takePolice(App* app)
 {
-    return takeCars(app, ts, 0x14,
+    return takeCars(app, 0x14,
                     [&](u32 car) { return (byte(app, car + kRecFlags) & kPolice) != 0; });
 }
 
-std::optional<CarList> takeClassless(App* app, ThreadState& ts)
+CarList takeClassless(App* app)
 {
-    return takeCars(app, ts, 0x10,
+    return takeCars(app, 0x10,
                     [&](u32 car) { return at(app, car + kRecClass) == kNoClass; });
 }
 
-std::optional<CarList> takeOrdinary(App* app, ThreadState& ts)
+CarList takeOrdinary(App* app)
 {
-    return takeCars(app, ts, 0x14, [&](u32 car) {
+    return takeCars(app, 0x14, [&](u32 car) {
         return at(app, car + kRecClass) != kNoClass && (byte(app, car + kRecFlags) & (kPolice | kAfterOthers)) == 0;
     });
-}
-
-/* 0x4399f0's: the records' cache (50 at 0x5f3c00) cleared: memset's eax. */
-std::optional<u32> clearCache(App* app, ThreadState& ts)
-{
-    const Frame frame(ts, 4 + 0xc, 0);
-    return fillBytes(app, ts, kCache, 0, kCacheBytes);
 }
 
 /* 0x438eb0's: the list sorted: the ordinary cars by name, then the police's
  * by name, then those of no class by name, then the rest as they were; the
  * records' cache cleared.  The list's head, or clearCache's eax where it is
  * empty. */
-std::optional<u32> sortList(App* app, ThreadState& ts)
+u32 sortList(App* app)
 {
-    const Frame frame(ts, 4 + 0x18, 0x20);
-    const auto cleared = clearCache(app, ts);
-    if (!cleared || at(app, kCarList) == 0)
+    const auto cleared = crt::memset(app, kCache, 0, kCacheBytes);
+    if (at(app, kCarList) == 0)
         return cleared;
-    const auto ordinary = takeOrdinary(app, ts);
-    if (!ordinary)
-        return std::nullopt;
-    const auto police = takePolice(app, ts);
-    if (!police)
-        return std::nullopt;
-    CarList sorted = joinLists(app, *ordinary, *police);
-    const auto classless = takeClassless(app, ts);
-    if (!classless)
-        return std::nullopt;
-    sorted = joinLists(app, sorted, *classless);
+    const auto ordinary = takeOrdinary(app);
+    const auto police = takePolice(app);
+    CarList sorted = joinLists(app, ordinary, police);
+    const auto classless = takeClassless(app);
+    sorted = joinLists(app, sorted, classless);
     // An empty rest's tail is the frame's word, never set: the join never uses it, it keeps the first.
     sorted = joinLists(app, sorted, chainOf(app, at(app, kCarList), 0));
     put(app, kCarList, sorted.head);
@@ -950,29 +699,23 @@ std::optional<u32> sortList(App* app, ThreadState& ts)
 
 /* 0x439250's: the name of the car `car`: the table's for 500 to 599,
  * 0x554f80 for 50 to 499, else its record's +0x10 (0x10 where it has none). */
-std::optional<u32> nameOf(App* app, ThreadState& ts, u32 car)
+u32 nameOf(App* app, u32 car)
 {
     if (s(car) >= 500 && s(car) <= 599)
         return at(app, car * 4 + kNamesFrom500);
     if (s(car) >= 50 && s(car) <= 499)
         return kNoRecordName;
-    const Frame frame(ts, 4 + 4, 0);
-    const auto record = carRecordAt(app, ts, car);
-    if (!record)
-        return std::nullopt;
-    return *record + kRecName;
+    const auto record = recordAt(app, car);
+    return record + kRecName;
 }
 
 /* 0x4392b0's: the folder's name of the car: its record's +0x110, else the
  * tables' for up to 499 and 500 to 599, else 0. */
-std::optional<u32> folderOf(App* app, ThreadState& ts, u32 car)
+u32 folderOf(App* app, u32 car)
 {
-    const Frame frame(ts, 4 + 8, 0);
-    const auto record = carRecordAt(app, ts, car);
-    if (!record)
-        return std::nullopt;
-    if (*record != 0)
-        return *record + kRecFolder;
+    const auto record = recordAt(app, car);
+    if (record != 0)
+        return record + kRecFolder;
     if (s(car) <= 499)
         return at(app, car * 4 + kFoldersTo499);
     if (s(car) <= 599)
@@ -982,13 +725,10 @@ std::optional<u32> folderOf(App* app, ThreadState& ts, u32 car)
 
 /* 0x439300's: the prefix of the car's files: "car" for a record and for 50
  * to 599, the table's for 600 to 699, else "". */
-std::optional<u32> prefixOf(App* app, ThreadState& ts, u32 car)
+u32 prefixOf(App* app, u32 car)
 {
-    const Frame frame(ts, 4 + 8, 0);
-    const auto record = carRecordAt(app, ts, car);
-    if (!record)
-        return std::nullopt;
-    if (*record != 0 || (s(car) >= 50 && s(car) <= 599))
+    const auto record = recordAt(app, car);
+    if (record != 0 || (s(car) >= 50 && s(car) <= 599))
         return kCar;
     if (s(car) >= 600 && s(car) <= 699)
         return at(app, car * 4 + kPrefixesFrom600);
@@ -996,13 +736,10 @@ std::optional<u32> prefixOf(App* app, ThreadState& ts, u32 car)
 }
 
 /* 0x439520's: the id of the car (its record's +0x31c). */
-std::optional<u32> idOf(App* app, ThreadState& ts, u32 car)
+u32 idOf(App* app, u32 car)
 {
-    const Frame frame(ts, 4 + 4, 0);
-    const auto record = carRecordAt(app, ts, car);
-    if (!record)
-        return std::nullopt;
-    return *record + kRecId;
+    const auto record = recordAt(app, car);
+    return record + kRecId;
 }
 
 namespace
@@ -1011,13 +748,10 @@ namespace
 /* The car's flags (its record's dword at +0x380) by `mask`: 0x439570's (0x40),
  * 0x4395c0's (4), 0x439680's (1, a bonus car), 0x4396b0's (0x10, a police
  * car), 0x4396e0's (0x20, a Ferrari or a Mercedes). */
-std::optional<u32> flagsOf(App* app, ThreadState& ts, u32 car, u32 mask)
+u32 flagsOf(App* app, u32 car, u32 mask)
 {
-    const Frame frame(ts, 4 + 4, 0);
-    const auto record = carRecordAt(app, ts, car);
-    if (!record)
-        return std::nullopt;
-    return at(app, *record + kRecFlags) & mask;
+    const auto record = recordAt(app, car);
+    return at(app, record + kRecFlags) & mask;
 }
 
 /* 0x439620's: whether the id is a number: its words at +4 and +6 and its
@@ -1040,34 +774,28 @@ namespace
 {
 
 /* 0x439610's: whether the car's id (carId's) is one of the game's own: 1 or 0. */
-std::optional<u32> hasNumericId(App* app, ThreadState& ts, u32 car)
+u32 hasNumericId(App* app, u32 car)
 {
-    const Frame frame(ts, 4 + 4, 0);
-    const auto id = idOf(app, ts, car);
-    if (!id)
-        return std::nullopt;
-    return isNumeric(app, *id) ? 1 : 0;
+    const auto id = idOf(app, car);
+    return isNumeric(app, id) ? 1 : 0;
 }
 
 /* 0x439730's: the class of the car (its record's +0x388). */
-std::optional<u32> classOf(App* app, ThreadState& ts, u32 car)
+u32 classOf(App* app, u32 car)
 {
-    const Frame frame(ts, 4 + 4, 0);
-    const auto record = carRecordAt(app, ts, car);
-    if (!record)
-        return std::nullopt;
-    return at(app, *record + kRecClass);
+    const auto record = recordAt(app, car);
+    return at(app, record + kRecClass);
 }
 
 }  // namespace
 
 /* 0x439990's: the place in the list of the car whose id is the 16 bytes at
  * `id`, -1 if none. */
-u32 placeById(App* app, u32 id)
+u32 placeById(App* app, const char* id)
 {
     u32 place = 0;
     for (u32 car = at(app, kCarList); car != 0; car = nextOf(app, car), ++place)
-        if (alike(app, id, car + kRecId, kIdBytes))
+        if (std::memcmp(id, &app->getMemory<char>(car + kRecId), kIdBytes) == 0)
             return place;
     return 0xffffffff;
 }
@@ -1112,16 +840,13 @@ u32 textAt(App* app, u32 texts, u32 index)
 
 /* 0x439b20's: the place in the list of the car named `name` (strcmp), -1 if
  * none. */
-std::optional<u32> placeByName(App* app, ThreadState& ts, u32 name)
+u32 placeByName(App* app, u32 name)
 {
-    const Frame frame(ts, 4 + 0x14, 4);
     u32 place = 0;
     for (u32 car = at(app, kCarList); car != 0; car = nextOf(app, car), ++place)
     {
-        const auto order = compareStrings(app, ts, name, car + kRecName);
-        if (!order)
-            return std::nullopt;
-        if (*order == 0)
+        const auto order = crt::strcmp(app, name, car + kRecName);
+        if (order == 0)
             return place;
     }
     return 0xffffffff;
@@ -1169,27 +894,20 @@ u32 lockedBonus(App* app, u32 record)
  * two cars of the same id (carId's).  What the code leaves in eax: the last
  * car's id -- the last round's search for its duplicates is empty -- or the
  * count where it is 0 or below. */
-std::optional<u32> checkDuplicates(App* app, ThreadState& ts)
+u32 checkDuplicates(App* app)
 {
-    const Frame frame(ts, 4 + 0x18, 8);
     const u32 count = at(app, kCount);
     u32 left = count;
     for (u32 place = 0; s(place) < s(count); ++place)
     {
-        const auto id = idOf(app, ts, place);
-        if (!id)
-            return std::nullopt;
-        left = *id;
+        const auto id = idOf(app, place);
+        left = id;
         for (u32 other = place + 1; s(other) < s(count); ++other)
         {
-            const auto otherId = idOf(app, ts, other);
-            if (!otherId)
-                return std::nullopt;
-            if (alike(app, *id, *otherId, kIdBytes))
+            const auto otherId = idOf(app, other);
+            if (alike(app, id, otherId, kIdBytes))
             {
-                guest::direct<0x401010, ea::error>(app, ts, kDuplicates, guest::Words({}));
-                if (ts.terminate)
-                    return std::nullopt;
+                ea::error(app, kDuplicates, arena::Words({}));
             }
         }
     }
@@ -1198,378 +916,17 @@ std::optional<u32> checkDuplicates(App* app, ThreadState& ts)
 
 }  // namespace
 
-/* 0x438a80: firstCarAt for the cursor eax. */
-nfs::u32 firstCar(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = firstCarAt(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x438aa0: nextCarAt for the cursor eax. */
-nfs::u32 nextCar(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = nextCarAt(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x438ad0: makeId of the number edx at eax. */
-nfs::u32 makeCarId(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    makeId(app, ts, args.eax, args.edx);
-    return args.eax;
-}
-
-/* 0x438af0: firstListed. */
-nfs::u32 firstCarGlobal(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = firstListed(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x438b10: nextListed. */
-nfs::u32 nextCarGlobal(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = nextListed(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x438b90: appendRecord for the record eax; eax the walk's last 0. */
-nfs::u32 appendCar(App* app, ThreadState& ts, nfs::Args& args)
-{
-    appendRecord(app, args.eax);
-    args.eax = 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x438bd0: the count of cars countCars kept. */
-nfs::u32 carCount(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = at(app, kCount);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x438be0: countList. */
-nfs::u32 countCars(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = countList(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x438c10: unlink for the record eax. */
-nfs::u32 unlinkCar(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = unlink(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x438c50: insertByName for the list of the stack's first two words (its
- * head, its tail) and the record of its third, the list to the pair at esi,
- * eax it; esi the code's frame's base, where its last movsd leaves it.
- * ret 0xc. */
-nfs::u32 insertCarByName(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 entry = ts.sp, pair = args.esi;
-    const CarList list = listAt(app, entry + 4);
-    const u32 record = at(app, entry + 0xc);
-    ts.sp += 4 + 0xc;
-    const auto inserted = insertByName(app, ts, list, record);
-    if (!inserted)
-        return args.eax;
-    // The code keeps the list in the words it was handed, and leaves it there.
-    putList(app, entry + 4, *inserted);
-    putList(app, pair, *inserted);
-    args.eax = pair;
-    args.esi = entry - 0x14;
-    return args.eax;
-}
-
-/* 0x438cc0: joinLists of the stack's two pairs of head and tail, to the pair
- * at esi, eax it; esi the frame's base.  ret 0x10. */
-nfs::u32 joinCarLists(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 entry = ts.sp, pair = args.esi;
-    const CarList first = listAt(app, entry + 4), second = listAt(app, entry + 0xc);
-    const CarList joined = joinLists(app, first, second);
-    // The code joins them in the words it was handed: the first's tail made the second's.
-    if (first.head != 0 && second.head != 0)
-        put(app, entry + 8, second.tail);
-    putList(app, pair, joined);
-    args.eax = pair;
-    args.esi = entry - 0x10;
-    ts.sp += 4 + 0x10;
-    return args.eax;
-}
-
-/* 0x438d20: chainOf the car eax to the pair at esi, eax it; esi the frame's
- * base.  An empty chain's tail is the frame's word the code never sets: what
- * the guest's stack holds there. */
-nfs::u32 carListOf(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 entry = ts.sp, pair = args.esi;
-    putList(app, pair, chainOf(app, args.eax, at(app, entry - 0x14)));
-    args.eax = pair;
-    args.esi = entry - 0x10;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x438d60: takePolice. */
-nfs::u32 takePoliceCars(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 entry = ts.sp, pair = args.esi;
-    ts.sp += 4;
-    const auto list = takePolice(app, ts);
-    if (!list)
-        return args.eax;
-    putList(app, pair, *list);
-    args.eax = pair;
-    args.esi = entry - 0x14;
-    return args.eax;
-}
-
-/* 0x438dc0: takeClassless. */
-nfs::u32 takeClasslessCars(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 entry = ts.sp, pair = args.esi;
-    ts.sp += 4;
-    const auto list = takeClassless(app, ts);
-    if (!list)
-        return args.eax;
-    putList(app, pair, *list);
-    args.eax = pair;
-    args.esi = entry - 0x10;
-    return args.eax;
-}
-
-/* 0x438e30: takeOrdinary. */
-nfs::u32 takeOrdinaryCars(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 entry = ts.sp, pair = args.esi;
-    ts.sp += 4;
-    const auto list = takeOrdinary(app, ts);
-    if (!list)
-        return args.eax;
-    putList(app, pair, *list);
-    args.eax = pair;
-    args.esi = entry - 0x14;
-    return args.eax;
-}
-
-/* 0x438eb0: sortList. */
-nfs::u32 sortCars(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto left = sortList(app, ts))
-        args.eax = *left;
-    return args.eax;
-}
-
-/* 0x439250: nameOf the car eax. */
-nfs::u32 carName(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto name = nameOf(app, ts, args.eax))
-        args.eax = *name;
-    return args.eax;
-}
-
-/* 0x4392b0: folderOf the car eax. */
-nfs::u32 carFolder(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto folder = folderOf(app, ts, args.eax))
-        args.eax = *folder;
-    return args.eax;
-}
-
-/* 0x439300: prefixOf the car eax. */
-nfs::u32 carFilePrefix(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto prefix = prefixOf(app, ts, args.eax))
-        args.eax = *prefix;
-    return args.eax;
-}
-
-/* 0x439520: idOf the car eax. */
-nfs::u32 carId(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto id = idOf(app, ts, args.eax))
-        args.eax = *id;
-    return args.eax;
-}
-
-/* 0x439570: the car eax's flag 0x40 (the fedata's word at +0x14). */
-nfs::u32 carFlag40(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto flags = flagsOf(app, ts, args.eax, kFlag40))
-        args.eax = *flags;
-    return args.eax;
-}
-
-/* 0x4395c0: the car eax's flag 4 (the fedata's word at +0xe). */
-nfs::u32 carFlag4(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto flags = flagsOf(app, ts, args.eax, kFlag4))
-        args.eax = *flags;
-    return args.eax;
-}
-
-/* 0x439610: hasNumericId for the car eax. */
-nfs::u32 carHasNumericId(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto numeric = hasNumericId(app, ts, args.eax))
-        args.eax = *numeric;
-    return args.eax;
-}
-
-/* 0x439620: isNumeric for the id at eax, 1 or 0. */
-nfs::u32 idIsNumeric(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = isNumeric(app, args.eax) ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x439660: numberOf the id at eax. */
-nfs::u32 numericId(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = numberOf(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x439680: whether the car eax is a bonus car (flag 1). */
-nfs::u32 carIsBonus(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto flags = flagsOf(app, ts, args.eax, kBonus))
-        args.eax = *flags;
-    return args.eax;
-}
-
 /* 0x4396b0: whether the car eax is a police car (flag 0x10). */
-std::optional<u32> policeFlag(App* app, ThreadState& ts, u32 car)
+u32 policeFlag(App* app, u32 car)
 {
-    return flagsOf(app, ts, car, kPolice);
-}
-
-nfs::u32 carIsPolice(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto flags = flagsOf(app, ts, args.eax, kPolice))
-        args.eax = *flags;
-    return args.eax;
+    return flagsOf(app, car, kPolice);
 }
 
 /* 0x4396e0: whether the car eax is a Ferrari or a Mercedes (flag 0x20, the
  * .FEC's first text). */
-std::optional<u32> makerFlag(App* app, ThreadState& ts, u32 car)
+u32 makerFlag(App* app, u32 car)
 {
-    return flagsOf(app, ts, car, kMaker);
-}
-
-nfs::u32 carIsFerrariOrMercedes(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto flags = flagsOf(app, ts, args.eax, kMaker))
-        args.eax = *flags;
-    return args.eax;
-}
-
-/* 0x439730: classOf the car eax. */
-nfs::u32 carClass(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto cls = classOf(app, ts, args.eax))
-        args.eax = *cls;
-    return args.eax;
-}
-
-/* 0x439990: placeById for the id at eax. */
-nfs::u32 findCarById(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = placeById(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4399f0: clearCache. */
-nfs::u32 clearCarCache(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto left = clearCache(app, ts))
-        args.eax = *left;
-    return args.eax;
-}
-
-/* 0x439a50: recordAt the place eax. */
-nfs::u32 carRecord(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = recordAt(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x439af0: textAt the texts eax, the text edx; edx the offsets' address
- * where there is the text, as the code leaves it. */
-nfs::u32 fecText(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 texts = args.eax, index = args.edx;
-    args.eax = textAt(app, texts, index);
-    if (hasText(app, texts, index))
-        args.edx = at(app, texts + 8);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x439b20: placeByName for the name at eax. */
-nfs::u32 findCarByName(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto place = placeByName(app, ts, args.eax))
-        args.eax = *place;
-    return args.eax;
-}
-
-/* 0x439bd0: attachTexts of the fedata edx to the record eax: 1, edx the
- * offsets' address. */
-nfs::u32 attachFecTexts(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.edx = attachTexts(app, args.eax, args.edx);
-    args.eax = 1;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x439c10: lockedBonus for the record eax. */
-nfs::u32 bonusCarLocked(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = lockedBonus(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x439d20: checkDuplicates. */
-nfs::u32 checkDuplicateCars(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto left = checkDuplicates(app, ts))
-        args.eax = *left;
-    return args.eax;
+    return flagsOf(app, car, kMaker);
 }
 
 namespace
@@ -1579,41 +936,28 @@ namespace
  * Hot Pursuit, not a police car; a car of flag 0x40 of the game's own, not
  * flag 4 nor a bonus car, can; else only the player's own car (and in a split
  * screen the second's).  1 or 0. */
-std::optional<u32> selectable(App* app, ThreadState& ts, u32 car)
+u32 selectable(App* app, u32 car)
 {
-    const Frame frame(ts, 4 + 8, 0);
     if (gameSettings(app).raceType == 3)
     {
-        const auto maker = flagsOf(app, ts, car, kMaker);
-        if (!maker)
-            return std::nullopt;
-        if (*maker != 0)
+        const auto maker = flagsOf(app, car, kMaker);
+        if (maker != 0)
             return 0;
     }
-    const auto police = policeAt(app, ts, car);
-    if (!police)
-        return std::nullopt;
-    if (*police != 0)
+    const auto police = policeAt(app, car);
+    if (police != 0)
         return 0;
-    const auto flag4 = flagsOf(app, ts, car, kFlag4);
-    if (!flag4)
-        return std::nullopt;
-    if (*flag4 == 0)
+    const auto flag4 = flagsOf(app, car, kFlag4);
+    if (flag4 == 0)
     {
-        const auto numeric = hasNumericId(app, ts, car);
-        if (!numeric)
-            return std::nullopt;
-        if (*numeric != 0)
+        const auto numeric = hasNumericId(app, car);
+        if (numeric != 0)
         {
-            const auto bonus = flagsOf(app, ts, car, kBonus);
-            if (!bonus)
-                return std::nullopt;
-            if (*bonus == 0)
+            const auto bonus = flagsOf(app, car, kBonus);
+            if (bonus == 0)
             {
-                const auto flag40 = flagsOf(app, ts, car, kFlag40);
-                if (!flag40)
-                    return std::nullopt;
-                if (*flag40 != 0)
+                const auto flag40 = flagsOf(app, car, kFlag40);
+                if (flag40 != 0)
                     return 1;
             }
         }
@@ -1630,96 +974,67 @@ std::optional<u32> selectable(App* app, ThreadState& ts, u32 car)
  * less [0x554f50]), each in list 0 and in its class's (class + 1), 0xc8
  * bytes each at 0x5552d8, their counts at 0x5555f8; lists 0 to 3 sorted by
  * name (qsort with 0x43a4d0).  The count of list 0. */
-std::optional<u32> buildClassLists(App* app, ThreadState& ts)
+u32 buildClassLists(App* app)
 {
-    const Frame frame(ts, 4 + 0x14, 8);
     const u32 listed = at(app, kCount) - at(app, kNotListed);
     for (const auto& clear : {std::pair<u32, u32>{kClassLists, 0x320}, {kClassCounts, 0x10}})
     {
-        guest::direct<0x4e070c, ea::clearBytes>(app, ts, clear.first, clear.second);
-        if (ts.terminate)
-            return std::nullopt;
+        ea::clearBytes(app, clear.first, clear.second);
     }
     for (u32 place = 0; s(place) < s(listed); ++place)
     {
-        const auto chosen = selectable(app, ts, place);
-        if (!chosen)
-            return std::nullopt;
-        if (*chosen == 0)
+        const auto chosen = selectable(app, place);
+        if (chosen == 0)
             continue;
-        const auto cls = classOf(app, ts, place);
-        if (!cls)
-            return std::nullopt;
-        const u32 list = *cls + 1;
-        const auto record = carRecordAt(app, ts, place);
-        if (!record)
-            return std::nullopt;
+        const auto cls = classOf(app, place);
+        const u32 list = cls + 1;
+        const auto record = recordAt(app, place);
         const u32 count = at(app, list * 4 + kClassCounts);
         put(app, list * 4 + kClassCounts, count + 1);
-        put(app, list * kClassListBytes + count * 4 + kClassLists, *record);
-        const auto again = carRecordAt(app, ts, place);
-        if (!again)
-            return std::nullopt;
+        put(app, list * kClassListBytes + count * 4 + kClassLists, record);
+        const auto again = recordAt(app, place);
         const u32 all = at(app, kClassCounts) + 1;
-        put(app, all * 4 + kClassLists - 4, *again);
+        put(app, all * 4 + kClassLists - 4, again);
         put(app, kClassCounts, all);
     }
     for (u32 list = 0; list < 4; ++list)
-        if (!typed<0x4ee4f8, watcom::clib::qsort>(app, ts, kClassLists + kClassListBytes * list,
-                                                  at(app, kClassCounts + 4 * list), 4u, kClassCompare))
-            return std::nullopt;
+        crt::qsort(app, kClassLists + kClassListBytes * list,
+                                                  at(app, kClassCounts + 4 * list), 4u, &frontend::raceloading::carCompareNames);
     return at(app, kClassCounts);
 }
 
 /* 0x43b3f0's: the car's specs (0x49c700, of its folder's files of its prefix)
- * into its record's +0x338 and +0x394, the word it gives (into the frame) to
- * +0x334.  0. */
-std::optional<u32> loadSpecs(App* app, ThreadState& ts, u32 car)
+ * into its record's +0x338 and +0x394, the word it gives to +0x334.  0. */
+u32 loadSpecs(App* app, u32 car)
 {
-    const Frame frame(ts, 4 + 0x18, 0x134);
-    const u32 path = frame - 0x134, word = frame - 8;
-    const auto record = carRecordAt(app, ts, car);
-    if (!record)
-        return std::nullopt;
-    copyString(app, path, kCarmodelPath);
-    if (!endPath(app, ts, path))
-        return std::nullopt;
-    const auto folder = carFolderAt(app, ts, car);
-    if (!folder)
-        return std::nullopt;
-    appendString(app, path, *folder);
-    if (!endPath(app, ts, path))
-        return std::nullopt;
-    const auto prefix = prefixOf(app, ts, car);
-    if (!prefix)
-        return std::nullopt;
-    appendString(app, path, *prefix);
-    if (!guest::direct<0x49c700, coloursRead>(app, ts, path, *record + kRecSpecs, u32(0x10), word,
-                                               *record + kRecSpecsToo))
-        return std::nullopt;
-    put(app, *record + kRecSpecsWord, at(app, word));
+    char path[0x134] = {};
+    u32 word = 0;
+    const auto record = recordAt(app, car);
+    copyText(app, path, kCarmodelPath);
+    endHostPath(app, path);
+    const auto folder = carFolderAt(app, car);
+    appendText(app, path, folder);
+    endHostPath(app, path);
+    const auto prefix = prefixOf(app, car);
+    appendText(app, path, prefix);
+    coloursRead(app, path, record + kRecSpecs, u32(0x10), &word,
+                                               record + kRecSpecsToo);
+    put(app, record + kRecSpecsWord, word);
     return 0;
 }
 
 /* 0x43b4f0's: the record's .FEC written to the file at `path`: 1, then its
  * quads at +0x32c and +0x378.  0, or 1 if it cannot be made. */
-std::optional<u32> writeFec(App* app, ThreadState& ts, u32 path, u32 record)
+u32 writeFec(App* app, const char* path, u32 record)
 {
-    const Frame frame(ts, 4 + 0x14, 4);
-    const u32 version = frame - 4;
-    put(app, version, 1);
-    const auto file = openFile(app, ts, path, kWriteBinary);
-    if (!file)
-        return std::nullopt;
-    if (*file == 0)
+    const u32 version = 1;
+    const auto file = crt::host::fopen(app, path, arena::text(app, kWriteBinary));
+    if (file == 0)
         return 1;
-    if (!writeFile(app, ts, version, 4, 1, *file))
-        return std::nullopt;
+    crt::host::fwrite(app, static_cast<const void*>(&version), 4u, 1u, file);
     for (const u32 quad : {kRecFecFirst, kRecFecSecond})
-        if (!writeFile(app, ts, record + quad, 8, 1, *file))
-            return std::nullopt;
-    if (!closeFile(app, ts, *file))
-        return std::nullopt;
+        crt::fwrite(app, record + quad, 8, 1, file);
+    crt::fclose(app, file);
     return 0;
 }
 
@@ -1727,42 +1042,33 @@ std::optional<u32> writeFec(App* app, ThreadState& ts, u32 path, u32 record)
  * word, then its two quads (the first's words to +0x32c and +0x330, the
  * second's to +0x378 and +0x37c).  0, edx the record as the code leaves it;
  * or 1 if the first word is not read. */
-std::optional<u32> readFecBody(App* app, ThreadState& ts, u32 file, u32 record)
+u32 readFecBody(App* app, u32 file, u32 record)
 {
-    const Frame frame(ts, 4 + 0x14, 0x18);
-    const u32 version = frame - 8, first = frame - 0x18, second = frame - 0x10;
-    if (!seekFile(app, ts, file, 0, kSeekStart))
-        return std::nullopt;
-    const auto read = readFile(app, ts, version, 4, 1, file);
-    if (!read)
-        return std::nullopt;
-    if (*read != 1)
+    u32 version = 0, first[2] = {}, second[2] = {};
+    crt::fseek(app, file, 0, kSeekStart);
+    const auto read = crt::host::fread(app, &version, 4, 1, file);
+    if (read != 1)
         return 1;
-    if (!readFile(app, ts, first, 8, 1, file) || !readFile(app, ts, second, 8, 1, file))
-        return std::nullopt;
-    put(app, record + kRecFecFirst, at(app, first));
-    put(app, record + kRecFecFirst + 4, at(app, first + 4));
-    put(app, record + kRecFecSecond, at(app, second));
-    put(app, record + kRecFecSecond + 4, at(app, second + 4));
+    crt::host::fread(app, first, 8, 1, file);
+    crt::host::fread(app, second, 8, 1, file);
+    put(app, record + kRecFecFirst, first[0]);
+    put(app, record + kRecFecFirst + 4, first[1]);
+    put(app, record + kRecFecSecond, second[0]);
+    put(app, record + kRecFecSecond + 4, second[1]);
     return 0;
 }
 
 /* 0x43b630's: the .FEC open as `file` read into the record where its first
  * word is 1 (readFecBody): 0, else -1. */
-std::optional<u32> readFec(App* app, ThreadState& ts, u32 file, u32 record)
+u32 readFec(App* app, u32 file, u32 record)
 {
-    const Frame frame(ts, 4 + 0x14, 4);
-    const u32 version = frame - 4;
-    if (!seekFile(app, ts, file, 0, kSeekStart))
-        return std::nullopt;
-    if (!readFile(app, ts, version, 4, 1, file))
-        return std::nullopt;
-    if (at(app, version) == 1)
+    u32 version = 0;
+    crt::fseek(app, file, 0, kSeekStart);
+    crt::host::fread(app, &version, 4, 1, file);
+    if (version == 1)
     {
-        const auto body = readFecBody(app, ts, file, record);
-        if (!body)
-            return std::nullopt;
-        if (*body == 0)
+        const auto body = readFecBody(app, file, record);
+        if (body == 0)
             return 0;
     }
     return 0xffffffff;
@@ -1771,65 +1077,64 @@ std::optional<u32> readFec(App* app, ThreadState& ts, u32 file, u32 record)
 /* 0x43b680's: the path of the car's .FEC into the buffer `path`: the carmodel
  * folder, its folder, its prefix and ".FEC".  What the code leaves in eax:
  * the prefix's address, its low byte 0 (the inlined strcat's al). */
-std::optional<u32> fecPath(App* app, ThreadState& ts, u32 car, u32 path)
+void fecPath(App* app, u32 car, u32 path)
 {
-    const Frame frame(ts, 4 + 0x14, 0);
     copyString(app, path, kCarmodelPath);
-    if (!endPath(app, ts, path))
-        return std::nullopt;
-    const auto folder = carFolderAt(app, ts, car);
-    if (!folder)
-        return std::nullopt;
-    appendString(app, path, *folder);
-    if (!endPath(app, ts, path))
-        return std::nullopt;
-    const auto prefix = prefixOf(app, ts, car);
-    if (!prefix)
-        return std::nullopt;
-    appendString(app, path, *prefix);
+    endPath(app, path);
+    const auto folder = carFolderAt(app, car);
+    appendString(app, path, folder);
+    endPath(app, path);
+    const auto prefix = prefixOf(app, car);
+    appendString(app, path, prefix);
     appendString(app, path, kFec);
-    // The inlined strcat's push edi leaves the path's address under the frame, where readFec's word
-    // lies after it: what readFec reads there where fread fills nothing (a .FEC too short).
-    put(app, frame - 4, path);
-    return *prefix & 0xffffff00;
+}
+
+/* fecPath into a host buffer, for a caller whose path is its own (no readFec after it): the same
+ * path. */
+void fecHostPath(App* app, u32 car, char* path)
+{
+    copyText(app, path, kCarmodelPath);
+    endHostPath(app, path);
+    const auto folder = carFolderAt(app, car);
+    appendText(app, path, folder);
+    endHostPath(app, path);
+    const auto prefix = prefixOf(app, car);
+    appendText(app, path, prefix);
+    appendText(app, path, kFec);
 }
 
 /* 0x43b740's: the car's .FEC read into its record (readFec) where it is
  * there, made anew (writeFec) where its first word is not 1.  0, or -1
  * where it fails. */
-std::optional<u32> loadFec(App* app, ThreadState& ts, u32 car)
+u32 loadFec(App* app, u32 car)
 {
-    const Frame frame(ts, 4 + 0x18, 0x130);
-    const u32 path = frame - 0x130, version = frame - 4;
-    const auto record = carRecordAt(app, ts, car);
-    if (!record || !fecPath(app, ts, car, path))
-        return std::nullopt;
-    const auto file = openFile(app, ts, path, kReadBinary);
-    if (!file || *file == 0)
+    char path[0x130] = {};
+    u32 version = 0;
+    const auto record = recordAt(app, car);
+    fecHostPath(app, car, path);
+    const auto file = crt::host::fopen(app, path, arena::text(app, kReadBinary));
+    if (file == 0)
         return file;
-    if (!readFile(app, ts, version, 4, 1, *file))
-        return std::nullopt;
-    const bool rewrite = at(app, version) != 1;
-    const auto read = readFec(app, ts, *file, *record);
-    if (!read || !closeFile(app, ts, *file))
-        return std::nullopt;
-    if (*read != 0)
+    crt::host::fread(app, &version, 4, 1, file);
+    const bool rewrite = version != 1;
+    const auto read = readFec(app, file, record);
+    crt::fclose(app, file);
+    if (read != 0)
         return 0xffffffff;
     if (!rewrite)
         return 0;
-    const auto written = writeFec(app, ts, path, *record);
-    if (!written)
-        return std::nullopt;
-    return *written != 0 ? 0xffffffff : 0;
+    const auto written = writeFec(app, path, record);
+    return written != 0 ? 0xffffffff : 0;
 }
 
 /* loadCarList's car file closed as it has it open: its car.viv (closeViv,
  * handed the word `file`), or the fedata's own file (fclose). */
-bool closeCarFile(App* app, ThreadState& ts, u32 viv, u32 file)
+void closeCarFile(App* app, u32 viv, u32& file)
 {
     if (viv != 0)
-        return bool(guest::direct<0x43b9b0, ea::vivClosed>(app, ts, viv, file));
-    return bool(closeFile(app, ts, at(app, file)));
+        ea::host::vivClosed(app, viv, &file);
+    else
+        crt::fclose(app, file);
 }
 
 /* loadCarList's menu item `place`: its text's id, on, white -- off and grey
@@ -1865,171 +1170,143 @@ constexpr FlagWord kFlagWords[] = {{6, kBonus}, {8, 2}, {0xe, kFlag4}, {0x10, kP
  * end, its specs and .FEC loaded.  Then the list counted and sorted, the car
  * menus' items and colours made, the classes' lists, the duplicates checked
  * for, the players' settings checked.  0, or -1 where memory fails. */
-std::optional<u32> loadCars(App* app, ThreadState& ts)
+u32 loadCars(App* app)
 {
-    const Frame frame(ts, 4 + 0x18, 0x278);
-    // The frame's words its callees are handed: the file open, the data's offset and length in it; the paths.
-    const u32 file = frame - 0x18, offset = frame - 0x1c, length = frame - 0x20;
-    const u32 path = frame - 0x14c, vivPath = frame - 0x278;
-    if (!clearCache(app, ts))
-        return std::nullopt;
+    // The file open, the data's offset and length in it (each kept from one folder to the next).
+    u32 file = 0, offset = 0, length = 0;
+    crt::memset(app, kCache, 0, kCacheBytes);
     // The cars counted: the next one's place.
     u32 count = countList(app);
-    for (auto folder = guest::direct<0x4386b0, firstSubfolderIn>(app, ts, kCarmodelPath);;
-         folder = guest::direct<0x4387e0, nextSubfolderFound>(app, ts))
+    for (u32 folder = firstSubfolderIn(app, kCarmodelPath);;
+         folder = nextSubfolderFound(app))
     {
-        if (!folder)
-            return std::nullopt;
-        if (*folder == 0)
+        if (folder == 0)
             break;
-        const auto traffic = compareNoCase(app, ts, *folder, kTraffic);
-        if (!traffic)
-            return std::nullopt;
-        if (*traffic == 0)
+        const auto traffic = crt::stricmp(app, folder, kTraffic);
+        if (traffic == 0)
             continue;
         bool listed = false;
         for (u32 car = at(app, kCarList); car != 0 && !listed; car = nextOf(app, car))
         {
-            const auto order = compareStrings(app, ts, car + kRecFolder, *folder);
-            if (!order)
-                return std::nullopt;
-            listed = *order == 0;
+            const auto order = crt::strcmp(app, car + kRecFolder, folder);
+            listed = order == 0;
         }
         if (listed)
             continue;
         // The folder's path, and its fedata.<language> in it.
-        copyString(app, path, kCarmodelPath);
-        if (!endPath(app, ts, path))
-            return std::nullopt;
+        std::string path = arena::text(app, kCarmodelPath);
+        if (path.empty() || path.back() != '\\')
+            path += '\\';
         ++count;
-        appendString(app, path, *folder);
-        const auto language = menuCall<0x4782b0, frontend::loada::screenSizeNumberOf>(app, ts, at(app, kLanguage));
-        if (!language || !printTo(app, ts, {path + stringLength(app, path), kFedataPath, *language}))
-            return std::nullopt;
-        const auto opened = openFile(app, ts, path, kReadBinary);
-        if (!opened)
-            return std::nullopt;
-        put(app, file, *opened);
+        path += arena::text(app, folder);
+        const auto language = frontend::raceloading::screenSizeNumberOf(app, at(app, kLanguage));
+        path += crt::host::format(app, kFedataPath, arena::Words{language});
+        const auto opened = crt::host::fopen(app, path.c_str(), arena::text(app, kReadBinary));
+        file = opened;
         u32 viv = 0;
-        if (*opened != 0)
+        if (opened != 0)
         {
-            if (!seekFile(app, ts, *opened, 0, kSeekEnd))
-                return std::nullopt;
-            const auto bytes = tellFile(app, ts, at(app, file));
-            if (!bytes)
-                return std::nullopt;
-            put(app, length, *bytes);
-            put(app, offset, 0);
+            crt::fseek(app, opened, 0, kSeekEnd);
+            const auto bytes = crt::ftell(app, file);
+            length = bytes;
+            offset = 0;
         }
         else
         {
             // Not there: the entry of that name in the folder's car.VIV.
-            copyString(app, vivPath, path);
-            const auto slash = lastOf(app, ts, vivPath, kBackslash);
-            if (!slash || !printTo(app, ts, {*slash + 1, kCarVivUpper}))
-                return std::nullopt;
-            const auto openedViv = guest::direct<0x43b830, ea::vivOpened>(app, ts, vivPath, file);
-            if (!openedViv)
-                return std::nullopt;
-            viv = *openedViv;
+            const std::size_t slash = path.rfind('\\');
+            const std::string vivPath =
+                path.substr(0, slash + 1) + crt::host::format(app, kCarVivUpper, arena::Words({}));
+            const auto openedViv = ea::host::vivOpened(app, vivPath.c_str(), &file);
+            viv = openedViv;
             if (viv == 0)
             {
                 --count;
                 continue;
             }
-            const auto name = lastOf(app, ts, path, kBackslash);
-            if (!name || !guest::direct<0x43b9d0, ea::vivFileFound>(app, ts, viv, *name + 1, offset, length))
-                return std::nullopt;
+            ea::host::vivFileFound(app, viv, path.substr(slash + 1).c_str(), &offset, &length);
         }
-        if (at(app, length) == 0)
+        if (length == 0)
         {
-            if (!closeCarFile(app, ts, viv, file))
-                return std::nullopt;
+            closeCarFile(app, viv, file);
             --count;
             continue;
         }
         // The record and the fedata's memory.
-        const auto record = allocate(app, ts, kRecordBytes);
-        if (!record)
-            return std::nullopt;
-        const auto fedata = allocate(app, ts, at(app, length) + 1);
-        if (!fedata)
-            return std::nullopt;
-        if (*record == 0 || *fedata == 0)
+        const auto record = allocate(app, kRecordBytes);
+        const auto fedata = allocate(app, length + 1);
+        if (record == 0 || fedata == 0)
         {
-            if (!closeCarFile(app, ts, viv, file) || (*record != 0 && !release(app, ts, *record))
-                || (*fedata != 0 && !release(app, ts, *fedata)))
-                return std::nullopt;
+            closeCarFile(app, viv, file);
+            if (record != 0)
+                release(app, record);
+            if (fedata != 0)
+                release(app, fedata);
             return 0xffffffff;
         }
-        if (!fillBytes(app, ts, *record, 0, kRecordBytes)
-            || !seekFile(app, ts, at(app, file), at(app, offset), kSeekStart)
-            || !readFile(app, ts, *fedata, at(app, length), 1, at(app, file)) || !closeCarFile(app, ts, viv, file))
-            return std::nullopt;
+        crt::memset(app, record, 0, kRecordBytes);
+        crt::fseek(app, file, offset, kSeekStart);
+        crt::fread(app, fedata, length, 1, file);
+        closeCarFile(app, viv, file);
         // Its version: 9.
-        const u32 version = widen(word16(app, *fedata + kFedVersion));
-        putByte(app, *record + kRecVersion, u8(version));
+        const u32 version = widen(word16(app, fedata + kFedVersion));
+        putByte(app, record + kRecVersion, u8(version));
         if (version != kVersion)
         {
-            if (!release(app, ts, *record) || !release(app, ts, *fedata))
-                return std::nullopt;
+            release(app, record);
+            release(app, fedata);
             --count;
             continue;
         }
-        const u32 nibble = widen(word16(app, *fedata + kFedNibble)) & 0xf;
-        putByte(app, *record + kRecNibble, byte(app, *record + kRecNibble) & 0xf0);
-        put(app, *record + kRecNibble, at(app, *record + kRecNibble) | nibble);
-        moveBytes(app, *record + kRecId, *fedata + kFedId, kIdBytes);
-        if (!fillBytes(app, ts, *record + kRecHead, 0, 5))
-            return std::nullopt;
-        moveBytes(app, *record + kRecHead, *fedata, 4);
+        const u32 nibble = widen(word16(app, fedata + kFedNibble)) & 0xf;
+        putByte(app, record + kRecNibble, byte(app, record + kRecNibble) & 0xf0);
+        put(app, record + kRecNibble, at(app, record + kRecNibble) | nibble);
+        moveBytes(app, record + kRecId, fedata + kFedId, kIdBytes);
+        crt::memset(app, record + kRecHead, 0, 5);
+        moveBytes(app, record + kRecHead, fedata, 4);
         for (const FlagWord& flag : kFlagWords)
-            if (word16(app, *fedata + flag.offset) != 0)
-                putByte(app, *record + kRecFlags, byte(app, *record + kRecFlags) | flag.flag);
-        putByte(app, *record + kRecFedByte, byte(app, *fedata + kFedByte));
-        putWord16(app, *record + kRecFedWord, word16(app, *fedata + kFedWord));
-        put(app, *record + kRecClass, widen(word16(app, *fedata + kFedClass)));
+            if (word16(app, fedata + flag.offset) != 0)
+                putByte(app, record + kRecFlags, byte(app, record + kRecFlags) | flag.flag);
+        putByte(app, record + kRecFedByte, byte(app, fedata + kFedByte));
+        putWord16(app, record + kRecFedWord, word16(app, fedata + kFedWord));
+        put(app, record + kRecClass, widen(word16(app, fedata + kFedClass)));
         for (u32 i = 0; i < 4; ++i)
-            putByte(app, *record + kRecFedBytes + i, byte(app, *fedata + kFedBytes + i));
+            putByte(app, record + kRecFedBytes + i, byte(app, fedata + kFedBytes + i));
         const u8 options = byte(app, kOptions);
-        putByte(app, *record + kRecFedBytes + 4, byte(app, *fedata + kFedLastByte));
+        putByte(app, record + kRecFedBytes + 4, byte(app, fedata + kFedLastByte));
         if (options & 0x30)
         {
-            const u32 id = *record + kRecId;
+            const u32 id = record + kRecId;
             if (numberOf(app, id) != 0xf && numberOf(app, id) != 0x10)
             {
-                if (!release(app, ts, *record) || !release(app, ts, *fedata))
-                    return std::nullopt;
+                release(app, record);
+                release(app, fedata);
                 --count;
                 continue;
             }
         }
         // Its texts (attachTexts' 1: the code's way out where it is 0 is never taken): the maker's (a Ferrari
         // or a Mercedes), its name.
-        attachTexts(app, *record, *fedata);
+        attachTexts(app, record, fedata);
         for (const u32 maker : {kFerrari, kMercedes})
         {
-            const auto order = compareNoCase(app, ts, maker, textAt(app, *record + kRecTexts, kMakerText));
-            if (!order)
-                return std::nullopt;
-            if (*order == 0)
-                putByte(app, *record + kRecFlags, byte(app, *record + kRecFlags) | kMaker);
+            const auto order = crt::stricmp(app, maker, textAt(app, record + kRecTexts, kMakerText));
+            if (order == 0)
+                putByte(app, record + kRecFlags, byte(app, record + kRecFlags) | kMaker);
         }
-        copyString(app, *record + kRecName, textAt(app, *record + kRecTexts, kNameText));
-        copyString(app, *record + kRecFolder, *folder);
-        copyString(app, *record + kRecFolderToo, *folder);
-        if (!typed<0x4e0e30, watcom::clib::strncpy>(app, ts, *record + kRecPrefix, kCar, u32(4)))
-            return std::nullopt;
-        put(app, *record + kRecNext, 0);
-        appendRecord(app, *record);
-        put(app, kLastCar, *record);
-        if (!loadSpecs(app, ts, count - 1) || !loadFec(app, ts, count - 1))
-            return std::nullopt;
+        copyString(app, record + kRecName, textAt(app, record + kRecTexts, kNameText));
+        copyString(app, record + kRecFolder, folder);
+        copyString(app, record + kRecFolderToo, folder);
+        crt::strncpy(app, record + kRecPrefix, kCar, u32(4));
+        put(app, record + kRecNext, 0);
+        appendRecord(app, record);
+        put(app, kLastCar, record);
+        loadSpecs(app, count - 1);
+        loadFec(app, count - 1);
     }
     // The list counted and sorted; the menus' items.
     countList(app);
-    if (!sortList(app, ts))
-        return std::nullopt;
+    sortList(app);
     putWord16(app, kMenuHeads, 0xc1);
     putWord16(app, kMenuHeads + 2, 0xbe);
     putWord16(app, kMenuHeads + 4, 0xbf);
@@ -2040,38 +1317,30 @@ std::optional<u32> loadCars(App* app, ThreadState& ts)
     u32 place = 0;
     for (; s(place) < s(at(app, kCount)); ++place)
     {
-        const auto record = carRecordAt(app, ts, place);
-        if (!record)
-            return std::nullopt;
-        const auto police = policeAt(app, ts, place);
-        if (!police)
-            return std::nullopt;
-        if (*police != 0)
+        const auto record = recordAt(app, place);
+        const auto police = policeAt(app, place);
+        if (police != 0)
             break;
-        menuItem(app, place, *record, kCarItems, kCarItemOn, kCarColours);
+        menuItem(app, place, record, kCarItems, kCarItemOn, kCarColours);
     }
     putWord16(app, place * 2 + kCarItems, 0);
     // All the cars up to the one of id 0x21, its place kept.
     for (place = 0; s(place) < s(at(app, kCount)); ++place)
     {
-        const auto record = carRecordAt(app, ts, place);
-        if (!record)
-            return std::nullopt;
-        const auto id = idOf(app, ts, place);
-        if (!id)
-            return std::nullopt;
-        if (numberOf(app, *id) == 0x21)
+        const auto record = recordAt(app, place);
+        const auto id = idOf(app, place);
+        if (numberOf(app, id) == 0x21)
         {
             put(app, kCar21, place);
             break;
         }
-        menuItem(app, place, *record, kAllItems, kAllItemOn, kAllColours);
+        menuItem(app, place, record, kAllItems, kAllItemOn, kAllColours);
     }
     putWord16(app, place * 2 + kAllItems, 0);
-    if (!buildClassLists(app, ts) || !checkDuplicates(app, ts)
-        || !guest::direct<0x4dc940, playerSpecs>(app, ts, u32(0))
-        || !guest::direct<0x4dc940, playerSpecs>(app, ts, u32(1)))
-        return std::nullopt;
+    buildClassLists(app);
+    checkDuplicates(app);
+    playerSpecs(app, u32(0));
+    playerSpecs(app, u32(1));
     return 0;
 }
 
@@ -2079,13 +1348,11 @@ namespace
 {
 
 /* copyCarAsNew's path to the new folder's car.viv. */
-bool newVivPath(App* app, ThreadState& ts, u32 path, u32 folder)
+void newVivPath(App* app, u32 path, u32 folder)
 {
     copyString(app, path, folder);
-    if (!endPath(app, ts, path))
-        return false;
+    endPath(app, path);
     appendString(app, path, kCarViv);
-    return true;
 }
 
 /* 0x43ae60's: a copy of the car `car` as a new car named `name`: a new
@@ -2096,124 +1363,96 @@ bool newVivPath(App* app, ThreadState& ts, u32 path, u32 folder)
  * again while it is found: the ids' loop leaves the languages' count at 4
  * (the game's bug), the language is always the game's.  edx as the code
  * leaves it.  No caller in the game. */
-std::optional<u32> copyAsNew(App* app, ThreadState& ts, u32 name, u32 car)
+u32 copyAsNew(App* app, u32 name, u32 car)
 {
-    const Frame frame(ts, 4 + 0x14, 0x604);
+    const arena::Locals frame(app, 0x604, 4 + 0x14);
     // The frame's: the .viv's length (handed to callees), the paths.
     const u32 vivBytes = frame - 0x18;
     const u32 vivPath = frame - 0x154, carVivPath = frame - 0x280, folder = frame - 0x3ac;
     const u32 carFolderPath = frame - 0x4d8, models = frame - 0x604;
-    const auto fail = [&]() -> std::optional<u32> {
-        if (!removeAll(app, ts, folder))
-            return std::nullopt;
+    const auto fail = [&]() -> u32 {
+        removeAll(app, arena::text(app, folder));
         return 0;
     };
     copyString(app, models, kCarmodelPath);
-    if (!endPath(app, ts, models))
-        return std::nullopt;
+    endPath(app, models);
     copyString(app, folder, models);
     // The new folder's name after the carmodel folder's path.
-    if (!freeFolderName(app, ts, models, folder + stringLength(app, folder), kHexFolder))
-        return std::nullopt;
-    const auto made = typed<0x4eb1d0, watcom::clib::mkdir>(app, ts, folder);
-    if (!made)
-        return std::nullopt;
-    if (*made != 0)
+    freeFolderName(app, arena::text(app, models), folder + stringLength(app, folder), kHexFolder);
+    const auto made = crt::mkdir(app, folder);
+    if (made != 0)
         return 0;
     // The car's car.viv copied into the new folder.
     copyString(app, carFolderPath, models);
-    const auto carFolder = carFolderAt(app, ts, car);
-    if (!carFolder)
-        return std::nullopt;
-    appendString(app, carFolderPath, *carFolder);
-    if (!newVivPath(app, ts, carVivPath, carFolderPath) || !newVivPath(app, ts, vivPath, folder)
-        || !menuCall<0x452a00, frontend::loada::copyFile>(app, ts, vivPath, carVivPath)
-        || !newVivPath(app, ts, vivPath, folder))
-        return std::nullopt;
-    const auto data = guest::direct<0x4e0fe0, ea::loadQuietly>(app, ts, vivPath, u32(0x10));
-    if (!data)
-        return std::nullopt;
+    const auto carFolder = carFolderAt(app, car);
+    appendString(app, carFolderPath, carFolder);
+    newVivPath(app, carVivPath, carFolderPath);
+    newVivPath(app, vivPath, folder);
+    frontend::raceloading::copyFile(app, vivPath, carVivPath);
+    newVivPath(app, vivPath, folder);
+    const auto data = ea::loadQuietly(app, vivPath, u32(0x10));
     // The .viv parsed; the frame's word, never set, where it is not loaded.
     u32 viv = at(app, frame - 0xc);
-    if (*data != 0)
+    if (data != 0)
     {
-        const auto parsed = guest::direct<0x4195f0, openCache>(app, ts, *data);
-        if (!parsed)
-            return std::nullopt;
-        viv = *parsed;
+        const auto parsed = openCache(app, data);
+        viv = parsed;
     }
-    if (!release(app, ts, *data))
-        return std::nullopt;
+    release(app, data);
     // The fedata's entry: the name added, a new id.
     for (u32 language = 0; s(language) < 7; ++language)
     {
-        const auto languageName = menuCall<0x478290, frontend::loada::screenSizeNumber>(app, ts);
-        if (!languageName || !printTo(app, ts, {vivPath, kFedataName, *languageName}))
-            return std::nullopt;
-        const auto entry = guest::direct<0x418fe0, findCached>(app, ts, viv, vivPath);
-        if (!entry)
-            return std::nullopt;
-        if (*entry == 0)
+        const auto languageName = frontend::raceloading::screenSizeNumber(app);
+        printTo(app, {vivPath, kFedataName, languageName});
+        const auto entry = findCached(app, viv, vivPath);
+        if (entry == 0)
             continue;
-        const auto block = allocate(app, ts, at(app, *entry + 0x20) + stringLength(app, name) + 1);
-        if (!block)
-            return std::nullopt;
-        if (*block == 0)
+        const auto block = allocate(app, at(app, entry + 0x20) + stringLength(app, name) + 1);
+        if (block == 0)
             continue;
-        moveBytes(app, *block, at(app, *entry + 0x24), at(app, *entry + 0x20));
-        moveBytes(app, at(app, *entry + 0x20) + *block, name, stringLength(app, name) + 1);
-        put(app, *block + 0x37, at(app, *entry + 0x20));
-        if (!release(app, ts, at(app, *entry + 0x24)))
-            return std::nullopt;
-        put(app, *entry + 0x24, *block);
-        put(app, *entry + 0x20, at(app, *entry + 0x20) + stringLength(app, name) + 1);
+        moveBytes(app, block, at(app, entry + 0x24), at(app, entry + 0x20));
+        moveBytes(app, at(app, entry + 0x20) + block, name, stringLength(app, name) + 1);
+        put(app, block + 0x37, at(app, entry + 0x20));
+        release(app, at(app, entry + 0x24));
+        put(app, entry + 0x24, block);
+        put(app, entry + 0x20, at(app, entry + 0x20) + stringLength(app, name) + 1);
         // The entry's new id: the port makes none (it says so in the log), so the copy fails here.
         os::debugBreak();
         return fail();
     }
     // The .viv written over the copy, the list loaded again.
-    if (!newVivPath(app, ts, vivPath, folder))
-        return std::nullopt;
-    if (!removeFile(app, ts, vivPath))
-        return std::nullopt;
-    const auto saved = guest::direct<0x419460, packedCache>(app, ts, viv, vivBytes);
-    if (!saved)
-        return std::nullopt;
-    if (*saved != 0 && at(app, vivBytes) != 0
-        && !guest::direct<0x4eebb0, saveBlockQuietly>(app, ts, vivPath, *saved, at(app, vivBytes)))
-        return std::nullopt;
-    if (!release(app, ts, *saved))
-        return std::nullopt;
-    const auto loaded = typed<0x439d90, loadCars>(app, ts);
-    if (!loaded)
-        return std::nullopt;
-    if (*loaded != 0)
+    newVivPath(app, vivPath, folder);
+    crt::remove(app, vivPath);
+    const auto saved = packedCache(app, viv, vivBytes);
+    if (saved != 0 && at(app, vivBytes) != 0)
+        saveBlockQuietly(app, vivPath, saved, at(app, vivBytes));
+    release(app, saved);
+    const auto loaded = loadCars(app);
+    if (loaded != 0)
         return fail();
-    const auto place = placeByName(app, ts, name);
-    if (!place)
-        return std::nullopt;
-    return carRecordAt(app, ts, *place);
+    const auto place = placeByName(app, name);
+    return recordAt(app, place);
 }
 
-/* 0x43ba30's: the dword at `word` byte-swapped in place; the dword swapped. */
-u32 swapInPlace(App* app, u32 word)
+/* 0x43ba30's: the dword `word` byte-swapped in place (its bytes as memory holds them); the dword
+ * swapped. */
+u32 swapInPlace(u32& word)
 {
+    u8 bytes[4];
+    std::memcpy(bytes, &word, sizeof bytes);
     u32 swapped = 0;
     for (u32 i = 0; i < 4; ++i)
-        swapped |= u32(byte(app, word + i)) << (8 * (3 - i));
-    put(app, word, swapped);
+        swapped |= u32(bytes[i]) << (8 * (3 - i));
+    word = swapped;
     return swapped;
 }
 
-/* 0x43ba70's: the dword `value` written big-endian to the file (through the
- * frame): fwrite's answer. */
-std::optional<u32> writeSwapped(App* app, ThreadState& ts, u32 file, u32 value)
+/* 0x43ba70's: the dword `value` written big-endian to the file: fwrite's answer. */
+u32 writeSwapped(App* app, u32 file, u32 value)
 {
-    const Frame frame(ts, 4 + 0xc, 4);
-    const u32 word = frame - 4;
-    put(app, word, value);
-    swapInPlace(app, word);
-    return writeFile(app, ts, word, 4, 1, file);
+    u32 word = value;
+    swapInPlace(word);
+    return crt::host::fwrite(app, static_cast<const void*>(&word), 4u, 1u, file);
 }
 
 }  // namespace
@@ -2222,189 +1461,51 @@ std::optional<u32> writeSwapped(App* app, ThreadState& ts, u32 file, u32 value)
  * bytes a time, and its first entry (+0x10, +0x14) pointed at it: where it
  * starts (the .viv's old length) and how long it is, big-endian.  The .viv's
  * fclose's answer. */
-std::optional<u32> appendCarp(App* app, ThreadState& ts, u32 vivPath)
+u32 appendCarp(App* app, u32 vivPath)
 {
-    const Frame frame(ts, 4 + 0x18, 0x30c);
-    const u32 carpPath = frame - 0x10c, buffer = frame - 0x30c;
-    copyString(app, carpPath, vivPath);
-    const auto slash = lastOf(app, ts, carpPath, kBackslash);
-    if (!slash)
-        return std::nullopt;
-    copyString(app, *slash + 1, kCarpTxt);
-    const auto viv = openFile(app, ts, vivPath, kReadUpdate);
-    if (!viv)
-        return std::nullopt;
-    const auto carp = openFile(app, ts, carpPath, kReadBinary);
-    if (!carp || !seekFile(app, ts, *viv, 0, kSeekEnd))
-        return std::nullopt;
-    const auto vivLength = tellFile(app, ts, *viv);
-    if (!vivLength || !seekFile(app, ts, *carp, 0, kSeekEnd))
-        return std::nullopt;
-    const auto carpLength = tellFile(app, ts, *carp);
-    if (!carpLength || !seekFile(app, ts, *carp, 0, kSeekStart))
-        return std::nullopt;
+    char carpPath[0x10c];
+    char buffer[0x200];
+    copyText(app, carpPath, vivPath);
+    // strrchr's '\' (the runtime's answers as the host's): carp.txt after it -- at 1 where there is
+    // none, as the code copies it after strrchr's 0.
+    char* const slash = std::strrchr(carpPath, char(kBackslash));
+    if (slash != nullptr)
+        copyText(app, slash + 1, kCarpTxt);
+    else
+        copyString(app, 1, kCarpTxt);
+    const auto viv = crt::fopen(app, vivPath, kReadUpdate);
+    const auto carp = crt::host::fopen(app, carpPath, arena::text(app, kReadBinary));
+    crt::fseek(app, viv, 0, kSeekEnd);
+    const auto vivLength = crt::ftell(app, viv);
+    crt::fseek(app, carp, 0, kSeekEnd);
+    const auto carpLength = crt::ftell(app, carp);
+    crt::fseek(app, carp, 0, kSeekStart);
     for (;;)
     {
-        const auto read = readFile(app, ts, buffer, 1, 0x200, *carp);
-        if (!read)
-            return std::nullopt;
-        if (*read == 0)
+        const auto read = crt::host::fread(app, static_cast<void*>(buffer), 1u, 0x200u, carp);
+        if (read == 0)
             break;
-        if (!writeFile(app, ts, buffer, 1, *read, *viv))
-            return std::nullopt;
-        if (*read != 0x200)
+        crt::host::fwrite(app, static_cast<const void*>(buffer), 1u, read, viv);
+        if (read != 0x200)
             break;
     }
-    if (!closeFile(app, ts, *carp) || !seekFile(app, ts, *viv, 0x10, kSeekStart)
-        || !writeSwapped(app, ts, *viv, *vivLength) || !seekFile(app, ts, *viv, 0x14, kSeekStart)
-        || !writeSwapped(app, ts, *viv, *carpLength))
-        return std::nullopt;
-    return closeFile(app, ts, *viv);
+    crt::fclose(app, carp);
+    crt::fseek(app, viv, 0x10, kSeekStart);
+    writeSwapped(app, viv, vivLength);
+    crt::fseek(app, viv, 0x14, kSeekStart);
+    writeSwapped(app, viv, carpLength);
+    return crt::fclose(app, viv);
 }
 
 /* 0x43bc40's: the last car loaded's name printed with `format` (and 0x100 its
  * argument): sprintf's answer, 0 where there is none. */
-std::optional<u32> nameLastCar(App* app, ThreadState& ts, u32 format)
+u32 nameLastCar(App* app, u32 format)
 {
     const u32 car = at(app, kLastCar);
     if (car == 0)
         return 0;
-    const Frame frame(ts, 4 + 8, 0);
     // The frame of the two registers the code saves (edx, then ebp): their values are not written.
-    return printTo(app, ts, {car + kRecName, format, 0x100});
-}
-
-/* 0x439d90: loadCars. */
-nfs::u32 loadCarList(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = loadCars(app, ts))
-        args.eax = *answer;
-    return args.eax;
-}
-
-/* 0x43a4f0: selectable for the car eax. */
-nfs::u32 carSelectable(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto chosen = selectable(app, ts, args.eax))
-        args.eax = *chosen;
-    return args.eax;
-}
-
-/* 0x43a580: buildClassLists. */
-nfs::u32 buildCarClassLists(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto count = buildClassLists(app, ts))
-        args.eax = *count;
-    return args.eax;
-}
-
-/* 0x43ae60: copyAsNew of the car edx named eax. */
-nfs::u32 copyCarAsNew(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto record = copyAsNew(app, ts, args.eax, args.edx))
-        args.eax = *record;
-    return args.eax;
-}
-
-/* 0x43b3f0: loadSpecs for the car eax. */
-nfs::u32 loadCarSpecs(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = loadSpecs(app, ts, args.eax))
-        args.eax = *answer;
-    return args.eax;
-}
-
-/* 0x43b4f0: writeFec of the record edx to the file eax; edx the answer too,
- * as the code leaves it. */
-nfs::u32 writeCarFec(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = writeFec(app, ts, args.eax, args.edx))
-        args.eax = args.edx = *answer;
-    return args.eax;
-}
-
-/* 0x43b570: readFecBody of the file eax into the record edx. */
-nfs::u32 readCarFecBody(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = readFecBody(app, ts, args.eax, args.edx))
-        args.eax = *answer;
-    return args.eax;
-}
-
-/* 0x43b630: readFec of the file eax into the record edx. */
-nfs::u32 readCarFec(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = readFec(app, ts, args.eax, args.edx))
-        args.eax = *answer;
-    return args.eax;
-}
-
-/* 0x43b680: fecPath of the car eax into the buffer edx. */
-nfs::u32 carFecPath(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto left = fecPath(app, ts, args.eax, args.edx))
-        args.eax = *left;
-    return args.eax;
-}
-
-/* 0x43b740: loadFec for the car eax. */
-nfs::u32 loadCarFec(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = loadFec(app, ts, args.eax))
-        args.eax = *answer;
-    return args.eax;
-}
-
-/* 0x43ba20: the placeholder car's car.viv (".\fedata\plac\car.viv"). */
-nfs::u32 placeCarVivPath(App*, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = kPlaceViv;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x43ba30: swapInPlace for the dword at eax. */
-nfs::u32 swapBytes(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = swapInPlace(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x43ba70: writeSwapped of edx to the file eax. */
-nfs::u32 writeBigEndian(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = writeSwapped(app, ts, args.eax, args.edx))
-        args.eax = *answer;
-    return args.eax;
-}
-
-/* 0x43baa0: appendCarp to the .viv at eax. */
-nfs::u32 appendCarpToViv(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = appendCarp(app, ts, args.eax))
-        args.eax = *answer;
-    return args.eax;
-}
-
-/* 0x43bbf0: the record of the last car loaded (0x554f74). */
-nfs::u32 lastCarLoaded(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = at(app, kLastCar);
-    ts.sp += 4;
-    return args.eax;
+    return printTo(app, {car + kRecName, format, 0x100});
 }
 
 /* 0x43bc00: the 16 bytes at `id` made the last car loaded's id; the count
@@ -2417,23 +1518,6 @@ u32 setLastId(App* app, u32 id)
     return car != 0 ? kIdBytes : 0;
 }
 
-/* setLastId of eax. */
-nfs::u32 setLastCarId(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = setLastId(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x43bc40: nameLastCar with the format eax. */
-nfs::u32 setLastCarName(App* app, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    if (const auto answer = nameLastCar(app, ts, args.eax))
-        args.eax = *answer;
-    return args.eax;
-}
-
 /* 0x43bc70: `flags` made the last car loaded's flags; the car. */
 u32 setLastFlags(App* app, u32 flags)
 {
@@ -2441,14 +1525,6 @@ u32 setLastFlags(App* app, u32 flags)
     if (car != 0)
         put(app, car + kRecFlags, flags);
     return car;
-}
-
-/* setLastFlags of eax. */
-nfs::u32 setLastCarFlags(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = setLastFlags(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
 }
 
 /* 0x43bc90: the last car loaded given flag 8 (put after the others by
@@ -2461,42 +1537,40 @@ u32 markLastAfterOthers(App* app)
     return car;
 }
 
-nfs::u32 markLastCarFlag8(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = markLastAfterOthers(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
 /* The typed cores of the thunks above, for callers that call them as C++ (native_load_cardb.h). */
-bool slashAdded(App* app, ThreadState& ts, u32 path)
+void slashAdded(App* app, u32 path)
 {
-    return endPath(app, ts, path).has_value();
+    endPath(app, path);
 }
 
-std::optional<u32> folderRemoved(App* app, ThreadState& ts, u32 folder)
+u32 folderRemoved(App* app, u32 folder)
 {
-    return removeAll(app, ts, folder);
+    return removeAll(app, arena::text(app, folder));
 }
 
-std::optional<u32> firstSubfolderIn(App* app, ThreadState& ts, u32 folder)
+u32 host::folderRemoved(App* app, const char* folder)
 {
-    return firstFound(app, ts, kFolders, folder);
+    return removeAll(app, folder);
 }
 
-std::optional<u32> nextSubfolderFound(App* app, ThreadState& ts)
+u32 firstSubfolderIn(App* app, u32 folder)
 {
-    return nextFound(app, ts, kFolders);
+    return firstFound(app, kFolders, arena::text(app, folder));
 }
 
-std::optional<u32> firstFileIn(App* app, ThreadState& ts, u32 folder)
+u32 nextSubfolderFound(App* app)
 {
-    return firstFound(app, ts, kFiles, folder);
+    return nextFound(app, kFolders);
 }
 
-std::optional<u32> nextFileFound(App* app, ThreadState& ts)
+u32 firstFileIn(App* app, u32 folder)
 {
-    return nextFound(app, ts, kFiles);
+    return firstFound(app, kFiles, arena::text(app, folder));
+}
+
+u32 nextFileFound(App* app)
+{
+    return nextFound(app, kFiles);
 }
 
 u32 firstListedCar(App* app)
@@ -2514,34 +1588,34 @@ u32 carsListed(App* app)
     return at(app, kCount);
 }
 
-std::optional<u32> classOfCar(App* app, ThreadState& ts, u32 car)
+u32 classOfCar(App* app, u32 car)
 {
-    return classOf(app, ts, car);
+    return classOf(app, car);
 }
 
-std::optional<u32> numericIdOf(App* app, ThreadState& ts, u32 car)
+u32 numericIdOf(App* app, u32 car)
 {
-    return hasNumericId(app, ts, car);
+    return hasNumericId(app, car);
 }
 
-std::optional<u32> flag40Of(App* app, ThreadState& ts, u32 car)
+u32 flag40Of(App* app, u32 car)
 {
-    return flagsOf(app, ts, car, kFlag40);
+    return flagsOf(app, car, kFlag40);
 }
 
-std::optional<u32> flag4Of(App* app, ThreadState& ts, u32 car)
+u32 flag4Of(App* app, u32 car)
 {
-    return flagsOf(app, ts, car, kFlag4);
+    return flagsOf(app, car, kFlag4);
 }
 
-std::optional<u32> bonusFlagOf(App* app, ThreadState& ts, u32 car)
+u32 bonusFlagOf(App* app, u32 car)
 {
-    return flagsOf(app, ts, car, kBonus);
+    return flagsOf(app, car, kBonus);
 }
 
-std::optional<u32> classListsBuilt(App* app, ThreadState& ts)
+u32 classListsBuilt(App* app)
 {
-    return buildClassLists(app, ts);
+    return buildClassLists(app);
 }
 
 u32 bonusLocked(App* app, u32 record)
@@ -2554,14 +1628,24 @@ u32 fecTextOf(App* app, u32 texts, u32 index)
     return textAt(app, texts, index);
 }
 
-std::optional<u32> fecPathOf(App* app, ThreadState& ts, u32 car, u32 path)
+void fecPathOf(App* app, u32 car, u32 path)
 {
-    return fecPath(app, ts, car, path);
+    fecPath(app, car, path);
 }
 
-std::optional<u32> fecWritten(App* app, ThreadState& ts, u32 path, u32 record)
+u32 fecWritten(App* app, u32 path, u32 record)
 {
-    return writeFec(app, ts, path, record);
+    return writeFec(app, arena::text(app, path), record);
+}
+
+void host::fecPathOf(App* app, u32 car, char* path)
+{
+    fecHostPath(app, car, path);
+}
+
+u32 host::fecWritten(App* app, const char* path, u32 record)
+{
+    return writeFec(app, path, record);
 }
 
 u32 placeholderViv(App*)

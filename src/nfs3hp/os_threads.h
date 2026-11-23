@@ -3,15 +3,19 @@
 
 #include "os_system.h"
 
-#include <optional>
+#include <functional>
 
-/* The port's threads, locks and events, as the game's code needs them, on src/lib's Thread, Mutex
- * and Event.  The game's threads share one context (the application's, lockContext /
- * unlockContext) and take turns with it: whatever can wait -- a lock another thread holds, an
- * event, a sleep, a thread's end -- lets the context go while it waits and takes it back after, so
- * the thread it waits for can run.  Those take the thread's state, and answer false (or nullopt)
- * when the thread is to stop (ts.terminate, told while it waited): it goes no further.  A thread's
- * entry is the game's function by address, run as src/lib's Thread runs it. */
+/* The port's threads, locks and events, as the game's code needs them: host threads (SDL's),
+ * recursive mutexes and condition variables, kept by the port.  The game's threads share one
+ * context (the application's, lockContext / unlockContext) and take turns with it: whatever can
+ * wait -- a lock another thread holds, an event, a sleep, a thread's end -- lets the context go
+ * while it waits and takes it back after, so the thread it waits for can run.  Those take the
+ * thread's state, and throw nfs::Stopped when the thread has been asked to stop (stopIfAsked):
+ * it goes no further.
+ *
+ * What the game holds of a thread or an event is a number of the port's own (os::Handle), from
+ * a range of its own: threads::close and events::close let them go.  A lock is held by a token
+ * of the port's own (locks::make). */
 namespace nfs3hp
 {
 namespace os
@@ -25,26 +29,30 @@ constexpr nfs::u32 kForever = 0xffffffff;
 namespace locks
 {
 
-/* The game's locks: each is a record of the game's (its critical section, 0x18 bytes) that holds
- * the port's lock -- a recursive one, in the application's table -- at its start. */
+/* The game's locks: each is a recursive mutex the port keeps in a table of its own, and the game
+ * holds it by a token, a non-zero 32-bit number it only stores, tests for 0 and hands back (0 is
+ * none).  Nothing of the lock is in the game's memory.  A token never made (0 as well) is one lock
+ * shared by every such token, said once in the log. */
 
-/* A lock made into the record at `section`. */
-void make(App* app, nfs::u32 section);
+/* A lock made: its token (one not held), or 0 when there is no room for another. */
+nfs::u32 make();
 
-/* The lock in the record at `section` let go of. */
-void remove(App* app, nfs::u32 section);
+/* The lock of `token` let go of: its token is the next one made.  The token of the lock let go of
+ * before it (0: none) back. */
+nfs::u32 remove(nfs::u32 token);
 
-/* The lock at `section` taken: at once when nobody else holds it, else the context let go while it
- * waits.  False when the thread is to stop. */
-bool enter(App* app, nfs::ThreadState& ts, nfs::u32 section);
+/* The lock `section` (a token) taken: at once when nobody else holds it, else the context let go
+ * while it waits. */
+void enter(App* app, nfs::u32 section);
 
-/* The lock at `section` given back, then the context let go and taken back: a thread that waits
- * for the lock gets its turn.  False when the thread is to stop. */
-bool leave(App* app, nfs::ThreadState& ts, nfs::u32 section);
+/* The lock `section` given back, then the context let go and taken back: a thread that waits
+ * for the lock gets its turn. */
+void leave(App* app, nfs::u32 section);
 
-/* A lock the game holds by handle, named `name`, taken by the thread that asks when `held`; its
- * handle, or nullopt when the thread is to stop.  Its name is its own: it never finds another's. */
-std::optional<Handle> named(App* app, nfs::ThreadState& ts, const char* name, bool held);
+/* A lock the game holds by handle, named `name`, taken by the thread that asks when `held`: its
+ * handle.  Its name is its own: it never finds another's, so nothing else can ever wait for it,
+ * and the port keeps no mutex for it -- only its handle. */
+Handle named(App* app, const char* name, bool held);
 
 }  // namespace locks
 
@@ -60,42 +68,47 @@ struct Started
     nfs::u32 id;
 };
 
-/* A thread that runs the game's function at `entry`, handed `parameter`, waiting to be resumed
- * when `suspended`.  The port's threads have the stack SDL gives them: `stackBytes`, what the game
- * asks for, is at most 1 MB. */
-Started start(App* app, nfs::u32 entry, nfs::u32 parameter, nfs::u32 stackBytes, bool suspended);
+/* A thread that runs `body`, C++, waiting to be resumed when `suspended`.  The body runs on a game
+ * thread state of its own (nfs::thisThread) as the application sets one up for the game's threads:
+ * 1 MB of room in the game's memory for its records, its floating-point environment fresh, and the
+ * application's context taken for it while it runs. */
+Started start(App* app, std::function<void()> body, bool suspended);
 
 /* The thread `thread` made suspended let go to run. */
 void resume(App* app, Handle thread);
 
-/* The thread `thread` told to stop and waited for until it has ended.  False when the thread that
- * asks is to stop. */
-bool stop(App* app, nfs::ThreadState& ts, Handle thread);
+/* The thread `thread` asked to stop and waited for until it has ended. */
+void stop(App* app, Handle thread);
 
-/* The thread that asks ends: it stops (ts.terminate). */
-void exit(nfs::ThreadState& ts);
+/* The thread that asks ends here (nfs::Stopped, caught at its top). */
+[[noreturn]] void exit();
+
+/* A handle of a thread (start's, resume's, or current's) let go; false for one that is not a
+ * thread's.  The thread whose last handle goes is stopped and waited for, as when the game ends. */
+bool close(Handle thread);
+
+/* Every thread start made and still held asked to stop and waited for, in the order they were
+ * made: the game's end, before anything the threads use is let go. */
+void shutdown();
 
 /* A handle of the thread that asks, a new one each time (the game lets each go). */
 Handle current(App* app);
 
-/* The id of the thread that asks, as its thread block (fs) has it. */
-nfs::u32 currentId(App* app, nfs::ThreadState& ts);
+/* The id of the thread that asks, as the game's own threads code sees it: the port does not keep the
+ * thread id the original's thread block had (fs:[4]), so it is 0 on every thread.  EA's threads code
+ * (native_ea_threads.cpp) compares it with the ids it kept: "the main thread" is then every thread, and no
+ * thread record is the thread that asks. */
+nfs::u32 currentId(App* app);
 
-/* A handle of its own of the thread `thread`. */
-Handle duplicate(App* app, Handle thread);
+/* The port's id of the host thread that asks: a thread's of start's, its id; 1 for any other (the
+ * game's main thread, SDL's timer and sound threads).  A thread told to stop while it waits for
+ * the window's events is woken by it (nfs::g_threadStopEvent). */
+nfs::u32 hostId();
 
-/* `ms` slept, the context let go meanwhile.  False when the thread is to stop. */
-bool sleep(App* app, nfs::ThreadState& ts, nfs::u32 ms);
+/* `ms` slept, the context let go meanwhile. */
+void sleep(App* app, nfs::u32 ms);
 
 /* The port runs every thread at one priority: none is set, each is said to be normal. */
-
-/* Thread-local slots: the port keeps none.  Their one user, the Watcom runtime's threads' data,
- * is never set up (the game's threads are EA's).  Asked for anyway, each says so in the log and
- * answers as a slot that holds nothing: slot 0 taken, 0 held, a value not kept (false). */
-nfs::u32 takeSlot();
-void giveBackSlot(nfs::u32 slot);
-nfs::u32 slotValue(nfs::u32 slot);
-bool setSlotValue(nfs::u32 slot, nfs::u32 value);
 
 }  // namespace threads
 
@@ -107,6 +120,9 @@ namespace events
 /* An event, set or not (`set`).  A wait that finds it set clears it, unless it is `manual`.
  * `name` (none: nullptr) is its own: it never finds another's. */
 Handle make(App* app, bool manual, bool set, const char* name = nullptr);
+
+/* A handle of an event let go; false for one that is not an event's. */
+bool close(Handle event);
 
 /* The event `event` set: false when `event` is no event. */
 bool set(App* app, Handle event);
@@ -135,11 +151,11 @@ struct Wait
 };
 
 /* The `count` events at `handles` waited on until one is set, `ms` at most (kForever: for ever, 0:
- * a look without waiting); the context let go meanwhile.  nullopt when the thread is to stop. */
-std::optional<Wait> waitAny(App* app, nfs::ThreadState& ts, const Handle* handles, nfs::u32 count, nfs::u32 ms);
+ * a look without waiting); the context let go meanwhile. */
+Wait waitAny(App* app, const Handle* handles, nfs::u32 count, nfs::u32 ms);
 
 /* The event `event` waited on, the same way. */
-std::optional<Wait> wait(App* app, nfs::ThreadState& ts, Handle event, nfs::u32 ms);
+Wait wait(App* app, Handle event, nfs::u32 ms);
 
 }  // namespace events
 

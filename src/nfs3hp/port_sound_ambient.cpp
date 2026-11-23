@@ -16,8 +16,9 @@
  * code has it (port_snd_3d.h).
  *
  * Where the game's code keeps a local that a call of the game's fills (the
- * animation's place and the two numbers beside it), the local is where the
- * code has it on the game's stack, and read from there. */
+ * animation's place and the two numbers beside it), the local is kept in the
+ * arena while the function runs, and read from there; so is
+ * the move whose address the track's ahead (port_sound_3d.cpp) is handed. */
 namespace nfs3hp
 {
 namespace port
@@ -49,7 +50,7 @@ struct Slot
     int32_t effect;
 };
 
-// One of the two nearest objects found: it is 0x20 bytes on the game's stack.
+// One of the two nearest objects found: 0x20 bytes in the code's frame.
 struct Candidate
 {
     u32 object;
@@ -68,9 +69,6 @@ constexpr Var<int32_t> kKept0{0x570dd4}, kKept1{0x570dd8};
 constexpr Var<int32_t> kClock{0x7d3684};
 constexpr Table<Slot> kSlots{0x570de8};
 constexpr Var<double> kPlaceScale{0x536930}, kUnit{0x536938};
-// What it calls: the game's functions with no typed one yet (by address), the sound rewrites (as C++).
-constexpr u32 kAmbientWanted = 0x41bc20, kAnimationPlace = 0x40f6d0;
-constexpr u32 kSlotStop = 0x416f60, kSlotEffect = 0x416fc0, kSoundStatus = 0x4e8fd0;
 
 /* The code's signed shift towards 0 by 16. */
 int32_t shiftedTowardZero(int32_t n) { return n < 0 ? int32_t(uint32_t(n) + 0xffff) >> 16 : n >> 16; }
@@ -95,33 +93,31 @@ float unitsAsFloat(App* app, int32_t whole)
 }
 
 template <class Real>
-Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
+int32_t trackSoundsIn(App* app, int32_t player)
 {
-    // Six pushes, a frame of 0xd8 with ebp 0x82 below the pushes.
-    const u32 pushed = entryEsp - 6 * 4;
-    const u32 b = pushed - 0x82, below = pushed - 0xd8;
-    Calls game{app, ts, below};
+    // The move a sound's place made, in the arena: aheadAlongTrack (port_sound_3d.cpp) takes the
+    // direction by arena address.
+    const arena::Locals moveLocals(app, 0xc);
+    const u32 moveAt = moveLocals.address();
+    // The animation place's outputs: its place, the lap and how many laps.
+    u32 placeOf[3] = {}, lapOf = 0, lapsOf = 0;
     const auto slotStop = [&](int32_t slot) {
-        game.atCall();
-        return bool(guest::direct<kSlotStop, slotStopped>(app, ts, below - 4, slot));
+        slotStopped(app, slot);
     };
-    // Slot `slot`'s effect at `volume` and `pan`, the pitch 0x40 times `ecx` (16.16).
-    const auto slotEffect = [&](u32 slot, int32_t effect, u32 ecx, u32 volume, u32 pan) {
-        game.atCall();
-        return bool(guest::direct<kSlotEffect, slotEffectPlayed>(app, ts, below - 4 - 3 * 4, int32_t(slot), effect,
-                                                                 ecx, 0x40u, volume, pan, u32(player << 5)));
+    // Slot `slot`'s effect at `volume` and `pan`, the pitch 0x40 times `ahead` (16.16).
+    const auto slotEffect = [&](u32 slot, int32_t effect, u32 ahead, u32 volume, u32 pan) {
+        slotEffectPlayed(app, int32_t(slot), effect, ahead,
+                                                                 0x40u, volume, pan, u32(player << 5));
     };
-    // The animation place's outputs, where the code has them.
-    const u32 placeAt = b + 0x2e, lapAt = b + 0x3e, lapsAt = b + 0x3a;
-    const u32 entries = b - 0x56;
-    const auto candidate = [&](int32_t i) -> Candidate& { return record<Candidate>(app, entries + 0x20 * u32(i)); };
+    Candidate candidates[2] = {};
+    const auto candidate = [&](int32_t i) -> Candidate& { return candidates[i]; };
     const auto object = [&](int32_t index) -> SoundObject& {
         return record<SoundObject>(app, kSoundTable(app) + u32(index) * 18);
     };
     const u32 table = kSoundTable(app);
     if (table == 0)
         return player;
-    const u32 wanted = guest::direct<kAmbientWanted, track::ambientPlays>(app, ts) ? 1u : 0u;
+    const u32 wanted = track::ambientPlays(app) ? 1u : 0u;
     if (wanted == 0)
         return 0;
     const int32_t count = 2;
@@ -135,10 +131,10 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
     int32_t soundIndex = 0;
     for (u32 list = kSections;; list += 4)
     {
-        const u32 section = guest::at(app, list);
+        const u32 section = arena::at(app, list);
         if (section == 0)
             break;
-        const u32 objects = guest::at(app, section);
+        const u32 objects = arena::at(app, section);
         if (objects == 0)
             continue;
         u32 cursor = objects + 8;
@@ -152,13 +148,9 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
                     // Its place (0x40f6d0's, at this tick), how near.
                     u32 time = u32(kClock(app));
                     time = (time & ~0xffu) | (uint8_t(time) & 0xfe);
-                    game.atCall();
-                    if (!guest::direct<kAnimationPlace, aiplan::placeAt>(app, ts, cursor, 1u,
-                                                                         int32_t(time + u32(int32_t(rec.clock))), placeAt,
-                                                                         lapAt, lapsAt))
-                        return {};
-                    const int32_t x = int32_t(guest::at(app, placeAt)), y = int32_t(guest::at(app, placeAt + 4)),
-                                  z = int32_t(guest::at(app, placeAt + 8));
+                    aiplan::placeAt(app, cursor, 1u, int32_t(time + u32(int32_t(rec.clock))), placeOf, &lapOf,
+                                    &lapsOf);
+                    const int32_t x = int32_t(placeOf[0]), y = int32_t(placeOf[1]), z = int32_t(placeOf[2]);
                     const int32_t dx = x - wholeUnits<Real>(app, kListener);
                     const int32_t dz = z - wholeUnits<Real>(app, kListener + 8);
                     const int32_t reach = int32_t(uint32_t(int32_t(rec.range)) << 16);
@@ -195,8 +187,8 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
                             c.place[0] = x;
                             c.place[1] = y;
                             c.place[2] = z;
-                            c.lap = int32_t(guest::at(app, lapAt));
-                            c.laps = int32_t(guest::at(app, lapsAt));
+                            c.lap = int32_t(lapOf);
+                            c.laps = int32_t(lapsOf);
                             c.index = soundIndex;
                             break;
                         }
@@ -210,11 +202,10 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
     // Kept in the slots they had.
     if (candidate(1).index == kKept0(app) || candidate(0).index == kKept1(app))
     {
-        // The code swaps them through a third place above the second.
+        // Swapped (the code through a third place in its frame, above the second).
         const Candidate first = candidate(0), second = candidate(1);
         candidate(0) = second;
         candidate(1) = first;
-        record<Candidate>(app, b - 0x16) = first;
     }
     kKept0.set(app, candidate(0).index);
     kKept1.set(app, candidate(1).index);
@@ -224,8 +215,7 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
         const int32_t slot = i + (player != 0 ? 0x22 : 0x14);
         if (int32_t(entry.distance) >= int32_t(kFar))
         {
-            if (!slotStop(slot))
-                return {};
+            slotStop(slot);
             continue;
         }
         // The object's sound: its range (a word), its effect, its stretch.
@@ -237,30 +227,22 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
         int32_t volume = range2 == 0 ? 0 : idiv(imul(outside, 127), range2);
         const Vec3 place{unitsAsFloat<Real>(app, entry.place[0]), unitsAsFloat<Real>(app, entry.place[1]),
                          unitsAsFloat<Real>(app, entry.place[2])};
-        const Result angle = angleToPlace(app, ts, below - 4, arithmeticFor<Real>(), kListener, place);
-        if (!angle)
-            return {};
+        const int32_t angle = angleToPlace(app, arithmeticFor<Real>(), kListener, place);
         // Its direction: from its place a tick on, to its own.
         u32 time = u32(kClock(app)) - 0x20 + u32(int32_t(rec.clock));
-        game.atCall();
-        if (!guest::direct<kAnimationPlace, aiplan::placeAt>(app, ts, entry.object, 1u, int32_t(time), placeAt, lapAt,
-                                                             lapsAt))
-            return {};
+        aiplan::placeAt(app, entry.object, 1u, int32_t(time), placeOf, &lapOf, &lapsOf);
         // Its move since a tick before, the direction the track's ahead is taken along.
-        const u32 moveAt = b + 0x22;
         for (u32 k = 0; k < 3; ++k)
         {
-            const int32_t moved = int32_t((uint32_t(entry.place[k]) - guest::at(app, placeAt + 4 * k)) * 2u);
+            const int32_t moved = int32_t((uint32_t(entry.place[k]) - placeOf[k]) * 2u);
             store<float>(app, moveAt + 4 * k, unitsAsFloat<Real>(app, moved));
         }
-        const Result ahead = aheadAlongTrack(app, ts, below - 4, arithmeticFor<Real>(), place, moveAt);
-        if (!ahead)
-            return {};
+        const int32_t ahead = aheadAlongTrack(app, arithmeticFor<Real>(), place, moveAt);
         int32_t level = rec.level;
-        const int32_t pan = *angle;
-        // Plays at the volume, ecx its ahead unless silent.
+        const int32_t pan = angle;
+        // Plays at the volume, its ahead as the pitch factor unless silent.
         const auto play = [&](u32 slotNumber, int32_t effect) {
-            return slotEffect(slotNumber, effect, volume != 0 ? u32(*ahead) : 0, u32(volume), u32(pan));
+            return slotEffect(slotNumber, effect, volume != 0 ? u32(ahead) : 0, u32(volume), u32(pan));
         };
         const int32_t lap = entry.lap, laps = entry.laps;
         const int32_t playing = kSlots(app, slot).effect;
@@ -268,15 +250,11 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
         if (playing == rec.startEffect || playing == rec.tailEffect)
         {
             // The slot already playing one of its other effects: on with it.
-            game.atCall();
-            const Result status =
-                guest::direct<kSoundStatus, soundStatus>(app, ts, below - 4, u32(kSlots(app, slot).sound));
-            if (!status)
-                return {};
-            if (*status == 0)
+            const int32_t status =
+                soundStatus(app, u32(kSlots(app, slot).sound));
+            if (status == 0)
             {
-                if (!slotEffect(u32(i + 0x14), kSlots(app, slot).effect, u32(*ahead), u32(volume), u32(pan)))
-                    return {};
+                slotEffect(u32(i + 0x14), kSlots(app, slot).effect, u32(ahead), u32(volume), u32(pan));
                 continue;
             }
         }
@@ -285,8 +263,7 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
             // Once at these laps' stretches.
             if (rec.end == lap || rec.tailFrom == lap || rec.tailTo == lap)
             {
-                if (!play(0x13, int32_t(0u - uint32_t(int32_t(rec.tailEffect)))))
-                    return {};
+                play(0x13, int32_t(0u - uint32_t(int32_t(rec.tailEffect))));
                 done = true;
             }
         }
@@ -295,8 +272,7 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
             // Every so many laps.
             if (remainderIsZero(lap, rec.end))
             {
-                if (!play(0x13, int32_t(0u - uint32_t(int32_t(rec.tailEffect)))))
-                    return {};
+                play(0x13, int32_t(0u - uint32_t(int32_t(rec.tailEffect))));
                 done = true;
             }
         }
@@ -348,35 +324,24 @@ Result trackSoundsIn(App* app, ThreadState& ts, u32 entryEsp, int32_t player)
         // (Even after a lap's call the code goes on here, with the level as it was.)
         if (level < 0)
         {
-            if (!slotStop(slot))
-                return {};
+            slotStop(slot);
             continue;
         }
-        if (!play(u32(i + 0x14), level))
-            return {};
+        play(u32(i + 0x14), level);
     }
     return count;
 }
 
 }  // namespace
 
-Result trackSoundsFor(App* app, ThreadState& ts, u32 esp, Arithmetic a, int32_t player)
+int32_t trackSoundsFor(App* app, Arithmetic a, int32_t player)
 {
-    return withArithmetic(a, [&](auto real) { return trackSoundsIn<decltype(real)>(app, ts, esp, player); });
+    return withArithmetic(a, [&](auto real) { return trackSoundsIn<decltype(real)>(app, player); });
 }
 
 }  // namespace world
 
 using namespace world;
-
-/* 0x410e30: player eax's track sounds.  eax as the code leaves it: the count
- * of objects it played (2), the player's own where it has none to play, 0 if
- * the track has none wanted. */
-nfs::u32 trackSounds(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, trackSoundsFor(app, ts, e.esp, arithmeticOf(ts.fenv.rounding), int32_t(e.eax)));
-}
 
 }  // namespace port
 }  // namespace nfs3hp

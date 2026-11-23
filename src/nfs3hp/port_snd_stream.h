@@ -12,9 +12,7 @@
  *
  * The streams' records stay where the game has them -- Pathfinder and the
  * movies' streamer read them there -- and are read and written in place.
- * Each of the game's entries is a thunk (named as the game's code knows
- * it) around a core with a name of its own; what one file's functions call
- * of the other's is declared here. */
+ * What one file's functions call of the other's is declared here. */
 namespace nfs3hp
 {
 namespace port
@@ -101,10 +99,6 @@ struct ChunkHeader
 
 #pragma pack(pop)
 
-/* The game's code the streams call by address: these two, which
- * port_snd.h names as well, are named here. */
-constexpr u32 kSurface = 0x4f9070;  // whether a DirectDraw surface is locked
-constexpr u32 kMemmove = 0x4ea4f0;  // EA's memmove: eax from, edx to, ebx bytes
 
 // The streams (cdstream.c's): the first, and the one the reader is at.
 constexpr Var<u32> kStreams{0x5645b8}, kStreamWalk{0x5645bc};
@@ -115,66 +109,22 @@ constexpr u32 kWrap = 0xffffffff, kGivenBack = 0xfffffffe, kDropped = 0xfffffffd
 
 inline CdStream& cdStream(App* app, u32 at) { return record<CdStream>(app, at); }
 
-/* One of the game's critical sections, entered or left (its address pushed),
- * from `esp` where the game's code has it at the call.  The code pushes it
- * from eax: what eax holds after it, which the lock's functions leave as it is. */
-inline Result enterSection(App* app, ThreadState& ts, u32 esp, u32 section)
-{
-    if (!lockEnter(app, ts, esp, section))
-        return {};
-    return int32_t(section);
-}
+/* One of the game's critical sections, entered or left. */
+inline void enterSection(App* app, u32 section) { lockEnter(app, section); }
 
-inline Result leaveSection(App* app, ThreadState& ts, u32 esp, u32 section)
-{
-    if (!lockLeave(app, ts, esp, section))
-        return {};
-    return int32_t(section);
-}
-
-/* A typed core of another file's (or of these) called as C++ in place of the
- * game's call of `Address` (guest::direct): esp first set where the game's
- * code has it at the call, so the callee's frames lie where the game's do. */
-template <u32 Address, auto Core, typename... A>
-inline auto directFrom(App* app, ThreadState& ts, u32 esp, A... a)
-{
-    ts.sp = esp;
-    return guest::direct<Address, Core>(app, ts, a...);
-}
-
-/* A typed core's result as the game's code has it in eax after the call:
- * false when the game stopped in it. */
-template <class T>
-inline bool took(const std::optional<T>& result, u32& eax)
-{
-    if (!result)
-        return false;
-    eax = u32(*result);
-    return true;
-}
-inline bool took(const ThreadState& ts, u32 result, u32& eax)
-{
-    eax = result;
-    return !ts.terminate;
-}
-
-/* The game's 0x4dfb20 (native_ea_threads.cpp's eventPosted): event `event`
- * set, `posted` what the game's code has in eax with it -- which the code
- * does not read.  What the
- * setting gives back. */
-std::optional<u32> eventPostedWith(App* app, ThreadState& ts, u32 posted, u32 event);
+inline void leaveSection(App* app, u32 section) { lockLeave(app, section); }
 
 /* A loop's safepoint, as the game's code has one at each loop's head: the
- * guest's context handed over when another thread waits for it; and a busy
+ * arena's context handed over when another thread waits for it; and a busy
  * wait's turn, the thread's slice given up so that the thread the wait waits
  * on runs. */
-void safepoint(App* app, ThreadState& ts);
-void giveWay(App* app, ThreadState& ts);
+void safepoint(App* app);
+void giveWay(App* app);
 
 /* The CD stream (port_snd_cdstream.cpp) as the streamer calls it. */
 
 // The chunk (a header in the ring) given back to the reader, which is woken.
-Result giveBackChunk(App* app, ThreadState& ts, u32 esp, u32 stream, u32 chunk);
+void giveBackChunk(App* app, u32 stream, u32 chunk);
 // What the player has taken in all (0 for no stream).
 u32 bytesBuffered(App* app, u32 stream);
 // Whether the reader has nothing to do.
@@ -182,18 +132,26 @@ bool readerIsIdle(App* app);
 // Whether the stream's reader waits for room.
 u32 readerIsWaiting(App* app, u32 stream);
 // The next chunk of the stream to play, whole (0 none, -1 one dropped, -2 stopped).
-Result nextChunkToPlay(App* app, ThreadState& ts, u32 esp, u32 stream);
+int32_t nextChunkToPlay(App* app, u32 stream);
 // Whether `count` command blocks are free (1 or 0).
-Result commandBlocksAvailable(App* app, ThreadState& ts, u32 esp, u32 count);
+int32_t commandBlocksAvailable(App* app, u32 count);
+
+/* The system tasks the streams put in the tasks' table, as the tasks' run
+ * calls them: 0x4e85a8 (iSNDstreamservice), the streamer's service (port_snd_stream.cpp); 0x4e6d68, Pathfinder's
+ * (port_snd_path.cpp); 0x4f3ebc (iSNDstreamsystemtask), the movies' streams'
+ * (port_snd_strm.cpp). */
+int32_t serviceStreamer(App* app);
+int32_t pathfinderTask(App* app);
+int32_t streamsTask(App* app);
 
 /* The streamer (port_snd_stream.cpp) as Pathfinder calls it. */
 
-// 0x4e7750 (SNDstreamsetup): the streamer set up on CD stream `stream`, the play's options at `options`.
-Result setUpStreamer(App* app, ThreadState& ts, u32 esp, u32 stream, u32 options);
+// 0x4e7750 (SNDstreamsetup): the streamer set up on CD stream `stream`, the play's options `options`.
+int32_t setUpStreamerWith(App* app, u32 stream, const PlayOptions& options);
 // 0x4e78a0 (SNDstreamqueue): file `name` queued to play from `offset`.
-Result queueStreamFile(App* app, ThreadState& ts, u32 esp, u32 name, u32 offset);
+int32_t queueStreamFile(App* app, u32 name, u32 offset);
 // 0x4e7ce0 (SNDstreambuftime): the stream's buffered time in ms.
-Result bufferedTime(App* app, ThreadState& ts, u32 esp);
+int32_t bufferedTime(App* app);
 
 // The reader's commands by their names.
 enum class Command : u32
@@ -210,20 +168,20 @@ enum class Command : u32
 };
 
 /* streamcommanda's and purgestreamcommanda's wrappers (the commands named
- * one by one): `esp` is the wrapper's own, at its return address. */
-Result queueNamed(App* app, ThreadState& ts, u32 esp, u32 stream, u32 file, Command command, bool urgent, bool mind);
-Result queueArgument(App* app, ThreadState& ts, u32 esp, u32 stream, u32 argument, Command command, bool urgent,
+ * one by one). */
+int32_t queueNamed(App* app, u32 stream, u32 file, Command command, bool urgent, bool mind);
+int32_t queueArgument(App* app, u32 stream, u32 argument, Command command, bool urgent,
                      bool mind);
-Result purgeNamed(App* app, ThreadState& ts, u32 esp, u32 stream, u32 file, Command command, bool mind);
-Result purgeArgument(App* app, ThreadState& ts, u32 esp, u32 stream, u32 argument, Command command, bool mind);
+int32_t purgeNamed(App* app, u32 stream, u32 file, Command command, bool mind);
+int32_t purgeArgument(App* app, u32 stream, u32 argument, Command command, bool mind);
+
+/* 0x503760's (__U8D, port_snd_strm.cpp): the 64 bits high:low over `by` -- 32 bits of quotient, the high
+ * part's overflow lost.  It touches neither memory nor registers: a plain
+ * call stands for the game's call of it (the thunk gives every register back as it came). */
+u32 divide64(u32 low, u32 high, u32 by);
 
 }  // namespace stream
 }  // namespace port
-
-namespace guest
-{
-
-}  // namespace guest
 }  // namespace nfs3hp
 
 #endif

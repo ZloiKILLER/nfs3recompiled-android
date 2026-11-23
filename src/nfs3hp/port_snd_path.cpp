@@ -14,11 +14,9 @@
  *
  * Pathfinder's state lies where the game has it (0x5645c0..0x56480c); the
  * streamer it queues the stretches on (port_snd_stream.cpp) is called as C++,
- * and its system task is the game's code's for the stream to call.  Its
- * top-up hook (0x4e6d94) went with the stream's top-ups before loads.  Each function is here as C++ and as the thunk around it the game's
- * code calls; the thunks give back what the game's callers read of the
- * registers besides eax: SNDpathstartstream's ebx and edx (as its last calls
- * leave them), SNDpathevent's edx past an error. */
+ * and so is its system task, by the tasks' run.  Its top-up hook (0x4e6d94)
+ * went with the stream's top-ups before loads.  Each function is C++ with
+ * arguments and a result. */
 namespace nfs3hp
 {
 namespace port
@@ -75,11 +73,9 @@ constexpr Where kInitError{kPathFile, 0x54a8c8}, kStartError{kPathFile, 0x54a98c
 constexpr Where kControlError{kPathFile, 0x54a9d4}, kEventError{kPathFile, 0x54aa48};
 constexpr Where kInterruptError{kPathFile, 0x54aaa8};
 
-// Its own functions the game's code calls.  What it calls of the streamer's
-// (endsSeen, bufferedTime, queueStreamFile, interruptStream, setUpStreamer,
-// restoreStreamer, scheduleTask, unscheduleTask) is a rewrite too, called as
-// C++.
-constexpr u32 kPathTask = 0x4e6d68, kPathRestoreFunction = 0x4e7388;
+// What it calls of the streamer's (endsSeen, bufferedTime, queueStreamFile,
+// interruptStream, setUpStreamerWith, restoreStreamer, scheduleTask,
+// unscheduleTask) is a rewrite too, called as C++.
 
 // Its answers: before SNDinit or SNDpathinit; set up already; the map's magic
 // and version; the streamer would not.
@@ -118,9 +114,8 @@ void clearEvents(App* app)
  * falls in -- and its stretch queued; the task gone once a node without
  * branches plays with no event.  The node's offset among the nodes (or
  * removeSystemTask's). */
-Result stepOn(App* app, ThreadState& ts, u32 esp)
+int32_t stepOn(App* app)
 {
-    const u32 f = esp - 3 * 4;
     if (kCurrent(app).event >= 0)
     {
         kNode.set(app, int16_t(nodeAfter(app, u32(int32_t(kCurrent(app).event)))));
@@ -142,29 +137,26 @@ Result stepOn(App* app, ThreadState& ts, u32 esp)
         }
     }
     kEnds.set(app, kEnds(app) + 1);
-    if (!queueStreamFile(app, ts, f - 4, kNameAt, nodeOffset(app, playing(app))))
-        return {};
+    queueStreamFile(app, kNameAt, nodeOffset(app, playing(app)));
     u32 result = playing(app) * kNodeSize;
     if (record<Node>(app, kNodes(app) + result).branches == 0 && kCurrent(app).event < 0)
     {
-        result = unscheduleTask(app, kPathTask);
+        result = unscheduleTask(app, SystemTask::Pathfinder);
     }
     return int32_t(result);
 }
 
 /* 0x4e6d68's: Pathfinder's system task: once the streamer has seen the ends
  * waited for and holds less than the time wanted, the next node.  0. */
-Result runPathTask(App* app, ThreadState& ts, u32 esp)
+int32_t runPathTask(App* app)
 {
     const u32 ends = endsSeen(app);
     if (int32_t(ends) < kEnds(app))
         return 0;
     const u32 wanted = kWaitTime(app);
-    const Result buffered = bufferedTime(app, ts, esp - 4);
-    if (!buffered)
-        return {};
-    if (*buffered < int32_t(wanted) && !stepOn(app, ts, esp - 4))
-        return {};
+    const int32_t buffered = bufferedTime(app);
+    if (buffered < int32_t(wanted))
+        stepOn(app);
     return 0;
 }
 
@@ -172,33 +164,30 @@ Result runPathTask(App* app, ThreadState& ts, u32 esp)
 
 /* 0x4e6dc8's (SNDpathinit): Pathfinder set up on map `map`.  0; -14 before
  * SNDinit, -1 when set up already, -7 for no map, -11 for its version. */
-Result pathInit(App* app, ThreadState& ts, u32 esp, u32 map)
+int32_t pathInit(App* app, u32 map)
 {
     if (kInited(app) == 0)
         return kNoPathfinder;
     if (kMap(app) != 0)
     {
-        if (!fail(app, ts, esp - 5 * 4, kInitError, 0xed, {0x54a8d4}))
-            return {};
+        fail(app, kInitError, 0xed, {0x54a8d4});
         return kSetUp;
     }
     kMap.set(app, map);
     if (app->getMemory<u32>(map) != kMagic)
     {
-        if (!fail(app, ts, esp - 6 * 4, kInitError, 0xf9, {0x54a91c}))
-            return {};
+        fail(app, kInitError, 0xf9, {0x54a91c});
         return kNoMap;
     }
     if (byteAt(app, map + 4) != 0)
     {
-        if (!fail(app, ts, esp - 5 * 4, kInitError, 0x103, {0x54a950}))
-            return {};
+        fail(app, kInitError, 0x103, {0x54a950});
         return kBadVersion;
     }
     kNodes.set(app, map + 0xc);
     const u32 rows = map + 0xc + byteAt(app, map + 6) * kNodeSize;
     kRows.set(app, rows);
-    kPathRestore.set(app, kPathRestoreFunction);
+    kPathRestore.set(app, u32(Restore::Path));
     kOffsets.set(app, rows + byteAt(app, map + 0xb) * byteAt(app, map + 7));
     return 0;
 }
@@ -207,15 +196,13 @@ Result pathInit(App* app, ThreadState& ts, u32 esp, u32 map)
  * from the file named `name`, its first node's stretch queued, `time` buffered
  * ahead; Pathfinder's task and hook set.  0, -14 before SNDinit or
  * SNDpathinit. */
-Result startPathStream(App* app, ThreadState& ts, u32 esp, u32 stream, u32 name, u32 time)
+int32_t startPathStream(App* app, u32 stream, const char* name, u32 time)
 {
-    const u32 f = esp - 3 * 4 - 0x10;
     if (kInited(app) == 0)
         return kNoPathfinder;
     if (kPathRestore(app) == 0)
     {
-        if (!fail(app, ts, f, kStartError, 0x1a5, {0x54a9a0}))
-            return {};
+        fail(app, kStartError, 0x1a5, {0x54a9a0});
         return kNoPathfinder;
     }
     kPathStream.set(app, stream);
@@ -225,39 +212,38 @@ Result startPathStream(App* app, ThreadState& ts, u32 esp, u32 stream, u32 name,
     kController.set(app, 0);
     kNode.set(app, int16_t(byteAt(app, kMap(app) + 5)));
     kEnds.set(app, int32_t(endsSeen(app)));
+    // The name goes into the game's own buffer, which the queued file is then named by.
     for (u32 i = 0;; ++i)
     {
-        const uint8_t c = byteAt(app, name + i);
+        const uint8_t c = uint8_t(name[i]);
         app->getMemory<uint8_t>(kNameAt + i) = c;
         if (c == 0)
             break;
     }
     kEnds.set(app, kEnds(app) + 1);
-    // The play's options made on the stack, for the stream's setup.
-    playDefaults(record<PlayOptions>(app, f));
-    if (!setUpStreamer(app, ts, f - 8, kPathStream(app), f)
-        || !queueStreamFile(app, ts, f - 8, name, nodeOffset(app, playing(app)))
-        || !scheduleTask(app, ts, f - 8, kPathTask, 0, 1))
-        return {};
+    // The play's options made by default, for the stream's setup.
+    PlayOptions options;
+    playDefaults(options);
+    setUpStreamerWith(app, kPathStream(app), options);
+    queueStreamFile(app, kNameAt, nodeOffset(app, playing(app)));
+    scheduleTask(app, SystemTask::Pathfinder, 0, 1);
     return 0;
 }
 
 /* 0x4e705c's (SNDpathcontrol): the controller to `value` (0 to 127).  0; -14
  * before SNDinit or SNDpathinit, -8 out of range. */
-Result pathControl(App* app, ThreadState& ts, u32 esp, int32_t value)
+int32_t pathControl(App* app, int32_t value)
 {
     if (kInited(app) == 0)
         return kNoPathfinder;
     if (kPathRestore(app) == 0)
     {
-        if (!fail(app, ts, esp - 2 * 4, kControlError, 0x23a, {0x54a9e4}))
-            return {};
+        fail(app, kControlError, 0x23a, {0x54a9e4});
         return kNoPathfinder;
     }
     if (value < 0 || value > 0x7f)
     {
-        if (!fail(app, ts, esp - 5 * 4, kControlError, 0x243, {0x54aa14}))
-            return {};
+        fail(app, kControlError, 0x243, {0x54aa14});
         return kNoSound;
     }
     kController.set(app, int8_t(value));
@@ -267,20 +253,18 @@ Result pathControl(App* app, ThreadState& ts, u32 esp, int32_t value)
 /* 0x4e70fc's (SNDpathevent): event `event` of kind `kind`: kind 1 at once
  * (the one after it dropped), another after an event of kind 1, else in its
  * place.  0; -14 before SNDinit or SNDpathinit, -8 for no such event. */
-Result pathEvent(App* app, ThreadState& ts, u32 esp, int32_t event, int32_t kind)
+int32_t pathEvent(App* app, int32_t event, int32_t kind)
 {
     if (kInited(app) == 0)
         return kNoPathfinder;
     if (kPathRestore(app) == 0)
     {
-        if (!fail(app, ts, esp - 3 * 4, kEventError, 0x2d0, {0x54aa58}))
-            return {};
+        fail(app, kEventError, 0x2d0, {0x54aa58});
         return kNoPathfinder;
     }
     if (event < 0 || event >= int32_t(byteAt(app, kMap(app) + 7)))
     {
-        if (!fail(app, ts, esp - 5 * 4, kEventError, 0x2d9, {0x54aa84}))
-            return {};
+        fail(app, kEventError, 0x2d9, {0x54aa84});
         return kNoSound;
     }
     const Event asked{int16_t(event), uint16_t(kind)};
@@ -299,130 +283,55 @@ Result pathEvent(App* app, ThreadState& ts, u32 esp, int32_t event, int32_t kind
 /* 0x4e7208's (SNDpatheventinterrupt): the stream cut over at once to the
  * node event `event` leads to.  0; -14 before SNDinit or SNDpathinit, -8 for
  * no such event, -18 when the streamer would not. */
-Result pathEventInterrupt(App* app, ThreadState& ts, u32 esp, int32_t event)
+int32_t pathEventInterrupt(App* app, int32_t event)
 {
-    const u32 f = esp - 4 * 4;
     if (kInited(app) == 0)
         return kNoPathfinder;
     if (kPathRestore(app) == 0)
     {
-        if (!fail(app, ts, f, kInterruptError, 0x303, {0x54aac0}))
-            return {};
+        fail(app, kInterruptError, 0x303, {0x54aac0});
         return kNoPathfinder;
     }
     if (event < 0 || event >= int32_t(byteAt(app, kMap(app) + 7)))
     {
-        if (!fail(app, ts, esp - 6 * 4, kInterruptError, 0x30c, {0x54aaf8}))
-            return {};
+        fail(app, kInterruptError, 0x30c, {0x54aaf8});
         return kNoSound;
     }
-    if (!enterAudio(app, ts, f - 4))
-        return {};
+    enterAudio(app);
     const u32 node = nodeAfter(app, u32(event));
-    const Result refused = interruptStream(app, ts, f - 4, kNameAt, nodeOffset(app, node));
-    if (!refused)
-        return {};
-    if (*refused != 0)
+    const int32_t refused = interruptStream(app, kNameAt, nodeOffset(app, node));
+    if (refused != 0)
     {
-        if (!leaveAudio(app, ts, f - 4))
-            return {};
+        leaveAudio(app);
         return kStreamerRefused;
     }
     kEnds.set(app, int32_t(endsSeen(app)));
     kNode.set(app, int16_t(node));
     clearEvents(app);
-    if (!leaveAudio(app, ts, f - 4))
-        return {};
+    leaveAudio(app);
     return 0;
 }
 
 /* 0x4e7388's (SNDpathrestore): Pathfinder done with: the streamer restored,
  * its task and hook gone.  0, -14 when not set up. */
-Result pathRestore(App* app, ThreadState& ts, u32 esp)
+int32_t pathRestore(App* app)
 {
     if (kInited(app) == 0 || kPathRestore(app) == 0)
         return kNoPathfinder;
-    const u32 f = esp - 4;
-    if (!restoreStreamer(app, ts, f - 4))
-        return {};
-    unscheduleTask(app, kPathTask);
+    restoreStreamer(app);
+    unscheduleTask(app, SystemTask::Pathfinder);
     kMap.set(app, 0);
     kPathRestore.set(app, 0);
     return 0;
 }
 
+/* 0x4e6d68: Pathfinder's system task (runPathTask), as the tasks' run calls
+ * it. */
+int32_t pathfinderTask(App* app)
+{
+    return runPathTask(app);
+}
+
 }  // namespace stream
-
-/* The game's entries: each its thunk -- the game's registers and stack in,
- * the result in eax out -- around what it does. */
-
-nfs::u32 pathStep(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::stepOn(app, ts, e.esp));
-}
-
-nfs::u32 pathTask(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::runPathTask(app, ts, e.esp));
-}
-
-nfs::u32 SNDpathinit(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::pathInit(app, ts, e.esp, e.eax));
-}
-
-/* The stream eax from the file edx, time ebx buffered ahead.  ebx and edx are
- * left as the last calls leave them once it is done: the queue's 1 in ebx,
- * the system task's thunk's 0 in edx (its code's own edx it does not keep). */
-nfs::u32 SNDpathstartstream(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const Result r = stream::startPathStream(app, ts, e.esp, e.eax, e.edx, e.ebx);
-    if (!r)
-        return args.eax;
-    e.back(ts, args, u32(*r));
-    if (*r == 0)
-    {
-        args.ebx = 1;
-        args.edx = 0;
-    }
-    return args.eax;
-}
-
-nfs::u32 SNDpathcontrol(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::pathControl(app, ts, e.esp, int32_t(e.eax)));
-}
-
-/* Past an error for Pathfinder not set up, edx is left the error's line. */
-nfs::u32 SNDpathevent(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const bool notSetUp = kInited(app) != 0 && stream::kPathRestore(app) == 0;
-    const Result r = stream::pathEvent(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx));
-    if (!r)
-        return args.eax;
-    e.back(ts, args, u32(*r));
-    if (notSetUp)
-        args.edx = 0x2d0;
-    return args.eax;
-}
-
-nfs::u32 SNDpatheventinterrupt(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::pathEventInterrupt(app, ts, e.esp, int32_t(e.eax)));
-}
-
-nfs::u32 SNDpathrestore(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, stream::pathRestore(app, ts, e.esp));
-}
-
 }  // namespace port
 }  // namespace nfs3hp

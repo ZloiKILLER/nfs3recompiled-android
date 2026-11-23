@@ -62,10 +62,8 @@
  <string name="orientation_auto">Otomatik döndürme — her iki yön</string>
  <string name="orientation_landscape">Sabit — yatay</string>
  <string name="orientation_landscape_reverse">Sabit — yatay, ters</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Kare hızı</string>
- <string name="fps_error">1 ile 240 arasında bir tam sayı gir</string>
+ <string name="fps_normal">Normal</string>
  <string name="save">Kaydet</string>
  <string name="settings_saved">Ayarlar kaydedildi</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Kontrolleri dene</string>
  <string name="touch_dim_label">Düğmeleri gizle</string>
  <string name="touch_edge_label">Kenarlardan uzaklık</string>
+ <string name="touch_notch_safe">Çentik güvenli alanı</string>
+ <string name="touch_notch_safe_note">Düğmeleri kamera çentiğinden uzak tutar. Kapalı: ekranın tam kenarına kadar gidebilirler. Oyun bir sonraki açılışta uygulanır.</string>
  <string name="touch_dim_note">Tüm parmaklar kaldırıldıktan sonra başlar. Gizli düğmeler hemen tepki verir.</string>
  <string name="editor_drag_title">Düğmeleri sürükle</string>
  <string name="editor_resize_hint">Boyutlandırmak için seç</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">Kumanda 1, oyunun efektlerini olduğu gibi verir. Güçleri oyunda ayarlanır: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Izgaraya hizala</string>
  <string name="fps_unlimited">Sınırsız</string>
+ <string name="game_running_title">Oyun çalışıyor</string>
+ <string name="game_running_text">Oyun arka plandayken yarışı canlı tutar.</string>
 </resources>

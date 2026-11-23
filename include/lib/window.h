@@ -22,7 +22,7 @@ extern Uint32 g_characterEvent;
  * original's loop did: nfs3.exe imports GetMessageA and neither PeekMessageA nor
  * SetTimer, so its own loop blocked too.  Anything that repaints without user
  * input therefore has to post into the queue from somewhere else -- a game
- * timer's callback, another guest thread, the window procedure itself.  These
+ * timer's callback, another arena thread, the window procedure itself.  These
  * hooks record who posts, who wakes, what the window procedure does with the
  * message and whether a presented frame actually followed, so the "one frame
  * per keypress" behaviour of the blist settings screens can be attributed
@@ -52,7 +52,7 @@ bool eventTraceRateLimit(unsigned& hits);
 
 /* The game's window: SDL's, with a GL context's pixel format.  What reaches it is the port's
  * events (src/nfs3hp/os_window.cpp), on the user events above. */
-class Window : public GenericResource
+class Window
 {
     friend class Renderer;
 public:

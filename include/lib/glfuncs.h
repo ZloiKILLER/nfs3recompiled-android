@@ -42,6 +42,8 @@ extern PFNGLUNIFORM1IPROC               glUniform1i;
 extern PFNGLUNIFORM3FPROC               glUniform3f;
 extern PFNGLUNIFORM1FPROC               glUniform1f;
 extern PFNGLUNIFORM1FVPROC              glUniform1fv;
+extern PFNGLUNIFORM3FVPROC              glUniform3fv;
+extern PFNGLUNIFORM4FVPROC              glUniform4fv;
 typedef void (APIENTRYP NfsCullFaceProc)(GLenum mode);
 typedef void (APIENTRYP NfsFrontFaceProc)(GLenum mode);
 typedef void (APIENTRYP NfsScissorProc)(GLint x, GLint y, GLsizei width, GLsizei height);

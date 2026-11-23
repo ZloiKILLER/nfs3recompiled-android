@@ -69,7 +69,9 @@ public final class TouchControlsOverlay extends View {
         setFocusable(false);setContentDescription(c.getString(R.string.touch_preview_description));
         setOnApplyWindowInsetsListener((v,insets)->{
             if(!preview) {
-                android.graphics.Rect safe=AndroidWindowCompat.safeInsets(insets);
+                // Clear of the camera's cutout unless the player let the controls go to the edge beside it.
+                android.graphics.Rect safe=AndroidWindowCompat.safeInsets(insets,
+                    preferences.getBoolean(GamePreferences.TOUCH_NOTCH_SAFE,true));
                 setPadding(safe.left,safe.top,safe.right,safe.bottom);rebuild();
             }
             return insets;

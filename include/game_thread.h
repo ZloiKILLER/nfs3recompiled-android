@@ -3,45 +3,74 @@
 
 #include <game_types.h>
 #include <game_float.h>
+#include <type_traits>
 
 namespace nfs
 {
 
-/* What a function the game calls through a pointer (its tables, callbacks, threads) is handed
- * and leaves: its register arguments by Watcom's convention, in and, for a caller that reads them
- * after the call, out; a float result where the function's is one.  The calling convention's
- * record, not a processor's registers: what is not passed stays 0. */
-struct Args
-{
-    u32 eax = 0, edx = 0, ebx = 0, ecx = 0, esi = 0, edi = 0, ebp = 0;
-    bool floatSet = false;
-    double floatResult = 0.0;
-    /* Float arguments by the math library's convention (the x87's top two, floatIn[0] the top),
-     * how many were given, and how many the callee took off. */
-    double floatIn[2] = {0.0, 0.0};
-    unsigned floatsIn = 0, floatsTaken = 0;
-};
-
-/* A guest thread's state: no processor's any more, what the game's code, now C++, still shares
- * through its memory -- the top of its stack there, where it keeps its frames, records and the
- * words its calls pass; its thread block (what fs pointed to: the exception chain, the thread's
- * context lock); its floating-point environment (the control word's precision); and whether the game
- * is stopping. */
+/* A game thread's state: the top of its room in the arena for the records whose address its functions
+ * hand into the game's data (arena::Locals, taken from the top down); its floating-point environment
+ * (the control word's precision); and whether it has been asked to stop. */
 struct ThreadState
 {
-    u32 sp = 0;
-    u32 threadBlock = 0;
+    u32 locals = 0;
 
-    inline void init(u32 block)
+    inline void init()
     {
         fenv.init();
-        terminate = false;
-        threadBlock = block;
+        stopAsked = false;
     }
 
     FloatEnv fenv;
-    bool terminate = false;
+    /* Set by whoever stops the thread (the game's end, the thread's stop); read only where the
+     * thread waits (stopIfAsked). */
+    bool stopAsked = false;
 };
+
+/* The state of the game thread this host thread runs, while it runs one: bound where a thread starts
+ * running the game's code (App::runThreadFunction, App::runCallback, os::threads' runThread) for as long
+ * as it does (ThreadBinding). */
+inline thread_local ThreadState* t_thisThread = nullptr;
+
+inline ThreadState& thisThread()
+{
+    return *t_thisThread;
+}
+
+/* While alive, `state` is this host thread's game thread (thisThread); the one before comes back after. */
+class ThreadBinding
+{
+public:
+    explicit ThreadBinding(ThreadState& state) : m_before(t_thisThread)
+    {
+        t_thisThread = &state;
+    }
+    ~ThreadBinding()
+    {
+        t_thisThread = m_before;
+    }
+    ThreadBinding(const ThreadBinding&) = delete;
+    ThreadBinding& operator=(const ThreadBinding&) = delete;
+
+private:
+    ThreadState* m_before;
+};
+
+/* Thrown where a thread asked to stop waits -- a sleep, an event, a lock, the window's messages, a
+ * frame's swap -- and caught at the top of the thread (App::runThreadFunction, App::runCallback,
+ * os::threads' runThread): the stop unwinds every call of the game's at once. */
+struct Stopped
+{
+};
+
+/* Stopped thrown (src/lib/app.cpp: out of line, as the game's data tables are built without exceptions). */
+[[noreturn]] void throwStopped();
+
+inline void stopIfAsked()
+{
+    if (thisThread().stopAsked)
+        throwStopped();
+}
 
 }
 

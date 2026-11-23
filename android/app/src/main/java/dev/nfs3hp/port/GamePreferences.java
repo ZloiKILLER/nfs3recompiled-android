@@ -37,6 +37,11 @@ final class GamePreferences
     static final String DATA_SET_NAMES = "data_set_names";
     static final String ORIENTATION = "screen_orientation";
     static final String FPS_CAP = "fps_cap";
+    /* The frame rate modes kept under FPS_CAP: Normal, a frame for each of the race's 64 ticks a
+     * second, as the game drew; Unlimited (0), a frame for every refresh of the display, the ones
+     * between two ticks drawn in between (NFS_FPS_CAP, Renderer::ensureFramePacing). */
+    static final int FPS_NORMAL = 64;
+    static final int FPS_UNLIMITED = 0;
     /* Display gamma as a percentage: 100 leaves the picture exactly as the game
      * drew it, higher lifts the dark end. */
     static final String GAMMA = "display_gamma";
@@ -61,6 +66,10 @@ final class GamePreferences
     static final String TOUCH_SIZE = "touch_size";
     static final String TOUCH_AUTO_HIDE = "touch_auto_hide";
     static final String TOUCH_EDGE = "touch_edge_spacing";
+    /* Whether the game's touch controls keep clear of the display cutout (the
+     * camera's notch or hole): on, as they always have; off, they may go up to
+     * the screen's very edge beside it.  Read as the game starts. */
+    static final String TOUCH_NOTCH_SAFE = "touch_notch_safe";
     /* Whether the save archive carries the game's own settings.  Remembered
      * rather than read off the checkbox: the data screen is rebuilt every time
      * the system file picker returns, which used to blank the box and make a
@@ -121,6 +130,13 @@ final class GamePreferences
      *  USER_LANDSCAPE keeps to the rotation lock where SENSOR_LANDSCAPE would
      *  go round it.  The fixed choices pin one direction each.  The game's
      *  SDL_HINT_ORIENTATIONS (nfs3hp_main.cpp) asks SDL for the same. */
+    /** The frame rate mode saved: Unlimited, or Normal for anything else (the 30 and 60 of
+     *  earlier versions too). */
+    static int frameRate(SharedPreferences preferences)
+    {
+        return preferences.getInt(FPS_CAP, FPS_NORMAL) == FPS_UNLIMITED ? FPS_UNLIMITED : FPS_NORMAL;
+    }
+
     static int screenOrientation(SharedPreferences preferences)
     {
         String orientation = preferences.getString(ORIENTATION, ORIENTATION_AUTO);

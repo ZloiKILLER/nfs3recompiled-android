@@ -1,7 +1,7 @@
 #include "game_settings.h"
 #include "native_controls_queue.h"
 #include "native_ea_net.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "os_threads.h"
 #include <lib/app.h>
 
@@ -25,17 +25,15 @@
  * ahead of what is taken in one player's race, more over the network.  The
  * frames the race may run, 0x560104, counted up as frames are queued.
  *
- * Each is a typed function under a name of its own, with a thunk under the
- * game's name for the callers still on registers and the calls through a pointer: it leaves
- * eax -- and for some edx or ebx, which the code leaves otherwise and no
- * caller reads -- as the game's code does, every other register as the caller
- * had it.  A dword is copied as the code copies it (movsd, then movsb for
- * none).  The switches on the race's mode go by the targets nfs3.exe's tables
- * hold (0x4c6514, 0x4c6a2c, 0x4c6acc).  The network's packets sent and a
- * machine's player found are native_ea_net.h's, called as C++
- * (guest::direct); the critical section's Windows functions are called by
- * address, their registers kept (EspKept), under the network's lock as
- * the code takes it. */
+ * Each is a typed function under a name of its own: it gives back eax as the
+ * game's code leaves it (and for some edx or ebx, which no caller reads).
+ * The network's two packet handlers (0x4c6080, 0x4c61e0) keep thunks under
+ * the game's names for the network's table of handlers, which still calls
+ * them by address.  A dword is copied as the code copies it (movsd, then
+ * movsb for none).  The switches on the race's mode go by the targets
+ * nfs3.exe's tables hold (0x4c6514, 0x4c6a2c, 0x4c6acc).  The network's
+ * packets sent and a machine's player found are native_ea_net.h's, called as
+ * C++; the network's lock is os::locks', taken as the code takes it. */
 namespace nfs3hp
 {
 namespace controls
@@ -44,16 +42,15 @@ namespace controls
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 
 // The race's frame as its screens see it (0x79c4ac as the frame began); the
 // actions' and the function keys' rings of 32 frames of bits; a function
@@ -79,7 +76,7 @@ constexpr u32 kFramesTaken = 0x7d5714, kFramesQueued = 0x7d5718, kSecondQueued =
 constexpr u32 kTaken = 0x7d36f0;
 constexpr u32 kRemoteLead = 0x7d3710, kRemoteDelay = 0x7d5738, kQueueLead = 0x7d573c, kLag = 0x7d5740;
 constexpr u32 kFrameMask = 0x7f, kPlayerShift = 9;
-constexpr u32 kControlsBytes = 4;          // a player's four bytes, which rep movs leaves in eax
+constexpr u32 kControlsBytes = 4;          // a player's four bytes
 // The race: its modes (one player, two on one screen, past those over the network).
 constexpr u32 kOneMode = 0, kSplitMode = 1, kLastMode = 4;
 constexpr u32 kRaceFrames = 0x560104;      // the frames the race may run
@@ -104,48 +101,26 @@ u16 half(App* app, u32 address)
     return app->getMemory<u16>(address);
 }
 
-/* A frame whose address a callee is handed, on the guest's stack at the
- * code's depth: `pushed` bytes of registers pushed, then `bytes` of locals. */
-class GuestFrame
+/* The lock `lock` entered or left (os::locks). */
+void lockEnter(App* app, u32 lock)
 {
-public:
-    GuestFrame(ThreadState& ts, u32 pushed, u32 bytes) : ts_(ts), esp_(ts.sp), base_(ts.sp - pushed)
-    {
-        ts_.sp = base_ - bytes;
-    }
-    ~GuestFrame() { ts_.sp = esp_; }
-    u32 operator-(u32 offset) const { return base_ - offset; }
-
-private:
-    ThreadState& ts_;
-    const u32 esp_;
-    const u32 base_;
-};
-
-/* The lock `lock` entered or left (os::locks), with eax and edx as the code has them as it calls:
- * the lock's functions leave both as they are.  nullopt when the game stopped. */
-std::optional<Answered> lockEnter(App* app, ThreadState& ts, u32 lock, u32 eaxBefore, u32 edxBefore)
-{
-    if (!os::locks::enter(app, ts, lock))
-        return std::nullopt;
-    return Answered{eaxBefore, edxBefore};
+    os::locks::enter(app, lock);
 }
 
-std::optional<Answered> lockLeave(App* app, ThreadState& ts, u32 lock, u32 eaxBefore, u32 edxBefore)
+void lockLeave(App* app, u32 lock)
 {
-    if (!os::locks::leave(app, ts, lock))
-        return std::nullopt;
-    return Answered{eaxBefore, edxBefore};
+    os::locks::leave(app, lock);
 }
 
 /* `count` bytes from `from` to `to`, as rep movsd and rep movsb copy them: a
  * dword at a time, then the bytes left. */
 void copyBytes(App* app, u32 to, u32 from, u32 count)
 {
+    // A packet of the race's settings lands in the settings block, by its name.
     for (u32 n = count >> 2; n != 0; --n, to += 4, from += 4)
-        put(app, to, at(app, from));
+        std::memcpy(placeOf(app, to), placeOf(app, from), 4);
     for (u32 n = count & 3; n != 0; --n, ++to, ++from)
-        putByte(app, to, byte(app, from));
+        *placeOf(app, to) = *placeOf(app, from);
 }
 
 /* Player's slot for frame `index` (0 to 0x7f) in the queue's tables. */
@@ -262,18 +237,18 @@ u32 holdFunctionKey(App* app, u32 bit)
  * `frames` frames (counted at 0x79c4b0, from 0 again as it answers so). */
 bool functionKeyRepeat(App* app, u32 bit, u32 frames)
 {
-    u32 unchanged = at(app, kRepeatFrames);
+    u32 repeatFrames = at(app, kRepeatFrames);
     bool repeats = false;
     if ((ringNow(app, kFunctionKeyRing) & maskOf(bit)) != 0)
     {
         if (ringNow(app, kFunctionKeyRing) != ringBefore(app, kFunctionKeyRing))
             repeats = true;
         else
-            repeats = s32(unchanged++) > s32(frames);
+            repeats = s32(repeatFrames++) > s32(frames);
     }
     if (repeats)
-        unchanged = 0;
-    put(app, kRepeatFrames, unchanged);
+        repeatFrames = 0;
+    put(app, kRepeatFrames, repeatFrames);
     return repeats;
 }
 
@@ -387,8 +362,8 @@ u32 queueAhead(App* app, u32 player)
  * second player's on one screen; over the network, this machine's alone
  * queued here, one for each of its own; the host's side, one for each of
  * player 0's on a client; otherwise the fewer of the first two players'
- * frames, less one.  edx as the code leaves it. */
-Answered queuePlayerInput(App* app, u32 player, u32 actions)
+ * frames, less one. */
+u32 queuePlayerInput(App* app, u32 player, u32 actions)
 {
     const u32 count = player << 2;
     const u16 lost = half(app, kConnectionLost);
@@ -396,10 +371,10 @@ Answered queuePlayerInput(App* app, u32 player, u32 actions)
     if (lost != 0)
     {
         put(app, kQueueStopped, 1);
-        return {0, 1};
+        return 0;
     }
     if (queueAhead(app, player) != 0)
-        return {0, actions};
+        return 0;
     const u32 slot = slotOf(player, index);
     if (at(app, slot + kQueued) != 0)
     {
@@ -408,7 +383,7 @@ Answered queuePlayerInput(App* app, u32 player, u32 actions)
             app->getMemory<u16>(kConnectionLostToo) = 1;
             app->getMemory<u16>(kConnectionLost) = 1;
         }
-        return {0, actions};
+        return 0;
     }
     copyBytes(app, (player << kPlayerShift) + kQueue + index * 4, actions, kControlsBytes);
     put(app, slot + kQueued, 1);
@@ -416,35 +391,35 @@ Answered queuePlayerInput(App* app, u32 player, u32 actions)
     // The table at 0x4c6514: modes 0 and 1 their own, 2 to 4 the network's.
     const u32 mode = gameSettings(app).playMode;
     if (mode > kLastMode)
-        return {1, actions};
+        return 1;
     if (mode == kOneMode)
     {
         put(app, kRaceFrames, at(app, kRaceFrames) + 1);
-        return {1, actions};
+        return 1;
     }
     if (mode == kSplitMode)
     {
         if (player != 0)
             put(app, kRaceFrames, at(app, kRaceFrames) + 1);
-        return {1, actions};
+        return 1;
     }
     if (gameSettings(app).networkGame != 0 && player == gameSettings(app).localPlayer)
     {
         put(app, kRaceFrames, at(app, kRaceFrames) + 1);
-        return {1, actions};
+        return 1;
     }
     if (at(app, kNetworkKind) == kHostKind)
     {
         if (player == 0 && gameSettings(app).localPlayer != 0)
             put(app, kRaceFrames, at(app, kRaceFrames) + kHostKind);
-        return {1, actions};
+        return 1;
     }
     const u32 first = at(app, kFramesQueued);
     u32 fewer = at(app, kSecondQueued);
     if (s32(first) < s32(fewer))
         fewer = first;
     put(app, kRaceFrames, fewer - 1);
-    return {1, first};
+    return 1;
 }
 
 namespace
@@ -454,17 +429,17 @@ namespace
  * unless the queue is too far ahead or the slot is taken.  A player more
  * than its lead (0x7d3710) ahead of player 0 has a frame dropped first: its
  * count one back, its frames from player 0's on moved back by one.  Returns
- * eax as the code leaves it -- the answer that stopped it, else 4 -- and edx. */
-Answered queueRemote(App* app, u32 player, u32 actions)
+ * The answer that stopped it, else 4. */
+u32 queueRemote(App* app, u32 player, u32 actions)
 {
     const u32 count = player * 4;
     u32 queued = at(app, count + kFramesQueued);
     const u32 full = queueAhead(app, player);
     if (full != 0)
-        return {full, count};
+        return full;
     const u32 taken = at(app, slotOf(player, queued & kFrameMask) + kQueued);
     if (taken != 0)
-        return {taken, count};
+        return taken;
     const u32 mine = at(app, count + kFramesQueued);
     if (s32(at(app, kFramesQueued) + at(app, kRemoteLead)) < s32(mine))
     {
@@ -482,41 +457,35 @@ Answered queueRemote(App* app, u32 player, u32 actions)
     copyBytes(app, kQueue + slot, actions, kControlsBytes);
     put(app, slot + kQueued, 1);
     put(app, player * 4 + kFramesQueued, at(app, player * 4 + kFramesQueued) + 1);
-    return {kControlsBytes, slot};
+    return kControlsBytes;
 }
 
 /* 0x4c67a0: frame `frame` taken from the queue, but in a replay: each
  * player's four bytes into 0x7d36f0 (only this machine's player's if only its
- * own are queued here), every player's slot freed, the frames taken counted.
- * Returns eax as the code leaves it: the players' count (0 for none), or
- * `unchanged` in a replay. */
-u32 takeFrame(App* app, u32 frame, u32 unchanged)
+ * own are queued here), every player's slot freed, the frames taken counted. */
+void takeFrame(App* app, u32 frame)
 {
     const u32 index = frame & kFrameMask;
     if (s32(gameSettings(app).replayMode) > 1)
-        return unchanged;
+        return;
     for (u32 player = 0; s32(player) < s32(gameSettings(app).racerCount); ++player)
     {
         if (gameSettings(app).networkGame != 0 && player != gameSettings(app).localPlayer)
             continue;
         copyBytes(app, kTaken + player * 4, kQueue + slotOf(player, index), kControlsBytes);
     }
-    u32 player = 0;
-    for (; s32(player) < s32(gameSettings(app).racerCount); ++player)
+    for (u32 player = 0; s32(player) < s32(gameSettings(app).racerCount); ++player)
         put(app, slotOf(player, index) + kQueued, 0);
     put(app, kFramesTaken, at(app, kFramesTaken) + 1);
-    return player;
 }
 
 /* 0x4c6870: player 0's last frame queued made every player's: a player
  * whose slot for it is free has it queued with the four bytes of its frame
  * before, the buttons that count once as pressed cleared (0x8d kept); each
  * player's four bytes for it copied to `records`, a dword each.  The frames
- * the race may run counted.  Returns eax as the code leaves it: 4, or
- * `unchanged` for no players. */
-u32 repeatMissing(App* app, u32 records, u32 unchanged)
+ * the race may run counted. */
+void repeatMissing(App* app, u8* records)
 {
-    u32 left = unchanged;
     const u32 last = (at(app, kFramesQueued) - 1) & kFrameMask;
     for (u32 player = 0; s32(player) < s32(gameSettings(app).racerCount); ++player)
     {
@@ -529,11 +498,9 @@ u32 repeatMissing(App* app, u32 records, u32 unchanged)
             copyBytes(app, kQueue + slot, kQueue + slotOf(player, before), kControlsBytes);
             putByte(app, slot + kQueueButtons, byte(app, slot + kQueueButtons) & kRepeatedButtons);
         }
-        copyBytes(app, records + player * 4, kQueue + slot, kControlsBytes);
-        left = kControlsBytes;
+        std::memcpy(records + player * 4, &app->getMemory<u8>(kQueue + slot), kControlsBytes);
     }
     put(app, kRaceFrames, at(app, kRaceFrames) + 1);
-    return left;
 }
 
 /* 0x4c6970: the frame the machines are to meet at, sent over the network:
@@ -639,369 +606,91 @@ u32 setDelays(App* app)
  * queued here: nothing more), and sent as a packet of 6, the queue's lead and
  * the four bytes -- a client of a host's sent even if they were not queued,
  * which it leaves to the host.  Returns eax as the code leaves it. */
-std::optional<u32> sendInput(App* app, ThreadState& ts, u32 actions)
+u32 sendInput(App* app, u32 actions)
 {
-    // ebx, ecx, edx, esi, edi, ebp pushed; the packet at ebp - 0x24.
-    const GuestFrame frame(ts, 0x18, 0x24);
-    const u32 packet = frame - 0x24;
+    u8 packet[0x24] = {};
     if (at(app, kNetworkKind) == kHostKind && half(app, kNetworkHost) != 0)
     {
         const u32 lock = at(app, kNetworkLock);
-        putByte(app, packet, kInputPacketType);
-        if (!lockEnter(app, ts, lock, 0, 0))
-            return std::nullopt;
-        const u32 queued = queuePlayerInput(app, gameSettings(app).localPlayer, actions).answer;
+        packet[0] = kInputPacketType;
+        lockEnter(app, lock);
+        const u32 queued = queuePlayerInput(app, gameSettings(app).localPlayer, actions);
         if (queued == 0 || gameSettings(app).networkGame != 0)
         {
-            // Unlocked with the queue's answer in eax, which the lock's leave keeps.
-            const auto unlocked = lockLeave(
-                app, ts, at(app, kNetworkLock), queued, 0);
-            if (!unlocked)
-                return std::nullopt;
-            return unlocked->answer;
+            // Unlocked, the queue's answer given back.
+            lockLeave(app, at(app, kNetworkLock));
+            return queued;
         }
-        repeatMissing(app, packet + 1, 0);
-        if (!lockLeave(app, ts, at(app, kNetworkLock), 0,
-                                                                                     0))
-            return std::nullopt;
-        const auto sent = guest::direct<0x4a60e0, ea::packetSent>(app, ts, 0u, packet, kAllInputsBytes);
-        if (!sent)
-            return std::nullopt;
-        return sent->eax;
+        repeatMissing(app, packet + 1);
+        lockLeave(app, at(app, kNetworkLock));
+        return ea::host::packetSent(app, 0u, packet, kAllInputsBytes);
     }
     if (gameSettings(app).networkGame != 0)
-        return queuePlayerInput(app, gameSettings(app).localPlayer, actions).answer;
+        return queuePlayerInput(app, gameSettings(app).localPlayer, actions);
     putByte(app, kInputPacketLead, queueLeadByte(app));
     if (at(app, kNetworkKind) == kTwoMachines
-        && queuePlayerInput(app, gameSettings(app).localPlayer, actions).answer == 0)
+        && queuePlayerInput(app, gameSettings(app).localPlayer, actions) == 0)
         return 0;
     putByte(app, kInputPacket, kInputPacketType);
     copyBytes(app, kInputPacketControls, actions, kControlsBytes);
-    const auto sent = guest::direct<0x4a60e0, ea::packetSent>(app, ts, 0u, kInputPacket, kInputPacketBytes);
-    if (!sent)
-        return std::nullopt;
-    return sent->eax;
+    return ea::packetSent(app, 0u, kInputPacket, kInputPacketBytes);
 }
 
 namespace
 {
-
-/* What receivePacket leaves in eax, ebx and edx, as the code leaves them;
- * no caller reads the last two. */
-struct Received
-{
-    u32 answer;
-    u32 ebxLeft;
-    u32 edxLeft;
-};
 
 /* 0x4c61e0: a packet of 6 at `packet` from machine `machine`, while packets
  * are taken (0x560100).  A client of a host's queues every player's four
  * bytes from it, the last player's first; otherwise the sender's lag (its
  * second byte) is noted, and its four bytes queued for its player -- the
  * host's, under the network's lock, by the player the machine is (0x4a6650),
- * filling a gap; two machines', for the other player.  `left` is what the
- * registers held on entry; returns them as the code leaves them. */
-std::optional<Received> receivePacket(App* app, ThreadState& ts, u32 machine, u32 packet, Received left)
+ * filling a gap; two machines', for the other player.  Gives the last queue's answer
+ * (`machine` where none was asked). */
+u32 receivePacket(App* app, u32 machine, u32 packet)
 {
     if (at(app, kTakingPackets) == 0)
-        return left;
+        return machine;
     if (half(app, kNetworkHost) == 0 && at(app, kNetworkKind) == kHostKind)
     {
         u32 player = gameSettings(app).racerCount;
+        u32 answer = machine;
         for (;;)
         {
             --player;
             if (s32(player) < 0)
                 break;
-            const Answered queued = queuePlayerInput(app, player, player * 4 + packet + 1);
-            left.answer = queued.answer;
-            left.edxLeft = queued.edxLeft;
+            answer = queuePlayerInput(app, player, player * 4 + packet + 1);
         }
-        left.ebxLeft = player;
-        return left;
+        return answer;
     }
     noteMachineLag(app, u32(s32(nfs::s8(byte(app, packet + 1)))));
     const u32 controls = packet + 2;
     if (at(app, kNetworkKind) == kHostKind)
     {
-        if (!lockEnter(app, ts, at(app, kNetworkLock), 0,
-                                                                                     0))
-            return std::nullopt;
+        lockEnter(app, at(app, kNetworkLock));
         // The player the machine is, a word.
-        const u32 player = guest::direct<0x4a6650, ea::machineOf>(app, ts, machine);
-        if (ts.terminate)
-            return std::nullopt;
-        const Answered queued = queueRemote(app, u32(s32(nfs::s16(u16(player)))), controls);
-        // Unlocked with the queue's answer in eax and the lock in edx, which
-        // the lock's leave keeps.
-        const u32 lock = at(app, kNetworkLock);
-        const auto unlocked = lockLeave(
-            app, ts, lock, queued.answer, lock);
-        if (!unlocked)
-            return std::nullopt;
-        return Received{unlocked->answer, controls, unlocked->edxLeft};
+        const u32 player = ea::machineOf(app, machine);
+        const u32 queued = queueRemote(app, u32(s32(nfs::s16(u16(player)))), controls);
+        // Unlocked, the queue's answer given back.
+        lockLeave(app, at(app, kNetworkLock));
+        return queued;
     }
-    const Answered queued = queuePlayerInput(app, gameSettings(app).localPlayer == 0 ? 1 : 0, controls);
-    return Received{queued.answer, controls, queued.edxLeft};
+    return queuePlayerInput(app, gameSettings(app).localPlayer == 0 ? 1 : 0, controls);
 }
 
 }  // namespace
 
-nfs::u32 takeCarControls(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stepMenuChoice(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stepMenuChoiceOfThree(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 actionPressed(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 functionKeyPressed(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 pressFunctionKey(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 functionKeyRepeats(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 keyPressed(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 firstFunctionKeyHeld(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 appendToPacket(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 sendOwnInput(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 receiveInput(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 queueInput(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 queueRemoteInput(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 takeQueuedFrame(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 takenControls(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 repeatMissingInputs(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 syncFrame(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 framesTaken(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 framesQueued(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 queueLead(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 noteLag(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 setQueueDelays(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 queueFull(App* app, ThreadState& ts, nfs::Args& args);
-
-/* 0x48f6a0: takeCarFrame for player eax. */
-nfs::u32 takeCarControls(App* app, ThreadState& ts, nfs::Args& args)
+/* The typed cores for callers that call them as C++ (native_controls_queue.h). */
+u32 packetAppended(App* app, u32 packet, u32 length)
 {
-    args.eax = takeCarFrame(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
+    return appendPacket(app, packet, length);
 }
 
-/* 0x48f6e0: stepChoice of choice al of edx; the code leaves the buttons in
- * ah, and edx less one when it steps up. */
-nfs::u32 stepMenuChoice(App* app, ThreadState& ts, nfs::Args& args)
+u32 inputReceived(App* app, u32 machine, u32 packet)
 {
-    const u8 buttons = byte(app, kCarButtons);
-    args.eax = (args.eax & 0xffff0000) | (u32(buttons) << 8) | stepChoice(app, u8(args.eax), args.edx);
-    if (buttons & kMenuUp)
-        --args.edx;
-    ts.sp += 4;
-    return args.eax;
+    return receivePacket(app, machine, packet);
 }
 
-/* 0x48f710: stepChoiceOfThree of choice al; the buttons left in ah. */
-nfs::u32 stepMenuChoiceOfThree(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u8 buttons = byte(app, kCarButtons);
-    args.eax = (args.eax & 0xffff0000) | (u32(buttons) << 8) | stepChoiceOfThree(app, u8(args.eax));
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x48f740: whether action al (a bit of the actions' ring, 0x79c238) is held
- * at the screens' frame (edx 0), or was pressed in it (edx nonzero). */
-nfs::u32 actionPressed(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 bit = args.eax;
-    const bool edge = args.edx != 0;
-    args.edx = edge ? maskOf(bit) & ringNow(app, kActionRing) : maskOf(bit);
-    args.eax = ringBitPressed(app, kActionRing, bit, edge) ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x48f7b0: whether function key al (a bit of their ring, 0x79c2b8) is held
- * at the screens' frame (edx 0), or was pressed in it (edx nonzero). */
-nfs::u32 functionKeyPressed(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 bit = args.eax;
-    const bool edge = args.edx != 0;
-    args.edx = edge ? maskOf(bit) & ringNow(app, kFunctionKeyRing) : maskOf(bit);
-    args.eax = ringBitPressed(app, kFunctionKeyRing, bit, edge) ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x48f820: holdFunctionKey of bit al. */
-nfs::u32 pressFunctionKey(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = holdFunctionKey(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x48f860: functionKeyRepeat of bit al past edx frames. */
-nfs::u32 functionKeyRepeats(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = functionKeyRepeat(app, args.eax, args.edx) ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x48f8d0: keyDownOrPressed of key eax, an edge for edx nonzero. */
-nfs::u32 keyPressed(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = keyDownOrPressed(app, args.eax, args.edx != 0) ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x48f920: firstFunctionKey. */
-nfs::u32 firstFunctionKeyHeld(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = firstFunctionKey(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c6080: appendPacket of edx, ebx long; eax and edx left the bytes
- * appended, ebx the packet's start, as the code leaves them. */
-nfs::u32 appendToPacket(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 start = at(app, kPacketStart);
-    const u32 bytes = appendPacket(app, args.edx, args.ebx);
-    args.edx = bytes;
-    args.ebx = start;
-    args.eax = bytes;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c60c0: sendInput of the four bytes at eax. */
-nfs::u32 sendOwnInput(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto sent = sendInput(app, ts, args.eax))
-    {
-        args.eax = *sent;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x4c61e0: receivePacket of the packet at edx from machine eax; ebx and edx
- * as it leaves them. */
-nfs::u32 receiveInput(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const auto received = receivePacket(app, ts, args.eax, args.edx, {args.eax, args.ebx, args.edx});
-    if (!received)
-        return args.eax;
-    args.ebx = received->ebxLeft;
-    args.edx = received->edxLeft;
-    args.eax = received->answer;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c6530: queuePlayerInput of player eax's four bytes at edx; edx as it
- * leaves it. */
-nfs::u32 queueInput(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Answered queued = queuePlayerInput(app, args.eax, args.edx);
-    args.edx = queued.edxLeft;
-    args.eax = queued.answer;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c66a0: queueRemote of player eax's four bytes at edx; edx as it leaves
- * it. */
-nfs::u32 queueRemoteInput(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Answered queued = queueRemote(app, args.eax, args.edx);
-    args.edx = queued.edxLeft;
-    args.eax = queued.answer;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c67a0: takeFrame of frame eax. */
-nfs::u32 takeQueuedFrame(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = takeFrame(app, args.eax, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c6840: copyTaken of player eax to edx; eax left the bytes copied. */
-nfs::u32 takenControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    copyTaken(app, args.eax, args.edx);
-    args.eax = kControlsBytes;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c6870: repeatMissing to the records at eax. */
-nfs::u32 repeatMissingInputs(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = repeatMissing(app, args.eax, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c6970: meetingFrame. */
-nfs::u32 syncFrame(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = meetingFrame(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c69a0: the frames taken from the queue. */
-nfs::u32 framesTaken(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = at(app, kFramesTaken);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c69b0: player 0's frames queued. */
-nfs::u32 framesQueued(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = at(app, kFramesQueued);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c69c0: queueLeadByte in al; the rest of eax 0 on two machines, else as
- * it was, as the code leaves it. */
-nfs::u32 queueLead(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 lead = queueLeadByte(app);
-    args.eax = at(app, kNetworkKind) == kTwoMachines ? lead : (args.eax & 0xffffff00) | lead;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c6a10: noteMachineLag of eax. */
-nfs::u32 noteLag(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = noteMachineLag(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c6a40: setDelays. */
-nfs::u32 setQueueDelays(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = setDelays(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4c6ae0: queueAhead for player eax. */
-nfs::u32 queueFull(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = queueAhead(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* The typed cores of the thunks above, for callers that call them as C++ (native_controls_queue.h). */
 u32 carControlsTaken(App* app, u32 player)
 {
     return takeCarFrame(app, player);
@@ -1022,14 +711,14 @@ u32 keyDownNow(App* app, u32 key, u32 edge)
     return keyDownOrPressed(app, key, edge != 0) ? 1 : 0;
 }
 
-u32 queuedFrameTaken(App* app, u32 frame)
+void queuedFrameTaken(App* app, u32 frame)
 {
-    return takeFrame(app, frame, frame);
+    takeFrame(app, frame);
 }
 
-u32 controlsCopied(App* app, u32 player, u32 to)
+u32 controlsCopied(App* app, u32 player, u8* to)
 {
-    copyTaken(app, player, to);
+    std::memcpy(to, &app->getMemory<u8>(kTaken + (player << 2)), kControlsBytes);
     return kControlsBytes;
 }
 

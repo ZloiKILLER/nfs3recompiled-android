@@ -12,9 +12,9 @@ namespace port
 namespace driver
 {
 
-using guest::at;
-using guest::put;
-using guest::byte;
+using arena::at;
+using arena::put;
+using arena::byte;
 
 int32_t exponentOf(u32 value)
 {

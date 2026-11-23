@@ -21,7 +21,7 @@
  * MENUS/SETUP.MNU, the first screen: its "NFS Web Site" button opens Options
  * instead, the way the race screen's Options button does (nextmenu=options,
  * MAIN.MNU's text for it).  Its codelink goes too, or the screen's code
- * (sub_452f80) would find it by SETUP_NfsWebSite and make it open the web
+ * (0x452f80) would find it by SETUP_NfsWebSite and make it open the web
  * site again; the code passes over a button it does not find.
  *
  * MENUS/ADVGRPH.MNU and PSGRAPH.MNU, the graphics reached from the front end

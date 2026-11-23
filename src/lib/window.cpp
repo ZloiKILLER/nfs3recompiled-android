@@ -1,5 +1,4 @@
 #include <lib/window.h>
-#include <lib/thread.h>
 #include <lib/glplatform.h>
 #include <SDL3/SDL.h>
 #include <cstring>
@@ -37,7 +36,7 @@ void eventTrace(const char* fmt, ...)
     va_end(args);
     SDL_Log("[MSG] f%u t%u %ums %s",
             g_traceFrames,
-            unsigned(Thread::currentThreadId()),
+            unsigned(SDL_GetCurrentThreadID()),
             unsigned(SDL_GetTicks()),
             buffer);
 }

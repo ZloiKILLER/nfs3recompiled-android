@@ -19,9 +19,7 @@ final class HapticsChecks {
             try {
                 Field field=GameHaptics.class.getDeclaredField("active");field.setAccessible(true);
                 Set<?> active=(Set<?>)field.get(h);
-                /* The phone's own vibrator, for the checks that are about the
-                 * phone alone: a pad attached to the test device plays slot 0's
-                 * effects too once its vibration is switched on. */
+                // The phone's own vibrator: the only one GameHaptics plays.
                 Field phoneField=GameHaptics.class.getDeclaredField("phone");phoneField.setAccessible(true);
                 Object phone=phoneField.get(h);
                 Field outputField=GameHaptics.class.getDeclaredField("phoneOutput");outputField.setAccessible(true);
@@ -93,7 +91,6 @@ final class HapticsChecks {
                     if(active.contains(phone))throw new AssertionError("a gentle curve lets the phone go");
                     h.stop();
                 }
-                if(h.controllerPulse(null,40,64))throw new AssertionError("missing controller must not fall back to phone");
                 /* The phone belongs to player one only.  Slot 1 exists for the
                  * second pad in split screen, and an effect created on it must
                  * never come out of the phone in the first player's hands. */
@@ -101,34 +98,7 @@ final class HapticsChecks {
                 int phoneSends=sendsField.getInt(output);
                 h.setLevel(1,.9f);
                 if(active.contains(phone)||sendsField.getInt(output)!=phoneSends)throw new AssertionError("the second slot must not reach the phone");
-                /* Each motor keeps its own state, so a busy second player cannot
-                 * hold back the first. */
-                Field padsField=GameHaptics.class.getDeclaredField("padOutputs");padsField.setAccessible(true);
-                if(((Object[])padsField.get(h)).length!=GameHaptics.SLOTS)throw new AssertionError("one output per pad slot");
                 h.setLevel(1,0);
-                /* A pad vibrates only while Controls -> Force Feedback is set to
-                 * the gamepad: with the phone chosen, it is never so much as
-                 * picked as a target. */
-                h.setLevel(0,.9f);
-                Object firstPad=((Object[])padsField.get(h))[0];
-                Field targetField=firstPad.getClass().getDeclaredField("target");targetField.setAccessible(true);
-                if(targetField.get(firstPad)!=null)throw new AssertionError("a pad stays silent until its vibration is switched on");
-                h.setLevel(0,0);
-                /* A pad's textures are taps on one repeating loop: nothing below
-                 * the floor, every step a real length, and never more steps than
-                 * Android plays for an input device -- the busiest road and
-                 * engine together included. */
-                if(GameHaptics.tapsFor(0,0,0,0)!=null)throw new AssertionError("no texture, no taps");
-                if(GameHaptics.tapsFor(.01f,10,.01f,20)!=null)throw new AssertionError("textures below the floor stay silent");
-                long[] roadTaps=GameHaptics.tapTimings(GameHaptics.tapsFor(.2f,10,0,0));
-                if(roadTaps.length!=2||roadTaps[0]+roadTaps[1]!=50)throw new AssertionError("the road alone taps once a period, at twice the game's rate");
-                long[] bothTaps=GameHaptics.tapTimings(GameHaptics.tapsFor(.2f,10,.2f,21));
-                long[] busiest=GameHaptics.tapTimings(GameHaptics.tapsFor(1,100,1,100));
-                for(long[] timings:new long[][]{roadTaps,bothTaps,busiest}) {
-                    if(timings.length>GameHaptics.MAX_STEPS)throw new AssertionError("a loop Android would refuse: "+timings.length+" steps");
-                    for(long step:timings)if(step<=0)throw new AssertionError("every step has a real length");
-                }
-                if(bothTaps.length<=roadTaps.length)throw new AssertionError("the engine adds taps of its own");
             }catch(Throwable e){failure[0]=e;}
             finally {
                 h.pause();SharedPreferences.Editor edit=prefs.edit();

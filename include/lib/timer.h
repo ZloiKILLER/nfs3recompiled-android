@@ -17,10 +17,10 @@ nfs::u32 gameClockMs();
  * background, false on the way back. */
 void suspendTime(bool suspended);
 
-class Timer : public GenericResource
+class Timer
 {
 public:
-    Timer(nfs::u32 delay, App* app, nfs::u32 proc, nfs::u32 param);
+    Timer(nfs::u32 delay, App* app, EntryFunction callback, nfs::u32 param);
     ~Timer();
 
     void cancel();
@@ -29,7 +29,7 @@ private:
 
 private:
     App* m_app;
-    nfs::u32      m_callback;
+    EntryFunction   m_callback;
     nfs::u32      m_parameter;
     SDL_TimerID     m_id;
 };

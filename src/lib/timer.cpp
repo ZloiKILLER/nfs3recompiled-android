@@ -49,9 +49,9 @@ nfs::u32 gameClockMs()
     return result;
 }
 
-Timer::Timer(nfs::u32 delay, App* app, nfs::u32 proc, nfs::u32 param)
+Timer::Timer(nfs::u32 delay, App* app, EntryFunction callback, nfs::u32 param)
     :   m_app(app)
-    ,   m_callback(proc)
+    ,   m_callback(callback)
     ,   m_parameter(param)
     ,   m_id(SDL_AddTimer(delay / timeScale() > 0 ? delay / timeScale() : 1, &timerCallback, this))
 {
@@ -65,7 +65,7 @@ Timer::~Timer()
 
 void Timer::cancel()
 {
-    NFS_MSG_TRACE("timer cancel  sdl_id=%u proc=0x%08x", unsigned(m_id), unsigned(m_callback));
+    NFS_MSG_TRACE("timer cancel  sdl_id=%u", unsigned(m_id));
     SDL_RemoveTimer(m_id);
 }
 
@@ -79,24 +79,23 @@ Uint32 Timer::timerCallback(void* data, SDL_TimerID /*timerID*/, Uint32 interval
      * good; one that fires late only runs late. */
     if (s_suspended.load())
         return 10;
-    nfs::ThreadState ts;
     //SDL_Log("Timer callback: %d", t->m_id);
 #ifdef NFS_TRACE_MSG
     /* Whether this fires once or keeps coming back is the whole question for a
-     * TIME_ONESHOT timer the game is expected to re-arm; the sdl_id and proc
-     * identify which timer, so one shared rate limiter is enough.  Returning 0
+     * TIME_ONESHOT timer the game is expected to re-arm; the sdl_id
+     * identifies which timer, so one shared rate limiter is enough.  Returning 0
      * below is what makes it one-shot. */
     static unsigned hits = 0;
     const bool trace = nfs::eventTraceRateLimit(hits);
     if (trace)
-        NFS_MSG_TRACE("timer fire    sdl_id=%u proc=0x%08x param=0x%08x (fire %u) -> guest",
-                      unsigned(t->m_id), unsigned(t->m_callback), unsigned(t->m_parameter), hits);
+        NFS_MSG_TRACE("timer fire    sdl_id=%u param=0x%08x (fire %u) -> arena",
+                      unsigned(t->m_id), unsigned(t->m_parameter), hits);
 #endif
-    t->m_app->runCallback(ts, t->m_callback, t->m_parameter);
+    t->m_app->runCallback(t->m_callback, t->m_parameter);
 #ifdef NFS_TRACE_MSG
     if (trace)
-        NFS_MSG_TRACE("timer done    sdl_id=%u proc=0x%08x (fire %u), not re-armed by us",
-                      unsigned(t->m_id), unsigned(t->m_callback), hits);
+        NFS_MSG_TRACE("timer done    sdl_id=%u (fire %u), not re-armed by us",
+                      unsigned(t->m_id), hits);
 #endif
     //SDL_Log("Timer callback done: %d", t->m_id);
     return 0;

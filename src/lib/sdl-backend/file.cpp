@@ -86,8 +86,8 @@ static std::string moveToRoot(const std::string& path)
  * probing for optional content that never showed up.  Cache the miss per
  * (directory, lowercased component) pair so a repeat is a hash lookup instead
  * of a directory scan.  Every File::File()/File::remove() call -- the only
- * callers of resolvePathCaseInsensitive() -- runs with the guest execution
- * context locked (only one guest thread is ever inside the port's file code at a
+ * callers of resolvePathCaseInsensitive() -- runs with the arena execution
+ * context locked (only one arena thread is ever inside the port's file code at a
  * time), so this needs no locking of its own; the rest of this file's statics
  * (s_currentDirectory etc.) already rely on that same guarantee. */
 static std::unordered_map<std::string, std::unordered_set<std::string>> s_missingComponentCache;
@@ -195,29 +195,6 @@ FileEnumerator::FileEnumerator(const char* filename)
 {
     std::transform(m_pattern.begin(), m_pattern.end(), m_pattern.begin(), ::tolower);
     SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION, "Enumerate %s", m_pattern.c_str());
-#ifdef _WIN32
-    /* A Windows host's own search, its answers as the port's entries. */
-    ::WIN32_FIND_DATAA findData;
-    auto entryOf = [](const ::WIN32_FIND_DATAA& data) {
-        FileEntry entry;
-        entry.name = data.cFileName;
-        entry.directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        entry.size = nfs::u32(data.nFileSizeLow);
-        return entry;
-    };
-    ::HANDLE h = ::FindFirstFileA(m_pattern.c_str(), &findData);
-    if (h != INVALID_HANDLE_VALUE)
-    {
-        SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION, "  ->  %s", findData.cFileName);
-        m_files.push_back(entryOf(findData));
-    }
-    while (::FindNextFileA(h, &findData))
-    {
-        SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION, "  ->  %s", findData.cFileName);
-        m_files.push_back(entryOf(findData));
-    }
-    ::FindClose(h);
-#else
     for (std::string::iterator it = m_pattern.begin(); it != m_pattern.end(); ++it)
         if (*it == '\\') *it = '/';
     /* hack - replace *.* with *
@@ -288,7 +265,6 @@ FileEnumerator::FileEnumerator(const char* filename)
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "unable to enumerate %s (errno %d)",
                      dirPath.c_str(), errno);
     }
-#endif
 }
 
 FileEnumerator::~FileEnumerator()
@@ -404,7 +380,10 @@ File::File(const char* path, Mode mode, Disposition disposition)
     switch(disposition)
     {
     case Disposition::createNew:
-        openFlags |= O_CREAT;
+        // CREATE_NEW: fails on a file that is there.  The runtime's fopen "w" asks for this first and
+        // only then for createAlways, which empties the file; without O_EXCL a shorter rewrite kept
+        // the old file's tail.
+        openFlags |= O_CREAT | O_EXCL;
         break;
     case Disposition::createAlways:
         openFlags |= O_CREAT | O_TRUNC;

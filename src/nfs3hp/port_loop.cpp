@@ -1,74 +1,58 @@
 #include "game_settings.h"
 #include "port_loop.h"
+#include "menu_handlers.h"
 #include "diag_hooks.h"
 #include "port_text.h"
 #include "native_ea_memory.h"
 #include "native_frontend_dialogs.h"
 #include "native_frontend_draw.h"
-#include "native_frontend_menua.h"
-#include "native_frontend_menub.h"
-#include "native_frontend_menud.h"
-#include "native_frontend_menue.h"
-#include "native_frontend_misc.h"
+#include "native_frontend_menulists.h"
+#include "native_frontend_menuawards.h"
+#include "native_frontend_menupointer.h"
+#include "native_frontend_menuwidgets.h"
+#include "native_frontend_menuscreens.h"
 #include "native_frontend_screen.h"
-#include "native_frontend_loada.h"
+#include "native_frontend_raceloading.h"
 #include "native_frontend_connect.h"
 #include "native_frontend_loop.h"
-#include "native_frontend_menuc.h"
+#include "native_frontend_menuresults.h"
+#include "native_frontend_cars.h"
+#include "native_frontend_hudedit.h"
+#include "native_frontend_main.h"
+#include "native_frontend_menustart.h"
+#include "native_frontend_options.h"
+#include "native_frontend_pause.h"
+#include "native_frontend_showcase.h"
+#include "native_frontend_simviews.h"
+#include "native_frontend_tracks.h"
+#include "native_frontend_view.h"
 #include "native_frontend_text.h"
-#include "native_frontend_wata.h"
+#include "native_frontend_appfiles.h"
 #include "native_graphics.h"
 #include "native_render.h"
 #include "port_sound_speech.h"
 
 #include "native_load_cardb.h"
-#include "native_watcom.h"
+#include "crt.h"
+#include "port_buttons.h"
 #include "port_dialogs.h"
 #include "port_draw2d.h"
+#include "port_fields.h"
 #include "port_menus.h"
+#include "port_obj3d.h"
 #include "port_sound_effects.h"
 #include "port_sound_music.h"
-#include "thrash_calls.h"
+#include "port_thrash.h"
 
+#include "menu_records.h"
+#include "native_arena.h"
+#include "os_threads.h"
+
+#include <SDL3/SDL.h>
 #include <cstdint>
 #include <cstring>
-#include "native_guest.h"
-
-namespace nfs3hp
-{
-namespace port
-{
-namespace
-{
-
-/* A call into the game's code through guest::pointerCall: the register arguments of `a`, `stack` pushed, from the
- * game's stack at esp.  Its eax; false when the game stops. */
-inline bool callPointer(App* app, ThreadState& ts, u32 esp, u32 target, Args a, std::initializer_list<u32> stack,
-                        u32& result)
-{
-    ts.sp = esp;
-    nfs::Args registers;
-    registers.eax = a.eax;
-    registers.edx = a.edx;
-    registers.ebx = a.ebx;
-    registers.ecx = a.ecx;
-    const std::optional<u32> value = guest::pointerCall(app, ts, target, registers, stack);
-    if (!value)
-        return false;
-    result = *value;
-    return true;
-}
-
-inline bool callPointer(App* app, ThreadState& ts, u32 esp, u32 target, Args a = {},
-                        std::initializer_list<u32> stack = {})
-{
-    u32 ignored;
-    return callPointer(app, ts, esp, target, a, stack, ignored);
-}
-
-}  // namespace
-}  // namespace port
-}  // namespace nfs3hp
+#include <string>
+#include <type_traits>
 
 /* The menu loop and what it moves through, rewritten (port.h says how): the
  * screen shown, its items drawn layer by layer, the item selected with the
@@ -85,21 +69,14 @@ inline bool callPointer(App* app, ThreadState& ts, u32 esp, u32 target, Args a =
  * in a network race's lobby, closed to all but the "racenow" button.
  *
  * The same screens serve a race as its pause screens (0x559234 set, their
- * own loop at sub_44bac0): no fades then, no art of their own, and only the
+ * own loop at 0x44bac0): no fades then, no art of their own, and only the
  * items marked for it.
  *
- * Each function is a typed core and a thunk under the game's name.  The
- * cores call each other as C++, each given the esp its game's code is entered
- * at, so that what the game's calls out of it are made at the stack addresses
- * the game's code has; what is not rewritten, or is another part's rewrite
- * held on its own, is called by address (the item and screen handlers through
- * the pointers the tables hold).  A core that leaves a leftover in eax for its
- * caller to read (what a callee left there, or the argument that was in it)
- * takes it from the Game it is run with, which keeps eax as the game's code
- * would have it.  The game's code leaves ebx, ecx and edx otherwise than it
- * got them in some of these (the scratch of a Watcom function); no caller
- * reads them after (by liveness on nfs3.exe), but the ones it does read are
- * named in the thunks. */
+ * Each function is C++ on the records (menu_records.h): its locals C++, what
+ * it calls called as C++, the texts and the art's path the host's; the item
+ * and screen handlers the records hold through their IDs (menu_handlers.h).
+ * A function gives back only what its callers read, by what it is (the item
+ * found, the answer that left a screen ...). */
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #else
@@ -116,86 +93,35 @@ namespace loop
 namespace
 {
 
-/* ---- The records ---- */
+/* ---- The records (menu_records.h) ---- */
 
-#pragma pack(push, 1)
-/* A screen: its handlers (+0x08 as it opens, +0x0c as it closes, +0x10 every
- * pass of the loop), its name, its first item, the item selected and the one
- * before it. */
-struct Screen
-{
-    u32 onLoad, unused04, onEnter, onExit, onFrame;
-    u32 name;         // 0x14
-    int16_t firstItem;  // 0x18
-    int16_t selected;   // 0x1a
-    int16_t previous;   // 0x1c
-    uint8_t unused1e[0x24 - 0x1e];
-};
-
-/* A row of the widgets' registry: its type, its name, the item a new one
- * starts as. */
-struct Widget
-{
-    u32 type, name, templ;
-};
-
-/* An item: its widget's type, its state and flags, its place, its layer, its
- * help and codelink, the box the mouse finds it in, and its handlers. */
-struct Item
-{
-    u32 type;           // 0x00
-    uint16_t state;       // 0x04: the state byte and the flags byte as one word
-    int16_t x, y;         // 0x06, 0x08
-    int16_t priority;     // 0x0a: its layer, drawn from the highest down
-    u32 help;           // 0x0c
-    u32 codelink;       // 0x10
-    int16_t postRaceOnly; // 0x14
-    int16_t mainOnly;     // 0x16
-    uint8_t unused18[2];
-    int16_t top;          // 0x1a
-    int16_t left;         // 0x1c
-    int16_t width;        // 0x1e
-    int16_t height;       // 0x20
-    uint8_t unused22[2];
-    u32 onShow;         // 0x24
-    u32 onHide;         // 0x28
-    u32 onDraw;         // 0x2c
-    u32 onKey;          // 0x30
-    u32 onShown;        // 0x34
-    u32 onPass;         // 0x38
-    u32 text;           // 0x3c
-    u32 nextMenu;       // 0x40
-    uint8_t unused44[0xbc - 0x44];
-};
-#pragma pack(pop)
-static_assert(sizeof(Screen) == 0x24, "a screen is 0x24 bytes");
-static_assert(sizeof(Widget) == 12, "a widget's row is 12 bytes");
-static_assert(sizeof(Item) == 0xbc, "an item is 0xbc bytes");
+using menu::Item;
+using menu::Screen;
 
 /* The state word's bits (and the flags byte's, above it). */
-constexpr uint16_t kUnusable = 0x0001;       // greyed out
-constexpr uint16_t kHasKeys = 0x0400;        // the item has the keys to itself: an open list
-constexpr uint16_t kInRaceToo = 0x0800;      // shown in the pause screens too
-constexpr uint16_t kGreyAndHide = 0x1001;
+constexpr uint16_t kUnusable = menu::kGreyedWord;      // greyed out
+constexpr uint16_t kHasKeys = menu::kHasKeysWord;       // the item has the keys to itself: an open list
+constexpr uint16_t kInRaceToo = menu::kInRaceTooWord;   // shown in the pause screens too
+constexpr uint16_t kGreyAndHide = menu::kGreyedAndHiddenWord;
 constexpr uint16_t kNotSelectable = 0x1301;
 constexpr uint16_t kNotUnderMouse = 0x1101;
-constexpr uint16_t kHiddenFlag = 0x1000;     // the flags byte's kHidden, in the word
-constexpr uint16_t kDisabledState = 0x0001;
+constexpr uint16_t kHiddenFlag = menu::kHiddenWord;     // the flags byte's kHidden, in the word
+constexpr uint16_t kDisabledState = menu::kGreyedWord;
 
-constexpr int16_t kNoItem = 100;             // selected: none
-constexpr u32 kButton = 5;
+constexpr int16_t kNoItem = menu::kNoItem;   // selected: none
+constexpr u32 kButton = menu::kButton;
 
 /* ---- The game's variables ---- */
 
 // The screens (the first is the one the loop goes back to), their count, the
 // items, the widgets' registry.
-constexpr Records<Screen> kScreens{0x6040d0};
-constexpr Var<int32_t> kScreenCount{0x660bb0};
-constexpr Records<Item> kItems{0x604ee0};
-constexpr u32 kWidgetsAt = 0x557a84;
+constexpr Records<Screen> kScreens{menu::kScreens};
+constexpr Var<int32_t> kScreenCount{menu::kScreenCount};
+constexpr Records<Item> kItems{menu::kItems};
+constexpr u32 kWidgetsAt = menu::kWidgets;
 
 // The loop's state.
-constexpr Var<u32> kCurrentMenu{0x559230};
+constexpr Var<u32> kCurrentMenu{menu::kCurrentScreen};
 constexpr Table<u32> kHistory{0x662800};
 constexpr u32 kHistorySize = 20;
 constexpr Var<u32> kInRace{0x559234};       // the menus are a race's pause screens
@@ -321,67 +247,6 @@ constexpr u32 kOpponent = 0x538fe8, kCar1 = 0x538ff4, kCar2 = 0x538ffc;
 constexpr u32 kShowcaseScreen = 0x539084, kInteriorScreen = 0x539090, kHistoryScreen = 0x53909c;
 constexpr u32 kCompareScreen = 0x5390a4;
 
-/* ---- What they call ---- */
-
-// What is not rewritten, or is held on its own: by address.
-constexpr u32 kCodelinkMatches = 0x4429c0;
-constexpr u32 kTextBox = 0x451ff0;           // a text's size, wrapped: (text, font, wrap, &w, &h, 0)
-constexpr u32 kDrawTextWrapped = 0x451fc0;
-constexpr u32 kDrawTextInRace = 0x452190;
-constexpr u32 kFillBox = 0x4d8550;
-constexpr u32 kCarFlag10 = 0x4396b0;         // a car's flag 0x10
-constexpr u32 kMap4cf160 = 0x4cf160;         // 2 -> 0, 4 -> 1, else 2
-constexpr u32 kMap4cf190 = 0x4cf190;         // 0 -> 2, 1 -> 4, else 8
-constexpr u32 kMarkOption8 = 0x442b60;
-constexpr u32 kLoadMenus = 0x449510;
-constexpr u32 kCheckMenuFiles = 0x449960;
-constexpr u32 kSprintf = 0x4df690;
-constexpr u32 kFree = 0x4e1890;
-constexpr u32 kSetDisplay = 0x4d1750;
-constexpr u32 kResetInput = 0x451b20;
-constexpr u32 kStartMusic = 0x4104f0;        // (track, music choice, after a race)
-constexpr u32 kStopMusic = 0x4109d0;
-constexpr u32 kPollEvents = 0x4c9860;
-constexpr u32 kViewLastReplay = 0x44e710;  // the results' View Replay: 7 when it loaded
-constexpr u32 kReadKey = 0x451960;           // the next key, 0 for none
-constexpr u32 kBeginFrame = 0x4d9120;
-constexpr u32 kPresentFrame = 0x4dab90;
-constexpr u32 kEndFrame = 0x4d9140;          // and waits for the next one
-constexpr u32 kItemChanged = 0x460760;
-constexpr u32 kScreenLeft = 0x4534d0;        // (its name)
-constexpr u32 kMenusEnd = 0x452110;
-constexpr u32 kNetworkLeft = 0x440d20;
-constexpr u32 kDialogPass = 0x445f50;        // a dialog's pass, its result the loop's
-constexpr u32 kDialogKey = 0x445e60;
-constexpr u32 kCloseDialog = 0x445f10;
-constexpr u32 kDialogShown = 0x4438b0;
-constexpr u32 kNameValid = 0x4721f0;
-constexpr u32 kResetDisplay = 0x4daf80;
-constexpr u32 kLoadPointer = 0x49c140;
-constexpr u32 kLoadShapes = 0x4956f0;        // a .qfs or .fsh file, 0 when it is not there
-constexpr u32 kLoadDialogArt = 0x445de0;
-constexpr u32 kClearBackground = 0x465d60;
-constexpr u32 kSetBackground = 0x465d80;
-constexpr u32 kLoadScreenArt = 0x4a4ba0;
-constexpr u32 kFrameTime = 0x4f0650;
-constexpr u32 kSleep = 0x4f0710;
-constexpr u32 kResumeSound = 0x4bef50;
-constexpr u32 kBoxBorder = 0x4d8930;
-constexpr u32 kStrcmp = 0x4ee310;
-constexpr u32 kSetMousePosition = 0x49bfc0;
-constexpr u32 kNetworkFrame = 0x441040;      // the network screens' pass; nonzero leaves
-constexpr u32 kNetworkBusy = 0x441680;
-constexpr u32 kNetworkKey = 0x441700;
-constexpr u32 kNetworkShown = 0x440970;
-constexpr u32 kHotKey = 0x4524e0;            // the keys that work on any screen
-constexpr u32 kSetCursor = 0x49c0e0;
-constexpr u32 kPlaySound = 0x4181d0;
-constexpr u32 kCurrentMenuName = 0x44ae00;
-constexpr u32 kShowItems = 0x44a960;
-constexpr u32 kQuitAnswerAt = 0x44b0f0;
-constexpr u32 kPlayer1NameAnswerAt = 0x44af90;
-constexpr u32 kPlayer2NameAnswerAt = 0x44b040;
-
 /* ---- Small things ---- */
 
 u32 word(App* app, u32 at)
@@ -408,18 +273,24 @@ void copyString(App* app, u32 to, u32 from)
 {
     for (;; ++to, ++from)
     {
-        const uint8_t c = byteAt(app, from);
-        setByte(app, to, c);
+        // Either end may be a settings field (a player's name).
+        const uint8_t c = placeAt<uint8_t>(app, from);
+        placeAt<uint8_t>(app, to) = c;
         if (c == 0)
             break;
     }
 }
 
-/* A rewrite called from here as the game's code calls it: its entry esp is
- * the one under its return address. */
-constexpr u32 entered(u32 at)
+/* The loop's action set (a C++ variable; the code's [ebp - 0x10]). */
+void set(u32& action, u32 value)
 {
-    return at - 4;
+    action = value;
+}
+
+/* A string of the game's memory by its host pointer, null for none. */
+const char* textOf(App* app, u32 at)
+{
+    return at != 0 ? &app->getMemory<char>(at) : nullptr;
 }
 
 /* The item `index` of the table, its address. */
@@ -454,187 +325,172 @@ bool isEnd(App* app, u32 at)
     return item(app, at).type == 0;
 }
 
-/* The game's code being run: the calls it makes, and what eax is as the
- * game's code would have it at this point (the last call's result, or what
- * was handed in). */
+/* The game being run: its memory and its thread. */
 struct Game
 {
     App* app;
-    ThreadState& ts;
-    u32 eax;
-    bool call(u32 esp, u32 target, Args a = {}, std::initializer_list<u32> stack = {})
-    {
-        return callPointer(app, ts, esp, target, a, stack, eax);
-    }
-        /* A typed core called as C++ where the game's code calls its address, from `esp`: eax its
-     * result (unchanged for a core that gives none); false when the game stopped in it. */
-    template <u32 Address, auto Core, typename... A>
-    bool direct(u32 esp, A... args)
-    {
-        ts.sp = esp;
-        if constexpr (std::is_void_v<decltype(guest::direct<Address, Core>(app, ts, args...))>)
-        {
-            guest::direct<Address, Core>(app, ts, args...);
-            return !ts.terminate;
-        }
-        else
-        {
-            const auto result = guest::direct<Address, Core>(app, ts, args...);
-            if (ts.terminate)
-                return false;
-            eax = valueOf(result);
-            return true;
-        }
-    }
-    static u32 valueOf(u32 value) { return value; }
-    template <class T>
-    static u32 valueOf(const std::optional<T>& value)
-    {
-        return u32(*value);
-    }
 };
 
-/* A call into the game's code that gives up the function when the game
- * stopped in it. */
-/* The same for a typed core, called as C++ (Game::direct). */
-#define GAME_DIRECT(address, core, ...)                        \
-    do                                                         \
-    {                                                          \
-        if (!g.template direct<address, core>(__VA_ARGS__))    \
-            return {};                                         \
-    } while (0)
+/* ---- The handlers the screens and items hold ----
+ *
+ * A screen's handlers (+0x08 as it opens, +0x0c as it closes, +0x10 every pass) and an item's (+0x24 to
+ * +0x38) are IDs (menu_handlers.h): the screens' by their name, from the exe's table at 0x555c48, the items'
+ * from their widget's template (port::menus copies both, the tables turned into IDs as the menus load),
+ * where the screens' own code puts others as a screen opens (cedbasic's, audfeed's, control1's, the dead
+ * zones', the force feedback's, pscntl1's, the HUD layouts' keys; the volume, axis and slider drawings;
+ * postgame's awards), and port::connect and port::display theirs (menu::add, menu::replace).  Each is
+ * called through menu::, handed the item or the screen it is for; its answer is what the loop reads. */
 
-#define GAME(...)          \
-    do                     \
-    {                      \
-        if (!g.call(__VA_ARGS__)) \
-            return {};     \
-    } while (0)
-
-/* A rewrite's result, or give up the function when the game stopped in it. */
-#define NEEDED(variable, expression) \
-    const Result variable = (expression); \
-    if (!variable)                   \
-        return {}
-
-bool playSound(Game& g, u32 esp, u32 sound, u32 volume)
+/* An item's kOnShown handler (+0x34), the screen up. */
+u32 itemShownBy(Game& g, u32 handler, u32 item)
 {
-    return g.direct<kPlaySound, playMenuEffectOf>(esp, entered(esp), int32_t(sound), int32_t(volume));
+    return menu::onShown(g.app, handler, item);
 }
+
+/* An item's kOnPass handler (+0x38), every pass. */
+u32 itemPassBy(Game& g, u32 handler, u32 item)
+{
+    return menu::onPass(g.app, handler, item);
+}
+
+/* An item's kOnHide handler (+0x28), the screen closing. */
+u32 itemHideBy(Game& g, u32 handler, u32 item)
+{
+    return menu::onHide(g.app, handler, item);
+}
+
+/* An item's kOnKey handler (+0x30). */
+u32 itemKeyBy(Game& g, u32 handler, u32 item, u32 screen, u32 key)
+{
+    return menu::onKey(g.app, handler, item, screen, key);
+}
+
+/* An item's kOnDraw handler (+0x2c): `selected` whether it is the one selected. */
+u32 itemDrawBy(Game& g, u32 handler, u32 item, u32 selected)
+{
+    return menu::onDraw(g.app, handler, item, selected);
+}
+
+/* A screen's onEnter handler (+0x08), the screen opening. */
+u32 screenEnterBy(Game& g, u32 handler, u32 screen)
+{
+    return menu::onEnter(g.app, handler, screen);
+}
+
+/* A screen's onExit handler (+0x0c), the screen closing: `how` it was left. */
+u32 screenExitBy(Game& g, u32 handler, u32 screen, u32 how)
+{
+    return menu::onExit(g.app, handler, screen, how);
+}
+
+/* A screen's onFrame handler (+0x10), every pass; nonzero leaves it. */
+u32 screenFrameBy(Game& g, u32 handler, u32 screen)
+{
+    return menu::onFrame(g.app, handler, screen);
+}
+
 
 /* ---- The selection ---- */
 
 /* 0x4499b0's: whether an item can be used: in a network race's locked lobby,
  * only the one whose codelink names "racenow". */
-Result itemUsableCore(Game& g, u32 esp, u32 at)
+int32_t itemUsableCore(Game& g, u32 at)
 {
     App* app = g.app;
     if (kNetworkConnected(app) == 0 || gameSettings(app).networkLobby == 0 || kInRace(app) != 0)
         return 1;
-    GAME_DIRECT(kCodelinkMatches, menus::codelinkMatched, esp - 8,
-                entered(esp - 8), item(app, at).codelink, kRaceNow, u32(0));
-    return g.eax != 0 ? 1 : 0;
+    const u32 matched = menus::codelinkMatched(g.app, item(app, at).codelink, kRaceNow);
+    return matched != 0 ? 1 : 0;
 }
 
 /* An item's state word as selection reads it: greyed out too when it is not
  * usable now (0x4499b0). */
-Result selectionState(Game& g, u32 esp, u32 at)
+int32_t selectionState(Game& g, u32 at)
 {
-    uint16_t state = item(g.app, at).state;
-    g.eax = at;
-    NEEDED(usable, itemUsableCore(g, entered(esp), at));
-    g.eax = u32(*usable);
-    if (*usable == 0)
+    uint16_t state = item(g.app, at).stateWord();
+    const int32_t usable = itemUsableCore(g, at);
+    if (usable == 0)
         state |= kUnusable;
     return state;
 }
 
 /* 0x4499f0's: whether a key may act on a screen: always, but in a locked
  * lobby while the network is idle only on a usable item, and never Escape. */
-Result keyAllowedCore(Game& g, u32 esp, u32 menu, uint16_t key)
+int32_t keyAllowedCore(Game& g, u32 menu, uint16_t key)
 {
     App* app = g.app;
     if (kNetworkConnected(app) == 0 || gameSettings(app).networkLobby == 0 || kInRace(app) != 0)
         return 1;
-    const u32 at = esp - 8;
-    GAME_DIRECT(0x441680, frontend::menua::panelBusy, at);
-    const u32 busy = g.eax;
+    const u32 busy = frontend::menulists::panelBusy(g.app);
     if (busy != 0)
         return 1;
     const Screen& s = screen(app, menu);
     if (s.selected == kNoItem || key == kKeyEscape)
-        return int32_t(busy);
-    g.eax = menuItem(app, menu, s.selected);
-    NEEDED(usable, itemUsableCore(g, entered(at), g.eax));
-    g.eax = u32(*usable);
-    return *usable != 0 ? 1 : 0;
+        return 0;
+    const int32_t usable = itemUsableCore(g, menuItem(app, menu, s.selected));
+    return usable != 0 ? 1 : 0;
 }
 
 /* 0x449e50's: whether the item `offset` of a screen can be selected. */
-Result selectableCore(Game& g, u32 esp, int32_t offset, u32 menu)
+int32_t selectableCore(Game& g, int32_t offset, u32 menu)
 {
     if (offset < 0 || offset == kNoItem)
         return 0;
-    NEEDED(state, selectionState(g, esp - 4, menuItem(g.app, menu, offset)));
-    return (*state & kNotSelectable) == 0 ? 1 : 0;
+    const int32_t state = selectionState(g, menuItem(g.app, menu, offset));
+    return (state & kNotSelectable) == 0 ? 1 : 0;
 }
 
 /* 0x449ea0's: the mouse pointer moved onto the selected item, three quarters
  * along it and halfway down. */
-Result pointAtSelectedCore(Game& g, u32 esp, u32 menu)
+void pointAtSelectedCore(Game& g, u32 menu)
 {
     App* app = g.app;
     const Screen& s = screen(app, menu);
     if (s.selected == kNoItem)
-        return int32_t(g.eax);
+        return;
     const Item& it = item(app, menuItem(app, menu, s.selected));
-    const int32_t x = it.left + 3 * it.width / 4;
+    const int32_t x = it.boxLeft + 3 * it.boxWidth / 4;
     kMouseX.set(app, u32(x));
-    const int32_t y = it.top + it.height / 2;
+    const int32_t y = it.boxTop + it.boxHeight / 2;
     kMouseY.set(app, u32(y));
-    GAME_DIRECT(0x49bfc0, frontend::screen::setPointer, esp - 12, u32(x), u32(y));
-    return int32_t(g.eax);
+    frontend::screen::setPointer(g.app, u32(x), u32(y));
+    return;
 }
 
 /* What selecting another item ends with: the one left kept as the previous
  * when it could be selected, a tick when the selection moved -- in that order
  * going forward, the other way round going back -- and the pointer on the
  * new one. */
-Result afterSelecting(Game& g, u32 at, u32 menu, int16_t was, bool forward)
+void afterSelecting(Game& g, u32 menu, int16_t was, bool forward)
 {
     App* app = g.app;
-    auto keepPrevious = [&]() -> bool {
-        NEEDED(ok, selectableCore(g, entered(at), int32_t(was), menu));
-        g.eax = u32(*ok);
-        if (*ok != 0)
+    auto keepPrevious = [&] {
+        const int32_t ok = selectableCore(g, int32_t(was), menu);
+        if (ok != 0)
             screen(app, menu).previous = was;
-        return true;
     };
-    if (forward && !keepPrevious())
-        return {};
+    if (forward)
+        keepPrevious();
     if (screen(app, menu).selected != was)
-        GAME_DIRECT(kPlaySound, playMenuEffectOf, at, entered(at), int32_t(kSoundMove), int32_t(kVolumeFull));
-    if (!forward && !keepPrevious())
-        return {};
-    g.eax = menu;
-    return pointAtSelectedCore(g, entered(at), menu);
+        playMenuEffectOf(g.app, int32_t(kSoundMove), int32_t(kVolumeFull));
+    if (!forward)
+        keepPrevious();
+    pointAtSelectedCore(g, menu);
 }
 
 /* The previous selection back when the one selected cannot be: whether it was. */
-Result backToPrevious(Game& g, u32 at, u32 menu, int16_t was)
+int32_t backToPrevious(Game& g, u32 menu, int16_t was)
 {
     App* app = g.app;
     if (was != kNoItem)
     {
-        NEEDED(ok, selectableCore(g, entered(at), int32_t(was), menu));
-        g.eax = u32(*ok);
-        if (*ok != 0)
+        const int32_t ok = selectableCore(g, int32_t(was), menu);
+        if (ok != 0)
             return 0;
     }
     const int16_t previous = screen(app, menu).previous;
-    NEEDED(ok, selectableCore(g, entered(at), int32_t(previous), menu));
-    g.eax = u32(*ok);
-    if (*ok == 0)
+    const int32_t ok = selectableCore(g, int32_t(previous), menu);
+    if (ok == 0)
         return 0;
     screen(app, menu).selected = screen(app, menu).previous;
     return 1;
@@ -643,23 +499,21 @@ Result backToPrevious(Game& g, u32 at, u32 menu, int16_t was)
 /* 0x449f30's: the item before the selected one that can be selected, round
  * from the first to the last; with none selected, the last of them.  Not
  * while the selected item has the keys. */
-Result selectPreviousCore(Game& g, u32 esp, u32 menu)
+void selectPreviousCore(Game& g, u32 menu)
 {
     App* app = g.app;
-    const u32 at = esp - 24;
     const int16_t was = screen(app, menu).selected;
-    if (was != kNoItem && (item(app, menuItem(app, menu, was)).state & kHasKeys) != 0)
-        return int32_t(u32(firstItem(app, menu) + was) * 47);  // the selected item's offset in the table, a quarter of it
-    NEEDED(back, backToPrevious(g, at, menu, was));
-    if (!*back)
+    if (was != kNoItem && (item(app, menuItem(app, menu, was)).stateWord() & kHasKeys) != 0)
+        return;
+    const int32_t back = backToPrevious(g, menu, was);
+    if (!back)
     {
         if (screen(app, menu).selected == kNoItem)
         {
             for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
             {
-                NEEDED(state, selectionState(g, at, itemAt(index)));
-                g.eax = u32(*state);
-                if ((*state & kNotSelectable) == 0)
+                const int32_t state = selectionState(g, itemAt(index));
+                if ((state & kNotSelectable) == 0)
                     screen(app, menu).selected = int16_t(index - firstItem(app, menu));
             }
         }
@@ -673,35 +527,32 @@ Result selectPreviousCore(Game& g, u32 esp, u32 menu)
                 else
                     while (!isEnd(app, menuItem(app, menu, s.selected + 1)))
                         s.selected = int16_t(s.selected + 1);
-                NEEDED(state, selectionState(g, at, menuItem(app, menu, s.selected)));
-                g.eax = u32(*state);
-                if ((*state & kNotSelectable) == 0)
+                const int32_t state = selectionState(g, menuItem(app, menu, s.selected));
+                if ((state & kNotSelectable) == 0)
                     break;
             }
         }
     }
-    return afterSelecting(g, at, menu, was, false);
+    afterSelecting(g, menu, was, false);
 }
 
 /* 0x44a0c0's: the item after the selected one that can be selected, round
  * from the last to the first; with none selected, the first of them. */
-Result selectNextCore(Game& g, u32 esp, u32 menu)
+void selectNextCore(Game& g, u32 menu)
 {
     App* app = g.app;
-    const u32 at = esp - 24;
     const int16_t was = screen(app, menu).selected;
-    if (was != kNoItem && (item(app, menuItem(app, menu, was)).state & kHasKeys) != 0)
-        return int32_t(u32(firstItem(app, menu) + was) * 47);  // the selected item's offset in the table, a quarter of it
-    NEEDED(back, backToPrevious(g, at, menu, was));
-    if (!*back)
+    if (was != kNoItem && (item(app, menuItem(app, menu, was)).stateWord() & kHasKeys) != 0)
+        return;
+    const int32_t back = backToPrevious(g, menu, was);
+    if (!back)
     {
         if (screen(app, menu).selected == kNoItem)
         {
             for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
             {
-                NEEDED(state, selectionState(g, at, itemAt(index)));
-                g.eax = u32(*state);
-                if ((*state & kNotSelectable) == 0)
+                const int32_t state = selectionState(g, itemAt(index));
+                if ((state & kNotSelectable) == 0)
                 {
                     screen(app, menu).selected = int16_t(index - firstItem(app, menu));
                     break;
@@ -716,25 +567,23 @@ Result selectNextCore(Game& g, u32 esp, u32 menu)
                 s.selected = int16_t(s.selected + 1);
                 if (isEnd(app, menuItem(app, menu, s.selected)))
                     s.selected = 0;
-                NEEDED(state, selectionState(g, at, menuItem(app, menu, s.selected)));
-                g.eax = u32(*state);
-                if ((*state & kNotSelectable) == 0)
+                const int32_t state = selectionState(g, menuItem(app, menu, s.selected));
+                if ((state & kNotSelectable) == 0)
                     break;
             }
         }
     }
-    return afterSelecting(g, at, menu, was, true);
+    afterSelecting(g, menu, was, true);
 }
 
 /* 0x44a240's: a screen's Escape button: the button whose codelink names
  * "escape", the first of them, if it is not greyed out; 0 for none.  Its
- * index from the first item in *offset (0 for none). */
-Result escapeButtonCore(Game& g, u32 esp, u32 menu, u32 offset)
+ * index from the first item in `offset` (0 for none). */
+int32_t escapeButtonCore(Game& g, u32 menu, u32& offset)
 {
     App* app = g.app;
-    const u32 at = esp - 24;
     u32 found = 0;
-    setWord(app, offset, 0);
+    offset = 0;
     if (menu == 0)
         return 0;
     for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
@@ -743,12 +592,11 @@ Result escapeButtonCore(Game& g, u32 esp, u32 menu, u32 offset)
         const u32 codelink = item(app, it).codelink;
         if (item(app, it).type != kButton || codelink == 0 || found != 0)
             continue;
-        GAME_DIRECT(kCodelinkMatches, menus::codelinkMatched, at, entered(at), codelink, kEscape,
-                    u32(0));
-        if (g.eax != 0 && (item(app, it).state & kDisabledState) == 0)
+        const u32 matched = menus::codelinkMatched(g.app, codelink, kEscape);
+        if (matched != 0 && (item(app, it).stateWord() & kDisabledState) == 0)
         {
             found = it;
-            setWord(app, offset, u32(index - firstItem(app, menu)));
+            offset = u32(index - firstItem(app, menu));
         }
     }
     return int32_t(found);
@@ -756,7 +604,7 @@ Result escapeButtonCore(Game& g, u32 esp, u32 menu, u32 offset)
 
 /* 0x44a440's: the selected item of the screen shown, by its index in the item
  * table; -1 for none. */
-Result selectedIndexCore(Game& g)
+int32_t selectedIndexCore(Game& g)
 {
     App* app = g.app;
     const u32 menu = kCurrentMenu(app);
@@ -768,19 +616,17 @@ Result selectedIndexCore(Game& g)
 /* 0x44a470's: `it` selected on the screen shown, if it is one of its items:
  * whether it is.  The selection left is kept as the previous when it could be
  * selected. */
-Result selectItemCore(Game& g, u32 esp, u32 it)
+int32_t selectItemCore(Game& g, u32 it)
 {
     App* app = g.app;
-    const u32 at = esp - 16;
     const u32 menu = kCurrentMenu(app);
     for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
     {
         if (itemAt(index) != it)
             continue;
         const u32 current = kCurrentMenu(app);
-        NEEDED(ok, selectableCore(g, entered(at), int32_t(screen(app, current).selected), current));
-        g.eax = u32(*ok);
-        if (*ok != 0)
+        const int32_t ok = selectableCore(g, int32_t(screen(app, current).selected), current);
+        if (ok != 0)
             screen(app, current).previous = screen(app, current).selected;
         const u32 shown = kCurrentMenu(app);
         screen(app, shown).selected = int16_t(index - firstItem(app, shown));
@@ -793,15 +639,7 @@ Result selectItemCore(Game& g, u32 esp, u32 it)
  * for them. */
 bool shownNow(App* app, u32 it)
 {
-    return !(kInRace(app) != 0 && (item(app, it).state & kInRaceToo) == 0);
-}
-
-/* 0x44a690's: the mouse let go of the item it held.  The flag is cleared
- * through ah, so eax's second byte goes with it. */
-Result releaseMouseCore(Game& g)
-{
-    kMouseHeld.set(g.app, 0);
-    return int32_t(g.eax & ~u32(0xff00));
+    return !(kInRace(app) != 0 && (item(app, it).stateWord() & kInRaceToo) == 0);
 }
 
 /* 0x44a6b0's: the item under the mouse, by its index from the screen's first,
@@ -809,17 +647,16 @@ Result releaseMouseCore(Game& g)
  * inside of.  While a dialog is up, the mouse holds an item, or the selected
  * item has the keys, the selected one; none while the network screens have
  * the mouse.  Moving onto another item ticks. */
-Result itemUnderMouseCore(Game& g, u32 esp, u32 menu)
+int32_t itemUnderMouseCore(Game& g, u32 menu)
 {
     App* app = g.app;
     constexpr int32_t kLastLayer = 9999;
-    const u32 at = esp - 40;
     if (kMouseBlocked(app) != 0)
         return -1;
-    GAME_DIRECT(kDialogShown, dialogs::dialogShownOf, at);
-    if ((g.eax & 0xff) != 0 || kMouseHeld(app) != 0
+    const u32 dialogUp = dialogs::dialogShownOf(g.app);
+    if ((dialogUp & 0xff) != 0 || kMouseHeld(app) != 0
         || (screen(app, menu).selected != kNoItem
-            && (item(app, menuItem(app, menu, screen(app, menu).selected)).state & kHasKeys) != 0))
+            && (item(app, menuItem(app, menu, screen(app, menu).selected)).stateWord() & kHasKeys) != 0))
         return screen(app, menu).selected;
     for (int32_t layer = 0; layer < kLastLayer;)
     {
@@ -827,9 +664,8 @@ Result itemUnderMouseCore(Game& g, u32 esp, u32 menu)
         for (int16_t index = int16_t(firstItem(app, menu)); !isEnd(app, itemAt(index)); ++index)
         {
             const u32 it = itemAt(index);
-            NEEDED(state, selectionState(g, at, it));
-            g.eax = u32(*state);
-            if ((*state & kNotUnderMouse) != 0)
+            const int32_t state = selectionState(g, it);
+            if ((state & kNotUnderMouse) != 0)
                 continue;
             const int32_t priority = item(app, it).priority;
             if (priority != layer)
@@ -839,12 +675,12 @@ Result itemUnderMouseCore(Game& g, u32 esp, u32 menu)
                 continue;
             }
             const int32_t x = int32_t(kMouseX(app)), y = int32_t(kMouseY(app));
-            const int32_t top = item(app, it).top, left = item(app, it).left;
-            if (y <= top || y >= top + item(app, it).height || x <= left || left + item(app, it).width <= x)
+            const int32_t top = item(app, it).boxTop, left = item(app, it).boxLeft;
+            if (y <= top || y >= top + item(app, it).boxHeight || x <= left || left + item(app, it).boxWidth <= x)
                 continue;
             const int32_t offset = index - firstItem(app, menu);
-            if (screen(app, menu).selected != offset && (*state & kGreyAndHide) == 0)
-                GAME_DIRECT(kPlaySound, playMenuEffectOf, at, entered(at), int32_t(kSoundMove), int32_t(kVolumeTick));
+            if (screen(app, menu).selected != offset && (state & kGreyAndHide) == 0)
+                playMenuEffectOf(g.app, int32_t(kSoundMove), int32_t(kVolumeTick));
             return offset;
         }
         layer = next;
@@ -855,115 +691,103 @@ Result itemUnderMouseCore(Game& g, u32 esp, u32 menu)
 /* ---- The items ---- */
 
 /* 0x44a860's: every item's kOnShown handler, the screen being up; then the
- * mouse lets go. */
-Result itemsShownCore(Game& g, u32 esp, u32 menu)
+ * mouse lets go of the item it held (0x44a690's). */
+void itemsShownCore(Game& g, u32 menu)
 {
     App* app = g.app;
-    const u32 at = esp - 12;
-    int16_t index = int16_t(firstItem(app, menu));
-    for (; !isEnd(app, itemAt(index)); ++index)
+    for (int16_t index = int16_t(firstItem(app, menu)); !isEnd(app, itemAt(index)); ++index)
     {
         const u32 it = itemAt(index);
         if (item(app, it).onShown != 0)
-            GAME(at, item(app, it).onShown, {it, it});
+            itemShownBy(g, item(app, it).onShown, it);
     }
-    g.eax = u32(int32_t(index)) * sizeof(Item);  // the end's offset in the table
-    return releaseMouseCore(g);
+    kMouseHeld.set(app, 0);
+    return;
 }
 
 /* 0x44a8b0's: a pass of the items: each one's kOnPass handler -- 3 or 4
- * from one ends it -- then the selected one's again; the result the pointer's
- * shape (0x49c0e0), 12 when a key would not be taken now. */
-Result passItemsCore(Game& g, u32 esp, u32 menu)
+ * from one ends it -- then the selected one's again; the pointer's shape
+ * (0x49c0e0) is set from that answer, 12 when a key would not be taken now. */
+void passItemsCore(Game& g, u32 menu)
 {
     App* app = g.app;
-    const u32 at = esp - 16;
-    u32 result = 0;
+    u32 pointerShape = 0;
     for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
     {
         const u32 it = itemAt(index);
         if (item(app, it).onPass == 0)
             continue;
-        GAME(at, item(app, it).onPass, {it, u32(index)});
-        result = g.eax;
-        if (result == kBackToFirst || result == 3)
+        const u32 answer = itemPassBy(g, item(app, it).onPass, it);
+        if (answer == kBackToFirst || answer == 3)
         {
-            GAME_DIRECT(kSetCursor, frontend::connect::setPointer, at, result);
-            return int32_t(g.eax);
+            frontend::connect::setPointer(g.app, answer);
+            return;
         }
-        result = 0;
     }
     if (screen(app, menu).selected != kNoItem)
     {
         const u32 it = menuItem(app, menu, screen(app, menu).selected);
         if (item(app, it).onPass != 0)
         {
-            GAME(at, item(app, it).onPass, {it, it});
-            result = g.eax;
+            const u32 answer = itemPassBy(g, item(app, it).onPass, it);
+            pointerShape = answer;
         }
     }
-    NEEDED(allowed, keyAllowedCore(g, entered(at), menu, 0));
-    g.eax = u32(*allowed);
-    if (*allowed == 0)
-        result = 12;
-    GAME_DIRECT(kSetCursor, frontend::connect::setPointer, at, result);
-    return int32_t(g.eax);
+    const int32_t allowed = keyAllowedCore(g, menu, 0);
+    if (allowed == 0)
+        pointerShape = 12;
+    frontend::connect::setPointer(g.app, pointerShape);
+    return;
 }
 
 /* 0x44a960's: every item's kOnShow handler, the screen opening; an item for
  * after a race only, or for before one only, greyed out and hidden when it
  * is not the time for it.  The network screens get theirs.  (Native whole in
- * native_frontend_loop.cpp; called by address.) */
+ * native_frontend_loop.cpp.) */
 
 /* 0x44a9e0's: every item's kOnHide handler, the screen closing. */
-Result hideItemsCore(Game& g, u32 esp, u32 menu)
+void hideItemsCore(Game& g, u32 menu)
 {
     App* app = g.app;
-    const u32 at = esp - 12;
-    int16_t index = int16_t(firstItem(app, menu));
-    for (; !isEnd(app, itemAt(index)); ++index)
+    for (int16_t index = int16_t(firstItem(app, menu)); !isEnd(app, itemAt(index)); ++index)
     {
         const u32 it = itemAt(index);
         if (item(app, it).onHide != 0)
-            GAME(at, item(app, it).onHide, {it, it});
+            itemHideBy(g, item(app, it).onHide, it);
     }
-    return int32_t(u32(int32_t(index)) * sizeof(Item));  // the end's offset in the table
+    return;
 }
 
 /* 0x44aad0's: every item's state and flags back to its widget's template's,
  * the screen opening. */
-Result resetItemsCore(Game& g, u32 menu)
+void resetItemsCore(Game& g, u32 menu)
 {
     App* app = g.app;
-    int32_t index = firstItem(app, menu);
-    for (; !isEnd(app, itemAt(index)); ++index)
+    for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
     {
         const u32 it = itemAt(index);
-        for (u32 widget = kWidgetsAt; word(app, widget) != 0; widget += sizeof(Widget))
+        for (u32 widget = kWidgetsAt; word(app, widget) != 0; widget += sizeof(menu::WidgetRow))
         {
             if (word(app, widget) != item(app, it).type)
                 continue;
-            const u32 from = record<Widget>(app, widget).templ;
+            const u32 from = record<menu::WidgetRow>(app, widget).templ;
             if (from != 0)
-                item(app, it).state = item(app, from).state;
+                item(app, it).setStateWord(item(app, from).stateWord());
             break;
         }
     }
-    return int32_t(u32(index) * sizeof(Item));  // the end's offset in the table
 }
 
 /* ---- The screens ---- */
 
 /* 0x44ae60's: a screen by its name, 0 for none loaded. */
-Result menuByNameCore(Game& g, u32 esp, u32 name)
+int32_t menuByNameCore(Game& g, u32 name)
 {
     App* app = g.app;
-    const u32 at = esp - 20;
     for (u32 index = 0; index < u32(kScreenCount(app)); ++index)
     {
-        GAME_DIRECT(kStrcmp, watcom::clib::strcmp, at, name,
-                    screen(app, kScreens.address(int32_t(index))).name);
-        if (g.eax == 0)
+        const u32 differs = crt::strcmp(g.app, name, screen(app, kScreens.address(int32_t(index))).name);
+        if (differs == 0)
             return int32_t(kScreens.address(int32_t(index)));
     }
     return 0;
@@ -971,64 +795,59 @@ Result menuByNameCore(Game& g, u32 esp, u32 name)
 
 /* 0x44aec0's: back to the screen gone from last: off the history (its last
  * place kept as it was), the first screen when there is none. */
-Result popMenuCore(Game& g)
+void popMenuCore(Game& g)
 {
     App* app = g.app;
     const u32 back = kHistory(app, 0);
     for (u32 i = 0; i + 1 < kHistorySize; ++i)
         kHistory.set(app, int32_t(i), kHistory(app, int32_t(i + 1)));
     kCurrentMenu.set(app, back != 0 ? back : kScreens.at);
-    return int32_t(kHistorySize - 1);
 }
 
 /* 0x44af10's: the screen shown onto the history, before going to another. */
-Result pushMenuCore(Game& g)
+void pushMenuCore(Game& g)
 {
     App* app = g.app;
     for (u32 i = kHistorySize - 1; i > 0; --i)
         kHistory.set(app, int32_t(i), kHistory(app, int32_t(i - 1)));
     const u32 menu = kCurrentMenu(app);
     kHistory.set(app, 0, menu);
-    return int32_t(menu);
 }
 
 /* 0x44af50's: the history set from a list of screen names, ended by a null
  * (the screens to come back through after a race), then the first of them
  * shown. */
-Result setHistoryCore(Game& g, u32 esp, u32 names)
+void setHistoryCore(Game& g, const u32* names)
 {
     App* app = g.app;
-    const u32 at = esp - 20;
-    for (u32 i = 0; word(app, names + 4 * i) != 0; ++i)
+    for (u32 i = 0; names[i] != 0; ++i)
     {
-        g.eax = word(app, names + 4 * i);
-        NEEDED(menu, menuByNameCore(g, entered(at), g.eax));
-        g.eax = u32(*menu);
-        if (*menu != 0)
-            kHistory.set(app, int32_t(i), u32(*menu));
+        const int32_t menu = menuByNameCore(g, names[i]);
+        if (menu != 0)
+            kHistory.set(app, int32_t(i), u32(menu));
     }
-    return popMenuCore(g);
+    popMenuCore(g);
+    return;
 }
 
 /* 0x449df0's: whether the keys go to something other than the screen: an
  * open list (an item of the list widgets that has the keys) or a dialog. */
-Result keysTakenCore(Game& g, u32 esp)
+int32_t keysTakenCore(Game& g)
 {
     App* app = g.app;
-    NEEDED(index, selectedIndexCore(g));
-    g.eax = u32(*index);
-    if (*index != -1)
+    const int32_t index = selectedIndexCore(g);
+    if (index != -1)
     {
-        const Item& it = item(app, itemAt(*index));
-        if ((it.state & kHasKeys) != 0)
+        const Item& it = item(app, itemAt(index));
+        if ((it.stateWord() & kHasKeys) != 0)
         {
             const u32 type = it.type;
             if (type == 0x11 || type == 0x1d || type == 0x12 || type == 0x13)
                 return 1;
         }
     }
-    GAME_DIRECT(kDialogShown, dialogs::dialogShownOf, esp - 8);
-    return (g.eax & 0xff) != 0 ? 1 : 0;
+    const u32 dialogUp = dialogs::dialogShownOf(g.app);
+    return (dialogUp & 0xff) != 0 ? 1 : 0;
 }
 
 /* 0x44a2d0's: a key on a screen.  In a network race the network screens see
@@ -1036,27 +855,24 @@ Result keysTakenCore(Game& g, u32 esp)
  * handler.  Whatever none of them took: Escape presses the Escape button
  * (1, the screen left, when there is none), the arrows move the selection.
  * The result is the loop's (kHandled reads as 0). */
-Result handleKeyCore(Game& g, u32 esp, u32 menu, u32 key)
+int32_t handleKeyCore(Game& g, u32 menu, u32 key)
 {
     App* app = g.app;
-    const u32 at = esp - 24;
     const uint16_t code = uint16_t(key);
     const u32 signedCode = u32(int32_t(int16_t(code)));
     u32 result = 0;
     if (kNetworkConnected(app) != 0)
     {
-        GAME_DIRECT(0x441700, frontend::menua::panelKey, at, std::uint16_t(signedCode));
-        result = g.eax;
+        const u32 taken = frontend::menulists::panelKey(g.app, std::uint16_t(signedCode));
+        result = taken;
         if (result != 0)
             return int32_t(result == kHandled ? 0 : result);
-        // (The allowed check's key is the edx the network's call was handed.)
-        NEEDED(allowed, keyAllowedCore(g, entered(at), menu, code));
-        g.eax = u32(*allowed);
-        if (*allowed == 0)
+        const int32_t allowed = keyAllowedCore(g, menu, code);
+        if (allowed == 0)
             return 0;
     }
     if (kAfterRace(app) == 0)
-        GAME_DIRECT(0x4524e0, frontend::menub::cheatKey, at, signedCode);
+        frontend::menuawards::cheatKey(g.app, signedCode);
     if (screen(app, menu).selected == kNoItem)
     {
         if (code == kKeyEnter)
@@ -1067,8 +883,8 @@ Result handleKeyCore(Game& g, u32 esp, u32 menu, u32 key)
         const u32 it = menuItem(app, menu, screen(app, menu).selected);
         if (item(app, it).onKey != 0)
         {
-            GAME(at, item(app, it).onKey, {it, menu, signedCode});
-            result = g.eax;
+            const u32 answer = itemKeyBy(g, item(app, it).onKey, it, menu, signedCode);
+            result = answer;
         }
     }
     if (result == 0)
@@ -1077,17 +893,15 @@ Result handleKeyCore(Game& g, u32 esp, u32 menu, u32 key)
         {
         case kKeyEscape:
         {
-            GAME_DIRECT(kPlaySound, playMenuEffectOf, at, entered(at), int32_t(kSoundBack), int32_t(kVolumeFull));
-            const u32 offset = at;  // [ebp - 4]
-            setWord(app, offset, result);
-            NEEDED(button, escapeButtonCore(g, entered(at), menu, offset));
-            g.eax = u32(*button);
-            if (*button != 0)
+            playMenuEffectOf(g.app, int32_t(kSoundBack), int32_t(kVolumeFull));
+            u32 escapeIndex = 0;  // [ebp - 4]
+            const int32_t button = escapeButtonCore(g, menu, escapeIndex);
+            if (button != 0)
             {
-                screen(app, menu).selected = int16_t(word(app, offset));
-                screen(app, menu).previous = int16_t(word(app, offset));
-                GAME(at, item(app, u32(*button)).onKey, {u32(*button), menu, kKeyEscapeButton});
-                result = g.eax;
+                screen(app, menu).selected = int16_t(escapeIndex);
+                screen(app, menu).previous = int16_t(escapeIndex);
+                const u32 answer = itemKeyBy(g, item(app, u32(button)).onKey, u32(button), menu, kKeyEscapeButton);
+                result = answer;
             }
             else
                 result = 1;
@@ -1096,19 +910,15 @@ Result handleKeyCore(Game& g, u32 esp, u32 menu, u32 key)
         case kKeyUp:
         case kKeyLeft:
         {
-            GAME_DIRECT(kPlaySound, playMenuEffectOf, at, entered(at), int32_t(kSoundMove), int32_t(kVolumeTick));
-            g.eax = menu;
-            NEEDED(r, selectPreviousCore(g, entered(at), menu));
-            g.eax = u32(*r);
+            playMenuEffectOf(g.app, int32_t(kSoundMove), int32_t(kVolumeTick));
+            selectPreviousCore(g, menu);
             break;
         }
         case kKeyRight:
         case kKeyDown:
         {
-            GAME_DIRECT(kPlaySound, playMenuEffectOf, at, entered(at), int32_t(kSoundMove), int32_t(kVolumeTick));
-            g.eax = menu;
-            NEEDED(r, selectNextCore(g, entered(at), menu));
-            g.eax = u32(*r);
+            playMenuEffectOf(g.app, int32_t(kSoundMove), int32_t(kVolumeTick));
+            selectNextCore(g, menu);
             break;
         }
         default:
@@ -1123,10 +933,9 @@ Result handleKeyCore(Game& g, u32 esp, u32 menu, u32 key)
  * not.  Layers 0 to 4 go in front.  Over a network race, the network screens
  * get each layer's pass (the lobby only its eighth); what they or an item's
  * drawing return, the last nonzero, is the result. */
-Result drawItemsCore(Game& g, u32 esp, u32 menu)
+int32_t drawItemsCore(Game& g, u32 menu)
 {
     App* app = g.app;
-    const u32 at = esp - 36;
     int32_t layer = 0;
     for (int16_t index = int16_t(firstItem(app, menu)); !isEnd(app, itemAt(index)); ++index)
     {
@@ -1153,30 +962,30 @@ Result drawItemsCore(Game& g, u32 esp, u32 menu)
             if (item(app, it).priority != layer)
                 continue;
             const u32 isSelected = index == firstItem(app, menu) + screen(app, menu).selected ? 1 : 0;
-            if (item(app, it).onDraw != 0 && (item(app, it).state & kHiddenFlag) == 0)
+            if (item(app, it).onDraw != 0 && (item(app, it).stateWord() & kHiddenFlag) == 0)
             {
-                GAME(at, item(app, it).onDraw, {it, isSelected});
-                if (g.eax != 0)
-                    result = g.eax;
+                const u32 answer = itemDrawBy(g, item(app, it).onDraw, it, isSelected);
+                if (answer != 0)
+                    result = answer;
             }
         }
         if (kInRace(app) != 0)
         {
             if (kNetworkConnected(app) != 0)
             {
-                GAME_DIRECT(0x441040, frontend::menua::panelFrame, at);
-                if (g.eax != 0)
-                    result = g.eax;
+                const u32 framed = frontend::menulists::panelFrame(g.app);
+                if (framed != 0)
+                    result = framed;
             }
         }
         else if (layer == 8 && kNetworkConnected(app) != 0)
         {
-            GAME_DIRECT(kStrcmp, watcom::clib::strcmp, at, screen(app, menu).name, kIpx);
-            if (g.eax != 0)
+            const u32 differs = crt::strcmp(g.app, screen(app, menu).name, kIpx);
+            if (differs != 0)
             {
-                GAME_DIRECT(0x441040, frontend::menua::panelFrame, at);
-                if (g.eax != 0)
-                    result = g.eax;
+                const u32 framed = frontend::menulists::panelFrame(g.app);
+                if (framed != 0)
+                    result = framed;
             }
         }
     }
@@ -1189,35 +998,31 @@ Result drawItemsCore(Game& g, u32 esp, u32 menu)
  * unless a movie played (9) or the pause screens are up, the leaving sound
  * and the items faded out -- drawn again as the fade (0x559c60) runs to 500,
  * twice as fast without fades -- then its items' kOnHide. */
-Result leaveScreenCore(Game& g, u32 esp, u32 menu, u32 action)
+void leaveScreenCore(Game& g, u32 menu, u32 action)
 {
     App* app = g.app;
-    const u32 at = esp - 16;
     const u32 step = (kDisplayFlags(app) & kNoTranslucency) != 0 ? 50 : 25;
     if (screen(app, menu).onExit != 0)
-        GAME(at, screen(app, menu).onExit, {menu, action, step, menu});
+        screenExitBy(g, screen(app, menu).onExit, menu, action);
     if (kInRace(app) == 0)
     {
         if (action != kMoviePlayed)
         {
-            GAME_DIRECT(kPlaySound, playMenuEffectOf, at, entered(at), int32_t(kSoundLeave), int32_t(kVolumeFull));
+            playMenuEffectOf(g.app, int32_t(kSoundLeave), int32_t(kVolumeFull));
             if ((kDisplayFlags(app) & kNoTranslucency) == 0)
             {
                 for (kFade.set(app, step); int32_t(kFade(app)) < 500; kFade.set(app, kFade(app) + step))
                 {
-                    GAME_DIRECT(kBeginFrame, graphics::windowTakenAndCleared, at);
-                    g.eax = menu;
-                    NEEDED(drawn, drawItemsCore(g, entered(at), menu));
-                    g.eax = u32(*drawn);
-                    GAME_DIRECT(kEndFrame, graphics::flipAndWait, at);
+                    graphics::windowTakenAndCleared(g.app);
+                    drawItemsCore(g, menu);
+                    graphics::flipAndWait(g.app);
                 }
             }
             kFade.set(app, 0);
         }
         kFadeIn.set(app, 0);
     }
-    g.eax = menu;
-    return hideItemsCore(g, entered(at), menu);
+    hideItemsCore(g, menu);
 }
 
 /* 0x44ab40's: a screen opened.  Outside a race: the pointer reset, the
@@ -1225,94 +1030,85 @@ Result leaveScreenCore(Game& g, u32 esp, u32 menu, u32 action)
  * the car screens' backgrounds.  Then no item selected, the items' states
  * from their widgets', the onEnter handler -- its result is this one's --
  * and the items' kOnShow and kOnShown. */
-Result enterScreenCore(Game& g, u32 esp, u32 menu)
+int32_t enterScreenCore(Game& g, u32 menu)
 {
     App* app = g.app;
-    const u32 at = esp - 20 - 0x100;
     if (kInRace(app) == 0)
     {
-        GAME_DIRECT(kSetCursor, frontend::connect::setPointer, at, 0u);
-        // eax holds the art's name here, and edx 0, as the original has them.
-        GAME(at, kResetDisplay, {kMmnu});
-        GAME_DIRECT(0x49c140, frontend::menud::loadPointerArt, at);
+        frontend::connect::setPointer(g.app, 0u);
+        draw2d::host::resetScreens(g.app);
+        frontend::menupointer::loadPointerArt(g.app);
         if (kFrontendArt(app) == 0)
         {
-            const u32 path = at;  // char[0x100]
-            GAME_DIRECT(kSprintf, watcom::clib::sprintf, at, path, kQfsFormat, guest::Words{kArtFolder, kMmnu});
-            GAME_DIRECT(kLoadShapes, frontend::draw::loadQfsFlags, at, path, 0u);
-            kFrontendArt.set(app, g.eax);
+            // The art's path, made as sprintf makes it ("%s%s.qfs", then ".fsh": the art folder, "mmnu").
+            std::string path = crt::host::format(app, kQfsFormat, arena::Words{kArtFolder, kMmnu});
+            const u32 qfsArt = frontend::draw::host::loadQfsFlags(g.app, path.c_str(), 0u);
+            kFrontendArt.set(app, qfsArt);
             if (kFrontendArt(app) == 0)
             {
-                GAME_DIRECT(kSprintf, watcom::clib::sprintf, at, path, kFshFormat, guest::Words{kArtFolder, kMmnu});
-                GAME_DIRECT(kLoadShapes, frontend::draw::loadQfsFlags, at, path, 0u);
-                kFrontendArt.set(app, g.eax);
+                path = crt::host::format(app, kFshFormat, arena::Words{kArtFolder, kMmnu});
+                const u32 fshArt = frontend::draw::host::loadQfsFlags(g.app, path.c_str(), 0u);
+                kFrontendArt.set(app, fshArt);
             }
         }
-        GAME(at, kLoadDialogArt);
-        GAME_DIRECT(kClearBackground, frontend::menuc::clearMenuArtSlots, at);
-        GAME_DIRECT(kStrcmp, watcom::clib::strcmp, at, screen(app, menu).name, kOpponent);
-        bool carScreen = g.eax == 0;
+        dialogs::loadDialogArtOf(g.app);
+        frontend::menuresults::clearMenuArtSlots(g.app);
+        const u32 opponentDiffers = crt::strcmp(g.app, screen(app, menu).name, kOpponent);
+        bool carScreen = opponentDiffers == 0;
         if (!carScreen)
         {
-            GAME_DIRECT(kStrcmp, watcom::clib::strcmp, at, screen(app, menu).name, kCar1);
-            carScreen = g.eax == 0;
+            const u32 car1Differs = crt::strcmp(g.app, screen(app, menu).name, kCar1);
+            carScreen = car1Differs == 0;
         }
         if (!carScreen)
         {
-            GAME_DIRECT(kStrcmp, watcom::clib::strcmp, at, screen(app, menu).name, kCar2);
-            carScreen = g.eax == 0;
+            const u32 car2Differs = crt::strcmp(g.app, screen(app, menu).name, kCar2);
+            carScreen = car2Differs == 0;
         }
         if (carScreen)
-            GAME_DIRECT(kSetBackground, frontend::menuc::loadMenuArtSlots, at, kFrontendArt(app));
-        GAME_DIRECT(0x4a4ba0, frontend::menud::loadLogoPictures, at);
+            frontend::menuresults::loadMenuArtSlots(g.app, kFrontendArt(app));
+        frontend::menupointer::loadLogoPictures(g.app);
     }
     screen(app, menu).selected = kNoItem;
     screen(app, menu).previous = screen(app, menu).selected;
     kScreenShapes.set(app, 0);
-    g.eax = menu;
-    NEEDED(reset, resetItemsCore(g, menu));
-    g.eax = u32(*reset);
+    resetItemsCore(g, menu);
     u32 result = 0;
     if (screen(app, menu).onEnter != 0)
     {
-        GAME(at, screen(app, menu).onEnter, {menu, 0});
-        result = g.eax;
+        const u32 answer = screenEnterBy(g, screen(app, menu).onEnter, menu);
+        result = answer;
     }
-    GAME_DIRECT(kShowItems, frontend::loop::showItems, at, menu);
-    g.eax = menu;
-    NEEDED(shown, itemsShownCore(g, entered(at), menu));
-    g.eax = u32(*shown);
-    GAME_DIRECT(kFrameTime, frontend::wata::timerSinceLast, at);
+    frontend::loop::showItems(g.app, menu);
+    itemsShownCore(g, menu);
+    frontend::appfiles::timerSinceLast(g.app);
     return int32_t(result);
 }
 
 /* 0x44b1a0's: the game suspended (0x559444, its window gone to the
- * background): waited out, then the screen closed as on leaving it, *action
+ * background): waited out, then the screen closed as on leaving it, `action`
  * 13 (back to the first screen).  Whether it was. */
-Result waitWhileSuspendedCore(Game& g, u32 esp, u32 menu, u32 action)
+int32_t waitWhileSuspendedCore(Game& g, u32 menu, u32& action)
 {
     App* app = g.app;
-    const u32 at = esp - 16;
     if (kSuspended(app) == 0)
         return 0;
-    setWord(app, action, 13);
+    action = 13;
     do
     {
-        GAME(at, kSleep, {0});
-        GAME_DIRECT(kPollEvents, descriptionServed, at, entered(at));
+        // sleep(0) (0x4f0710, the C runtime's): 0 seconds; 0, what the code is told.
+        os::threads::sleep(app, 0);
+        descriptionServed(g.app);
     } while (kSuspended(app) != 0);
-    // THRASH_treset, through the game's pointer to it (thrash_calls.h).
-    const std::optional<u32> reset = guest::driverFrom<thrash::kThrashTReset, &driver::tReset>(app, g.ts, at);
-    if (!reset)
-        return {};
-    g.eax = *reset;
+    // THRASH_treset, through the game's pointer to it.
+    driver::tReset(app);
     kResumed.set(app, 0);
-    GAME_DIRECT(kResumeSound, render::screenModeSet, at, 1u);
+    render::screenModeSet(g.app, 1u);
+    // (The game's code hands the action's address in edx; the handlers take the action, 13 here, and none
+    // reads it.)
     if (screen(app, menu).onExit != 0)
-        GAME(at, screen(app, menu).onExit, {menu, action, menu});
-    g.eax = menu;
-    NEEDED(hidden, hideItemsCore(g, entered(at), menu));
-    g.eax = u32(*hidden);
+        screenExitBy(g, screen(app, menu).onExit, menu, action);
+    hideItemsCore(g, menu);
     return 1;
 }
 
@@ -1320,25 +1116,23 @@ Result waitWhileSuspendedCore(Game& g, u32 esp, u32 menu, u32 action)
  * when a race is started with no name for player 1 (or, split screen, player
  * 2): Enter (or OK) keeps what was typed -- "Player 1"/"Player 2" if nothing
  * -- and starts the race (5); Cancel or Escape clears it (2). */
-Result nameAnswerCore(Game& g, u32 esp, u32 answer, u32 close, u32 name, u32 defaultText)
+int32_t nameAnswerCore(Game& g, u32 answer, u32 close, u32 name, u32 defaultText)
 {
     App* app = g.app;
-    const u32 at = esp - 16;
     setByte(app, close, 0);
     u32 result = 0;
     if (answer == kDialogEnter)
     {
-        GAME_DIRECT(0x4446c0, frontend::dialogs::focusedButton, at);
-        const u32 focus = g.eax;
+        const u32 focus = frontend::dialogs::focusedButton(g.app);
         if (focus == 0 || kInputFromMouse(app) == 0)
         {
-            GAME_DIRECT(0x444c10, frontend::dialogs::editText, at);
-            u32 typed = g.eax;
-            GAME_DIRECT(kNameValid, frontend::text::nameValid, at, typed);
-            if (g.eax == 0)
+            const u32 edited = frontend::dialogs::editText(g.app);
+            u32 typed = edited;
+            const u32 valid = frontend::text::nameValid(g.app, typed);
+            if (valid == 0)
             {
-                GAME_DIRECT(0x4d1850, text::lineText, at, entered(at), int32_t(defaultText), u32(0));
-                typed = g.eax;
+                const u32 defaultName = text::host::lineText(g.app, int32_t(defaultText), u32(0));
+                typed = defaultName;
             }
             copyString(app, name, typed);
             result = kGoOn;
@@ -1346,14 +1140,14 @@ Result nameAnswerCore(Game& g, u32 esp, u32 answer, u32 close, u32 name, u32 def
         }
         else if (focus == 1)
         {
-            setByte(app, name, 0);
+            placeAt<uint8_t>(app, name) = 0;
             result = kHandled;
             setByte(app, close, 1);
         }
     }
     else if (answer == kDialogEscape)
     {
-        setByte(app, name, 0);
+        placeAt<uint8_t>(app, name) = 0;
         result = kHandled;
         setByte(app, close, 1);
     }
@@ -1361,16 +1155,14 @@ Result nameAnswerCore(Game& g, u32 esp, u32 answer, u32 close, u32 name, u32 def
 }
 
 /* 0x44b0f0's: the answer to "Quit the game?": Yes ends the menus (10). */
-Result quitAnswerCore(Game& g, u32 esp, u32 answer, u32 close)
+int32_t quitAnswerCore(Game& g, u32 answer, u32 close)
 {
     App* app = g.app;
-    const u32 at = esp - 8;
     if (answer < kDialogEnter)
         return 0;
     if (answer == kDialogEnter)
     {
-        GAME_DIRECT(0x4446c0, frontend::dialogs::focusedButton, at);
-        const u32 focus = g.eax;
+        const u32 focus = frontend::dialogs::focusedButton(g.app);
         if (focus == 0)
         {
             if (close != 0)
@@ -1402,39 +1194,34 @@ Result quitAnswerCore(Game& g, u32 esp, u32 answer, u32 close)
  * rested on the selected item for 100 ticks, beside the pointer (kept on the
  * 640x480 screen), wrapped at 380 pixels, and gone when the selection moves,
  * the screen changes or a dialog comes up.  Not while the keys are taken. */
-Result drawHelpCore(Game& g, u32 esp)
+void drawHelpCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 24 - 8;
     kHelpAlpha.set(app, (kDisplayFlags(app) & kNoTranslucency) != 0 ? kFloatOne : kFloatPoint9);
-    g.eax = kCurrentMenu(app);
     bool restart = kCurrentMenu(app) != kHelpMenu(app);
     if (!restart)
     {
-        GAME_DIRECT(kDialogShown, dialogs::dialogShownOf, at);
-        restart = (g.eax & 0xff) != 0;
+        const u32 dialogUp = dialogs::dialogShownOf(g.app);
+        restart = (dialogUp & 0xff) != 0;
     }
     if (restart)
     {
         kHelpNeedsMove.set(app, 1);
-        g.eax = kCurrentMenu(app);
-        kHelpMenu.set(app, g.eax);
+        kHelpMenu.set(app, kCurrentMenu(app));
         kHelpText.set(app, 0);
         kHelpLastX.set(app, kMouseX(app));
         kHelpItem.set(app, u32(-1));
         kHelpLastY.set(app, kMouseY(app));
     }
-    NEEDED(taken, keysTakenCore(g, entered(at)));
-    g.eax = u32(*taken);
-    if (*taken != 0)
-        return int32_t(g.eax);
+    const int32_t taken = keysTakenCore(g);
+    if (taken != 0)
+        return;
 
-    NEEDED(selected, selectedIndexCore(g));
-    g.eax = u32(*selected);
-    const u32 index = u32(*selected);
+    const int32_t selected = selectedIndexCore(g);
+    const u32 index = u32(selected);
     bool timing = true;
-    GAME_DIRECT(kDialogShown, dialogs::dialogShownOf, at);
-    if ((g.eax & 0xff) != 0 || index == u32(-1) || index != kHelpItem(app))
+    const u32 dialogOver = dialogs::dialogShownOf(g.app);
+    if ((dialogOver & 0xff) != 0 || index == u32(-1) || index != kHelpItem(app))
         kHelpItem.set(app, u32(-1));
     else if (kHelpItem(app) != u32(-1))
         timing = false;
@@ -1453,9 +1240,12 @@ Result drawHelpCore(Game& g, u32 esp)
             kHelpItem.set(app, index);
             kHelpFade.set(app, 0);
             kHelpText.set(app, item(app, itemAt(int32_t(index))).help);
-            const u32 width = at, height = at + 4;  // [ebp - 8], [ebp - 4]
-            GAME(at, kTextBox, {kHelpText(app), kHelpFont, kHelpWrap, width}, {height, 0});
-            const int32_t w = int32_t(word(app, width)) + 7, h = int32_t(word(app, height)) + 3;
+            // The text's size ([ebp - 8], [ebp - 4] in the code).  An empty text's width, which the
+            // code reads unset, is 0 (port_text.h, host::boxMeasured).
+            int32_t width = 0, height = 0;
+            text::host::boxMeasured(g.app, textOf(app, kHelpText(app)), kHelpFont, int32_t(kHelpWrap), &width, &height, static_cast<int32_t*>(nullptr));
+            const int32_t w = width + 7;
+            const int32_t h = height + 3;
             kHelpX.set(app, kMouseX(app));
             kHelpWidth.set(app, u32(w));
             kHelpHeight.set(app, u32(h));
@@ -1484,25 +1274,22 @@ Result drawHelpCore(Game& g, u32 esp)
     if (kHelpText(app) == 0)
     {
         kHelpAlpha.set(app, kFloatOne);
-        return int32_t(g.eax);
+        return;
     }
 
     const u32 x = kHelpX(app), y = kHelpY(app);
     const u32 w = kHelpWidth(app), h = kHelpHeight(app);
     const u32 alpha = kHelpFade(app) << 24;
     kDrawColour.set(app, alpha);
-    GAME_DIRECT(kFillBox, draw2d::gradient, at, at - 4 - 4 * 2, int32_t(x), int32_t(y),
-                int32_t(x + w), int32_t(y + h), u32(-100), kHelpBoxColour);
-    GAME_DIRECT(kBoxBorder, draw2d::outline, at, at - 4 - 4, int32_t(x), int32_t(y), int32_t(w),
-                int32_t(h), alpha);
+    draw2d::host::gradient(g.app, int32_t(x), int32_t(y), int32_t(x + w), int32_t(y + h), u32(-100), kHelpBoxColour);
+    draw2d::host::outline(g.app, int32_t(x), int32_t(y), int32_t(w), int32_t(h), alpha);
     if (kInRace(app) != 0)
-        GAME_DIRECT(kDrawTextInRace, text::menuTextDrawn, at, at - 4 - 4 * 2,
-                    kHelpText(app), int32_t(x), int32_t(y), kHelpFont, 0, kHelpTextColour);
+        text::host::menuTextDrawn(g.app, textOf(app, kHelpText(app)), int32_t(x), int32_t(y), kHelpFont, 0, kHelpTextColour);
     else
-        GAME(at, kDrawTextWrapped, {kHelpText(app), kHelpFont, 8, x + 7}, {y, kHelpWrap, 0, 0, 0, 0});
+        text::host::wrappedBoxDrawn(g.app, textOf(app, kHelpText(app)), kHelpFont, u32(8), int32_t(x + 7), int32_t(y), int32_t(kHelpWrap), static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0);
     kDrawColour.set(app, 0xff000000);
     kHelpAlpha.set(app, kFloatOne);
-    return int32_t(g.eax);
+    return;
 }
 
 /* 0x44be60's: the race settings kept consistent on every pass, and the options
@@ -1511,14 +1298,13 @@ Result drawHelpCore(Game& g, u32 esp)
  * named by their place in the settings (0x6fd2a0 on).  Two of them follow
  * each other -- 0 goes with 0, 1 with 4, 2 with 1 to 3 -- whichever changed
  * since the last pass setting the other.  Nothing after a race. */
-#define ALLOW(option, on) GAME_DIRECT(0x43a6e0, frontend::loada::carFilterLists, at, u32(option), u32(on))
+#define ALLOW(option, on) frontend::raceloading::carFilterLists(g.app, u32(option), u32(on))
 
-Result fitRaceSettingsCore(Game& g, u32 esp)
+void fitRaceSettingsCore(Game& g)
 {
     App* app = g.app;
-    const u32 at = esp - 20;
     if (kAfterRace(app) != 0)
-        return int32_t(g.eax);
+        return;
     if (kSeen4d0(app) == u32(-1))
     {
         kSeen4d0.set(app, gameSettings(app).trafficLevel);
@@ -1629,14 +1415,12 @@ Result fitRaceSettingsCore(Game& g, u32 esp)
             cops = kNetworkSetting2276(app) == int32_t(kNetworkSettingE5d0(app));
         else if (players == 1)
         {
-            GAME_DIRECT(kCarFlag10, load::policeFlag, at,
-                        gameSettings(app).players[0].car);
-            cops = g.eax != 0;
+            const u32 police1 = load::policeFlag(g.app, gameSettings(app).players[0].car);
+            cops = police1 != 0;
             if (cops)
             {
-                GAME_DIRECT(kCarFlag10, load::policeFlag, at,
-                            gameSettings(app).players[1].car);
-                cops = g.eax != 0;
+                const u32 police2 = load::policeFlag(g.app, gameSettings(app).players[1].car);
+                cops = police2 != 0;
             }
         }
         else
@@ -1645,33 +1429,25 @@ Result fitRaceSettingsCore(Game& g, u32 esp)
     }
 
     // The car screens: the name of the one shown, against each.
-    auto shown = [&](u32 name, bool& is) -> bool {
-                if (!g.direct<kCurrentMenuName, frontend::loop::currentMenuName>(at))
-            return false;
-        if (!g.direct<kStrcmp, watcom::clib::strcmp>(at, g.eax, name))
-            return false;
-        is = g.eax == 0;
-        return true;
+    auto shown = [&](u32 name) -> bool {
+        const u32 current = frontend::loop::currentMenuName(g.app);
+        return crt::strcmp(g.app, current, name) == 0;
     };
-    bool is = false;
-    if (!shown(kShowcaseScreen, is))
-        return {};
-    if (!is && !shown(kInteriorScreen, is))
-        return {};
+    bool is = shown(kShowcaseScreen);
+    if (!is)
+        is = shown(kInteriorScreen);
     if (is)
     {
         ALLOW(9, 1);
         ALLOW(0x80008, 1);
     }
-    if (!shown(kHistoryScreen, is))
-        return {};
+    is = shown(kHistoryScreen);
     if (is)
     {
         ALLOW(9, 1);
         ALLOW(0x280008, 1);
     }
-    if (!shown(kCompareScreen, is))
-        return {};
+    is = shown(kCompareScreen);
     if (is)
         ALLOW(9, 1);
 
@@ -1679,56 +1455,48 @@ Result fitRaceSettingsCore(Game& g, u32 esp)
     if (gameSettings(app).raceType == kTournament)
     {
         const u32 kind = int32_t(gameSettings(app).playMode) > 1 ? 2 : 4;
-        GAME_DIRECT(0x4cf160, frontend::menue::lapsToOption, at, kind);
-        gameSettings(app).lapsClass = widen(g.eax);
+        const u32 option = frontend::menuwidgets::lapsToOption(g.app, kind);
+        gameSettings(app).lapsClass = widen(option);
         gameSettings(app).track = kValue5d004(app);
     }
     else if (gameSettings(app).raceType == kKnockout)
     {
-        GAME_DIRECT(0x4cf160, frontend::menue::lapsToOption, at, 2);
-        gameSettings(app).lapsClass = widen(g.eax);
+        const u32 option = frontend::menuwidgets::lapsToOption(g.app, 2);
+        gameSettings(app).lapsClass = widen(option);
         gameSettings(app).track = 0;
     }
-    GAME_DIRECT(0x4cf190, frontend::menue::optionToLaps, at,
-                u32(int32_t(int16_t(gameSettings(app).lapsClass))));
-    gameSettings(app).laps = widen(g.eax);
+    const u32 laps = frontend::menuwidgets::optionToLaps(g.app, u32(int32_t(int16_t(gameSettings(app).lapsClass))));
+    gameSettings(app).laps = widen(laps);
     kSeen4d0.set(app, gameSettings(app).trafficLevel);
     kSeen4d4.set(app, gameSettings(app).opponentClass);
     if (gameSettings(app).unlockedAll != 0)
-        GAME_DIRECT(0x442b60, frontend::misc::postgameUnlockTrack, at, 8);
-    return int32_t(g.eax);
+        frontend::menuscreens::postgameUnlockTrack(g.app, 8);
+    return;
 }
 
 #undef ALLOW
 
 /* A dialog over the screen asking for a player's name, when a race is
  * started without one: the default name ("Player 1") already in. */
-bool askName(Game& g, u32 at, u32 name, u32 title, u32 defaultText, u32 answer)
+void askName(Game& g, u32 name, u32 title, u32 defaultText, menu::DialogAnswerId answer)
 {
     App* app = g.app;
-    if (!g.direct<0x4d1850, text::lineText>(at, entered(at), int32_t(title), u32(0)))
-        return false;
-    setWord(app, kDialogLines, g.eax);
-    if (!g.direct<0x4d1850, text::lineText>(at, entered(at), int32_t(kNameDialogLine2), u32(0)))
-        return false;
-    setWord(app, kDialogLines + 4, g.eax);
-    if (!g.direct<0x4d1850, text::lineText>(at, entered(at), int32_t(kNameDialogOk), u32(0)))
-        return false;
-    setWord(app, kDialogButtons, g.eax);
-    if (!g.direct<0x4d1850, text::lineText>(at, entered(at), int32_t(kNameDialogCancel), u32(0)))
-        return false;
-    setWord(app, kDialogButtons + 4, g.eax);
-    if (!g.direct<0x4d1850, text::lineText>(at, entered(at), int32_t(defaultText), u32(0)))
-        return false;
-    copyString(app, name, g.eax);
-    return g.direct<0x444c20, frontend::dialogs::openEdit>(at - 4 * 5, 2u, kDialogLines, 2u, kDialogButtons, 0u, name, kPlayerNameLength, 1u, answer);
+    setWord(app, kDialogLines, text::host::lineText(g.app, int32_t(title), u32(0)));
+    setWord(app, kDialogLines + 4, text::host::lineText(g.app, int32_t(kNameDialogLine2), u32(0)));
+    setWord(app, kDialogButtons, text::host::lineText(g.app, int32_t(kNameDialogOk), u32(0)));
+    setWord(app, kDialogButtons + 4, text::host::lineText(g.app, int32_t(kNameDialogCancel), u32(0)));
+    copyString(app, name, text::host::lineText(g.app, int32_t(defaultText), u32(0)));
+    frontend::dialogs::openEdit(g.app, 2u, kDialogLines, 2u, kDialogButtons, 0u, name, kPlayerNameLength, 1u,
+                                        u32(answer));
 }
 
 /* 0x44b230's: the menus, from the screen `name` (its .MNU and every one it
  * leads to loaded first) until the player leaves them: the action that
  * ended them, 10 to quit or 11 out of the first screen.  `history`, when
  * not null, names the screens to come back through (a list ending in a
- * null), the first of them shown first.
+ * null), the first of them shown first.  The action ([ebp - 0x10]) lies on
+ * the game's stack in the code: 0x44b1a0 sets it by its address, which goes
+ * on to a screen's onExit handler -- a C++ variable here, handed on as it is.
  *
  * Each screen: opened (its onEnter, which may already leave it), then a pass
  * after pass until something leaves it -- its onFrame handler, the items
@@ -1741,285 +1509,242 @@ bool askName(Game& g, u32 at, u32 name, u32 title, u32 defaultText, u32 answer)
  *   6, 7   into the race
  *   9      a movie played: to the screen it named, if any
  *   10     quit (asked first), 11 out */
-Result menuLoopCore(Game& g, u32 esp, u32 name, u32 history)
+int32_t menuLoopCore(Game& g, u32 name, const u32* history)
 {
     App* app = g.app;
-    const u32 at = esp - 20 - 0x10;
-    const u32 action = at;        // [ebp - 0x10]: 0x44b1a0 sets it
-    const u32 offset = at + 4;    // [ebp - 0xc]
+    u32 action = 0;  // [ebp - 0x10]: 0x44b1a0 sets it
     bool running = true, firstScreen = true;
-    setWord(app, action, 0);
-    setWord(app, offset, 0);
 
-    GAME_DIRECT(kStrcmp, watcom::clib::strcmp, at, name, kPostGame);
-    kAfterRace.set(app, g.eax == 0 ? 1 : 0);
+    const u32 postGameDiffers = crt::strcmp(g.app, name, kPostGame);
+    kAfterRace.set(app, postGameDiffers == 0 ? 1 : 0);
     kInRace.set(app, 0);
     kFlagEb10.set(app, 0);
     kFrontendArt.set(app, 0);
-    GAME_DIRECT(kSetDisplay, text::loadedLanguageText, at, entered(at),
-                int32_t(gameSettings(app).language));
-    GAME(at, kResetInput);
+    text::host::loadedLanguageText(g.app, int32_t(gameSettings(app).language));
+    // 0x451b20: no menu key held.
+    text::host::resetMenuKey(app);
     const u32 afterRace = kAfterRace(app);
     const u32 tune = afterRace != 0 ? gameSettings(app).track : u32(0x16);
-    GAME_DIRECT(kStartMusic, musicStarted, at, entered(at),
-                int32_t(tune), int32_t(gameSettings(app).menuMusicVolume), int32_t(afterRace));
-    GAME_DIRECT(kLoadMenus, menus::menusLoaded, at, entered(at), name, u32(1), Args{name, 1});
+    musicStarted(g.app, int32_t(tune), int32_t(gameSettings(app).menuMusicVolume), int32_t(afterRace));
+    menus::menusLoaded(g.app, name, u32(1));
     kLastAction.set(app, 5);
     for (u32 i = 0; i < kHistorySize; ++i)
         kHistory.set(app, int32_t(i), 0);
-    if (history != 0)
+    if (history != nullptr)
     {
-        g.eax = history;
-        NEEDED(set, setHistoryCore(g, entered(at), history));
-        g.eax = u32(*set);
+        setHistoryCore(g, history);
     }
     else
         kCurrentMenu.set(app, kScreens.at);
 
     while (running)
     {
-        g.eax = kCurrentMenu(app);
-        NEEDED(opened, enterScreenCore(g, entered(at), kCurrentMenu(app)));
-        g.eax = u32(*opened);
-        setWord(app, action, g.eax);
+        const int32_t opened = enterScreenCore(g, kCurrentMenu(app));
+        set(action, u32(opened));
         if (firstScreen)
         {
-            g.eax = kCurrentMenu(app);
-            NEEDED(next, selectNextCore(g, entered(at), kCurrentMenu(app)));
-            g.eax = u32(*next);
+            selectNextCore(g, kCurrentMenu(app));
             firstScreen = false;
         }
-        if (word(app, action) != 0)
-            setWord(app, action, 3);
+        if (action != 0)
+            set(action, 3);
         kScreenUp.set(app, 1);
-        GAME_DIRECT(kPlaySound, playMenuEffectOf, at, entered(at), int32_t(kSoundEnter), int32_t(kVolumeFull));
+        playMenuEffectOf(g.app, int32_t(kSoundEnter), int32_t(kVolumeFull));
 
-        while (word(app, action) == 0)
+        while (action == 0)
         {
-            GAME_DIRECT(kPollEvents, descriptionServed, at, entered(at));
+            descriptionServed(g.app);
             const u32 menu = kCurrentMenu(app);
             if (screen(app, menu).onFrame != 0)
             {
-                GAME(at, screen(app, menu).onFrame, {menu, menu});
-                setWord(app, action, g.eax);
+                const u32 frameAnswer = screenFrameBy(g, screen(app, menu).onFrame, menu);
+                set(action, frameAnswer);
             }
-            if (diag::takeAutoReplay && word(app, action) == 0 && diag::takeAutoReplay())
+            if (diag::takeAutoReplay && action == 0 && diag::takeAutoReplay())
             {
-                GAME_DIRECT(0x44e710, frontend::misc::postgameViewReplayClicked, at);
-                setWord(app, action, g.eax);
+                const u32 replayAnswer = frontend::menuscreens::postgameViewReplayClicked(g.app);
+                set(action, replayAnswer);
             }
-            NEEDED(fitted, fitRaceSettingsCore(g, entered(at)));
-            g.eax = u32(*fitted);
-            if (word(app, action) == 0)
+            fitRaceSettingsCore(g);
+            if (action == 0)
             {
-                GAME_DIRECT(kBeginFrame, graphics::windowTakenAndCleared, at);
-                g.eax = kCurrentMenu(app);
-                NEEDED(drawn, drawItemsCore(g, entered(at), kCurrentMenu(app)));
-                g.eax = u32(*drawn);
-                setWord(app, action, g.eax);
-                GAME_DIRECT(kDialogShown, dialogs::dialogShownOf, at);
-                if ((g.eax & 0xff) != 0)
+                graphics::windowTakenAndCleared(g.app);
+                const int32_t drawn = drawItemsCore(g, kCurrentMenu(app));
+                set(action, u32(drawn));
+                const u32 dialogUp = dialogs::dialogShownOf(g.app);
+                if ((dialogUp & 0xff) != 0)
                 {
-                    GAME_DIRECT(kDialogPass, dialogs::dialogPassOf, at, entered(at), 0u);
-                    setWord(app, action, g.eax);
+                    const u32 dialogAnswer = dialogs::dialogPassOf(g.app);
+                    set(action, dialogAnswer);
                 }
-                g.eax = kCurrentMenu(app);
-                NEEDED(passed, passItemsCore(g, entered(at), kCurrentMenu(app)));
-                g.eax = u32(*passed);
-                GAME(at, kPresentFrame);
+                passItemsCore(g, kCurrentMenu(app));
+                draw2d::host::pointerDrawn(g.app);
                 const uint8_t noHelp = kNoHelpFlags(app);
                 if ((noHelp & 0x10) == 0 && (noHelp & 0x20) == 0)
                 {
-                    NEEDED(helped, drawHelpCore(g, entered(at)));
-                    g.eax = u32(*helped);
+                    drawHelpCore(g);
                 }
-                GAME_DIRECT(kEndFrame, graphics::flipAndWait, at);
+                graphics::flipAndWait(g.app);
             }
-            if (word(app, action) == 0)
+            if (action == 0)
             {
                 // The network screens hold the mouse only while connected with no network race set up.
                 if (kNetworkGame(app) != 0 || kNetworkConnected(app) == 0)
                     kMouseBlocked.set(app, 0);
-                g.eax = kCurrentMenu(app);
-                NEEDED(under, itemUnderMouseCore(g, entered(at), kCurrentMenu(app)));
-                g.eax = u32(*under);
-                const u32 underMouse = u32(*under);
+                const int32_t under = itemUnderMouseCore(g, kCurrentMenu(app));
+                const u32 underMouse = u32(under);
                 const u32 current = kCurrentMenu(app);
                 const int16_t was = screen(app, current).selected;
                 bool ok = false;
                 if (u32(int32_t(was)) != underMouse)
                 {
-                    NEEDED(selectedOk, selectableCore(g, entered(at), int32_t(was), current));
-                    g.eax = u32(*selectedOk);
-                    ok = *selectedOk != 0;
+                    const int32_t selectedOk = selectableCore(g, int32_t(was), current);
+                    ok = selectedOk != 0;
                 }
                 if (ok)
                 {
-                    GAME_DIRECT(kItemChanged, frontend::menuc::resetButtonPulse, at);
+                    frontend::menuresults::resetButtonPulse(g.app);
                     const u32 shown = kCurrentMenu(app);
                     screen(app, shown).previous = screen(app, shown).selected;
                 }
                 screen(app, kCurrentMenu(app)).selected = underMouse == u32(-1) ? kNoItem : int16_t(underMouse);
-                GAME_DIRECT(kReadKey, text::menuKeyOf, at, entered(at), 1u);
-                const uint16_t key = uint16_t(g.eax);
+                const u32 menuKeyTaken = text::host::menuKey(g.app, 1u);
+                const uint16_t key = uint16_t(menuKeyTaken);
                 if (key != 0)
                 {
                     const u32 code = u32(int32_t(int16_t(key)));
-                    GAME_DIRECT(kDialogShown, dialogs::dialogShownOf, at);
-                    if ((g.eax & 0xff) != 0)
+                    const u32 dialogOver = dialogs::dialogShownOf(g.app);
+                    if ((dialogOver & 0xff) != 0)
                     {
-                        GAME_DIRECT(kDialogKey, dialogs::dialogKeyOf, at, entered(at), code);
-                        setWord(app, action, g.eax);
+                        const u32 dialogAnswer = dialogs::dialogKeyOf(g.app, code);
+                        set(action, dialogAnswer);
                     }
                     else
                     {
-                        g.eax = kCurrentMenu(app);
-                        NEEDED(handled, handleKeyCore(g, entered(at), kCurrentMenu(app), code));
-                        g.eax = u32(*handled);
-                        setWord(app, action, g.eax);
+                        const int32_t handled = handleKeyCore(g, kCurrentMenu(app), code);
+                        set(action, u32(handled));
                     }
-                    g.eax = kCurrentMenu(app);
-                    NEEDED(waited, waitWhileSuspendedCore(g, entered(at), kCurrentMenu(app), action));
-                    g.eax = u32(*waited);
-                    if (*waited != 0)
+                    const int32_t waited = waitWhileSuspendedCore(g, kCurrentMenu(app), action);
+                    if (waited != 0)
                         continue;
                 }
             }
 
-            if (word(app, action) == kQuit && kQuitting(app) == 0 && kNoQuitQuestion(app) == 0)
+            if (action == kQuit && kQuitting(app) == 0 && kNoQuitQuestion(app) == 0)
             {
-                GAME_DIRECT(0x4d1850, text::lineText, at, entered(at), int32_t(kQuitQuestion), u32(0));
-                setWord(app, kDialogLines, g.eax);
-                GAME_DIRECT(0x4d1850, text::lineText, at, entered(at), int32_t(kQuitYes), u32(0));
-                setWord(app, kDialogButtons, g.eax);
-                GAME_DIRECT(0x4d1850, text::lineText, at, entered(at), int32_t(kQuitNo), u32(0));
-                setWord(app, kDialogButtons + 4, g.eax);
-                GAME_DIRECT(0x4446d0, frontend::dialogs::openQuestion, at - 4 * 4, 1u, kDialogLines, 2u, kDialogButtons, 0u, 0u, 0u, kQuitAnswerAt);
-                setWord(app, action, 0);
+                const u32 question = text::host::lineText(g.app, int32_t(kQuitQuestion), u32(0));
+                setWord(app, kDialogLines, question);
+                const u32 yesText = text::host::lineText(g.app, int32_t(kQuitYes), u32(0));
+                setWord(app, kDialogButtons, yesText);
+                const u32 noText = text::host::lineText(g.app, int32_t(kQuitNo), u32(0));
+                setWord(app, kDialogButtons + 4, noText);
+                frontend::dialogs::openQuestion(g.app, 1u, kDialogLines, 2u, kDialogButtons, 0u, 0u, 0u, u32(menu::id::quitAnswered));
+                set(action, 0);
                 continue;
             }
-            if (word(app, action) == kGoOn)
+            if (action == kGoOn)
             {
                 if (std::uint8_t(gameSettings(app).players[0].name[0]) == 0)
                 {
-                    if (!askName(g, at, SETTINGS_ADDRESS(players[0].name), kPlayer1NameTitle, kPlayer1Default, kPlayer1NameAnswerAt))
-                        return {};
-                    setWord(app, action, 0);
+                    askName(g, SETTINGS_ADDRESS(players[0].name), kPlayer1NameTitle, kPlayer1Default,
+                            menu::id::raceName1Answered);
+                    set(action, 0);
                 }
                 else if (gameSettings(app).playMode == 1 && std::uint8_t(gameSettings(app).players[1].name[0]) == 0)
                 {
-                    if (!askName(g, at, SETTINGS_ADDRESS(players[1].name), kPlayer2NameTitle, kPlayer2Default, kPlayer2NameAnswerAt))
-                        return {};
-                    setWord(app, action, 0);
+                    askName(g, SETTINGS_ADDRESS(players[1].name), kPlayer2NameTitle, kPlayer2Default,
+                            menu::id::raceName2Answered);
+                    set(action, 0);
                 }
             }
-            if (word(app, action) == kBackToFirst && kCurrentMenu(app) == kScreens.at)
-                setWord(app, action, 0);
+            if (action == kBackToFirst && kCurrentMenu(app) == kScreens.at)
+                set(action, 0);
         }
 
         // The screen left.
         if (kScreenShapes(app) != 0)
         {
-            GAME_DIRECT(kFree, ea::purgeBlock, at, kScreenShapes(app));
+            ea::purgeBlock(g.app, kScreenShapes(app));
             kScreenShapes.set(app, 0);
         }
         kScreenUp.set(app, 0);
         if (kNetworkConnected(app) != 0)
-            GAME(at, kNetworkLeft);
-        kLastAction.set(app, word(app, action));
-        GAME_DIRECT(0x4534d0, frontend::menub::carViewRemember, at,
-                    screen(app, kCurrentMenu(app)).name);
+            buttons::slideFinished(g.app);
+        kLastAction.set(app, action);
+        frontend::menuawards::carViewRemember(g.app, screen(app, kCurrentMenu(app)).name);
 
         bool back = false;
-        switch (word(app, action))
+        switch (action)
         {
         case kBackToFirst:
         {
-            g.eax = kCurrentMenu(app);
-            NEEDED(left, leaveScreenCore(g, entered(at), kCurrentMenu(app), word(app, action)));
-            g.eax = u32(*left);
+            leaveScreenCore(g, kCurrentMenu(app), action);
             while (kCurrentMenu(app) != kScreens.at)
-            {
-                NEEDED(popped, popMenuCore(g));
-                g.eax = u32(*popped);
-            }
+                popMenuCore(g);
             break;
         }
         case kGoOn:
         {
             const u32 menu = kCurrentMenu(app);
             const u32 it = menuItem(app, menu, screen(app, menu).selected);
-            g.eax = menu;
-            NEEDED(escape, escapeButtonCore(g, entered(at), menu, offset));
-            g.eax = u32(*escape);
-            if (u32(*escape) == it)
+            u32 escapeIndex = 0;  // [ebp - 0xc]: not read
+            const int32_t escape = escapeButtonCore(g, menu, escapeIndex);
+            if (u32(escape) == it)
             {
-                setWord(app, action, 3);
+                set(action, 3);
                 back = true;
                 break;
             }
-            const u32 next = item(app, it).type == kButton ? item(app, it).nextMenu : 0;
+            const u32 next = item(app, it).type == kButton ? record<menu::ButtonItem>(app, it).nextMenu : 0;
             if (next != 0)
             {
-                for (setWord(app, offset, 0); int32_t(word(app, offset)) < kScreenCount(app);
-                     setWord(app, offset, word(app, offset) + 1))
+                u32 target = 0;
+                for (; int32_t(target) < kScreenCount(app); ++target)
                 {
-                    GAME_DIRECT(kStrcmp, watcom::clib::strcmp, at, next, screen(app, kScreens.address(int32_t(word(app, offset)))).name);
-                    if (g.eax == 0)
+                    const u32 differs = crt::strcmp(g.app, next, screen(app, kScreens.address(int32_t(target))).name);
+                    if (differs == 0)
                         break;
                 }
-                if (int32_t(word(app, offset)) < kScreenCount(app))
+                if (int32_t(target) < kScreenCount(app))
                 {
-                    NEEDED(pushed, pushMenuCore(g));
-                    g.eax = u32(*pushed);
-                    NEEDED(left, leaveScreenCore(g, entered(at), kCurrentMenu(app), word(app, action)));
-                    g.eax = u32(*left);
-                    kCurrentMenu.set(app, kScreens.address(int32_t(word(app, offset))));
+                    pushMenuCore(g);
+                    leaveScreenCore(g, kCurrentMenu(app), action);
+                    kCurrentMenu.set(app, kScreens.address(int32_t(target)));
                 }
                 else
-                    setWord(app, action, 3);
+                    set(action, 3);
             }
             else
-                setWord(app, action, 3);
+                set(action, 3);
             running = true;
             break;
         }
         case kRace:
         case kRace7:
         {
-            GAME_DIRECT(kPlaySound, playMenuEffectOf, at, entered(at), int32_t(kSoundStart), int32_t(kVolumeFull));
-            GAME_DIRECT(kBeginFrame, graphics::windowTakenAndCleared, at);
-            g.eax = kCurrentMenu(app);
-            NEEDED(drawn, drawItemsCore(g, entered(at), kCurrentMenu(app)));
-            g.eax = u32(*drawn);
+            playMenuEffectOf(g.app, int32_t(kSoundStart), int32_t(kVolumeFull));
+            graphics::windowTakenAndCleared(g.app);
+            drawItemsCore(g, kCurrentMenu(app));
             running = false;
             kScreenUp.set(app, 1);
-            GAME_DIRECT(kSetCursor, frontend::connect::setPointer, at, 3u);
-            GAME(at, kPresentFrame);
-            GAME_DIRECT(kEndFrame, graphics::flipAndWait, at);
+            frontend::connect::setPointer(g.app, 3u);
+            draw2d::host::pointerDrawn(g.app);
+            graphics::flipAndWait(g.app);
             kScreenUp.set(app, 0);
             kFlagEb10.set(app, 0);
-            g.eax = kCurrentMenu(app);
-            NEEDED(left, leaveScreenCore(g, entered(at), kCurrentMenu(app), word(app, action)));
-            g.eax = u32(*left);
+            leaveScreenCore(g, kCurrentMenu(app), action);
             break;
         }
         case kMoviePlayed:
         {
-            g.eax = kCurrentMenu(app);
-            NEEDED(left, leaveScreenCore(g, entered(at), kCurrentMenu(app), word(app, action)));
-            g.eax = u32(*left);
+            leaveScreenCore(g, kCurrentMenu(app), action);
             if (kAfterMovieScreen(app) != 0)
             {
-                g.eax = kAfterMovieScreen(app);
-                NEEDED(found, menuByNameCore(g, entered(at), kAfterMovieScreen(app)));
-                g.eax = u32(*found);
-                if (*found != 0)
+                const int32_t found = menuByNameCore(g, kAfterMovieScreen(app));
+                if (found != 0)
                 {
-                    g.eax = kAfterMovieScreen(app);
-                    NEEDED(again, menuByNameCore(g, entered(at), kAfterMovieScreen(app)));
-                    g.eax = u32(*again);
-                    kCurrentMenu.set(app, u32(*again));
+                    const int32_t again = menuByNameCore(g, kAfterMovieScreen(app));
+                    kCurrentMenu.set(app, u32(again));
                     kAfterMovieScreen.set(app, 0);
                 }
             }
@@ -2029,9 +1754,7 @@ Result menuLoopCore(Game& g, u32 esp, u32 name, u32 history)
         case kQuit:
         {
             kFlagEb10.set(app, 0);
-            g.eax = kCurrentMenu(app);
-            NEEDED(left, leaveScreenCore(g, entered(at), kCurrentMenu(app), word(app, action)));
-            g.eax = u32(*left);
+            leaveScreenCore(g, kCurrentMenu(app), action);
             running = false;
             break;
         }
@@ -2039,378 +1762,307 @@ Result menuLoopCore(Game& g, u32 esp, u32 name, u32 history)
         {
             kFlagEb10.set(app, 0);
             running = false;
-            g.eax = kCurrentMenu(app);
-            NEEDED(left, leaveScreenCore(g, entered(at), kCurrentMenu(app), word(app, action)));
-            g.eax = u32(*left);
+            leaveScreenCore(g, kCurrentMenu(app), action);
             break;
         }
         default:
             break;
         }
-        if (back || word(app, action) == 3 || word(app, action) == 1)
+        if (back || action == 3 || action == 1)
         {
             const u32 menu = kCurrentMenu(app);
             if (menu == kScreens.at)
             {
-                setWord(app, action, kOut);
+                set(action, kOut);
                 running = false;
             }
             else
             {
-                g.eax = menu;
-                NEEDED(left, leaveScreenCore(g, entered(at), menu, word(app, action)));
-                g.eax = u32(*left);
-                NEEDED(popped, popMenuCore(g));
-                g.eax = u32(*popped);
+                leaveScreenCore(g, menu, action);
+                popMenuCore(g);
             }
         }
     }
 
-    GAME(at, kCheckMenuFiles);
     if (kFrontendArt(app) != 0)
     {
-        GAME_DIRECT(kFree, ea::purgeBlock, at, kFrontendArt(app));
+        ea::purgeBlock(g.app, kFrontendArt(app));
         kFrontendArt.set(app, 0);
     }
-    GAME(at, kMenusEnd);
-    GAME_DIRECT(kCloseDialog, dialogs::closeDialogOf, at, 0u);
-    GAME_DIRECT(kStopMusic, musicStopped, at, entered(at), u32(0));
-    return int32_t(word(app, action));
+    // 0x452110: the menus' end, nothing to do.
+    text::host::menusEnd(app);
+    dialogs::closeDialogOf(g.app);
+    musicStopped(g.app);
+    return int32_t(action);
 }
 
 }  // namespace
 
-/* ---- The cores the menus call as C++ (port_loop.h): a core above with the
- * Game it runs in made from `eax`, what the game's code has in eax at the
- * call (the first register argument, where there is one) ---- */
+/* ---- What the menus call (port_loop.h): a function above with the Game it runs in ---- */
 
-Result keysTakenOf(App* app, ThreadState& ts, u32 esp, u32 eax)
+int32_t keysTaken(App* app)
 {
-    Game g{app, ts, eax};
-    return keysTakenCore(g, esp);
+    Game g{app};
+    return keysTakenCore(g);
 }
 
-Result selectableOf(App* app, ThreadState& ts, u32 esp, int32_t offset, u32 menu)
+int32_t selectItemOf(App* app, u32 it)
 {
-    Game g{app, ts, u32(offset)};
-    return selectableCore(g, esp, offset, menu);
+    Game g{app};
+    return selectItemCore(g, it);
 }
 
-Result pointAtSelectedOf(App* app, ThreadState& ts, u32 esp, u32 menu)
+int32_t selectableOf(App* app, int32_t offset, u32 menu)
 {
-    Game g{app, ts, menu};
-    return pointAtSelectedCore(g, esp, menu);
+    Game g{app};
+    return selectableCore(g, offset, menu);
 }
 
-Result escapeButtonOf(App* app, ThreadState& ts, u32 esp, u32 menu, u32 offset)
+void pointAtSelectedOf(App* app, u32 menu)
 {
-    Game g{app, ts, menu};
-    return escapeButtonCore(g, esp, menu, offset);
+    Game g{app};
+    pointAtSelectedCore(g, menu);
 }
 
-Result handleKeyOf(App* app, ThreadState& ts, u32 esp, u32 menu, u32 key)
+Result escapeButtonOf(App* app, u32 menu, u32 offset)
 {
-    Game g{app, ts, menu};
-    return handleKeyCore(g, esp, menu, key);
+    Game g{app};
+    u32 index = 0;
+    const Result found = escapeButtonCore(g, menu, index);
+    setWord(app, offset, index);
+    return found;
 }
 
-Result drawItemsOf(App* app, ThreadState& ts, u32 esp, u32 menu)
+int32_t host::escapeButton(App* app, u32 menu, u32& offset)
 {
-    Game g{app, ts, menu};
-    return drawItemsCore(g, esp, menu);
+    Game g{app};
+    return escapeButtonCore(g, menu, offset);
 }
 
-Result itemUnderMouseOf(App* app, ThreadState& ts, u32 esp, u32 menu)
+int32_t handleKeyOf(App* app, u32 menu, u32 key)
 {
-    Game g{app, ts, menu};
-    return itemUnderMouseCore(g, esp, menu);
+    Game g{app};
+    return handleKeyCore(g, menu, key);
 }
 
-Result passItemsOf(App* app, ThreadState& ts, u32 esp, u32 menu)
+int32_t drawItemsOf(App* app, u32 menu)
 {
-    Game g{app, ts, menu};
-    return passItemsCore(g, esp, menu);
+    Game g{app};
+    return drawItemsCore(g, menu);
 }
 
-Result leaveScreenOf(App* app, ThreadState& ts, u32 esp, u32 menu, u32 action)
+int32_t itemUnderMouseOf(App* app, u32 menu)
 {
-    Game g{app, ts, menu};
-    return leaveScreenCore(g, esp, menu, action);
+    Game g{app};
+    return itemUnderMouseCore(g, menu);
 }
 
-Result enterScreenOf(App* app, ThreadState& ts, u32 esp, u32 menu)
+int32_t widgetUnderPoint(App* app, int32_t x, int32_t y)
 {
-    Game g{app, ts, menu};
-    return enterScreenCore(g, esp, menu);
+    constexpr int32_t kLastLayer = 9999;
+    const u32 menu = kCurrentMenu(app);
+    if (menu == 0 || kMouseBlocked(app) != 0 || (dialogs::dialogShownOf(app) & 0xff) != 0)
+        return -1;
+    // The layers from the lowest, as itemUnderMouseCore takes them; an item greyed out or hidden is not there.
+    for (int32_t layer = 0; layer < kLastLayer;)
+    {
+        int32_t next = kLastLayer;
+        for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
+        {
+            const Item& it = item(app, itemAt(index));
+            if ((it.stateWord() & kGreyAndHide) != 0)
+                continue;
+            if (it.priority != layer)
+            {
+                if (it.priority < next && it.priority > layer)
+                    next = it.priority;
+                continue;
+            }
+            if (y <= it.boxTop || y >= it.boxTop + it.boxHeight || x <= it.boxLeft || it.boxLeft + it.boxWidth <= x)
+                continue;
+            return int32_t(it.type);
+        }
+        layer = next;
+    }
+    return -1;
 }
 
-Result popMenuOf(App* app, ThreadState& ts, u32 eax)
+u32 listUnderPoint(App* app, int32_t x, int32_t y)
 {
-    Game g{app, ts, eax};
-    return popMenuCore(g);
+    const u32 menu = kCurrentMenu(app);
+    if (menu == 0 || kMouseBlocked(app) != 0 || (dialogs::dialogShownOf(app) & 0xff) != 0)
+        return 0;
+    for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
+    {
+        const u32 at = itemAt(index);
+        const Item& it = item(app, at);
+        if ((it.stateWord() & kGreyAndHide) != 0)
+            continue;
+        const bool list = it.type == menu::kSelectList
+            || (it.type == menu::kDropList && record<menu::DropItem>(app, at).open != 0)
+            || (it.type == menu::kCascade && record<menu::CascadeItem>(app, at).open != 0);
+        if (!list || y <= it.boxTop || y >= it.boxTop + it.boxHeight || x <= it.boxLeft
+            || it.boxLeft + it.boxWidth <= x)
+            continue;
+        return at;
+    }
+    return 0;
 }
 
-Result pushMenuOf(App* app, ThreadState& ts, u32 eax)
+bool worksUnderFinger(int32_t type)
 {
-    Game g{app, ts, eax};
-    return pushMenuCore(g);
+    switch (type)
+    {
+    case menu::kButton:
+    case menu::kCheckBox:
+    case menu::kListBox:
+    case menu::kEditString:
+    case menu::kEditInt:
+    case menu::kEditChar:
+    case menu::kEditFloat:
+    case menu::kEditFixed:
+    case menu::kSlider:
+    case menu::kCascade:
+    case menu::kCarColours:
+    case menu::kColourWheel:
+    case menu::kControls:
+    case menu::kSelectList:
+    case menu::kDropList:
+    case menu::kHudItem:
+        return true;
+    default:
+        return false;
+    }
 }
 
-Result menuLoopOf(App* app, ThreadState& ts, u32 esp, u32 name, u32 history)
+namespace
 {
-    Game g{app, ts, name};
-    return menuLoopCore(g, esp, name, history);
+
+/* The screen up, when a finger may be taken somewhere on it: not while a dialog is up, the network screens hold
+ * the mouse, or an item has the keys (an open list, a field typed into, a slider held); else 0. */
+u32 screenFreeForFinger(App* app)
+{
+    const u32 menu = kCurrentMenu(app);
+    if (menu == 0 || kMouseBlocked(app) != 0 || (dialogs::dialogShownOf(app) & 0xff) != 0)
+        return 0;
+    const int16_t selected = screen(app, menu).selected;
+    if (selected != kNoItem && (item(app, menuItem(app, menu, selected)).stateWord() & kHasKeys) != 0)
+        return 0;
+    return menu;
+}
+
+}  // namespace
+
+bool nearestWorkingItem(App* app, int32_t x, int32_t y, int32_t reach, int32_t& toX, int32_t& toY)
+{
+    const u32 menu = screenFreeForFinger(app);
+    if (menu == 0)
+        return false;
+    int64_t best = int64_t(reach) * reach;
+    bool found = false;
+    for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
+    {
+        const Item& it = item(app, itemAt(index));
+        if ((it.stateWord() & kGreyAndHide) != 0 || !worksUnderFinger(int32_t(it.type)))
+            continue;
+        // Its inside as the pointer finds it: past its edges.
+        const int32_t left = it.boxLeft + 1, right = it.boxLeft + it.boxWidth - 1;
+        const int32_t top = it.boxTop + 1, bottom = it.boxTop + it.boxHeight - 1;
+        if (right < left || bottom < top)
+            continue;
+        const int32_t px = x < left ? left : x > right ? right : x;
+        const int32_t py = y < top ? top : y > bottom ? bottom : y;
+        const int64_t apart = int64_t(px - x) * (px - x) + int64_t(py - y) * (py - y);
+        if (apart <= best)
+        {
+            best = apart;
+            toX = px;
+            toY = py;
+            found = true;
+        }
+    }
+    return found;
+}
+
+u32 carouselList(App* app)
+{
+    const u32 menu = screenFreeForFinger(app);
+    if (menu == 0)
+        return 0;
+    u32 list = 0;
+    bool model = false;
+    for (int32_t index = firstItem(app, menu); !isEnd(app, itemAt(index)); ++index)
+    {
+        const u32 at = itemAt(index);
+        const Item& it = item(app, at);
+        if ((it.stateWord() & kGreyAndHide) != 0)
+            continue;
+        if (it.type == menu::kObject3d)
+            model = true;
+        else if (it.type == menu::kDropList && list == 0 && record<menu::DropItem>(app, at).open == 0)
+            list = at;
+    }
+    return model ? list : 0;
+}
+
+void passItemsOf(App* app, u32 menu)
+{
+    Game g{app};
+    passItemsCore(g, menu);
+}
+
+void leaveScreenOf(App* app, u32 menu, u32 action)
+{
+    Game g{app};
+    leaveScreenCore(g, menu, action);
+}
+
+int32_t enterScreenOf(App* app, u32 menu)
+{
+    Game g{app};
+    return enterScreenCore(g, menu);
+}
+
+void popMenuOf(App* app)
+{
+    Game g{app};
+    popMenuCore(g);
+}
+
+void pushMenuOf(App* app)
+{
+    Game g{app};
+    pushMenuCore(g);
+}
+
+int32_t menuLoopOf(App* app, u32 name, const u32* history)
+{
+    Game g{app};
+    return menuLoopCore(g, name, history);
+}
+
+int32_t player1NameAnswerOf(App* app, u32 answer, u32 close)
+{
+    Game g{app};
+    return nameAnswerCore(g, answer, close, SETTINGS_ADDRESS(players[0].name), kPlayer1Default);
+}
+
+int32_t player2NameAnswerOf(App* app, u32 answer, u32 close)
+{
+    Game g{app};
+    return nameAnswerCore(g, answer, close, SETTINGS_ADDRESS(players[1].name), kPlayer2Default);
+}
+
+int32_t quitAnswerOf(App* app, u32 answer, u32 close)
+{
+    Game g{app};
+    return quitAnswerCore(g, answer, close);
 }
 
 /* 0x44aeb0's: the screen shown. */
 u32 currentMenuOf(App* app)
 {
     return kCurrentMenu(app);
-}
-
-/* ---- The thunks ---- */
-
-/* 0x4499b0: whether the item at eax can be used. */
-nfs::u32 itemUsable(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, itemUsableCore(g, e.esp, e.eax));
-}
-
-/* 0x4499f0: whether a key (edx) may act on the screen at eax. */
-nfs::u32 keyAllowed(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, keyAllowedCore(g, e.esp, e.eax, uint16_t(e.edx)));
-}
-
-/* 0x449aa0: the help box. */
-nfs::u32 drawHelp(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, drawHelpCore(g, e.esp));
-}
-
-/* 0x449df0: whether the keys go to something other than the screen. */
-nfs::u32 keysTaken(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, keysTakenOf(app, ts, e.esp, e.eax));
-}
-
-/* 0x449e50: whether the item eax of the screen edx can be selected. */
-nfs::u32 selectable(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, selectableOf(app, ts, e.esp, int32_t(e.eax), e.edx));
-}
-
-/* 0x449ea0: the pointer moved onto the selected item of the screen at eax. */
-nfs::u32 pointAtSelected(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, pointAtSelectedOf(app, ts, e.esp, e.eax));
-}
-
-/* 0x449f30: the item before the selected one of the screen at eax selected. */
-nfs::u32 selectPrevious(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, selectPreviousCore(g, e.esp, e.eax));
-}
-
-/* 0x44a0c0: the item after the selected one of the screen at eax selected. */
-nfs::u32 selectNext(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, selectNextCore(g, e.esp, e.eax));
-}
-
-/* 0x44a240: the Escape button of the screen at eax, its index into edx. */
-nfs::u32 escapeButton(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, escapeButtonOf(app, ts, e.esp, e.eax, e.edx));
-}
-
-/* 0x44a2d0: the key edx on the screen at eax. */
-nfs::u32 handleKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, handleKeyOf(app, ts, e.esp, e.eax, e.edx));
-}
-
-/* 0x44a440: the selected item of the screen shown. */
-nfs::u32 selectedIndex(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, selectedIndexCore(g));
-}
-
-/* 0x44a470: the item at eax selected, if the screen shown has it. */
-nfs::u32 selectItem(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, selectItemCore(g, e.esp, e.eax));
-}
-
-/* 0x44a4f0: the items of the screen at eax drawn. */
-nfs::u32 drawItems(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, drawItemsOf(app, ts, e.esp, e.eax));
-}
-
-/* 0x44a690: the mouse let go of the item it held. */
-nfs::u32 releaseMouse(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, releaseMouseCore(g));
-}
-
-/* 0x44a6b0: the item of the screen at eax under the mouse. */
-nfs::u32 itemUnderMouse(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, itemUnderMouseOf(app, ts, e.esp, e.eax));
-}
-
-/* 0x44a860: every item of the screen at eax told it is up. */
-nfs::u32 itemsShown(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, itemsShownCore(g, e.esp, e.eax));
-}
-
-/* 0x44a8b0: a pass of the items of the screen at eax. */
-nfs::u32 passItems(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, passItemsOf(app, ts, e.esp, e.eax));
-}
-
-/* 0x44a9e0: every item of the screen at eax told it is hidden. */
-nfs::u32 hideItems(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, hideItemsCore(g, e.esp, e.eax));
-}
-
-/* 0x44aa30: the screen at eax left, how (edx). */
-nfs::u32 leaveScreen(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, leaveScreenOf(app, ts, e.esp, e.eax, e.edx));
-}
-
-/* 0x44aad0: the items of the screen at eax back to their widgets' states. */
-nfs::u32 resetItems(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, resetItemsCore(g, e.eax));
-}
-
-/* 0x44ab40: the screen at eax opened. */
-nfs::u32 enterScreen(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, enterScreenOf(app, ts, e.esp, e.eax));
-}
-
-/* 0x44ae60: the screen named eax. */
-nfs::u32 menuByName(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, menuByNameCore(g, e.esp, e.eax));
-}
-
-/* 0x44aeb0: the screen shown. */
-nfs::u32 currentMenu(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, currentMenuOf(app));
-}
-
-/* 0x44aec0: back to the screen gone from last. */
-nfs::u32 popMenu(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, popMenuOf(app, ts, e.eax));
-}
-
-/* 0x44af10: the screen shown onto the history. */
-nfs::u32 pushMenu(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, pushMenuOf(app, ts, e.eax));
-}
-
-/* 0x44af50: the history set from the names at eax. */
-nfs::u32 setHistory(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, setHistoryCore(g, e.esp, e.eax));
-}
-
-/* 0x44af90: the answer eax of the dialog asking for player 1's name; edx the
- * byte that closes it. */
-nfs::u32 player1NameAnswer(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, nameAnswerCore(g, e.esp, e.eax, e.edx, SETTINGS_ADDRESS(players[0].name), kPlayer1Default));
-}
-
-/* 0x44b040: and player 2's. */
-nfs::u32 player2NameAnswer(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, nameAnswerCore(g, e.esp, e.eax, e.edx, SETTINGS_ADDRESS(players[1].name), kPlayer2Default));
-}
-
-/* 0x44b0f0: the answer eax of the quit question; edx the byte that closes it. */
-nfs::u32 quitAnswer(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, quitAnswerCore(g, e.esp, e.eax, e.edx));
-}
-
-/* 0x44b1a0: the game suspended waited out; edx where the action is kept. */
-nfs::u32 waitWhileSuspended(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, waitWhileSuspendedCore(g, e.esp, e.eax, e.edx));
-}
-
-/* 0x44b230: the menus from the screen named eax, edx the history. */
-nfs::u32 menuLoop(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, menuLoopOf(app, ts, e.esp, e.eax, e.edx));
-}
-
-/* 0x44be60: the race settings kept consistent. */
-nfs::u32 fitRaceSettings(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Game g{app, ts, e.eax};
-    return e.finish(ts, args, fitRaceSettingsCore(g, e.esp));
 }
 
 }  // namespace loop

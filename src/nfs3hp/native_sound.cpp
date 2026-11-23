@@ -1,5 +1,6 @@
 #include <nfs3hp.h>
 #include "isnd_calls.h"
+#include "audio_probe.h"
 #include <lib/memmap.h>
 #include <SDL3/SDL.h>
 #include <atomic>
@@ -21,8 +22,8 @@
  *   DirectSound.
  * - iSNDdirectstart(flags, window): the rate and format the game picked from
  *   those (22050 Hz, stereo, 16-bit).
- * - iSNDdirectserve: called by the game's sound thread (sub_48ec40), woken by
- *   its timer (sub_48ed30) and inside its critical section [0xa09b04].  eacsnd
+ * - iSNDdirectserve: called by the game's sound thread (0x48ec40), woken by
+ *   its timer (0x48ed30) and inside its critical section [0xa09b04].  eacsnd
  *   read DirectSound's play cursor, worked out how far ahead to write and had
  *   the game mix that much into the buffer: the mixer, the first function
  *   iSNDdirectsetfunctions was given ([0xa3c104], 0x4e1a24, stdcall buffer and
@@ -31,7 +32,7 @@
  *   ([0xa09afc]) keep time by.
  * - iSNDdirectstop.
  *
- * Here serve has the game mix into a buffer of guest memory of our own and puts
+ * Here serve has the game mix into a buffer of arena memory of our own and puts
  * that on an SDL audio stream, which converts it to the phone's rate: no
  * DirectSound, no ring buffer for SDL's thread to copy out of.  How far ahead
  * it keeps the stream is eacsnd's 20 ms to begin with, or two of the device's
@@ -42,7 +43,7 @@
  * Each is here as C++ with its words and its result (port::eacsnd,
  * isnd_calls.h), what native code calls through the game's pointer to it, and
  * as the export, a thin wrapper of it.  The mixer and the tick are called
- * through eacsnd's pointers to them, guest::sound: as C++ when they lead to
+ * through eacsnd's pointers to them, arena::sound: as C++ when they lead to
  * native_game.cpp's natives.
  *
  * eacsnd's twelve other exports -- the version, the game's functions,
@@ -61,11 +62,6 @@ constexpr nfs::u32 kCaps = isnd::kCapsKept;          // iSNDdirectcaps's answer,
 constexpr nfs::u32 kCapsValue = isnd::kCaps16BitStereo | isnd::kCapsAnyRate;  // 0x3e08: stereo 16-bit at every rate
 constexpr nfs::u32 kMixFrames = 0x4000;      // the most mixed at once: 0.37 s at 44100 Hz
 
-nfs::u32 get(nfs::App* app, nfs::u32 address)
-{
-    return app->getMemory<nfs::u32>(address);
-}
-
 struct Sound
 {
     std::mutex lock;                    // the device and stream, against start and stop on other threads
@@ -76,7 +72,7 @@ struct Sound
     nfs::u32 frameBytes = 4;
     nfs::u32 rate = 22050;
 
-    nfs::MemMap* mixMap = nullptr;    // the guest memory the game mixes into
+    nfs::MemMap* mixMap = nullptr;    // the arena memory the game mixes into
 
     /* How far ahead the stream is kept, in frames, and what the device found
      * missing since serve last looked, in bytes (SDL's thread adds to it). */
@@ -88,11 +84,37 @@ struct Sound
     std::atomic<int> missing{0};
     Uint64 lastServe = 0;
 
-    /* eacsnd's count to the next tick (sub_a33910): frames left before it,
+    /* eacsnd's count to the next tick (0xa33910): frames left before it,
      * ticks since start, frames those ticks stand for. */
     int toTick = 0;
     nfs::u32 ticks = 0;
     nfs::u32 tickFrames = 0;
+
+    /* The device's true rate, measured (rateCheck): what the stream held after
+     * the last serve put frames on it (-1 for nothing to go by), the frames the
+     * device took since the window began and when that was; the last window's
+     * share of its rate it played (0 for none yet); the correction the stream
+     * runs at for it, and the fault the test bench makes the device out to
+     * have (NFS_AUDIO_FAULT_RATE), 1 on a phone. */
+    long long heldAfter = -1;
+    Uint64 windowStart = 0;
+    nfs::u32 windowFrames = 0;
+    double lastShare = 0.0;
+    double correction = 1.0;
+    double fault = 1.0;
+    bool rateLogged = false;
+
+    /* The probe (startAudioProbe): the device opened as the port starts, before
+     * the game, and each of the device's buffers taken -- when, and the device's
+     * frames taken up to it, on SDL's audio thread -- until the game's sound
+     * starts and the rate is worked out from them (finishProbe). */
+    static constexpr int kProbeMost = 512;
+    Uint64 probeStart = 0;
+    bool probing = false;
+    std::atomic<int> probeCount{0};
+    Uint64 probeTimes[kProbeMost]{};
+    uint64_t probeFrames[kProbeMost]{};
+    uint64_t probeTaken = 0;
 };
 
 Sound& sound()
@@ -120,30 +142,157 @@ void closeDevice(Sound& s)
     s.device = 0;
 }
 
-/* The device at the phone's own rate (NFS_AUDIO_RATE, from AudioManager) and a
- * stream from the game's format to it, as AudioDevice opens them: a device at
- * any other rate is resampled by Android, off its low-latency path. */
+/* The device as the port opens it: 16-bit stereo at the phone's own rate
+ * (NFS_AUDIO_RATE, from AudioManager) -- a device at any other rate is
+ * resampled by Android, off its low-latency path. */
+SDL_AudioSpec outputSpec()
+{
+    SDL_AudioSpec output{SDL_AUDIO_S16, 2, 22050};
+    const char* nativeRate = SDL_getenv("NFS_AUDIO_RATE");
+    const int phoneRate = nativeRate ? SDL_atoi(nativeRate) : 0;
+    if (phoneRate >= 8000 && phoneRate <= 192000)
+        output.freq = phoneRate;
+    return output;
+}
+
+/* The rate the device says it runs at, once it is open. */
+int saidRate(const Sound& s)
+{
+    SDL_AudioSpec opened{};
+    int frames = 0;
+    return SDL_GetAudioDeviceFormat(s.device, &opened, &frames) ? opened.freq : 0;
+}
+
+/* The test bench (debug only, NFS_AUDIO_FAULT_RATE): a device that says it runs
+ * at its rate and plays at this one, as some phones' drivers do.  Its share of
+ * the said rate, 1 on a phone. */
+double benchFault(int said)
+{
+    const char* faultRate = SDL_getenv("NFS_AUDIO_FAULT_RATE");
+    const int fault = faultRate ? SDL_atoi(faultRate) : 0;
+    if (fault < 8000 || fault > 192000 || said <= 0)
+        return 1.0;
+    SDL_Log("[SND] test bench: the device plays at %d Hz of its %d", fault, said);
+    return double(fault) / double(said);
+}
+
+/* On SDL's audio thread, each of the device's buffers as it is taken: when, and
+ * the frames taken so far. */
+void SDLCALL probeTaken(void* userdata, const SDL_AudioSpec* spec, float*, int bytes)
+{
+    Sound* s = static_cast<Sound*>(userdata);
+    const int i = s->probeCount.load(std::memory_order_relaxed);
+    if (i >= Sound::kProbeMost || spec->channels <= 0)
+        return;
+    s->probeTaken += uint64_t(bytes) / (sizeof(float) * uint64_t(spec->channels));
+    s->probeTimes[i] = SDL_GetTicksNS();
+    s->probeFrames[i] = s->probeTaken;
+    s->probeCount.store(i + 1, std::memory_order_release);
+}
+
+/* The probe's result: the device's frames a second, the slope of its frames
+ * taken against the time by least squares, over its buffers after the first
+ * 150 ms (a device takes its first ones at once, to fill itself); 0 with less
+ * than 300 ms or 6 buffers of those. */
+double probeRate(const Sound& s, int count)
+{
+    if (count < 2)
+        return 0.0;
+    const Uint64 from = s.probeTimes[0] + SDL_NS_PER_MS * 150;
+    int first = 0;
+    while (first < count && s.probeTimes[first] < from)
+        ++first;
+    const int n = count - first;
+    if (n < 6 || s.probeTimes[count - 1] - s.probeTimes[first] < SDL_NS_PER_MS * 300)
+        return 0.0;
+    double mt = 0.0, mf = 0.0;
+    for (int i = first; i < count; ++i)
+    {
+        mt += double(s.probeTimes[i] - s.probeTimes[first]) / double(SDL_NS_PER_SECOND);
+        mf += double(s.probeFrames[i] - s.probeFrames[first]);
+    }
+    mt /= n;
+    mf /= n;
+    double tt = 0.0, tf = 0.0;
+    for (int i = first; i < count; ++i)
+    {
+        const double t = double(s.probeTimes[i] - s.probeTimes[first]) / double(SDL_NS_PER_SECOND) - mt;
+        tt += t * t;
+        tf += t * (double(s.probeFrames[i] - s.probeFrames[first]) - mf);
+    }
+    return tt > 0.0 ? tf / tt : 0.0;
+}
+
+/* The correction the stream runs at for a device that plays `share` of the rate
+ * it says: within 2% it is taken at its word. */
+double correctionFor(double share)
+{
+    if (share <= 0.0 || SDL_fabs(share - 1.0) < 0.02)
+        return 1.0;
+    const double correction = 1.0 / share;
+    return correction < 0.6 || correction > 1.6 ? 1.0 : correction;
+}
+
+/* The probe ended as the game's sound starts: what is still missing of its
+ * 450 ms waited for (a start in under a second -- the game's load is longer),
+ * its callback taken off, the device's true rate worked out and the correction
+ * set from it. */
+void finishProbe(Sound& s)
+{
+    s.probing = false;
+    const Uint64 deadline = s.probeStart + SDL_NS_PER_MS * 1500;
+    for (;;)
+    {
+        const int count = s.probeCount.load(std::memory_order_acquire);
+        if (count > 0 && s.probeTimes[count - 1] - s.probeTimes[0] >= SDL_NS_PER_MS * 450)
+            break;
+        if (SDL_GetTicksNS() >= deadline || count >= Sound::kProbeMost)
+            break;
+        SDL_Delay(5);
+    }
+    SDL_SetAudioPostmixCallback(s.device, nullptr, nullptr);
+    const int count = s.probeCount.load(std::memory_order_acquire);
+    const int said = saidRate(s);
+    s.fault = benchFault(said);
+    const double perSecond = probeRate(s, count) * s.fault;  // the bench's device takes its frames that much slower
+    const Uint64 waited = SDL_GetTicksNS() - s.probeStart;
+    if (perSecond <= 0.0 || said <= 0)
+    {
+        SDL_Log("[SND] probe: too few of the device's buffers (%d in %u ms), its rate taken at its word", count,
+                unsigned(waited / SDL_NS_PER_MS));
+        return;
+    }
+    const double share = perSecond / double(said);
+    s.correction = correctionFor(share);
+    SDL_Log("[SND] probe: the device plays %.0f of its %d Hz (%.4f), %d buffers in %u ms: the stream fed %.4f as fast",
+            perSecond, said, share, count, unsigned(waited / SDL_NS_PER_MS), s.correction);
+}
+
+/* The device, and a stream from the game's format to it.  The device the probe
+ * opened is the one, its rate worked out first; a device opened again (another
+ * format) keeps the correction found. */
 bool openDevice(Sound& s, const SDL_AudioSpec& game)
 {
     if (s.stream && s.format.format == game.format && s.format.channels == game.channels
         && s.format.freq == game.freq)
         return true;
-    closeDevice(s);
-
-    SDL_AudioSpec output = game;
-    output.format = SDL_AUDIO_S16;
-    output.channels = 2;
-    const char* nativeRate = SDL_getenv("NFS_AUDIO_RATE");
-    const int phoneRate = nativeRate ? SDL_atoi(nativeRate) : 0;
-    if (phoneRate >= 8000 && phoneRate <= 192000)
-        output.freq = phoneRate;
-    s.device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &output);
-    if (!s.device)
+    if (s.probing && s.device)
+        finishProbe(s);
+    else
     {
-        SDL_Log("[SND] no output: %s", SDL_GetError());
-        return false;
+        closeDevice(s);
+        SDL_AudioSpec output = outputSpec();
+        s.device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &output);
+        if (!s.device)
+        {
+            SDL_Log("[SND] no output: %s", SDL_GetError());
+            return false;
+        }
+        if (s.fault == 1.0)
+            s.fault = benchFault(saidRate(s));
     }
     SDL_PauseAudioDevice(s.device);
+    SDL_AudioSpec output = outputSpec();
     s.stream = SDL_CreateAudioStream(&game, &output);
     if (!s.stream || !SDL_SetAudioStreamGetCallback(s.stream, &streamWanted, &s)
         || !SDL_BindAudioStream(s.device, s.stream))
@@ -153,7 +302,7 @@ bool openDevice(Sound& s, const SDL_AudioSpec& game)
         return false;
     }
     s.format = game;
-    SDL_AudioSpec opened;
+    SDL_AudioSpec opened{};
     int frames = 0;
     s.deviceFrames = 0;
     if (SDL_GetAudioDeviceFormat(s.device, &opened, &frames) && frames > 0 && opened.freq > 0)
@@ -162,28 +311,111 @@ bool openDevice(Sound& s, const SDL_AudioSpec& game)
         SDL_Log("[SND] native: the game's %d Hz %d-bit %s to %d Hz, %d frames a buffer", game.freq,
                 int(SDL_AUDIO_BITSIZE(game.format)), game.channels == 2 ? "stereo" : "mono", opened.freq,
                 frames);
+    SDL_SetAudioStreamFrequencyRatio(s.stream, float(s.fault * s.correction));
     return true;
 }
 
+/* The device's true rate, from what it takes, once the game plays -- the probe
+ * found it before the first sound; this one follows a device changed under the
+ * game (a headset connected): some phones' drivers say one rate
+ * and play at another (48000 said, 44100 played), and every sound then comes
+ * out that much lower or higher.  Over windows of 4 s, the game's frames the
+ * device took -- what the stream held after the last serve, less what it holds
+ * now, and what it found missing -- against the time; two windows in a row
+ * agreeing on a rate more than 2% off the one it runs at, the stream is set to
+ * feed it at its true rate.  A stall -- the game busy, the app in the
+ * background -- starts the window again. */
+void rateCheck(Sound& s, nfs::u32 queued, int missingBytes, bool stalled, Uint64 now)
+{
+    constexpr Uint64 kWindow = SDL_NS_PER_SECOND * 4;
+    if (stalled || s.heldAfter < 0)
+    {
+        s.windowStart = now;
+        s.windowFrames = 0;
+        return;
+    }
+    const long long taken = s.heldAfter - (long long)queued + missingBytes / int(s.frameBytes);
+    if (taken > 0)
+        s.windowFrames += nfs::u32(taken);
+    const Uint64 span = now - s.windowStart;
+    if (span < kWindow)
+        return;
+    const double perSecond = double(s.windowFrames) * double(SDL_NS_PER_SECOND) / double(span);
+    /* The share of its rate the device plays: the stream feeds it the game's
+     * frames `correction` as fast, and it takes share times that.  The
+     * device's own, whatever the correction: the correction that answers it is
+     * 1 / share. */
+    const double share = perSecond / (double(s.rate) * s.correction);
+    s.windowStart = now;
+    s.windowFrames = 0;
+    const bool agreed = s.lastShare > 0.0 && SDL_fabs(share / s.lastShare - 1.0) < 0.01;
+    s.lastShare = share;
+    if (!s.rateLogged || s.fault != 1.0)  // the test bench logs every window
+    {
+        s.rateLogged = true;
+        SDL_Log("[SND] the device plays %.4f of its rate (%.0f of the game's %u frames a second)", share,
+                perSecond, s.rate);
+    }
+    if (!agreed)
+        return;
+    const double correction = correctionFor(share);
+    if (SDL_fabs(correction / s.correction - 1.0) < 0.02)
+        return;
+    s.correction = correction;
+    s.lastShare = 0.0;
+    SDL_SetAudioStreamFrequencyRatio(s.stream, float(s.fault * s.correction));
+    SDL_Log("[SND] the device plays %.4f of its rate: the stream fed %.4f as fast from now", share,
+            s.correction);
+}
+
 }  // namespace
+
+/* As the port starts, right after SDL_Init and long before the game's first
+ * sound or frame: the device opened and playing silence, each buffer it takes
+ * noted, so that by the game's sound start its true rate is known (finishProbe)
+ * -- the game's load takes longer than the half second that needs. */
+void startAudioProbe()
+{
+    Sound& s = sound();
+    std::lock_guard<std::mutex> guard(s.lock);
+    if (s.device)
+        return;
+    SDL_AudioSpec output = outputSpec();
+    s.device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &output);
+    if (!s.device)
+    {
+        SDL_Log("[SND] probe: no output: %s", SDL_GetError());
+        return;
+    }
+    s.probeCount.store(0, std::memory_order_relaxed);
+    s.probeTaken = 0;
+    s.probeStart = SDL_GetTicksNS();
+    if (!SDL_SetAudioPostmixCallback(s.device, &probeTaken, &s))
+    {
+        SDL_Log("[SND] probe: %s", SDL_GetError());
+        return;  // the device stays, its rate taken at its word
+    }
+    s.probing = true;
+    SDL_ResumeAudioDevice(s.device);
+}
 
 namespace port
 {
 namespace eacsnd
 {
 
-/* iSNDdirectcaps(window): the formats, as eacsnd's sub_a32c28 found them on
+/* iSNDdirectcaps(window): the formats, as eacsnd's 0xa32c28 found them on
  * our DirectSound, kept where it kept them. */
-u32 caps(App* app, ThreadState&, u32)
+u32 caps(App* app, u32)
 {
     app->getMemory<nfs::u32>(kCaps) = kCapsValue;
     return kCapsValue;
 }
 
 /* iSNDdirectstart(flags, window): the rate in the second byte of the flags,
- * the format in the first, as sub_a33150 reads them.  0, or -1 for none or
+ * the format in the first, as 0xa33150 reads them.  0, or -1 for none or
  * no device. */
-u32 start(App*, ThreadState&, u32 flags, u32)
+u32 start(App*, u32 flags, u32)
 {
     nfs::u32 rate = 0;
     if (flags & isnd::kCaps22050)
@@ -240,13 +472,15 @@ u32 start(App*, ThreadState&, u32 flags, u32)
     s.toTick = 0;
     s.ticks = 0;
     s.tickFrames = 0;
+    s.heldAfter = -1;
+    s.lastShare = 0.0;
     s.started = true;
     SDL_ResumeAudioDevice(s.device);
     return 0;
 }
 
 /* iSNDdirectstop().  The device stays open for the next start.  0. */
-u32 stop(App*, ThreadState&)
+u32 stop(App*)
 {
     Sound& s = sound();
     std::lock_guard<std::mutex> guard(s.lock);
@@ -265,18 +499,17 @@ namespace
 {
 
 /* The game mixes frames into buffer, with its tick between every hundredth of
- * a second of them, as sub_a33910 has it do: the frames to the next tick worked
+ * a second of them, as 0xa33910 has it do: the frames to the next tick worked
  * out from the ticks so far, so none drift.  Both through eacsnd's pointers to
- * them (guest::sound).  False when the game stopped in one. */
-bool mixFrames(nfs::App* app, nfs::ThreadState& ts, Sound& s, nfs::u32 buffer, nfs::u32 frames)
+ * them (arena::sound). */
+void mixFrames(nfs::App* app, Sound& s, nfs::u32 buffer, nfs::u32 frames)
 {
     while (frames > 0)
     {
         if (s.toTick <= 0)
         {
             ++s.ticks;
-            if (!guest::sound<isnd::kFunctionTick, &tickSoundOf>(app, ts))
-                return false;
+            arena::sound<isnd::kFunctionTick, &tickSoundOf>(app);
             const nfs::u32 due = nfs::u32(uint64_t(s.ticks) * s.rate / 100) - s.tickFrames;
             s.toTick = int(due & 0xffffff0);
             s.tickFrames += nfs::u32(s.toTick);
@@ -290,12 +523,10 @@ bool mixFrames(nfs::App* app, nfs::ThreadState& ts, Sound& s, nfs::u32 buffer, n
         }
         const nfs::u32 now = frames < nfs::u32(s.toTick) ? frames : nfs::u32(s.toTick);
         s.toTick -= int(now);
-        if (!guest::sound<isnd::kFunctionMix, &acquireSoundDataOf>(app, ts, buffer, now))
-            return false;
+        arena::sound<isnd::kFunctionMix, &acquireSoundDataOf>(app, buffer, now);
         frames -= now;
         buffer += now * s.frameBytes;
     }
-    return true;
 }
 
 }  // namespace
@@ -311,9 +542,8 @@ namespace eacsnd
  * write-ahead has to bridge such a pause if it comes again, so it is raised to
  * the pause's length, up to 120 ms.  Late by more than 150 ms, the game was
  * busy elsewhere -- a race loading -- and that leaves it be, or one load would
- * keep the sound that much behind for good.  0, or nullopt when the game
- * stopped in its mixer or its tick. */
-std::optional<u32> serve(App* app, ThreadState& ts)
+ * keep the sound that much behind for good.  0. */
+u32 serve(App* app)
 {
     Sound& s = sound();
     SDL_AudioStream* stream;
@@ -349,6 +579,8 @@ std::optional<u32> serve(App* app, ThreadState& ts)
 
     const int queuedBytes = SDL_GetAudioStreamQueued(stream);
     const nfs::u32 queued = queuedBytes > 0 ? nfs::u32(queuedBytes) / s.frameBytes : 0;
+    rateCheck(s, queued, missing, stalled, now);
+    s.heldAfter = queued;
     if (queued >= s.ahead)
         return 0;
     nfs::u32 frames = (s.ahead - queued) & ~0xfu;
@@ -359,51 +591,18 @@ std::optional<u32> serve(App* app, ThreadState& ts)
 
     const nfs::u32 buffer = s.mixMap->getBlockStart();
     std::memset(&app->getMemory<nfs::u8>(buffer), 0, frames * s.frameBytes);
-    if (!mixFrames(app, ts, s, buffer, frames))
-        return std::nullopt;
+    mixFrames(app, s, buffer, frames);
 
     std::lock_guard<std::mutex> guard(s.lock);
     if (s.started && s.stream == stream)
+    {
         SDL_PutAudioStreamData(stream, &app->getMemory<nfs::u8>(buffer), int(frames * s.frameBytes));
+        s.heldAfter = (long long)queued + frames;
+    }
     return 0;
 }
 
 }  // namespace eacsnd
 }  // namespace port
-
-/* eacsnd's exports of these names: each a thin
- * wrapper of its typed function, the words off the stack and popped; the
- * registers as the typed function leaves them; the result in eax, the return address and the arguments off the
- * stack. */
-nfs::u32 iSNDdirectcaps(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = port::eacsnd::caps(app, ts, get(app, ts.sp + 4));
-    ts.sp += 4 + 4;
-    return args.eax;
-}
-
-nfs::u32 iSNDdirectstart(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = port::eacsnd::start(app, ts, get(app, ts.sp + 4), get(app, ts.sp + 8));
-    ts.sp += 4 + 8;
-    return args.eax;
-}
-
-nfs::u32 iSNDdirectstop(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = port::eacsnd::stop(app, ts);
-    ts.sp += 4;
-    return args.eax;
-}
-
-nfs::u32 iSNDdirectserve(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    if (const std::optional<nfs::u32> result = port::eacsnd::serve(app, ts))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
 
 }

@@ -4,7 +4,10 @@
 #include <cstring>
 #include <lib/file.h>
 #include <lib/memmap.h>
+#include <memory>
+#include <mutex>
 #include <new>
+#include <unordered_map>
 
 namespace nfs3hp
 {
@@ -49,9 +52,43 @@ nfs::File::Disposition fileDisposition(Create create)
     return nfs::File::Disposition::truncateExisting;
 }
 
-nfs::File* fileOf(App* app, Handle handle)
+/* What a number holds: an open host file, or a search. */
+struct Held
 {
-    return dynamic_cast<nfs::File*>(app->getResource(handle));
+    std::shared_ptr<nfs::File> file;
+    std::shared_ptr<nfs::FileEnumerator> search;
+};
+
+/* The numbers' range: past the threads' (0x40000001 on), below the Watcom runtime's own (0x80000001 on, __NTGetFakeHandle's). */
+constexpr Handle kFirstNumber = 0x60000001;
+
+/* What follows is never destroyed: the process may end (System.exit) with a game's thread still
+ * in a read.  A read or a write holds its file while the context is let go: a close meanwhile lets
+ * the number go, and the file goes with the read's end. */
+std::mutex& s_heldLock = *new std::mutex;
+std::unordered_map<Handle, Held>& s_held = *new std::unordered_map<Handle, Held>;
+Handle s_next = kFirstNumber;
+
+Handle hold(Held held)
+{
+    const std::lock_guard<std::mutex> guard(s_heldLock);
+    const Handle number = s_next++;
+    s_held.emplace(number, std::move(held));
+    return number;
+}
+
+std::shared_ptr<nfs::File> fileOf(Handle handle)
+{
+    const std::lock_guard<std::mutex> guard(s_heldLock);
+    const auto found = s_held.find(handle);
+    return found != s_held.end() ? found->second.file : nullptr;
+}
+
+std::shared_ptr<nfs::FileEnumerator> searchOf(Handle handle)
+{
+    const std::lock_guard<std::mutex> guard(s_heldLock);
+    const auto found = s_held.find(handle);
+    return found != s_held.end() ? found->second.search : nullptr;
 }
 
 void found(const nfs::FileEntry& entry, Found& out)
@@ -65,62 +102,58 @@ void found(const nfs::FileEntry& entry, Found& out)
 
 std::optional<Handle> open(App* app, const char* path, Access access, Create create)
 {
-    nfs::File* file = new nfs::File(path, fileMode(access), fileDisposition(create));
+    std::shared_ptr<nfs::File> file = std::make_shared<nfs::File>(path, fileMode(access), fileDisposition(create));
     if (!*file)
     {
         if (App::traceApi())
-            SDL_Log("[API] open '%s' name@0x%x access=%d -> FAILED", path, unsigned(app->guestAddress(path)),
+            SDL_Log("[API] open '%s' name@0x%x access=%d -> FAILED", path, unsigned(app->arenaAddress(path)),
                     int(access));
-        delete file;
         return std::nullopt;
     }
-    const Handle handle = app->allocateResource(file);
+    const Handle handle = hold(Held{std::move(file), nullptr});
     if (App::traceApi())
-        SDL_Log("[API] open '%s' name@0x%x access=%d -> handle=%u", path, unsigned(app->guestAddress(path)),
+        SDL_Log("[API] open '%s' name@0x%x access=%d -> handle=0x%x", path, unsigned(app->arenaAddress(path)),
                 int(access), unsigned(handle));
     return handle;
 }
 
-std::optional<Handle> openRead(App* app, const char* path)
+bool read(App* app, Handle file, void* buffer, nfs::u32 length, nfs::u32& done)
 {
-    return open(app, path, Access::read, Create::openExisting);
-}
-
-bool read(App* app, nfs::ThreadState& ts, Handle file, void* buffer, nfs::u32 length, nfs::u32& done)
-{
-    nfs::File* f = fileOf(app, file);
+    const std::shared_ptr<nfs::File> f = fileOf(file);
     if (!f)
     {
         if (App::traceApi())
-            SDL_Log("[API] read h=%u requested=%u -> not a file", unsigned(file), unsigned(length));
+            SDL_Log("[API] read h=0x%x requested=%u -> not a file", unsigned(file), unsigned(length));
         return false;
     }
-    app->unlockContext(ts);
+    app->unlockContext();
     const bool read = f->read(buffer, length, &done) != 0;
-    app->lockContext(ts);
+    app->lockContext();
     if (App::traceApi())
-        SDL_Log("[API] read h=%u requested=%u -> ok=%d read=%u", unsigned(file), unsigned(length), int(read),
+        SDL_Log("[API] read h=0x%x requested=%u -> ok=%d read=%u", unsigned(file), unsigned(length), int(read),
                 unsigned(done));
     return read;
 }
 
-bool write(App* app, nfs::ThreadState& ts, Handle file, const void* buffer, nfs::u32 length, nfs::u32& done)
+bool write(App* app, Handle file, const void* buffer, nfs::u32 length, nfs::u32& done)
 {
-    nfs::File* f = fileOf(app, file);
+    const std::shared_ptr<nfs::File> f = fileOf(file);
     if (!f)
         return false;
-    app->unlockContext(ts);
+    app->unlockContext();
     const bool written = f->write(buffer, length, &done) != 0;
-    app->lockContext(ts);
+    app->lockContext();
     return written;
 }
 
 std::optional<nfs::u32> seek(App* app, Handle file, nfs::s32 offset, From from)
 {
-    nfs::File* f = fileOf(app, file);
+    NFS2_USE(app);
+    const std::shared_ptr<nfs::File> f = fileOf(file);
     const nfs::u32 place = f ? f->seek(nfs::u32(from), offset) : 0xffffffff;
     if (App::traceApi())
-        SDL_Log("[API] seek h=%u from=%d distance=%d -> %u", unsigned(file), int(from), int(offset), unsigned(place));
+        SDL_Log("[API] seek h=0x%x from=%d distance=%d -> %u", unsigned(file), int(from), int(offset),
+                unsigned(place));
     if (place == 0xffffffff)
         return std::nullopt;
     return place;
@@ -128,7 +161,8 @@ std::optional<nfs::u32> seek(App* app, Handle file, nfs::s32 offset, From from)
 
 std::optional<nfs::u32> size(App* app, Handle file)
 {
-    nfs::File* f = fileOf(app, file);
+    NFS2_USE(app);
+    const std::shared_ptr<nfs::File> f = fileOf(file);
     if (!f)
         return std::nullopt;
     return f->size();
@@ -136,16 +170,19 @@ std::optional<nfs::u32> size(App* app, Handle file)
 
 bool truncate(App* app, Handle file)
 {
-    nfs::File* f = fileOf(app, file);
+    NFS2_USE(app);
+    const std::shared_ptr<nfs::File> f = fileOf(file);
     return f && f->truncate() != 0;
 }
 
-Copy copyToMemory(App* app, nfs::ThreadState& ts, Handle file, nfs::u32 length)
+nfs::u32 copyToMemory(App* app, Handle file, nfs::u32 length)
 {
-    // The holder: the file opened once more, to be read.
-    nfs::File* holder = new nfs::File(*fileOf(app, file));
-    Copy copy{app->allocateResource(holder), 0};
-    app->unlockContext(ts);
+    const std::shared_ptr<nfs::File> f = fileOf(file);
+    if (!f)
+        return 0;
+    // The file opened once more, to be read: its own place, closed when the copy is made.
+    nfs::File reading(*f);
+    app->unlockContext();
     nfs::MemMap* block = nullptr;
     try
     {
@@ -153,20 +190,40 @@ Copy copyToMemory(App* app, nfs::ThreadState& ts, Handle file, nfs::u32 length)
     }
     catch (const std::bad_alloc&)
     {
-        app->lockContext(ts);
-        return copy;
+        app->lockContext();
+        return 0;
     }
     void* data = &app->getMemory<char>(block->getBlockStart());
-    holder->seek(0, 0);
+    reading.seek(0, 0);
     nfs::u32 done = 0;
-    holder->read(data, length, &done);
+    reading.read(data, length, &done);
     NFS2_ASSERT(done == length);
-    app->lockContext(ts);
-    copy.memory = block->getBlockStart();
+    app->lockContext();
     if (App::traceApi())
-        SDL_Log("[API] copyToMemory h=%u requested=%u read=%u -> addr=0x%x", unsigned(file), unsigned(length),
-                unsigned(done), unsigned(copy.memory));
-    return copy;
+        SDL_Log("[API] copyToMemory h=0x%x requested=%u read=%u -> addr=0x%x", unsigned(file), unsigned(length),
+                unsigned(done), unsigned(block->getBlockStart()));
+    return block->getBlockStart();
+}
+
+bool close(Handle handle)
+{
+    Held held;
+    {
+        const std::lock_guard<std::mutex> guard(s_heldLock);
+        const auto found = s_held.find(handle);
+        if (found == s_held.end() || !found->second.file)
+            return false;
+        held = std::move(found->second);
+        s_held.erase(found);
+    }
+    // The file goes here, outside the lock -- or with the last read or write that still holds it.
+    return true;
+}
+
+Handle standard(int stream)
+{
+    static const char* const kNames[] = {"stdin", "stdout", "stderr"};
+    return hold(Held{std::make_shared<nfs::File>(stream, kNames[stream]), nullptr});
 }
 
 bool remove(const char* path)
@@ -208,24 +265,37 @@ bool isFile(const char* path)
 
 std::optional<Handle> findFirst(App* app, const char* pattern, Found& out)
 {
-    nfs::FileEnumerator* search = new nfs::FileEnumerator(pattern);
+    NFS2_USE(app);
+    std::shared_ptr<nfs::FileEnumerator> search = std::make_shared<nfs::FileEnumerator>(pattern);
     nfs::FileEntry data;
     if (!search->findNext(data))
-    {
-        delete search;
         return std::nullopt;
-    }
     found(data, out);
-    return app->allocateResource(search);
+    return hold(Held{nullptr, std::move(search)});
 }
 
 bool findNext(App* app, Handle search, Found& out)
 {
-    nfs::FileEnumerator* enumerator = dynamic_cast<nfs::FileEnumerator*>(app->getResource(search));
+    NFS2_USE(app);
+    const std::shared_ptr<nfs::FileEnumerator> enumerator = searchOf(search);
     nfs::FileEntry data;
-    if (!enumerator->findNext(data))
+    if (!enumerator || !enumerator->findNext(data))
         return false;
     found(data, out);
+    return true;
+}
+
+bool findClose(Handle search)
+{
+    std::shared_ptr<nfs::FileEnumerator> held;
+    {
+        const std::lock_guard<std::mutex> guard(s_heldLock);
+        const auto found = s_held.find(search);
+        if (found == s_held.end() || !found->second.search)
+            return false;
+        held = std::move(found->second.search);
+        s_held.erase(found);
+    }
     return true;
 }
 

@@ -15,9 +15,10 @@ enum InputType
     InputType_Gamepad
 };
 
-class Input : public GenericResource
+class Input
 {
 public:
+    virtual ~Input() = default;
     virtual nfs::u32 getButtonCount() const;
     virtual nfs::u32 getAxesCount() const;
     static void poll();
@@ -141,8 +142,10 @@ public:
     /* The parts a device's force feedback is made of, beside the one level it
      * mixes down to: the jolts, and the two textures the game keeps going --
      * its sine, the engine, and its square, the road -- at full weight, each
-     * with the rate it runs at.  Only an Android pad uses them: its motor
-     * cannot vibrate gently, so GameHaptics plays the textures as taps. */
+     * with the rate it runs at, which the phone picks from (GameHaptics); and
+     * the pad's two motors, as the PS3/Vita port of the game mixes them, the
+     * engine left out (forcefeedback.cpp): `large` the low, heavy one, `small`
+     * the fast one. */
     struct RumbleDetail
     {
         float impact;
@@ -150,11 +153,14 @@ public:
         float roadHz;
         float engine;
         float engineHz;
-        RumbleDetail() : impact(0), road(0), roadHz(0), engine(0), engineHz(0) {}
+        float large;
+        float small;
+        RumbleDetail() : impact(0), road(0), roadHz(0), engine(0), engineHz(0), large(0), small(0) {}
         bool operator==(const RumbleDetail& other) const
         {
             return impact == other.impact && road == other.road && roadHz == other.roadHz
-                && engine == other.engine && engineHz == other.engineHz;
+                && engine == other.engine && engineHz == other.engineHz
+                && large == other.large && small == other.small;
         }
         bool operator!=(const RumbleDetail& other) const { return !(*this == other); }
     };
@@ -177,8 +183,8 @@ public:
     void setAxisResponse(nfs::u32 axis, const AxisResponse& response);
     GamepadState getState() const;
     /* Once a frame, from the renderer: follows pads as they come and go, turns
-     * their buttons into the keys the launcher assigned, and runs the
-     * force-feedback mixer. */
+     * their buttons into the keys the launcher assigned, runs the
+     * force-feedback mixer and sends the pads' two motors. */
     static void update();
     /* While set, a pad's buttons send no key but Escape, and keys they already
      * hold are let go.  Set from the game layer, once a frame, for the time the
@@ -206,6 +212,11 @@ public:
      * player one's car is cornering, 0 to 1, for the phone's own vibration
      * (GameHaptics).  No pad plays it; the desktop build does nothing with it. */
     static void phoneTick(float turn);
+    /* While a race is driven, from the game layer (port_rumble.cpp), as they
+     * change: the race's own effects for a slot's pad, 0 to 1 each -- a hit
+     * that fades, on the large motor, and the car sliding, on the small one --
+     * each motor the stronger of them and the game's force feedback. */
+    static void raceRumble(nfs::u32 slot, float impact, float slip);
 private:
     /* Which physical joystick backs this slot is resolved on every read, not
      * captured here: SDL's device order shifts as pads come and go, and a

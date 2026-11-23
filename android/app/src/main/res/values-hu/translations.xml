@@ -62,10 +62,8 @@
  <string name="orientation_auto">Automatikus forgatás — mindkét irány</string>
  <string name="orientation_landscape">Rögzített — fekvő</string>
  <string name="orientation_landscape_reverse">Rögzített — fekvő, fordítva</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Képfrissítés</string>
- <string name="fps_error">Adj meg egy egész számot 1 és 240 között</string>
+ <string name="fps_normal">Normál</string>
  <string name="save">Mentés</string>
  <string name="settings_saved">Beállítások mentve</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Próbáld ki a vezérlést</string>
  <string name="touch_dim_label">Gombok elrejtése</string>
  <string name="touch_edge_label">Távolság a szélektől</string>
+ <string name="touch_notch_safe">Notch biztonsági zóna</string>
+ <string name="touch_notch_safe_note">Távol tartja a gombokat a kamera kivágásától. Ki: egészen a képernyő széléig mehetnek. A játék következő indításától érvényes.</string>
  <string name="touch_dim_note">Akkor indul, ha minden ujjat felemeltél. A rejtett gombok azonnal reagálnak.</string>
  <string name="editor_drag_title">Húzd az elemeket</string>
  <string name="editor_resize_hint">Válassz az átméretezéshez</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">Az 1. kontroller úgy adja vissza a játék effektjeit, ahogy vannak. Az erősségüket a játékban állítod be: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Rácshoz igazítás</string>
  <string name="fps_unlimited">Korlátlan</string>
+ <string name="game_running_title">A játék fut</string>
+ <string name="game_running_text">Életben tartja a versenyt, amíg a játék a háttérben van.</string>
 </resources>

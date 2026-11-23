@@ -10,7 +10,7 @@ namespace nfs
 
 class AudioBuffer;
 
-class AudioDevice : public GenericResource
+class AudioDevice
 {
 public:
     AudioDevice();
@@ -29,7 +29,7 @@ private:
     std::vector<AudioBuffer*>   m_playingBuffers;
 };
 
-class AudioBuffer : public GenericResource
+class AudioBuffer
 {
     friend class AudioDevice;
 public:

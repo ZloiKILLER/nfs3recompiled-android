@@ -1,6 +1,7 @@
 #include "game_settings.h"
-#include "native_frontend_loopb.h"
+#include "native_frontend_raceloop.h"
 #include "native_carstate.h"
+#include "port_snd_3d.h"
 #include "port_snd_speech.h"
 #include "port_sound_calls.h"
 
@@ -12,10 +13,9 @@
  * event, picked at random among the event's, now and then another.
  *
  * The place's distance and angle from the listener and how far ahead it is
- * (port_sound_3d.cpp) are called as C++, through the car's place written on
- * the stack where the code has it, in the arithmetic the thunks read off the
- * x87; the camera's view and the radio's last line, which have no typed
- * function yet, by their addresses. */
+ * (port_sound_3d.cpp) are called as C++ on the car's place, copied as the
+ * code copies it into its frame, in the arithmetic the thunks read off the
+ * x87; the camera's view and the radio's last line as C++ as well. */
 namespace nfs3hp
 {
 namespace port
@@ -26,17 +26,8 @@ namespace
 
 constexpr u32 kListener = 0x570a78;
 
-// What it calls.
-constexpr u32 kRadioKindOf = 0x4124d0, kDistanceFrom = 0x410cb0, kAngleFrom = 0x410d30, kCameraView = 0x4229c0;
-
-/* A place of a car's -- its three coordinates, as they are in the car -- written
- * where the code builds it on its stack. */
-void writePlace(App* app, u32 to, u32 car)
-{
-    store<u32>(app, to, load<u32>(app, car + 0x98));
-    store<u32>(app, to + 4, load<u32>(app, car + 0x9c));
-    store<u32>(app, to + 8, load<u32>(app, car + 0xa0));
-}
+/* A place of a car's: its three coordinates (words), as they are in the car. */
+world::Vec3 placeOf(App* app, u32 car) { return load<world::Vec3>(app, car + 0x98); }
 
 /* A distance (16.16) as the radio's: its whole part squared, at most 0x15f9. */
 int32_t distanceSquared(int32_t distance)
@@ -49,76 +40,51 @@ int32_t distanceSquared(int32_t distance)
 }  // namespace
 
 /* 0x4127c0's: car `car`'s radio, where its driver (0x4124d0's) speaks: heard
- * from the car's place.  eax as the code leaves it: the radio's answer. */
-static Result carRadioHeard(App* app, ThreadState& ts, u32 esp, world::Arithmetic a, u32 car)
+ * from the car's place.  The radio's answer. */
+static int32_t carRadioHeard(App* app, world::Arithmetic a, u32 car)
 {
-    const u32 frame = esp - 5 * 4;
-    const u32 place = frame - 0x10, sp = place;
-    writePlace(app, place, car);
+    const world::Vec3 place = placeOf(app, car);
     const u32 player = load<u32>(app, load<u32>(app, car + 0x624) + 0x1f0);
-    ts.sp = sp;
-    const Result kind = guest::direct<kRadioKindOf, world::aheadAt>(app, ts, sp - 4, a, place, car + 0xa4);
-    if (!kind)
-        return {};
-    if (*kind < 0)
+    const int32_t kind = world::aheadAlongTrack(app, a, place, car + 0xa4);
+    if (kind < 0)
         return kind;
-    ts.sp = sp;
-    const Result distance = guest::direct<kDistanceFrom, world::distanceAt>(app, ts, a, kListener, place);
-    if (!distance)
-        return {};
+    const int32_t distance = world::distanceBetween(app, a, world::vectorAt(app, kListener), place);
     u32 pan;
     if (gameSettings(app).playMode == 1)
         pan = player != 0 ? kSideRight : kSideLeft;
     else
     {
-        ts.sp = sp;
-        const Result angle = guest::direct<kAngleFrom, world::angleAt>(app, ts, sp - 4, a, kListener, place);
-        if (!angle)
-            return {};
-        pan = u32(*angle);
+        const int32_t angle = world::angleToPlace(app, a, kListener, place);
+        pan = u32(angle);
     }
-    return radioStarted(app, ts, sp - 4 - 4, car, distanceSquared(*distance), *kind, pan, int32_t(player));
+    return radioStarted(app, car, distanceSquared(distance), kind, pan, int32_t(player));
 }
 
 /* 0x412880's: the cop radio of `kind` for car `car`'s player (its +0x624's),
- * from that car's place.  eax as the code leaves it: the cop radio's. */
-static Result playerCopRadioHeard(App* app, ThreadState& ts, u32 esp, world::Arithmetic a, u32 car, int32_t kind)
+ * from that car's place.  The cop radio's answer. */
+static int32_t playerCopRadioHeard(App* app, world::Arithmetic a, u32 car, int32_t kind)
 {
-    const u32 frame = esp - 3 * 4;
-    const u32 place = frame - 0xc, sp = place;
     const u32 driver = load<u32>(app, car + 0x624);
-    writePlace(app, place, driver);
+    const world::Vec3 place = placeOf(app, driver);
     const u32 player = load<u32>(app, driver + 0x1f0);
-    ts.sp = sp;
     if (gameSettings(app).playMode == 1)
-        guest::direct<kCameraView, carstate::viewCopied>(app, ts, player, kListener);
-    ts.sp = sp;
-    const Result distance = guest::direct<kDistanceFrom, world::distanceAt>(app, ts, a, kListener, place);
-    if (!distance)
-        return {};
-    return copRadioStarted(app, ts, sp - 4, int32_t(player), kind, distanceSquared(*distance));
+        carstate::viewCopied(app, player, kListener);
+    const int32_t distance = world::distanceBetween(app, a, world::vectorAt(app, kListener), place);
+    return copRadioStarted(app, int32_t(player), kind, distanceSquared(distance));
 }
 
 /* 0x412be0's: the radio's line for event `event`: by the event (at random
  * among its own), in the split screen the player's; another (0x1c, or the
  * event's first) when 0x4cdee0 says the last line said was the event's.  The
- * line.
- *
- * The answer of 0x4cdee0 is what the code finds in eax: so eax is passed in
- * as the code has it at each call. */
-Result copLineChosen(App* app, ThreadState& ts, u32 esp, int32_t event)
+ * line. */
+int32_t copLineChosen(App* app, int32_t event)
 {
-    const u32 sp = esp - 4 * 4;
     // Random's remainder of 100: past half or not.
     const auto pastHalf = [&]() { return nextRandom(app) % 100 > 0x32; };
-    // The last line said, with eax as the code has it there.
-    // (0x4cdee0, loopb's racerCount: the last line the radio said; it reads no register.)
-    const auto last = [&](u32) -> std::optional<u32> {
-        ts.sp = sp;
-        const u32 line = guest::direct<0x4cdee0, frontend::loopb::racerCount>(app, ts);
-        if (ts.terminate)
-            return std::nullopt;
-        return line;
+    // The last line said (0x4cdee0, raceloop's racerCount: the last line the radio said).
+    const auto last = [&]() -> int32_t {
+        const u32 line = frontend::raceloop::racerCount(app);
+        return int32_t(line);
     };
     const int32_t split = gameSettings(app).playMode;
     if (split == 1)
@@ -126,78 +92,41 @@ Result copLineChosen(App* app, ThreadState& ts, u32 esp, int32_t event)
         if (event == 1)
             return pastHalf() ? 0x20 : 0x21;
         const int32_t line = event + 0x20;
-        const Result said = last(u32(event));
-        if (!said)
-            return {};
-        if (event != *said)
+        const int32_t said = last();
+        if (event != said)
             return line;
         return pastHalf() ? 0x29 : line;
     }
-    const Result first = last(u32(event));
-    if (!first)
-        return {};
-    if (*first == 2)
+    const int32_t first = last();
+    if (first == 2)
         return event == 1 ? 0x12 : 0x1c;
     int32_t line;
-    u32 eax = u32(*first);
     if (event == 1)
-    {
-        // The code divides by 3 in eax:edx, leaving the quotient in eax.
-        const u32 n = nextRandom(app);
-        line = 0x10 + int32_t(n % 3);
-        eax = n / 3;
-    }
+        line = 0x10 + int32_t(nextRandom(app) % 3);
     else if (event == 2 || event == 3)
-    {
-        eax = nextRandom(app) & 1;
-        line = int32_t(eax) + (event == 2 ? 0x13 : 0x15);
-    }
+        line = int32_t(nextRandom(app) & 1) + (event == 2 ? 0x13 : 0x15);
     else
         line = event + 0x13;
-    const Result said = last(eax);
-    if (!said)
-        return {};
-    if (event != *said)
+    const int32_t said = last();
+    if (event != said)
         return line;
     if (pastHalf() && split < 1)
         return 0x1c;
     return event == 2 ? 0x13 : event == 3 ? 0x15 : event + 0x13;
 }
 
-/* The radio's entries -- each its thunk (the game's registers and stack in,
- * the result in eax out) around what it does. */
+/* The radio's entries. */
 
-/* 0x4127c0: car eax's radio. */
-nfs::u32 carRadio(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x4127c0's core: car `car`'s radio. */
+int32_t carRadioCalled(App* app, u32 car)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, carRadioCalled(app, ts, e.esp, e.eax));
+    return carRadioHeard(app, world::arithmeticOf(nfs::thisThread().fenv.rounding), car);
 }
 
-/* 0x4127c0's core: car `car`'s radio; esp the frame base. */
-Result carRadioCalled(App* app, ThreadState& ts, u32 esp, u32 car)
+/* 0x412880's core: the cop radio of `kind` for car `car`'s player. */
+int32_t playerCopRadioCalled(App* app, u32 car, int32_t kind)
 {
-    return carRadioHeard(app, ts, esp, world::arithmeticOf(ts.fenv.rounding), car);
-}
-
-/* 0x412880: the cop radio of kind ebx for car eax's player. */
-nfs::u32 playerCopRadio(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playerCopRadioCalled(app, ts, e.esp, e.eax, int32_t(e.ebx)));
-}
-
-/* 0x412880's core: the cop radio of `kind` for car `car`'s player; esp the frame base. */
-Result playerCopRadioCalled(App* app, ThreadState& ts, u32 esp, u32 car, int32_t kind)
-{
-    return playerCopRadioHeard(app, ts, esp, world::arithmeticOf(ts.fenv.rounding), car, kind);
-}
-
-/* 0x412be0: the radio's line for event eax. */
-nfs::u32 copLineFor(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, copLineChosen(app, ts, e.esp, int32_t(e.eax)));
+    return playerCopRadioHeard(app, world::arithmeticOf(nfs::thisThread().fenv.rounding), car, kind);
 }
 
 }  // namespace port

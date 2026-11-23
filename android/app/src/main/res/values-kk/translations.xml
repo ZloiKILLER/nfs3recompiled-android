@@ -62,10 +62,8 @@
  <string name="orientation_auto">Автобұрылыс — екі көлденең бағыт</string>
  <string name="orientation_landscape">Бекітілген — көлденең</string>
  <string name="orientation_landscape_reverse">Бекітілген — көлденең кері</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Кадр жиілігі</string>
- <string name="fps_error">1-ден 240-қа дейінгі бүтін сан енгіз</string>
+ <string name="fps_normal">Қалыпты</string>
  <string name="save">Сақтау</string>
  <string name="settings_saved">Баптаулар сақталды</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Басқаруды сынап көр</string>
  <string name="touch_dim_label">Түймелерді жасыру</string>
  <string name="touch_edge_label">Шеттерден қашықтық</string>
+ <string name="touch_notch_safe">Ойық қауіпсіз аймағы</string>
+ <string name="touch_notch_safe_note">Түймелерді камера ойығынан алыс ұстайды. Өшірулі: экранның ең шетіне дейін қоюға болады. Ойын келесі іске қосылғанда күшіне енеді.</string>
  <string name="touch_dim_note">Барлық саусақ көтерілгеннен кейін басталады. Жасырылған түймелер бірден жауап береді.</string>
  <string name="editor_drag_title">Түймелерді сүйреңіз</string>
  <string name="editor_resize_hint">Өлшемін өзгерту үшін таңдаңыз</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">«Геймпад 1» ойын әсерлерін сол күйінде береді. Олардың күші ойында бапталады: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Торға тіркеу</string>
  <string name="fps_unlimited">Шектеусіз</string>
+ <string name="game_running_title">Ойын іске қосулы</string>
+ <string name="game_running_text">Ойын фондық режимде тұрғанда жарысты сақтайды.</string>
 </resources>

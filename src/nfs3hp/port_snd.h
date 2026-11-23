@@ -3,7 +3,7 @@
 
 #include "os_files.h"
 #include "os_system.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "os_threads.h"
 #include "port.h"
 #include "port_sound_calls.h"
@@ -19,15 +19,13 @@
  * their envelopes, the platform layer that sets the mixer's channels for
  * them (port_snd_voices.cpp); and what a sound is played from -- banks,
  * patches, timbres -- and how a sample starts on a channel
- * (port_snd_play.cpp).  The mixer's own code, the streams and the driver are
- * still the register-level natives' (native_mixer.cpp, native_snd_*.cpp).
+ * (port_snd_play.cpp); the mixer (port_snd_mixer.h), the streams
+ * (port_snd_stream.h) and the driver (port_snd_driver.cpp).
  *
- * Each of the library's functions is here twice: as C++ with arguments and a
- * result, which the rewrites call -- the game's sound effects among them --
- * and as the game's entry, by the name the game's code knows
- * (its address is bound to it), a thunk around the
- * first.  None of the game's callers reads more of what the library's code
- * leaves than eax, so each rewrite gives back only its result.
+ * Each of the library's functions is C++ with arguments and a result, which
+ * the rewrites call -- the game's sound effects among them.  None of the
+ * game's callers reads more of what the library's code leaves than its result, so
+ * each rewrite gives back only that.
  *
  * The records stay where the game has them while the game's code shares
  * them -- the mixer reads the channels, the streams the voices -- and are
@@ -251,15 +249,17 @@ constexpr Table<int8_t> kPicked{0x9f6a54};        // the voices allocVoices pick
 constexpr Var<uint16_t> kMixRate{0x9ef614};       // the mixer's rate
 constexpr Var<int16_t> kPriorityOffset{0x9ef616}; // added to a sample's priority
 constexpr Var<int32_t> kBusLevel{0xa0a260};       // the first effect bus's level
-constexpr Var<u32> kChannelEnded{0x9f6b1c};     // what the mixer calls when a channel ends
-constexpr Var<u32> kEmms{0x9f6b24};
-constexpr Var<u32> kBankHook{0xa09b24};         // what SNDrestore calls for the banks
+constexpr Var<u32> kBankHook{0xa09b24};         // non-0 once SNDbankadd has set it: SNDrestore removes every bank
 
-// What the library calls of the game's.
-constexpr u32 kSurfaceLocked = 0x4f9070;
-constexpr u32 kRamp = 0x5004c8;        // the mixer's volume ramp (channel, frames)
-constexpr u32 kMoveMemory = 0x4ea4f0;  // EA's memmove: eax to, edx from, ebx bytes
-constexpr u32 kRemoveAllBanks = 0x4e8c1c;
+/* What a restore slot (0xa09b28..0xa09b38) holds for SNDrestore to run: the
+ * one restore each subsystem registers. */
+enum class Restore : u32
+{
+    None = 0,
+    Path = 1,       // Pathfinder's start: SNDpathrestore
+    Streamer = 2,   // the streamer's start: SNDstreamrestore
+    Streams = 3,    // the movies' streams' start: SNDSTRM_restore
+};
 
 // Its error codes.
 constexpr int32_t kNoSound = -8, kNoVoices = -9, kNotStarted = -10, kNoMethod = -7;
@@ -270,18 +270,15 @@ inline int32_t imul(int32_t a, int32_t b) { return int32_t(uint32_t(a) * uint32_
 inline int32_t idiv(int32_t a, int32_t b) { return b == -1 ? int32_t(0u - uint32_t(a)) : a / b; }
 inline int32_t negated(int32_t a) { return int32_t(0u - uint32_t(a)); }
 
-/* The game's lock at `section` entered or left (os::locks), from `esp` where the game's code has
- * it at the call: eax stays as the code has it.  False when the game stops. */
-inline bool lockEnter(App* app, ThreadState& ts, u32 esp, u32 section)
+/* The game's lock at `section` entered or left (os::locks). */
+inline void lockEnter(App* app, u32 section)
 {
-    ts.sp = esp;
-    return os::locks::enter(app, ts, section);
+    os::locks::enter(app, section);
 }
 
-inline bool lockLeave(App* app, ThreadState& ts, u32 esp, u32 section)
+inline void lockLeave(App* app, u32 section)
 {
-    ts.sp = esp;
-    return os::locks::leave(app, ts, section);
+    os::locks::leave(app, section);
 }
 
 /* Where an error comes from -- the source file's and the function's names, as
@@ -292,18 +289,15 @@ struct Where
 };
 
 /* An error of the library's, as its code raises one: where it comes from in
- * the game's kWhere, then Error with `arguments` pushed from `esp` and `eax`
- * as the code has it.  Error's eax, for it may come back -- with one under
- * way, the eax it got; let go by the game's filter, 0 -- and the code goes
- * on. */
-Result fail(App* app, ThreadState& ts, u32 esp, Where where, u32 line, std::initializer_list<u32> arguments,
-            u32 eax = 0);
+ * the game's kWhere, then Error with `arguments`.  What Error gives back, for it
+ * may come back -- with one under way, `ifBusy`; let go by the game's filter,
+ * 0 -- and the code goes on. */
+int32_t fail(App* app, Where where, u32 line, std::initializer_list<u32> arguments, u32 ifBusy = 0);
 
 /* The game's sound effect (port_sound_effects.cpp): effect `effect` of bank
- * `bank` (a handle) at `volume`, pan `pan`, pitch `pitch`; `esp` as the
- * game's code has it on entering 0x4182b0.  The sound's handle, -1 with the
- * effects off. */
-Result bankEffect(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t effect, int32_t volume, uint32_t pan,
+ * `bank` (a handle) at `volume`, pan `pan`, pitch `pitch`.  The sound's
+ * handle, -1 with the effects off. */
+int32_t bankEffect(App* app, int32_t bank, int32_t effect, int32_t volume, uint32_t pan,
                   uint8_t pitch);
 
 /* The voices, their volume, pan and pitch (port_snd_voices.cpp). */
@@ -318,46 +312,47 @@ Sides panAtPositive(App* app, u32 angle, u32 volume);
 Sides panSurroundAt(App* app, u32 angle, u32 volume, int32_t front, int32_t back);
 int32_t voiceOfHandle(App* app, u32 handle);
 bool isPicked(App* app, int32_t index, int32_t count);
-Result freeVoice(App* app, ThreadState& ts, u32 esp, int32_t index);
-Result allocVoices(App* app, ThreadState& ts, u32 esp, uint32_t mask, int32_t count, uint8_t priority, u32& handle);
-Result enterAudio(App* app, ThreadState& ts, u32 esp);
-Result leaveAudio(App* app, ThreadState& ts, u32 esp, u32 eax = 0);
-Result addTickClient(App* app, ThreadState& ts, u32 esp, u32 client);
-Result removeTickClient(App* app, ThreadState& ts, u32 esp, u32 client);
-Result sendVolume(App* app, ThreadState& ts, u32 esp, u32 channel);
-Result channelVolume(App* app, ThreadState& ts, u32 esp, int32_t index, int32_t left, int32_t right);
-Result channelSendLevel(App* app, ThreadState& ts, u32 esp, int32_t index, uint8_t level);
-Result voiceSendLevel(App* app, ThreadState& ts, u32 esp, int32_t index, int32_t level);
-int32_t refreshVolume(App* app, int32_t index);
-Result voiceVolume(App* app, ThreadState& ts, u32 esp, int32_t index, int32_t volume, u32 ebp);
+int32_t freeVoice(App* app, int32_t index);
+int32_t allocVoices(App* app, uint32_t mask, int32_t count, uint8_t priority, u32& handle);
+void enterAudio(App* app);
+void leaveAudio(App* app);
+int32_t addTickClient(App* app, u32 client);
+int32_t removeTickClient(App* app, u32 client);
+int32_t sendVolume(App* app, u32 channel);
+int32_t channelVolume(App* app, int32_t index, int32_t left, int32_t right);
+int32_t channelSendLevel(App* app, int32_t index, uint8_t level);
+int32_t voiceSendLevel(App* app, int32_t index, int32_t level);
+void refreshVolume(App* app, int32_t index);
+int32_t voiceVolume(App* app, int32_t index, int32_t volume, u32 unsetAngle);
 u32 refreshPitch(App* app, int32_t index);
-nfs::Float pitchScale(App* app, ThreadState& ts, int32_t cents);
-int32_t stepFor(App* app, ThreadState& ts, int32_t rate, int32_t mixRate, int32_t pitch);
-Result channelStep(App* app, ThreadState& ts, u32 esp, int32_t index, uint32_t step);
-Result detuneVoice(App* app, ThreadState& ts, u32 esp, int32_t index, int32_t pitch);
-Result placeVoice(App* app, ThreadState& ts, u32 esp, int32_t index, uint32_t position, int32_t elevation);
-Result panVoice(App* app, ThreadState& ts, u32 esp, int32_t index, int32_t pan);
-Result silenceChannel(App* app, ThreadState& ts, u32 esp, int32_t index);
-Result stopVoice(App* app, ThreadState& ts, u32 esp, int32_t index);
-Result tickSoundFrom(App* app, ThreadState& ts, u32 esp, u32 eax, u32 edx, u32 ecx, u32 ebp);
+nfs::Float pitchScale(App* app, int32_t cents);
+int32_t stepFor(App* app, int32_t rate, int32_t mixRate, int32_t pitch);
+int32_t channelStep(App* app, int32_t index, uint32_t step);
+int32_t detuneVoice(App* app, int32_t index, int32_t pitch);
+int32_t placeVoice(App* app, int32_t index, uint32_t position, int32_t elevation);
+int32_t panVoice(App* app, int32_t index, int32_t pan);
+int32_t silenceChannel(App* app, int32_t index);
+int32_t stopVoice(App* app, int32_t index);
+void tickSoundFrom(App* app);
 // 0x4ffce0 (eacsnd's buffer position): the three floats at `to` from the angle and the elevation; the pan's second side.
-Result bufferPositioned(App* app, ThreadState& ts, u32 esp, uint32_t angle, uint32_t elevation, u32 to);
-Result stopSound(App* app, ThreadState& ts, u32 esp, u32 handle);
-Result soundStatus(App* app, ThreadState& ts, u32 esp, u32 handle);
-Result stopAllSounds(App* app, ThreadState& ts, u32 esp);
-Result fadeSound(App* app, ThreadState& ts, u32 esp, u32 handle, int32_t ticks, int32_t target);
-Result volumeNow(App* app, ThreadState& ts, u32 esp, u32 handle, int32_t volume, u32 ebp);
-Result setVolumeFrom(App* app, ThreadState& ts, u32 esp, u32 handle, int32_t volume, u32 ebp);
-Result setVolume(App* app, ThreadState& ts, u32 esp, u32 handle, int32_t volume);
-Result bendNow(App* app, ThreadState& ts, u32 esp, u32 handle, int32_t bend);
-Result setBendFrom(App* app, ThreadState& ts, u32 esp, u32 handle, int32_t bend, u32 ebx, u32 esi, u32 edi);
-Result setBend(App* app, ThreadState& ts, u32 esp, u32 handle, int32_t bend);
-Result placeSound(App* app, ThreadState& ts, u32 esp, u32 handle, u32 position, int32_t elevation);
-Result panSound(App* app, ThreadState& ts, u32 esp, u32 handle, int32_t pan);
+int32_t bufferPositioned(App* app, uint32_t angle, uint32_t elevation, u32 to);
+int32_t bufferPositioned(App* app, uint32_t angle, uint32_t elevation, float* to);
+int32_t stopSound(App* app, u32 handle);
+int32_t soundStatus(App* app, u32 handle);
+int32_t stopAllSounds(App* app);
+int32_t fadeSound(App* app, u32 handle, int32_t ticks, int32_t target);
+int32_t volumeNow(App* app, u32 handle, int32_t volume);
+int32_t setVolume(App* app, u32 handle, int32_t volume);
+int32_t bendNow(App* app, u32 handle, int32_t bend);
+int32_t setBendFrom(App* app, u32 handle, int32_t bend, u32 textFirst, u32 textSecond,
+                    u32 textThird);
+int32_t setBend(App* app, u32 handle, int32_t bend);
+int32_t placeSound(App* app, u32 handle, u32 position, int32_t elevation);
+int32_t panSound(App* app, u32 handle, int32_t pan);
 void playDefaults(PlayOptions& options);
-Result playByOptions(App* app, ThreadState& ts, u32 esp, const PlayOptions& options);
-Result playSound(App* app, ThreadState& ts, u32 esp, const PlayOptions& options);
-Result playingLevel(App* app, ThreadState& ts, u32 esp, u32 handle);
+int32_t playByOptions(App* app, const PlayOptions& options);
+int32_t playSound(App* app, const PlayOptions& options);
+int32_t playingLevel(App* app, u32 handle);
 uint8_t nextGroup(App* app);
 
 /* What a sound is played from (port_snd_play.cpp). */
@@ -391,41 +386,39 @@ using Places = std::array<u32, 0x26>;
 void timbrePatchDefaults(Timbre& timbre);
 void clearTimbre(Timbre& timbre, Places& places);
 void addDataPlaces(Timbre& timbre, const Places& places);
-Result playTimbre(App* app, ThreadState& ts, u32 esp, Timbre& timbre, u32 sample, const PlayOptions& options,
+int32_t playTimbre(App* app, Timbre& timbre, u32 sample, const PlayOptions& options,
                   const Places& places, int32_t key, int32_t velocity, int32_t pitchOffset);
-Result playPatchFrom(App* app, ThreadState& ts, u32 esp, u32 patch, const PlayOptions& options, u32 ebp);
-Result playPatch(App* app, ThreadState& ts, u32 esp, u32 patch, const PlayOptions& options);
-Result resolvePatch(App* app, ThreadState& ts, u32 esp, u32 patch, u32 base);
-Result unresolvePatch(App* app, ThreadState& ts, u32 esp, u32 patch, u32 esi, u32 ebp);
-Result sampleInfo(App* app, ThreadState& ts, u32 esp, u32 patch, u32 info);
+int32_t playPatchFrom(App* app, u32 patch, const PlayOptions& options, u32 sampleIfUnset);
+int32_t playPatch(App* app, u32 patch, const PlayOptions& options);
+int32_t resolvePatch(App* app, u32 patch, u32 base);
+int32_t unresolvePatch(App* app, u32 patch);
+int32_t sampleInfo(App* app, u32 patch, u32 info);
 int32_t bankState(App* app, int32_t bank);
-Result removePatch(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t index, u32 esi, u32 ebp);
-Result freeBankHandle(App* app, ThreadState& ts, u32 esp);
-Result downloadBank(App* app, ThreadState& ts, u32 esp, u32 bank, u32 base);
-Result resolveSample(App* app, ThreadState& ts, u32 esp, u32 tags, u32 base);
-Result unresolveSample(App* app, ThreadState& ts, u32 esp, u32 tags, u32 esi, u32 ebp);
-Result startChannel(App* app, ThreadState& ts, u32 esp, int32_t index, u32 format, u32 compression, u32 mode,
-                    ChannelStart& start, u32 edi, u32 ebp);
-Result playSample(App* app, ThreadState& ts, u32 esp, u32 tags, int32_t mode, int32_t index, int32_t pan,
+int32_t removePatch(App* app, int32_t bank, int32_t index);
+int32_t freeBankHandle(App* app);
+int32_t downloadBank(App* app, u32 bank, u32 base);
+int32_t resolveSample(App* app, u32 tags, u32 base);
+int32_t unresolveSample(App* app, u32 tags);
+int32_t startChannel(App* app, int32_t index, u32 format, u32 compression, u32 mode,
+                    ChannelStart& start, u32 decoderIfUnset, u32 resamplerIfUnset);
+int32_t playSample(App* app, u32 tags, int32_t mode, int32_t index, int32_t pan,
                   SamplePlay& play);
-Result playPackets(App* app, ThreadState& ts, u32 esp, int32_t index, int32_t pan, int32_t volume, int32_t pitch,
+int32_t playPackets(App* app, int32_t index, int32_t pan, int32_t volume, int32_t pitch,
                    int32_t send, int32_t priority, u32 sample);
-Result checkPlayOptions(App* app, ThreadState& ts, u32 esp, u32 at);
-Result removePatches(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t count, u32 esi, u32 ebp);
-Result removeBank(App* app, ThreadState& ts, u32 esp, int32_t bank, u32 esi, u32 ebp);
-Result removeEveryBankFrom(App* app, ThreadState& ts, u32 esp, int32_t bank, u32 esi, u32 ebp);
-Result removeEveryBank(App* app, ThreadState& ts, u32 esp, int32_t bank);
-Result addBank(App* app, ThreadState& ts, u32 esp, u32 bank, u32& handle);
-Result bankHeaderSize(App* app, ThreadState& ts, u32 esp, int32_t bank);
-Result copyBankHeader(App* app, ThreadState& ts, u32 esp, u32 to, int32_t bank);
-Result bankHasPatch(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t patch);
-Result masterVolumeFrom(App* app, ThreadState& ts, u32 esp, int32_t volume, u32 ebp);
-Result setMasterVolume(App* app, ThreadState& ts, u32 esp, int32_t volume);
+int32_t checkPlayOptions(App* app, u32 at);
+int32_t removePatches(App* app, int32_t bank, int32_t count);
+int32_t removeBank(App* app, int32_t bank);
+int32_t removeEveryBank(App* app, int32_t bank);
+int32_t addBank(App* app, u32 bank, u32& handle);
+int32_t bankHeaderSize(App* app, int32_t bank);
+int32_t copyBankHeader(App* app, u32 to, int32_t bank);
+int32_t bankHasPatch(App* app, int32_t bank, int32_t patch);
+int32_t setMasterVolume(App* app, int32_t volume);
+int32_t setMasterVolumeWith(App* app, int32_t volume, u32 unsetAngle);
 
-/* The bus's effect (port_snd_fx.cpp): iSNDwinsetfx's core and its thunk,
- * what the driver's start calls through its pointer. */
-Result applyBusEffect(App* app, ThreadState& ts, u32 esp, u32 type);
-nfs::u32 iSNDwinsetfx(App* app, ThreadState& ts, nfs::Args& args);
+/* The bus's effect (port_snd_fx.cpp): iSNDwinsetfx's core, which the driver's start calls in place of its
+ * pointer. */
+int32_t applyBusEffect(App* app, u32 type);
 
 }  // namespace port
 }  // namespace nfs3hp

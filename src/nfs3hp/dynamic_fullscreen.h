@@ -18,7 +18,7 @@ constexpr const char* kDynamicFullscreenName = "Dynamic Fullscreen";
 /* Dynamic Fullscreen put in the Voodoo2 driver's mode table (main). */
 void dynamicFullscreenStart(nfs::App* app);
 
-/* sub_4bee80's answer for the saved size (the port's widescreen change). */
+/* 0x4bee80's answer for the saved size (the port's widescreen change). */
 nfs::u32 dynamicSavedMode(nfs::u32 found, nfs::u32 width);
 
 /* Whether the driver's mode `mode` (an index into its table) is Dynamic

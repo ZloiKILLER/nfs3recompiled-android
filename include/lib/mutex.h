@@ -7,7 +7,7 @@
 namespace nfs
 {
 
-class Mutex : public GenericResource
+class Mutex
 {
 public:
     Mutex(const char* name);
@@ -17,7 +17,7 @@ public:
     /* Non-blocking: locks and returns true only if the mutex was free or
      * already owned by this thread; otherwise returns immediately without
      * taking the lock.  See locks::enter (src/nfs3hp/os_threads.cpp) for why this
-     * exists: it lets the common, uncontended case skip releasing the guest
+     * exists: it lets the common, uncontended case skip releasing the arena
      * execution context altogether. */
     bool tryLock();
     void unlock();
@@ -26,13 +26,10 @@ public:
      * (App::yieldContext). */
     nfs::u32 unlockAll();
 
-    nfs::u32 getResourceIndex() const { return m_resourceIndex; }
-
 private:
     SDL_Mutex*  m_mutex;
     std::string m_name;
-    nfs::u32  m_owner;
-    nfs::u32  m_count;
+    nfs::u32  m_count;  // the holder's depth: only the holding thread touches it
 };
 
 }

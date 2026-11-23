@@ -62,10 +62,8 @@
  <string name="orientation_auto">Аутоматска ротација — оба смера</string>
  <string name="orientation_landscape">Фиксно — водоравно</string>
  <string name="orientation_landscape_reverse">Фиксно — водоравно, обрнуто</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Број слика</string>
- <string name="fps_error">Унеси цео број од 1 до 240</string>
+ <string name="fps_normal">Нормално</string>
  <string name="save">Сачувај</string>
  <string name="settings_saved">Подешавања сачувана</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Испробај управљање</string>
  <string name="touch_dim_label">Сакриј дугмад</string>
  <string name="touch_edge_label">Удаљеност од ивица</string>
+ <string name="touch_notch_safe">Безбедна зона изреза</string>
+ <string name="touch_notch_safe_note">Држи дугмад даље од изреза камере. Искључено: могу да иду до самог руба екрана. Важи од следећег покретања игре.</string>
  <string name="touch_dim_note">Почиње кад подигнеш све прсте. Скривена дугмад реагују одмах.</string>
  <string name="editor_drag_title">Превуци дугмад</string>
  <string name="editor_resize_hint">Изабери за промену величине</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">Контролер 1 репродукује ефекте игре какви јесу. Њихова јачина подешава се у игри: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Поравнај са мрежом</string>
  <string name="fps_unlimited">Без ограничења</string>
+ <string name="game_running_title">Igra je pokrenuta</string>
+ <string name="game_running_text">Čuva trku dok je igra u pozadini.</string>
 </resources>

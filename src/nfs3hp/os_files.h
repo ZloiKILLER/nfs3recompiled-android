@@ -6,10 +6,14 @@
 #include <optional>
 #include <string>
 
-/* The port's files, directories and drives, as the game's code needs them, on src/lib's File:
- * paths as the game writes them (a drive's X:\ or a leading \ the data's root, \ or /, any case),
- * found whatever the case of the files on the device.  A file is held by a handle (os_system.h) the game keeps
- * in its memory; reads and writes let the other threads run while they wait. */
+/* The port's files, directories and drives, as the game's code needs them, on the host's files
+ * (src/lib's File, a host file descriptor on the path it resolves): paths as the game writes them
+ * (a drive's X:\ or a leading \ the data's root, \ or /, any case), found whatever the case of the
+ * files on the device.  An open file or a search is held by a number of the port's own (os::Handle),
+ * from a range of its own beside the threads' (os_threads.h): the
+ * number the game keeps in its memory -- the Watcom runtime's __OSHandles, EA's handles' slots --
+ * in place of Windows' HANDLE.  close lets a file go, findClose a search.  Reads and writes go
+ * straight to the host file and let the other threads run while they wait. */
 namespace nfs3hp
 {
 namespace os
@@ -39,16 +43,13 @@ enum class Create
  * never opens). */
 std::optional<Handle> open(App* app, const char* path, Access access, Create create);
 
-/* The file at `path` opened to be read; nullopt when it is not there. */
-std::optional<Handle> openRead(App* app, const char* path);
-
 /* Up to `length` bytes of `file` into `buffer`, how many to `done`: false when `file` is not a
  * file, or nothing could be read. */
-bool read(App* app, nfs::ThreadState& ts, Handle file, void* buffer, nfs::u32 length, nfs::u32& done);
+bool read(App* app, Handle file, void* buffer, nfs::u32 length, nfs::u32& done);
 
 /* `length` bytes from `buffer` to `file`, how many to `done`: false when `file` is not a file, or
  * not all could be written. */
-bool write(App* app, nfs::ThreadState& ts, Handle file, const void* buffer, nfs::u32 length, nfs::u32& done);
+bool write(App* app, Handle file, const void* buffer, nfs::u32 length, nfs::u32& done);
 
 /* Where a seek counts from. */
 enum class From
@@ -68,17 +69,19 @@ std::optional<nfs::u32> size(App* app, Handle file);
 /* `file` cut where its place is: false when it cannot be. */
 bool truncate(App* app, Handle file);
 
-/* A file's copy in memory: the handle that holds it open (a second reading of the file), and
- * where the copy is in the game's memory -- 0 when there was not the memory for it. */
-struct Copy
-{
-    Handle holder;
-    nfs::u32 memory;
-};
+/* The first `length` bytes of `file` copied into memory of their own -- read from the start by a
+ * second opening of the file, closed again, so `file`'s place stays as it is -- where the copy is
+ * in the game's memory; 0 when there was not the memory for it, or `file` is none.  A copy changed
+ * is not written back; the memory goes back by memory::release. */
+nfs::u32 copyToMemory(App* app, Handle file, nfs::u32 length);
 
-/* The first `length` bytes of `file` copied into memory of their own; a copy changed is not
- * written back.  The memory goes back by memory::release, the holder by release. */
-Copy copyToMemory(App* app, nfs::ThreadState& ts, Handle file, nfs::u32 length);
+/* The file `handle` closed and its number let go: true then; false for any other number (a search is
+ * closed by findClose). */
+bool close(Handle handle);
+
+/* The host's standard stream `stream` -- 0 input, 1 output, 2 errors -- as a file: a copy of the
+ * host's own descriptor of it (one that does not read or write, if there is none). */
+Handle standard(int stream);
 
 /* The file at `path` deleted: false when it cannot be. */
 bool remove(const char* path);
@@ -113,6 +116,9 @@ std::optional<Handle> findFirst(App* app, const char* pattern, Found& found);
 
 /* The search `search`'s next file to `found`: false when there is no more. */
 bool findNext(App* app, Handle search, Found& found);
+
+/* The search search closed and its number let go: true then; false when search is not a search. */
+bool findClose(Handle search);
 
 /* The full path the port gives for `name`: C:\nfs2se\ and `name` as it is; where the name starts
  * in it. */

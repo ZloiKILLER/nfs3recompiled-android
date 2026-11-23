@@ -49,11 +49,14 @@ void traceTriangles(std::vector<GrVertex>* trace);
  * over. */
 bool tracingTriangles();
 
-/* Called on the game thread after every buffer swap, with the guest context
+/* Called on the game thread after every buffer swap, with the arena context
  * held, so the game layer can look at the game's state once a frame.  One
  * observer; null removes it. */
 using SwapObserver = void (*)(App* app);
 void setSwapObserver(SwapObserver observer);
+
+/* The picture let go when the game ends with it still open (THRASH_restore never came). */
+void shutdown();
 
 /* Where the game's picture sits inside the window, in window pixels, and the
  * size of the picture itself: the letterbox rectangle the frame is shown in,
@@ -72,9 +75,13 @@ void fitFourThree(bool on);
  * wide screen while everything around it stays as the game stretched it. */
 void squeezeToLeft(bool on);
 
+/* How much narrower a 4:3 picture of the screen's height is than the screen: 1 for a screen no wider than
+ * 4:3.  What squeezeToLeft narrows by. */
+float fourThreeFactor();
+
 /* The whole picture black, whatever clip window the game has set: the bars
  * beside a 4:3 rectangle, before it is drawn. */
-void clearPicture(App* app, ThreadState& ts);
+void clearPicture(App* app);
 
 /* Screen resolutions the Voodoo2 never had: the ids the game layer puts in the
  * driver's mode table, beside Glide's GR_RESOLUTION_* ids, and
@@ -132,58 +139,57 @@ void resizeTexture(App* app, u32 record, u32 side);
 
 /* The 34 exports as C++ (port_thrash.cpp): each one's words as its
  * parameters, in their order (thrash.h), and its result -- what voodoo2a
- * leaves in eax.  The THRASH_* thunks the game's pointers lead to take the
- * words off the stack, call these and pop the words; native code calls them
- * through the game's pointers, guest::driver (thrash_calls.h).
+ * leaves in eax.  Native code calls them directly; the game looks the exports up by name only.
  *
  * An export that gives nothing back (Glide's void ones) leaves eax as its
- * caller had it: its thunk returns args.eax.  Those that call the game's
- * own code -- its lambdas, voodoo2a's malloc and free -- give nullopt when
- * the game stopped in it.  The registers a caller left that voodoo2a reads
- * besides (ebx for setVideoMode and restore, esp for is) are read from ts as
- * the export finds them. */
+ * caller had it. */
 
-u32 about(App* app, ThreadState& ts);
-u32 clearWindow(App* app, ThreadState& ts);
-u32 clip(App* app, ThreadState& ts, u32 minX, u32 minY, u32 maxX, u32 maxY);
-void drawLine(App* app, ThreadState& ts, u32 a, u32 b);
-void drawLineMesh(App* app, ThreadState& ts, u32 count, u32 vertices, u32 lines);
-void drawLineStrip(App* app, ThreadState& ts, u32 count, u32 vertices);
-void drawPoint(App* app, ThreadState& ts, u32 vertex);
-void drawPointMesh(App* app, ThreadState& ts, u32 count, u32 vertices, u32 points);
-void drawPointStrip(App* app, ThreadState& ts, u32 count, u32 vertices);
-void drawQuad(App* app, ThreadState& ts, u32 a, u32 b, u32 c, u32 d);
-void drawQuadMesh(App* app, ThreadState& ts, u32 count, u32 vertices, u32 quads);
-void drawTri(App* app, ThreadState& ts, u32 a, u32 b, u32 c);
-void drawTriFan(App* app, ThreadState& ts, u32 count, u32 vertices);
-void drawTriMesh(App* app, ThreadState& ts, u32 count, u32 vertices, u32 triangles);
-/* The strip's argument voodoo2a writes back (port_thrash.cpp) is the
- * thunk's: there is none here. */
-void drawTriStrip(App* app, ThreadState& ts, u32 count, u32 vertices);
-void flushWindow(App* app, ThreadState& ts);
-void idle(App* app, ThreadState& ts);
-u32 init(App* app, ThreadState& ts);
-u32 is(App* app, ThreadState& ts);
-std::optional<u32> lockWindow(App* app, ThreadState& ts);
-void pageFlip(App* app, ThreadState& ts);
-std::optional<u32> readRect(App* app, ThreadState& ts, u32 x, u32 y, u32 width, u32 height, u32 pixels);
-std::optional<u32> restore(App* app, ThreadState& ts);
-u32 selectDisplay(App* app, ThreadState& ts, u32 board);
-/* The argument voodoo2a writes back for thrash::kMipLinear is the
- * thunk's, as with drawTriStrip. */
-u32 setState(App* app, ThreadState& ts, u32 state, u32 value);
-u32 setTexture(App* app, ThreadState& ts, u32 texture);
-std::optional<u32> setVideoMode(App* app, ThreadState& ts, u32 mode, u32 buffers, u32 auxiliary);
-/* With the ebx the export finds (what it gives back for no buffers): the thunk's. */
-std::optional<u32> setVideoModeEbx(App* app, ThreadState& ts, u32 ebx, u32 mode, u32 buffers, u32 auxiliary);
-u32 sync(App* app, ThreadState& ts, u32 what);
-std::optional<u32> tAlloc(App* app, ThreadState& ts, u32 width, u32 height, u32 format, u32 palette,
+u32 about(App* app);
+u32 clearWindow(App* app);
+u32 clip(App* app, u32 minX, u32 minY, u32 maxX, u32 maxY);
+void drawLine(App* app, u32 a, u32 b);
+// Drawn from vertices (eight words each) the caller holds, not the game's in the arena.
+void drawLine(App* app, const u32* a, const u32* b);
+void drawQuad(App* app, const u32* a, const u32* b, const u32* c, const u32* d);
+void drawTri(App* app, const u32* a, const u32* b, const u32* c);
+void drawLineMesh(App* app, u32 count, u32 vertices, u32 lines);
+void drawLineStrip(App* app, u32 count, u32 vertices);
+void drawPoint(App* app, u32 vertex);
+void drawPointMesh(App* app, u32 count, u32 vertices, u32 points);
+void drawPointStrip(App* app, u32 count, u32 vertices);
+void drawQuad(App* app, u32 a, u32 b, u32 c, u32 d);
+void drawQuadMesh(App* app, u32 count, u32 vertices, u32 quads);
+void drawTri(App* app, u32 a, u32 b, u32 c);
+void drawTriFan(App* app, u32 count, u32 vertices);
+void drawTriMesh(App* app, u32 count, u32 vertices, u32 triangles);
+void drawTriStrip(App* app, u32 count, u32 vertices);
+void flushWindow(App* app);
+void idle(App* app);
+u32 init(App* app);
+u32 is(App* app);
+u32 lockWindow(App* app);
+void pageFlip(App* app);
+u32 readRect(App* app, u32 x, u32 y, u32 width, u32 height, u32 pixels);
+u32 restore(App* app);
+u32 selectDisplay(App* app, u32 board);
+u32 setState(App* app, u32 state, u32 value);
+u32 setTexture(App* app, u32 texture);
+u32 setVideoMode(App* app, u32 mode, u32 buffers, u32 auxiliary);
+u32 sync(App* app, u32 what);
+u32 tAlloc(App* app, u32 width, u32 height, u32 format, u32 palette,
                             u32 levels);
-std::optional<u32> tReset(App* app, ThreadState& ts);
-u32 tUpdate(App* app, ThreadState& ts, u32 texture, u32 texels, u32 palette);
-std::optional<u32> unlockWindow(App* app, ThreadState& ts, u32 lock);
-u32 window(App* app, ThreadState& ts, u32 buffer);
-std::optional<u32> writeRect(App* app, ThreadState& ts, u32 x, u32 y, u32 width, u32 height, u32 pixels);
+u32 tReset(App* app);
+u32 tUpdate(App* app, u32 texture, u32 texels, u32 palette);
+/* The port's pictures (port_thrash.cpp): an FSH shape made one texture of its
+ * own size in a THRASH record -- 0 for a kind it does not take; whether a shape
+ * is taken; new texels into a picture's record.
+ * With `blackClear` a 565 shape's black is see-through. */
+u32 pictureTexture(App* app, u32 shape, bool blackClear = false);
+bool pictureTaken(App* app, u32 shape);
+bool pictureUpdate(App* app, u32 record, u32 shape, bool blackClear);
+u32 unlockWindow(App* app, u32 lock);
+u32 window(App* app, u32 buffer);
+u32 writeRect(App* app, u32 x, u32 y, u32 width, u32 height, u32 pixels);
 
 }  // namespace driver
 }  // namespace port

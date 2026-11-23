@@ -1,47 +1,21 @@
 #include "native_frontend_tracks.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "game_settings.h"
+#include "menu_records.h"
+#include "native_ea_formats.h"
 #include "native_ea_memory.h"
 #include "native_frontend.h"
 #include "native_frontend_cars.h"
-#include "native_frontend_eab.h"
+#include "native_frontend_ealibrary.h"
+#include "port.h"
 #include "port_buttons.h"
 #include "port_shapes.h"
 #include "port_snd_play.h"
 #include "port_sound_speech.h"
+#include <cstdio>
 #include <iterator>
-#include "native_guest.h"
-
-namespace nfs3hp
-{
-namespace
-{
-
-/* A call through a pointer or to a function of the game's that has no typed core: Watcom's register
- * arguments (eax, edx, ebx, ecx in turn) and the stack words as `arguments` have them, through
- * guest::pointerCall; its eax, and Terminated when the game stopped in it. */
-nfs::u32 callAt(fe::Guest& guest, nfs::u32 target, const fe::Arguments& arguments = fe::Arguments())
-{
-    nfs::ThreadState& ts = guest.ts();
-    nfs::Args registers;
-    nfs::u32* const into[4] = { &registers.eax, &registers.edx, &registers.ebx, &registers.ecx };
-    for (std::size_t i = 0; i < arguments.registerCount; ++i)
-        *into[i] = arguments.registers[i];
-    const nfs::u32 esp = ts.sp;
-    for (std::size_t i = arguments.stackCount; i-- > 0;)
-    {
-        ts.sp -= 4;
-        guest.setDword(ts.sp, arguments.stack[i]);
-    }
-    const std::optional<nfs::u32> result = guest::pointerCall(guest.app(), ts, target, registers);
-    if (!result)
-        throw fe::Terminated();
-    ts.sp = esp;
-    return *result;
-}
-
-}  // namespace
-}  // namespace nfs3hp
+#include <string>
+#include "native_arena.h"
 
 /* The screens a race's track is chosen on, decompiled:
  *
@@ -51,35 +25,30 @@ nfs::u32 callAt(fe::Guest& guest, nfs::u32 target, const fe::Arguments& argument
  *   trkinfo    TRKINFO.MNU: the track's picture and map with its places named,
  *              and its description spoken once, in the game's language.
  *
- * location's every pass is the developer's recorder (sub_426b00, in
+ * location's every pass is the developer's recorder (0x426b00, in
  * native_frontend_cars.cpp with the cars').
  *
- * Plan step 5: each function a typed core in frontend::tracks (native_frontend_tracks.h), in a
- * frame of its own where the game's function has one (fe::Frame: what it calls runs at the stack
- * addresses it did), and a thunk under the game's name for the calls by address.  A core of
- * this file calls another as C++ (guest::direct), and the typed cores of other files too
- * (fe::direct); the rest of the game still by address. */
+ * Each function a typed C++ function in frontend::tracks (native_frontend_tracks.h), its handlers
+ * run through their IDs (menu_handlers_screens1.cpp).  It calls the other menu functions as C++. */
 namespace nfs3hp
 {
 
 namespace
 {
 
-using fe::Guest;
-using fe::GuestString;
+using fe::Arena;
+using fe::ArenaString;
 using fe::Item;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 using nfs::u32;
 
 constexpr nfs::u32 kNetworkConnected = 0x7a22e0;
-constexpr nfs::u32 kSprintf = 0x4df690;
 
 /* ---------------------------------------------------------------------------
  * location
  * ------------------------------------------------------------------------- */
 
-constexpr GuestString kLocationItems[] = {
+constexpr ArenaString kLocationItems[] = {
     { 0x538e68, "LOCATION_TRACKS_LIST" },    { 0x538e80, "LOCATION_LAPS_BUTTON" },
     { 0x538e98, "LOCATION_LAPS_CASCADE" },   { 0x538eb0, "LOCATION_DIR_BUTTON" },
     { 0x538ec4, "LOCATION_DIR_CASCADE" },    { 0x538edc, "LOCATION_MIR_BUTTON" },
@@ -90,28 +59,25 @@ constexpr GuestString kLocationItems[] = {
 
 }  // namespace
 
-/* sub_4487e0, location as it opens: everything greyed out in a series. */
-nfs::u32 frontend::tracks::locationEnter(App* app, ThreadState& ts, u32 menu)
+/* 0x4487e0, location as it opens: everything greyed out in a series. */
+nfs::u32 frontend::tracks::locationEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 24);
-    for (const GuestString& codelink : kLocationItems)
+    Arena arena(app);
+    for (const ArenaString& codelink : kLocationItems)
     {
-        if (Item item = fe::findItem(guest, menu, codelink))
+        if (Item item = fe::findItem(arena, menu, codelink))
         {
-            const std::uint32_t type = gameSettings(guest).raceType;
+            const std::uint32_t type = gameSettings(arena).raceType;
             item.setDisabled(type == 1 || type == 2);
         }
     }
     return 0;
 }
 
-/* sub_4487d0, location's every pass: the developer's recorder. */
-nfs::u32 frontend::tracks::locationFrame(App* app, ThreadState& ts)
+/* 0x4487d0, location's every pass: the developer's recorder. */
+nfs::u32 frontend::tracks::locationFrame(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 4);
-    fe::direct<0x426b00, frontend::cars::recordTrack>(app, ts, 0);  // its result is not read
+    frontend::cars::recordTrack(app);
     return 0;
 }
 
@@ -146,12 +112,9 @@ constexpr nfs::u32 kPlaceCentreY = 0x677d60;
 constexpr nfs::u32 kArtFolder = 0x7a31b4;
 constexpr nfs::u32 kDisplayFlags = 0x7a3a58;     // byte
 constexpr std::uint8_t kNoTranslucency = 0x02;
-constexpr nfs::u32 kMaskShape = 0x44;            // int16 of the mask's item: its texture
 
 // The game's.
-constexpr nfs::u32 kFindShapeFormat = 0x4ef270;  // eax the file, edx a name: the places'
 // The description, a stream.
-constexpr nfs::u32 kStartStream = 0x4c9240;      // eax a path
 constexpr std::uint32_t kDescriptionVolume = 0x33;
 constexpr nfs::u32 kSpeaking = 0x7dd838;
 constexpr nfs::u32 kStreamHandle = 0x7dd844;
@@ -160,11 +123,10 @@ constexpr nfs::u32 kStreamBuffer = 0x7dd84c;
 constexpr nfs::u32 kLanguageFolders[] = { 0x7a2b34, 0x7a2bb4, 0x7a2c34, 0x7a2cb4, 0x7a2d34, 0x7a2b34 };
 constexpr nfs::u32 kLanguageSpeakers = 0x560b34;
 
-constexpr GuestString kFlag{ 0x539a88, "flag" };
-constexpr GuestString kArtName{ 0x539a90, "%s%s.qfs" };
-constexpr GuestString kInfoMask{ 0x539a9c, "trkinfomask" };
-constexpr GuestString kMask{ 0x539aa8, "mask" };
-constexpr GuestString kDescriptionName{ 0x540348, "%s%s%02x" };
+constexpr ArenaString kFlag{ 0x539a88, "flag" };
+constexpr ArenaString kArtName{ 0x539a90, "%s%s.qfs" };
+constexpr ArenaString kInfoMask{ 0x539a9c, "trkinfomask" };
+constexpr ArenaString kMask{ 0x539aa8, "mask" };
 
 /* Half an int16, towards zero. */
 std::int32_t half(std::int32_t value)
@@ -172,212 +134,147 @@ std::int32_t half(std::int32_t value)
     return (value - (value >> 31)) >> 1;
 }
 
+/* sprintf's text of the format at `format` with `words`, made on the host (crt::host::format). */
+std::string formatted(App* app, nfs::u32 format, const arena::Words& words)
+{
+    std::string text = crt::host::format(app, format, words);
+    return text;
+}
+
+/* The game's 0x4c9240 (port::descriptionLoaded), the description bank at the host path `path` loaded.  Its
+ * eax. */
+nfs::u32 descriptionLoaded(App* app, const std::string& path)
+{
+    return nfs::u32(port::descriptionLoaded(app, path.c_str()));
+}
+
 }  // namespace
 
-/* sub_456200: the track's places on its map -- each one's shape, where it
+/* 0x456200: the track's places on its map -- each one's shape, where it
  * stands and its centre; none for the tracks past the first nine, nor for the
  * first in a network race. */
-nfs::u32 frontend::tracks::placeTrackPlaces(App* app, ThreadState& ts, u32 eax)
+nfs::u32 frontend::tracks::placeTrackPlaces(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 24 + 0x50);
-    const std::int32_t track = std::int32_t(gameSettings(guest).track);
-    if (track >= kTracksWithPlaces || (guest.dword(kNetworkConnected) != 0 && track == 0))
+    Arena arena(app);
+    const std::int32_t track = std::int32_t(gameSettings(arena).track);
+    if (track >= kTracksWithPlaces || (arena.dword(kNetworkConnected) != 0 && track == 0))
     {
         for (const nfs::u32 at : { 0x677d74u, 0x677d72u, 0x677d70u, 0x677d76u })
-            guest.setWord(at, 0);
-        return eax;
+            arena.setWord(at, 0);
+        return 0;
     }
-    const nfs::u32 name = guest.frame();   // char[0x50]
     for (nfs::u32 i = 0;; ++i)
     {
-        const nfs::u32 t = gameSettings(guest).track;
-        if (std::int32_t(i) >= std::int32_t(guest.dword(kTrackPlaceCounts + 4 * t)))
+        const nfs::u32 t = gameSettings(arena).track;
+        if (std::int32_t(i) >= std::int32_t(arena.dword(kTrackPlaceCounts + 4 * t)))
             return t;
-        fe::direct<kSprintf, watcom::clib::sprintf>(guest.app(), guest.ts(), name, guest.dword(kTrackPlaceNames + 16 * t + 4 * i), guest::Words({}));
-        const nfs::u32 shape = callAt(guest, kFindShapeFormat, fe::args({ guest.dword(kInfoArt), name }));
-        const nfs::u32 opaque = (guest.byte(kDisplayFlags) & kNoTranslucency) ? 0xffffffff : 0;
-        const auto texture = fe::direct<0x4d6390, port::shapes::artTexturesOf>(app, ts, ts.sp - 4, shape,
-                                                                               std::int32_t(opaque), 0);
-        guest.setWord(kPlaceShapes + 2 * i, std::uint16_t(*texture));
-        const nfs::u32 place = guest.dword(shape + 0xc);
+        const std::string name = formatted(app, arena.dword(kTrackPlaceNames + 16 * t + 4 * i), arena::Words({}));
+        const nfs::u32 shape = ea::host::shapeLocated(app, arena.dword(kInfoArt), name.c_str());
+        const nfs::u32 opaque = (arena.byte(kDisplayFlags) & kNoTranslucency) ? 0xffffffff : 0;
+        const auto texture = port::shapes::host::artTextures(app, shape, std::int32_t(opaque));
+        arena.setWord(kPlaceShapes + 2 * i, std::uint16_t(texture));
+        const nfs::u32 place = arena.dword(shape + 0xc);
         const std::int32_t x = std::int32_t(place << 20) >> 20;
         const std::int32_t y = std::int32_t(place << 4) >> 20;
-        guest.setWord(kPlaceX + 2 * i, std::uint16_t(x));
-        guest.setWord(kPlaceY + 2 * i, std::uint16_t(y));
-        guest.setWord(kPlaceCentreX + 2 * i, std::uint16_t(half(std::int16_t(guest.word(shape + 4))) + x));
-        guest.setWord(kPlaceCentreY + 2 * i, std::uint16_t(half(std::int16_t(guest.word(shape + 6))) + y));
+        arena.setWord(kPlaceX + 2 * i, std::uint16_t(x));
+        arena.setWord(kPlaceY + 2 * i, std::uint16_t(y));
+        arena.setWord(kPlaceCentreX + 2 * i, std::uint16_t(half(std::int16_t(arena.word(shape + 4))) + x));
+        arena.setWord(kPlaceCentreY + 2 * i, std::uint16_t(half(std::int16_t(arena.word(shape + 6))) + y));
     }
 }
 
-/* sub_4568d0, trkinfo as it opens: the track's art, its mask, its places. */
-nfs::u32 frontend::tracks::infoEnter(App* app, ThreadState& ts, u32 menu)
+/* 0x4568d0, trkinfo as it opens: the track's art, its mask, its places.  The art's name is made on
+ * the host. */
+nfs::u32 frontend::tracks::infoEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16 + 0x50);
-    guest.setDword(kSpeakDescription, 1);
-    guest.setDword(kInfoTrack, gameSettings(guest).track);
-    guest.setDword(kInfo818, 0);
-    guest.setDword(kInfo81c, 0);
-    guest.setDword(kInfoD78, 0);
-    guest.setWord(kFlagShape,
-                  std::uint16_t(*fe::direct<0x4d5db0, port::shapes::shapeNamed>(app, ts, ts.sp - 4, kFlag.address)));
-    const nfs::u32 name = guest.frame();   // char[0x50]
-    fe::direct<kSprintf, watcom::clib::sprintf>(guest.app(), guest.ts(), name, kArtName.address, guest::Words{kArtFolder, guest.dword(kTrackArtNames + 4 * gameSettings(guest).track)});
-    // The game's code hands it "trkinfomask" in edx too, which it does not read.
-    guest.setDword(kInfoArt,
-                   u32(*fe::direct<0x44ac90, port::buttons::shapesLoaded>(app, ts, ts.sp - 4, name, 0)));
-    if (Item mask = fe::findItem(guest, menu, kInfoMask))
+    Arena arena(app);
+    arena.setDword(kSpeakDescription, 1);
+    arena.setDword(kInfoTrack, gameSettings(arena).track);
+    arena.setDword(kInfo818, 0);
+    arena.setDword(kInfo81c, 0);
+    arena.setDword(kInfoD78, 0);
+    arena.setWord(kFlagShape, std::uint16_t(port::shapes::host::shapeNamed(app, kFlag.text)));
+    const std::string name = formatted(app, kArtName.address,
+                                       arena::Words{kArtFolder, arena.dword(kTrackArtNames + 4 * gameSettings(arena).track)});
+    // The game's code hands the loader "trkinfomask" in edx too, which it does not read.
+    arena.setDword(kInfoArt, u32(port::buttons::host::shapesLoaded(app, name.c_str())));
+    if (Item mask = fe::findItem(arena, menu, kInfoMask))
     {
         const nfs::u32 shape =
-            fe::direct<0x4ef1e0, frontend::eab::shapeFileFind>(app, ts, guest.dword(kInfoArt), kMask.address);
-        const auto texture =
-            fe::direct<0x4d6390, port::shapes::artTexturesOf>(app, ts, ts.sp - 4, shape, 0, 0);
-        guest.setWord(mask.address() + kMaskShape, std::uint16_t(*texture));
+            frontend::ealibrary::shapeFileFind(app, arena.dword(kInfoArt), kMask.address);
+        const auto texture = port::shapes::host::artTextures(app, shape, 0);
+        port::record<menu::ImageItem>(app, mask.address()).shape = std::int16_t(texture);
     }
-    const auto mapShape = fe::direct<0x456800, port::buttons::mapShape>(app, ts, ts.sp - 4, 0, 0);
-    guest.setWord(kInfoD90, std::uint16_t(*mapShape));
-    guest::direct<0x456200, placeTrackPlaces>(app, ts, 0);  // its result is not read
+    const auto mapShape = port::buttons::mapShape(app, 0, 0);
+    arena.setWord(kInfoD90, std::uint16_t(mapShape));
+    placeTrackPlaces(app);
     return 0;
 }
 
-/* sub_4c94e0: the track's description spoken, from the language's folder. */
-nfs::u32 frontend::tracks::speak(App* app, ThreadState& ts, u32 language, u32 track)
+/* 0x4c94e0: the track's description spoken, from the language's folder. */
+nfs::u32 frontend::tracks::speak(App* app, u32 language, u32 track)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16 + 0x200);
-    const nfs::u32 path = guest.frame();          // char[0x100]
-    const nfs::u32 folder = guest.frame() + 0x100;
-    const nfs::u32 shown = gameSettings(guest).language;
+    Arena arena(app);
+    // The language's folder, for the six there are; for any other the code leaves its buffer as it
+    // was: empty here.
+    std::string folder;
+    const nfs::u32 shown = gameSettings(arena).language;
     if (shown < std::size(kLanguageFolders))
-        guest.copyString(folder, kLanguageFolders[shown]);
-    const nfs::u32 speaker = guest.dword(kLanguageSpeakers + 4 * language);
-    fe::direct<kSprintf, watcom::clib::sprintf>(app, ts, path, kDescriptionName.address,
-                                                guest::Words{folder, speaker, track});
-    const nfs::u32 started = callAt(guest, kStartStream, fe::args({ path }));
+        folder = arena::text(app, kLanguageFolders[shown]);
+    const nfs::u32 speaker = arena.dword(kLanguageSpeakers + 4 * language);
+    // The path as sprintf's "%s%s%02x" makes it (kDescriptionName), on the host: the folder, the speaker's
+    // name, the track in two hex digits.
+    char number[16];
+    std::snprintf(number, sizeof number, "%02x", unsigned(track));
+    // (Every language's speaker is named in the exe's table: never a null name.)
+    const char* const speakerName = arena::text(app, speaker);
+    const std::string path = folder + (speakerName != nullptr ? speakerName : "") + number;
+    const nfs::u32 started = descriptionLoaded(app, path);
     if (started != 0)
-        guest.setDword(kSpeaking, 1);
+        arena.setDword(kSpeaking, 1);
     return started;
 }
 
-/* sub_456890, trkinfo on every pass: the description, once. */
-nfs::u32 frontend::tracks::infoFrame(App* app, ThreadState& ts)
+/* 0x456890, trkinfo on every pass: the description, once. */
+nfs::u32 frontend::tracks::infoFrame(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16);
-    if (guest.dword(kSpeakDescription) != 0)
+    Arena arena(app);
+    if (arena.dword(kSpeakDescription) != 0)
     {
-        guest.setDword(kSpeakDescription, 0);
-        guest::direct<0x4c94e0, speak>(app, ts, gameSettings(guest).language, gameSettings(guest).track);
-        fe::direct<0x4c95f0, port::descriptionStarted>(app, ts, ts.sp - 4, 0, kDescriptionVolume,
-                                                       gameSettings(guest).language);
+        arena.setDword(kSpeakDescription, 0);
+        speak(app, gameSettings(arena).language, gameSettings(arena).track);
+        port::descriptionStarted(app, 0, kDescriptionVolume,
+                                                       gameSettings(arena).language);
     }
     return 0;
 }
 
-/* sub_4c9590: the description stopped, if it is spoken. */
-nfs::u32 frontend::tracks::stopSpeaking(App* app, ThreadState& ts, u32 eax)
+/* 0x4c9590: the description stopped, if it is spoken. */
+nfs::u32 frontend::tracks::stopSpeaking(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16);
-    if (guest.dword(kSpeaking) == 0)
-        return eax;
-    fe::direct<0x4c9490, port::descriptionStopped>(app, ts, ts.sp - 4, eax);
-    // What the calls leave in eax, the last one's: the cores hand theirs back.
+    Arena arena(app);
+    if (arena.dword(kSpeaking) == 0)
+        return 0;
+    port::descriptionStopped(app);
+    // What the last call gave back.
     nfs::u32 left =
-        u32(*fe::direct<0x4e8c1c, port::removeEveryBank>(app, ts, ts.sp - 4, guest.dword(kStreamHandle)));
-    if (const nfs::u32 buffer = guest.dword(kStreamBuffer))
+        u32(port::removeEveryBank(app, std::int32_t(arena.dword(kStreamHandle))));
+    if (const nfs::u32 buffer = arena.dword(kStreamBuffer))
     {
         // The game's code hands it the edx the call before left, 0 in ebx and the buffer in ecx too,
         // which it does not read.
-        left = *fe::direct<0x4e1890, ea::purgeBlock>(app, ts, buffer);
-        guest.setDword(kStreamBuffer, 0);
+        left = ea::purgeBlock(app, buffer);
+        arena.setDword(kStreamBuffer, 0);
     }
-    guest.setDword(kSpeaking, 0);
+    arena.setDword(kSpeaking, 0);
     return left;
 }
 
-/* sub_456990, trkinfo as it closes: the description stopped. */
-nfs::u32 frontend::tracks::infoExit(App* app, ThreadState& ts)
+/* 0x456990, trkinfo as it closes: the description stopped. */
+nfs::u32 frontend::tracks::infoExit(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 4);
-    guest::direct<0x4c9590, stopSpeaking>(app, ts, 0);  // its result is not read
+    stopSpeaking(app);
     return 0;
 }
 
-namespace
-{
-
-const GuestString kLocationStrings[] = {
-    kLocationItems[0], kLocationItems[1], kLocationItems[2], kLocationItems[3],
-    kLocationItems[4], kLocationItems[5], kLocationItems[6], kLocationItems[7],
-    kLocationItems[8], kLocationItems[9], kLocationItems[10],
-};
-const GuestString kInfoEnterStrings[] = { kFlag, kArtName, kInfoMask, kMask };
-const GuestString kSpeakStrings[] = { kDescriptionName };
-
-}  // namespace
-
-nfs::u32 frontend::locationOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4487e0", 0, 0, kLocationStrings, std::size(kLocationStrings) };
-    const nfs::u32 menu = args.eax;
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return tracks::locationEnter(app, ts, menu); });
-}
-
-nfs::u32 frontend::locationOnFrame(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4487d0", 0, 0, nullptr, 0, 0 };
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return tracks::locationFrame(app, ts); });
-}
-
-nfs::u32 frontend::locationOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    // sub_4489e0: nothing to undo.
-    static fe::Site site{ "sub_4489e0", 0, 4, nullptr, 0, 0 };
-    return fe::runThunk(app, ts, args, site, [](Guest&) { return nfs::u32(0); });
-}
-
-nfs::u32 frontend::infoPlaceTrackPlaces(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_456200", 0, 0, nullptr, 0 };
-    const nfs::u32 eax = args.eax;
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return tracks::placeTrackPlaces(app, ts, eax); });
-}
-
-nfs::u32 frontend::infoOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4568d0", 0, 0, kInfoEnterStrings, std::size(kInfoEnterStrings),
-                          fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEdx };
-    const nfs::u32 menu = args.eax;
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return tracks::infoEnter(app, ts, menu); });
-}
-
-nfs::u32 frontend::infoOnFrame(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_456890", 0, 0, nullptr, 0, fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEdx };
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return tracks::infoFrame(app, ts); });
-}
-
-nfs::u32 frontend::infoOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_456990", 0, 0, nullptr, 0, 0 };
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return tracks::infoExit(app, ts); });
-}
-
-nfs::u32 frontend::infoSpeak(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4c94e0", 0, 0, kSpeakStrings, std::size(kSpeakStrings),
-                          fe::kRestoreEcx | fe::kRestoreEsi | fe::kRestoreEdi };
-    const nfs::u32 language = args.eax, track = args.edx;
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return tracks::speak(app, ts, language, track); });
-}
-
-nfs::u32 frontend::infoStopSpeaking(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4c9590", 0, 0, nullptr, 0, fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEsi };
-    const nfs::u32 eax = args.eax;
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return tracks::stopSpeaking(app, ts, eax); });
-}
 }

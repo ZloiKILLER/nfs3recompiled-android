@@ -48,7 +48,7 @@ final class LauncherSettings {
         GamePreferences.TOUCH_ENABLED, GamePreferences.TOUCH_MODE, GamePreferences.TOUCH_LAYOUT,
         GamePreferences.TOUCH_POINTER,
         GamePreferences.TOUCH_OPACITY, GamePreferences.TOUCH_SIZE,
-        GamePreferences.TOUCH_AUTO_HIDE, GamePreferences.TOUCH_EDGE,
+        GamePreferences.TOUCH_AUTO_HIDE, GamePreferences.TOUCH_EDGE, GamePreferences.TOUCH_NOTCH_SAFE,
         GamePreferences.TOUCH_HIDE_SECONDS,
         // Still read from a file exported before Force Feedback had a screen of its own.
         GamePreferences.TOUCH_VIBRATION,

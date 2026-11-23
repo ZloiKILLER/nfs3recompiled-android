@@ -4,28 +4,30 @@
 #include "native_ea_files.h"
 #include "native_ea_memory.h"
 #include "native_ea_support.h"
-#include "native_frontend_loada.h"
-#include "native_frontend_loopa.h"
-#include "native_frontend_menue.h"
-#include "native_frontend_misc.h"
+#include "native_frontend_raceloading.h"
+#include "native_frontend_gamesession.h"
+#include "native_frontend_menuwidgets.h"
+#include "native_frontend_menuscreens.h"
 #include "native_frontend_pause.h"
-#include "native_frontend_simd.h"
-#include "native_frontend_wata.h"
-#include "native_frontend_wina.h"
+#include "native_frontend_simcameras.h"
+#include "native_frontend_appfiles.h"
+#include "native_frontend_appwindow.h"
 #include "native_game.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "native_load_cardb.h"
 #include "native_load_saves.h"
 #include "native_load_track.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "port_snd_stream_calls.h"
 #include "port_text.h"
 #include "os_system.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <optional>
+#include <string>
 #include <type_traits>
 
 /* The files the game saves and loads, and EA's formats under its loaders.
@@ -67,20 +69,10 @@
  * a block written to a file whole; and the fixed-point sine and cosine
  * (0x10000 a turn, 16.16 results) from the quarter wave at 0x5672ac.
  *
- * Each is a typed function under a name of its own, with a thunk under
- * the game's name for the callers still on registers and the dispatch: it
- * leaves eax, and the registers the game's code does not keep, as that code
- * leaves them.  The typed functions other headers declare are called as C++
- * (guest::direct; the menus' files' through feCore), the registers loaded
- * as the code loads them for the call and eax after it as the call leaves it
- * (load, leaves); every other function of the game's is called by address,
- * its arguments in registers and on the guest's stack as the code hands them
- * (call); Windows' functions through their imports' slots.  A frame
- * whose address a callee is handed -- a path sprintf'd, a handle opened into,
- * a FILETIME -- or under which Error is called
- * stays on the guest's stack at the original's depth (GuestFrame,
- * asCalled).  savefileadr is called by address where this file's own code
- * calls it (the file's age compared goes through guest::direct). */
+ * Each is a typed function under a name of its own.  The typed functions
+ * other headers declare are called as C++ (the menus' files'),
+ * Is3DSoundAvailable (native_game.cpp's) among them.  A path sprintf'd, a handle opened into, a FILETIME are this
+ * file's own (std::string, C++ words), handed to the callees' host versions. */
 namespace nfs3hp
 {
 namespace load
@@ -89,10 +81,10 @@ namespace load
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
@@ -140,19 +132,15 @@ constexpr u32 kControllersKnown = 0x55b038;
 constexpr u32 kQuarterWave = 0x5672ac;
 // A random byte the game keeps, made with the seed.
 constexpr u32 kRandomByte = 0x57126b;
-// The game's functions, by address: those with no typed function, Error (its
-// va_list where the code has it) and savefileadr.  Every other is called as C++:
-// the other typed files' (a car's id made, its name, its index by id, the
-// controllers loaded, the frames' log written and read, the controls made
-// afresh, the random numbers seeded, a file there, loaded and loaded
-// quietly, a block's size, the game's memory, EA's handles opened, closed,
-// read and written, the directory, the runtime's, the language's
-// text, the tasks run), and the menus' (feCore).
-constexpr u32 kError = 0x401010, kIs3DSoundAvailable = 0x40faf0, kUnlink = 0x4e28a0;
-constexpr u32 kChmod = 0x4ee3c0, kSavefileadr = 0x4eeae0, kChdir = 0x4f0260;
+// The game's functions are called as C++: the other typed files' (a car's id
+// made, its name, its index by id, the controllers loaded, the frames' log
+// written and read, the controls made afresh, the random numbers seeded, a
+// file there, loaded and loaded quietly, a block's size, the game's memory,
+// EA's handles opened, closed, read and written, the directory, the
+// runtime's, the language's text, the tasks run, Error), and the menus'.
+// Is3DSoundAvailable (native_game.cpp's ea::threeDSoundAvailable), called as C++.
 
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 
 /* Where an Error is from, as the code sets it. */
 void where(App* app, u32 file, u32 function, u32 line)
@@ -162,167 +150,39 @@ void where(App* app, u32 file, u32 function, u32 line)
     put(app, kWhereLine, line);
 }
 
-/* The frame of a core whose callees see where it is -- handed its locals' addresses, or reading
- * the stack's words past theirs, or Error -- kept on the
- * guest's stack at the original's depth: `pushed` bytes of registers below the return address's
- * slot, then `bytes` of locals.  frame - n is the original's ebp - n. */
-class GuestFrame
-{
-public:
-    GuestFrame(ThreadState& ts, u32 pushed, u32 bytes) : ts_(ts), esp_(ts.sp), base_(ts.sp - pushed)
-    {
-        ts.sp = base_ - bytes;
-    }
-    ~GuestFrame() { ts_.sp = esp_; }
-    GuestFrame(const GuestFrame&) = delete;
-    GuestFrame& operator=(const GuestFrame&) = delete;
-    u32 operator-(u32 offset) const { return base_ - offset; }
-
-private:
-    ThreadState& ts_;
-    const u32 esp_;
-    const u32 base_;
-};
-
-/* A core of this file called as the game's code calls it: `handed` bytes of stack arguments and
- * the return address's slot below esp, its own frame below them. */
-template <typename Core>
-auto asCalled(ThreadState& ts, Core core, u32 handed = 0)
-{
-    ts.sp -= handed + 4;
-    const auto result = core();
-    ts.sp += handed + 4;
-    return result;
-}
-
-/* The runtime's unlink, chmod and chdir on a path (native_watcom.h); nothing when the game stopped. */
-std::optional<u32> unlinkFile(App* app, ThreadState& ts, u32 path)
-{
-    const u32 result = guest::direct<0x4e28a0, watcom::clib::unlink>(app, ts, path);
-    if (ts.terminate)
-        return std::nullopt;
-    return result;
-}
-
-std::optional<u32> chmodFile(App* app, ThreadState& ts, u32 path, u32 mode)
-{
-    const u32 result = guest::direct<0x4ee3c0, watcom::clib::chmod>(app, ts, path, mode);
-    if (ts.terminate)
-        return std::nullopt;
-    return result;
-}
-
-std::optional<u32> changeDirectory(App* app, ThreadState& ts, u32 path)
-{
-    const u32 result = guest::direct<0x4f0260, watcom::clib::chdir>(app, ts, path);
-    if (ts.terminate)
-        return std::nullopt;
-    return result;
-}
-
-/* A native_frontend_* file's typed core called as C++ (guest::direct): nothing (false) when the
- * game stopped in it (its calls into the game throw fe::Terminated).  Every register but eax is kept.  A u32 result is the eax the function leaves: eax set to it (in the
- * game too); after any other, eax spoilt there, so that code still reading what the callee left in
- * eax differs there. */
-template <u32 Address, auto Core, typename... Args>
-auto feCore(App* app, ThreadState& ts, Args... args)
-{
-    using Result = decltype(guest::direct<Address, Core>(app, ts, args...));
-    if constexpr (std::is_void_v<Result>)
-    {
-        try
-        {
-            guest::direct<Address, Core>(app, ts, args...);
-        }
-        catch (const fe::Terminated&)
-        {
-            return false;
-        }
-        return !ts.terminate;
-    }
-    else
-    {
-        try
-        {
-            const Result result = guest::direct<Address, Core>(app, ts, args...);
-            return ts.terminate ? std::optional<Result>() : std::optional<Result>(result);
-        }
-        catch (const fe::Terminated&)
-        {
-            return std::optional<Result>();
-        }
-    }
-}
-
-/* A typed core called as C++ where the code calls it by address: after it eax the core's result,
- * as the call left it (`leaves`) -- the code's result of the functions that end in it.  Nothing
- * when the game stopped. */
-std::optional<u32> leaves(const std::optional<u32>& result)
-{
-    return result;
-}
-
-// The same, `eax` (the register as the code has it, where a result is wanted) set to it.
-std::optional<u32> leaves(u32* eax, const std::optional<u32>& result)
-{
-    if (result && eax)
-        *eax = *result;
-    return result;
-}
-
-// A core's plain result, nothing when the game stopped in it.
-std::optional<u32> unlessStopped(ThreadState& ts, u32 result)
-{
-    if (ts.terminate)
-        return std::nullopt;
-    return result;
-}
-
-std::optional<u32> unlessStopped(ThreadState& ts, const port::Result& result)
-{
-    if (!result || ts.terminate)
-        return std::nullopt;
-    return u32(*result);
-}
-
 /* The words of `words` from the `first`'th on, as the formatted ones take the rest. */
-guest::Words wordsFrom(std::initializer_list<u32> words, std::size_t first)
+arena::Words wordsFrom(std::initializer_list<u32> words, std::size_t first)
 {
-    guest::Words rest({});
+    arena::Words rest({});
     std::size_t i = 0;
     for (const u32 word : words)
-        if (i++ >= first && rest.count < guest::Words::kMost)
+        if (i++ >= first && rest.count < arena::Words::kMost)
             rest.word[rest.count++] = word;
     return rest;
 }
 
-/* The language's text (port_text's 0x4d1850) of `id`, the registers as the code loads them for
- * the call.  Nothing when the game
- * stopped. */
-std::optional<u32> languageText(App* app, ThreadState& ts, u32 id, u32 edx, u32 ebx, u32 ecx, u32* eax = nullptr)
+/* The language's text (port_text's 0x4d1850) of `id`, `handed` the value the call is handed
+ * beside it. */
+u32 languageText(App* app, u32 id, u32 handed)
 {
-    return leaves(eax, unlessStopped(ts, guest::direct<0x4d1850, port::text::lineText>(
-                                              app, ts, ts.sp - 4, std::int32_t(id), edx)));
+    return port::text::lineText(app, std::int32_t(id), handed);
 }
 
-/* The tasks due run (the port's 0x4e7630) with 0, eax loaded with it as the code loads it.  False
- * when the game stopped. */
-bool runTasks(App* app, ThreadState& ts, u32* eax = nullptr)
+/* The tasks due run (the port's 0x4e7630) with 0. */
+void runTasks(App* app)
 {
-    return leaves(eax, unlessStopped(ts, guest::direct<0x4e7630, port::stream::runDueTasks>(app, ts, ts.sp - 4, 0u)))
-        .has_value();
+    port::stream::runDueTasks(app, 0u);
 }
 
 /* Error (0x401010, cdecl) from `function` of `file` at `line` -- where it is from set first --
- * its format and words handed.  False when the game stopped. */
-bool error(App* app, ThreadState& ts, u32 file, u32 function, u32 line, std::initializer_list<u32> words)
+ * its format and words handed. */
+void error(App* app, u32 file, u32 function, u32 line, std::initializer_list<u32> words)
 {
     where(app, file, function, line);
-    guest::Words rest({});
+    arena::Words rest({});
     for (const u32* word = words.begin() + 1; word < words.end(); ++word)
         rest.word[rest.count++] = *word;
-    guest::direct<0x401010, ea::error>(app, ts, *words.begin(), rest);
-    return !ts.terminate;
+    ea::error(app, *words.begin(), rest);
 }
 
 /* The big-endian number of `bytes` (2 to 4) at `address`. */
@@ -347,137 +207,107 @@ void copyText(App* app, u32 to, u32 from)
 {
     for (u32 i = 0;; ++i)
     {
-        const u8 c = byte(app, from + i);
-        putByte(app, to + i, c);
+        const u8 c = placeAt<u8>(app, from + i);  // either may be a player's name in the settings
+        placeAt<u8>(app, to + i) = c;
         if (c == 0)
             return;
     }
-}
-
-/* The registers the game's code keeps for its caller -- all but eax and
- * esp -- put back when the thunk is done. */
-class Kept
-{
-public:
-    explicit Kept(nfs::Args& args)
-        : args_(args), ebx_(args.ebx), ecx_(args.ecx), edx_(args.edx), esi_(args.esi), edi_(args.edi), ebp_(args.ebp)
-    {
-    }
-    ~Kept()
-    {
-        args_.ebx = ebx_;
-        args_.ecx = ecx_;
-        args_.edx = edx_;
-        args_.esi = esi_;
-        args_.edi = edi_;
-        args_.ebp = ebp_;
-    }
-    Kept(const Kept&) = delete;
-    Kept& operator=(const Kept&) = delete;
-
-private:
-    nfs::Args& args_;
-    const u32 ebx_, ecx_, edx_, esi_, edi_, ebp_;
-};
-
-/* A thunk's way out: eax the core's result, the return address popped;
- * nothing when the game stopped. */
-nfs::u32 returns(ThreadState& ts, nfs::Args& args, const std::optional<u32>& result)
-{
-    if (result)
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
 }
 
 // The flags loadFile and loadFileQuietly are handed here.
 constexpr u32 kLoadFlags = 0x10;
 
 /* fileExists (0x4e0e60): whether the file named `name` is there. */
-std::optional<bool> fileExists(App* app, ThreadState& ts, u32 name)
+bool fileExists(App* app, u32 name)
 {
-    return guest::direct<0x4e0e60, ea::fileThere>(app, ts, name);
+    return ea::fileThere(app, name);
+}
+
+bool fileExists(App* app, const char* name)
+{
+    return ea::host::fileThere(app, name);
 }
 
 /* loadFile (0x4e0ec0): the file named `name` loaded whole into a block, 0 if
  * it is not. */
-std::optional<u32> loadFile(App* app, ThreadState& ts, u32 name, u32 flags)
+u32 loadFile(App* app, u32 name, u32 flags)
 {
-    return guest::direct<0x4e0ec0, ea::loadWhole>(app, ts, name, flags);
+    return ea::loadWhole(app, name, flags);
+}
+
+u32 loadFile(App* app, const char* name, u32 flags)
+{
+    return ea::host::loadWhole(app, name, flags);
 }
 
 /* loadFileQuietly (0x4e0fe0): loadFile without the complaint at a missing file. */
-std::optional<u32> loadQuietly(App* app, ThreadState& ts, u32 name, u32 flags)
+u32 loadQuietly(App* app, const char* name, u32 flags)
 {
-    return guest::direct<0x4e0fe0, ea::loadQuietly>(app, ts, name, flags);
+    return ea::host::loadQuietly(app, name, flags);
 }
 
 /* The memory's block allocated (0x4e1620), named. */
-std::optional<u32> allocate(App* app, ThreadState& ts, u32 name, u32 bytes, u32 flags)
+u32 allocate(App* app, u32 name, u32 bytes, u32 flags)
 {
-    // edx and ebx as the code hands them, which the allocator keeps: the code's own after it.
-    return guest::direct<0x4e1620, ea::reserved>(app, ts, name, bytes, flags);
+    return ea::reserved(app, name, bytes, flags);
 }
 
 /* The memory's block freed (0x4e1890). */
-std::optional<u32> freeBlock(App* app, ThreadState& ts, u32 block)
+u32 freeBlock(App* app, u32 block)
 {
-    return guest::direct<0x4e1890, ea::purgeBlock>(app, ts, block);
+    return ea::purgeBlock(app, block);
 }
 
-/* The size asked for of the block `block` (0x4e15d0); nullopt when the game stopped. */
-std::optional<u32> blockSize(App* app, ThreadState& ts, u32 block)
+/* The size asked for of the block `block` (0x4e15d0). */
+u32 blockSize(App* app, u32 block)
 {
-    const u32 size = guest::direct<0x4e15d0, ea::askedSize>(app, ts, block);
-    if (ts.terminate)
-        return std::nullopt;
-    return size;
+    return ea::askedSize(app, block);
 }
 
 /* EA's closehandle (0x4e2da0): the handle `handle` closed. */
-std::optional<u32> closeHandle(App* app, ThreadState& ts, u32 handle)
+u32 closeHandle(App* app, u32 handle)
 {
-    return guest::direct<0x4e2da0, ea::closeChecked>(app, ts, handle);
+    return ea::closeChecked(app, handle);
 }
 
 /* EA's readhandle (0x4e2de0): `count` bytes of the handle `handle` read to `to`. */
-std::optional<u32> readHandle(App* app, ThreadState& ts, u32 handle, u32 to, u32 count)
+u32 readHandle(App* app, u32 handle, u32 to, u32 count)
 {
-    return guest::direct<0x4e2de0, ea::readChecked>(app, ts, handle, to, count);
+    return ea::readChecked(app, handle, to, count);
 }
 
 /* EA's openhandle (0x4e28d0): the file named `name` opened to read, its handle and the two words
- * the open gives to the three addresses. */
-std::optional<u32> openHandle(App* app, ThreadState& ts, u32 name, u32 handle, u32 where, u32 size)
+ * the open gives to the three. */
+u32 openHandle(App* app, const char* name, u32* handle, u32* where, u32* size)
 {
-    return guest::direct<0x4e28d0, ea::openToRead>(app, ts, name, handle, where, size);
+    return ea::host::openedToRead(app, name, handle, where, size);
 }
 
 /* savefileadr (0x4eeae0): `count` bytes at `bytes` written to the file named `name`; how many
  * back. */
-std::optional<u32> saveFile(App* app, ThreadState& ts, u32 name, u32 bytes, u32 count)
+u32 saveFile(App* app, u32 name, u32 bytes, u32 count)
 {
-    return guest::direct<0x4eeae0, load::blockSaved>(app, ts, name, bytes, count);
+    return load::blockSaved(app, name, bytes, count);
 }
 
-/* strcmp (0x4ee310): the strings at `a` and `b` compared, 0 alike. */
-std::optional<u32> compareText(App* app, ThreadState& ts, u32 a, u32 b, u32* eax = nullptr)
+u32 saveFile(App* app, const char* name, u32 bytes, u32 count)
 {
-    return leaves(eax, unlessStopped(ts, guest::direct<0x4ee310, watcom::clib::strcmp>(app, ts, a, b)));
+    return load::host::blockSaved(app, name, bytes, count);
 }
 
 /* sprintf (0x4df690, cdecl): its words, the buffer first. */
-bool print(App* app, ThreadState& ts, std::initializer_list<u32> words, u32* eax = nullptr)
+void print(App* app, std::initializer_list<u32> words)
 {
     const u32* const word = words.begin();
-    const u32 printed = guest::direct<0x4df690, watcom::clib::sprintf>(app, ts, word[0], word[1], wordsFrom(words, 2));
-    if (ts.terminate)
-        return false;
-    if (eax)
-        *eax = printed;
-    return true;
+    crt::sprintf(app, word[0], word[1], wordsFrom(words, 2));
+}
+
+/* sprintf (0x4df690) into a buffer of this file's own: the text of `format` with `words` (the
+ * arguments after the buffer and the format). */
+std::string printed(App* app, u32 format, std::initializer_list<u32> words)
+{
+    std::string text = crt::host::format(app, format, wordsFrom(words, 0));
+    return text;
 }
 
 // The kinds of race a replay may be of, and the language's text naming each
@@ -492,156 +322,107 @@ constexpr u32 kTrackTexts = 0x66, kLapsText = 5, kLastTrack = 8, kReplayCarBytes
  * (0 to 8) and kind of race are known and it checks out (0x478090,
  * 0x478100), its track's name, its laps, its kind of race and its player's
  * car's name printed into the screen's four lines (0x558d0c on); then freed.
- * What free leaves in eax back -- or fileExists' or loadFileQuietly's 0;
- * nullopt when the game stopped. */
-std::optional<u32> showReplayInfo(App* app, ThreadState& ts, u32 name)
+ * What free gives back -- or fileExists' or loadFileQuietly's 0;
+ *. */
+u32 showReplayInfo(App* app, const char* given)
 {
     // sprintf's words past those handed are the frame's: the caller's
     // registers the thunk keeps where the code pushes them.
-    const GuestFrame frame(ts, 0x18, 0);
-    if (byte(app, name) == 0)
-        copyText(app, name, kReplayName);
-    const std::optional<bool> there = fileExists(app, ts, name);
+    const char* const name = given[0] == 0 ? arena::text(app, kReplayName) : given;
+    const bool there = fileExists(app, name);
     if (!there)
-        return std::nullopt;
-    if (!*there)
         return 0;
-    const std::optional<u32> replay = loadQuietly(app, ts, name, kLoadFlags);
-    if (!replay || *replay == 0)
+    const u32 replay = loadQuietly(app, name, kLoadFlags);
+    if (replay == 0)
         return replay;
-    const s32 track = s32(at(app, *replay + kReplayTrack));
-    const u32 kind = at(app, *replay + kReplayKind);
+    const s32 track = s32(at(app, replay + kReplayTrack));
+    const u32 kind = at(app, replay + kReplayKind);
     const u32 kindText = kind < kRaceKinds ? kKindTexts[kind] : 0xffffffff;
     if (track <= s32(kLastTrack) && track >= 0 && s32(kindText) > 0)
     {
-        const std::optional<u32> valid = leaves(feCore<0x478090, frontend::loada::savedResolvePlayers>(app, ts, *replay));
-        if (!valid)
-            return std::nullopt;
-        if (*valid != 0)
+        const u32 valid = frontend::raceloading::savedResolvePlayers(app, replay);
+        if (valid != 0)
         {
-            const std::optional<u32> checked = leaves(feCore<0x478100, frontend::loada::savedResolveEntries>(app, ts, *replay));
-            if (!checked)
-                return std::nullopt;
-            if (*checked != 0)
+            const u32 checked = frontend::raceloading::savedResolveEntries(app, replay);
+            if (checked != 0)
             {
-                const u32 player = at(app, *replay + kReplayPlayer);
-                const u32 car = at(app, *replay + player * kReplayCarBytes + kReplayCars);
-                // The language's text: the replay, the car and the kind's text, as the code has them there.
-                const auto text = [&](u32 id) { return languageText(app, ts, id, *replay, car, kindText); };
-                const std::optional<u32> trackName = text(u32(track) + kTrackTexts);
-                if (!trackName || !print(app, ts, {kReplayTrackLine, kPercentS, *trackName}))
-                    return std::nullopt;
-                const std::optional<u32> laps = text(kLapsText);
-                if (!laps || !print(app, ts, {kReplayLapsLine, kLapsFormat, at(app, *replay + kReplayLaps), *laps}))
-                    return std::nullopt;
-                const std::optional<u32> kindName = text(kindText);
-                if (!kindName || !print(app, ts, {kReplayKindLine, kPercentS, *kindName}))
-                    return std::nullopt;
-                const std::optional<u32> carName = guest::direct<0x439250, nameOf>(app, ts, car);
-                if (!carName || !print(app, ts, {kReplayCarLine, kPercentS, *carName}))
-                    return std::nullopt;
+                const u32 player = at(app, replay + kReplayPlayer);
+                const u32 car = at(app, replay + player * kReplayCarBytes + kReplayCars);
+                // The language's text, the replay handed beside the line.
+                const auto text = [&](u32 id) { return languageText(app, id, replay); };
+                const u32 trackName = text(u32(track) + kTrackTexts);
+                print(app, {kReplayTrackLine, kPercentS, trackName});
+                const u32 laps = text(kLapsText);
+                print(app, {kReplayLapsLine, kLapsFormat, at(app, replay + kReplayLaps), laps});
+                const u32 kindName = text(kindText);
+                print(app, {kReplayKindLine, kPercentS, kindName});
+                const u32 carName = nameOf(app, car);
+                print(app, {kReplayCarLine, kPercentS, carName});
             }
         }
     }
-    return freeBlock(app, ts, *replay);
+    return freeBlock(app, replay);
 }
 
 /* A file kept in the replays' folder: `from` (fileExists, loadFile) written
- * as "<the replays' folder><name>.<extension>" (sprintf'd into the frame;
- * savefileadr) and freed.  1 if it was there, else what fileExists or
- * loadFile gave; nullopt when the game stopped. */
-std::optional<u32> keepAs(App* app, ThreadState& ts, u32 name, u32 extension, u32 from)
+ * as "<the replays' folder><name>.<extension>" (sprintf'd; savefileadr) and
+ * freed.  1 if it was there, else what fileExists or loadFile gave. */
+u32 keepAs(App* app, u32 name, u32 extension, u32 from)
 {
-    const GuestFrame frame(ts, 0x10, 0x100);
-    const u32 path = frame - 0x100;
-    if (!print(app, ts, {path, kKeptFormat, kReplayFolder, name, extension}))
-        return std::nullopt;
-    const std::optional<bool> there = fileExists(app, ts, from);
+    const std::string path = printed(app, kKeptFormat, {kReplayFolder, name, extension});
+    const bool there = fileExists(app, from);
     if (!there)
-        return std::nullopt;
-    if (!*there)
         return 0;
-    const std::optional<u32> block = loadFile(app, ts, from, kLoadFlags);
-    if (!block || *block == 0)
+    const u32 block = loadFile(app, from, kLoadFlags);
+    if (block == 0)
         return block;
-    const std::optional<u32> size = blockSize(app, ts, *block);
-    if (!size || !saveFile(app, ts, path, *block, *size) || !freeBlock(app, ts, *block))
-        return std::nullopt;
+    const u32 size = blockSize(app, block);
+    saveFile(app, path.c_str(), block, size);
+    freeBlock(app, block);
     return 1;
 }
 
-bool saveSettings(App* app, ThreadState& ts, u32& eax);
+u32 saveSettings(App* app);
 
 /* A replay picked from the list made the race's replay and loaded: an empty
  * name is the last race's (replay.rp3 itself); another file's loaded whole
  * (loadFileQuietly), replay.rp3 deleted and written anew from it
  * (savefileadr).  Then config.dat saved (saveSettings) and the replay loaded
- * (0x4bcb00).  1 if it was; nullopt when the game stopped. */
-std::optional<u32> loadKept(App* app, ThreadState& ts, u32 name)
+ * (0x4bcb00).  1 if it was. */
+u32 loadKept(App* app, const char* name)
 {
-    const GuestFrame frame(ts, 0x14, 0);
-    if (byte(app, name) != 0)
+    if (name[0] != 0)
     {
-        const std::optional<u32> replay = loadQuietly(app, ts, name, kLoadFlags);
-        if (!replay)
-            return std::nullopt;
-        if (*replay == 0)
+        const u32 replay = loadQuietly(app, name, kLoadFlags);
+        if (replay == 0)
             return 0;
-        if (!unlinkFile(app, ts, kReplayName))
-            return std::nullopt;
-        const std::optional<u32> size = blockSize(app, ts, *replay);
-        if (!size)
-            return std::nullopt;
-        const std::optional<u32> written = saveFile(app, ts, kReplayName, *replay, *size);
-        if (!written || !freeBlock(app, ts, *replay))
-            return std::nullopt;
-        if (*written == 0)
+        crt::unlink(app, kReplayName);
+        const u32 size = blockSize(app, replay);
+        const u32 written = saveFile(app, kReplayName, replay, size);
+        freeBlock(app, replay);
+        if (written == 0)
             return 0;
     }
-    u32 eaxLeft = 0;
-    if (!asCalled(ts, [&] { return saveSettings(app, ts, eaxLeft); }))
-        return std::nullopt;
-    const std::optional<u32> loaded = leaves(feCore<0x4bcb00, frontend::loada::readReplayKeepingSettings>(app, ts));
-    if (!loaded)
-        return std::nullopt;
-    return *loaded != 0 ? 1 : 0;
+    saveSettings(app);
+    const u32 loaded = frontend::raceloading::readReplayKeepingSettings(app);
+    return loaded != 0 ? 1 : 0;
 }
 
 }  // namespace
 
-/* 0x446060: showReplayInfo of the name eax. */
-nfs::u32 readReplayInfo(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept(args);
-    // The caller's edi and ebp where the code pushes them, under the four it
-    // keeps above.
-    put(app, ts.sp - 0x14, args.edi);
-    put(app, ts.sp - 0x18, args.ebp);
-    return returns(ts, args, showReplayInfo(app, ts, args.eax));
-}
-
-/* 0x446780: the ghost (ghost.gst) kept as "<name eax>.gst" in the replays'
+/* 0x446780: the ghost (ghost.gst) kept as "<name>.gst" in the replays'
  * folder (keepAs).  Called through the menus' table at 0x447a30. */
-nfs::u32 saveGhostAs(App* app, ThreadState& ts, nfs::Args& args)
+u32 ghostKeptAs(App* app, u32 name)
 {
-    const Kept kept(args);
-    return returns(ts, args, keepAs(app, ts, args.eax, kGhostExtension, kGhostName));
+    return keepAs(app, name, kGhostExtension, kGhostName);
 }
 
-/* 0x446990: loadKept of the name eax. */
-nfs::u32 loadKeptReplay(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept(args);
-    return returns(ts, args, loadKept(app, ts, args.eax));
-}
-
-/* 0x446a10: the last race's replay (replay.rp3) kept as "<name eax>.rp3" in
+/* 0x446a10: the last race's replay (replay.rp3) kept as "<name>.rp3" in
  * the replays' folder (keepAs).  Called through the menus' table at
  * 0x447a30. */
-nfs::u32 saveReplayAs(App* app, ThreadState& ts, nfs::Args& args)
+u32 replayKeptAs(App* app, u32 name)
 {
-    const Kept kept(args);
-    return returns(ts, args, keepAs(app, ts, args.eax, kReplayExtension, kReplayName));
+    return keepAs(app, name, kReplayExtension, kReplayName);
 }
 
 namespace
@@ -652,7 +433,7 @@ namespace
 constexpr u32 kListCount = 0x48, kListChosen = 0x4c, kListBlock = 0x70, kLastRaceText = 0x143;
 
 /* The name at `name` cut at its first '.' -- with none, byte 0 of the
- * guest's memory cleared instead, as the code does. */
+ * arena's memory cleared instead, as the code does. */
 void cutAtDot(App* app, u32 name)
 {
     u32 dot = name;
@@ -672,30 +453,22 @@ void cutAtDot(App* app, u32 name)
  * `extension` in the replays' folder: its block made anew (200 entries of
  * 8 bytes -- a name's address and a byte -- then the names), the last
  * race's first ("rp3" and replay.rp3 there: the language's text 0x143), then
- * each file found (findfirst on "*.<extension>" sprintf'd into the frame,
- * findnext; its name cut at its '.') while there is room; the count and the
- * one chosen kept within it.  The directory (kept in the frame) as it was
- * after: what chdir leaves in eax back, nullopt when the game stopped. */
-std::optional<u32> listReplayFiles(App* app, ThreadState& ts, u32 list, u32 extension)
+ * each file found (findfirst on "*.<extension>" sprintf'd, findnext; its
+ * name cut at its '.') while there is room; the count and the one chosen
+ * kept within it.  The directory as it was after: what chdir gives back. */
+u32 listReplayFiles(App* app, u32 list, u32 extension)
 {
-    const GuestFrame frame(ts, 0x14, 0x220);
-    const u32 directory = frame - 0x220, pattern = frame - 0x20, namesEndKept = frame - 0x14;
     const u32 old = at(app, list + kListBlock);
     if (old != 0)
     {
-        if (!freeBlock(app, ts, old))
-            return std::nullopt;
+        freeBlock(app, old);
         put(app, list + kListBlock, 0);
     }
     put(app, list + kListCount, kListEntries);
-    const std::optional<u32> block = allocate(app, ts, kNoName, kListBytes, 0);
-    if (!block)
-        return std::nullopt;
-    put(app, list + kListBlock, *block);
+    const u32 block = allocate(app, kNoName, kListBytes, 0);
+    put(app, list + kListBlock, block);
     const u32 entriesEnd = at(app, list + kListCount) * 8 + at(app, list + kListBlock);
     const u32 namesEnd = entriesEnd + kListNamesEnd;
-    // Kept in the frame above the pattern, as the code keeps it.
-    put(app, namesEndKept, namesEnd);
     u32 name = entriesEnd + 8;
     u32 count = 0;
     // The count'th entry: the name's address, and its byte cleared.
@@ -703,57 +476,46 @@ std::optional<u32> listReplayFiles(App* app, ThreadState& ts, u32 list, u32 exte
         put(app, at(app, list + kListBlock) + count * 8, name);
         putByte(app, at(app, list + kListBlock) + count * 8 + 4, 0);
     };
-    const std::optional<u32> other = compareText(app, ts, extension, kReplayExtension);
-    if (!other)
-        return std::nullopt;
-    if (*other == 0)
+    const u32 other = crt::strcmp(app, extension, kReplayExtension);
+    if (other == 0)
     {
-        const std::optional<bool> there = fileExists(app, ts, kReplayName);
-        if (!there)
-            return std::nullopt;
-        if (*there)
+        const bool there = fileExists(app, kReplayName);
+        if (there)
         {
-            // The language's text, as the code has the registers there.
-            const auto lastRace = [&] { return languageText(app, ts, kLastRaceText, kReplayExtension, name, 0); };
-            const std::optional<u32> text = lastRace();
-            if (!text)
-                return std::nullopt;
-            copyText(app, name, *text);
+            // The language's text of the last race's entry.
+            const auto lastRace = [&] { return languageText(app, kLastRaceText, kReplayExtension); };
+            const u32 text = lastRace();
+            copyText(app, name, text);
             enter();
-            const std::optional<u32> again = lastRace();
-            if (!again)
-                return std::nullopt;
-            name += lengthOf(app, *again) + 1;
+            const u32 again = lastRace();
+            name += lengthOf(app, again) + 1;
             count = 1;
         }
     }
-    if (!guest::direct<0x4e33a0, ea::currentDirectory>(app, ts, directory) || !changeDirectory(app, ts, kReplayFolder)
-        || !print(app, ts, {pattern, kAllOfKind, extension}))
-        return std::nullopt;
-    std::optional<u32> found = leaves(feCore<0x4f0330, frontend::wata::findFirstFile>(app, ts, pattern));
-    if (!found)
-        return std::nullopt;
-    if (*found != 0)
+    std::string directory;
+    ea::host::currentDirectory(app, directory);
+    crt::chdir(app, kReplayFolder);
+    const std::string pattern = printed(app, kAllOfKind, {extension});
+    u32 found = frontend::appfiles::host::findFirstFile(app, pattern.c_str());
+    if (found != 0)
     {
         enter();
-        cutAtDot(app, *found);
-        copyText(app, name, *found);
+        cutAtDot(app, found);
+        copyText(app, name, found);
         for (;;)
         {
-            name += lengthOf(app, *found) + 1;
+            name += lengthOf(app, found) + 1;
             ++count;
             if (s32(count) >= s32(kListEntries))
                 break;
-            found = leaves(feCore<0x4f0280, frontend::wata::findNextFile>(app, ts));
-            if (!found)
-                return std::nullopt;
-            if (*found == 0)
+            found = frontend::appfiles::findNextFile(app);
+            if (found == 0)
                 break;
             enter();
-            cutAtDot(app, *found);
-            if (name + lengthOf(app, *found) >= namesEnd)
+            cutAtDot(app, found);
+            if (name + lengthOf(app, found) >= namesEnd)
                 break;
-            copyText(app, name, *found);
+            copyText(app, name, found);
         }
     }
     put(app, list + kListCount, count);
@@ -766,26 +528,10 @@ std::optional<u32> listReplayFiles(App* app, ThreadState& ts, u32 list, u32 exte
     }
     else
         put(app, list + kListChosen, 0);
-    return changeDirectory(app, ts, directory);
+    return crt::host::chdir(app, directory.c_str());
 }
 
 }  // namespace
-
-/* 0x4475a0: listReplayFiles of the menu's record eax, the extension edx;
- * edx left the record, as the code leaves it. */
-nfs::u32 listReplays(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 ebx = args.ebx, ecx = args.ecx, list = args.eax;
-    const std::optional<u32> left = listReplayFiles(app, ts, list, args.edx);
-    if (!left)
-        return args.eax;
-    args.eax = *left;
-    args.ebx = ebx;
-    args.ecx = ecx;
-    args.edx = list;
-    ts.sp += 4;
-    return args.eax;
-}
 
 namespace
 {
@@ -794,111 +540,58 @@ namespace
 // records.dat writable (S_IREAD | S_IWRITE).
 constexpr u32 kRecordsFirstAt = 0x16e0, kRecordsSecondAt = 4, kWritable = 0x180;
 
-/* records.dat ("<[0x7a2fb4]>records.dat", sprintf'd into the frame)
- * loaded, if it is not already ([0x559408]): kept if its first word is the
- * version (0x10), else freed; none there, a table made empty (0x4197c bytes,
- * the version first).  Its two parts' addresses to 0x55940c and 0x559410.
- * False when the game stopped. */
-bool loadRecordsTable(App* app, ThreadState& ts)
+/* records.dat ("<[0x7a2fb4]>records.dat", sprintf'd) loaded, if it is not
+ * already ([0x559408]): kept if its first word is the version (0x10), else
+ * freed; none there, a table made empty (0x4197c bytes, the version first).
+ * Its two parts' addresses to 0x55940c and 0x559410. */
+void loadRecordsTable(App* app)
 {
     if (at(app, kRecords) != 0)
-        return true;
-    const GuestFrame frame(ts, 0x10, 0x100);
-    const u32 path = frame - 0x100;
-    if (!print(app, ts, {path, kRecordsFormat, kRecordsFolder}))
-        return false;
-    const std::optional<bool> there = fileExists(app, ts, path);
-    if (!there)
-        return false;
-    if (*there)
+        return;
+    const std::string path = printed(app, kRecordsFormat, {kRecordsFolder});
+    const bool there = fileExists(app, path.c_str());
+    if (there)
     {
-        // Loaded with flags 0: the code hands loadFile the table's address it
-        // found 0 in edx.
-        const std::optional<u32> table = loadFile(app, ts, path, 0);
-        if (!table)
-            return false;
-        const u32 version = at(app, *table);
-        put(app, kRecords, *table);
+        // Loaded with flags 0.
+        const u32 table = loadFile(app, path.c_str(), 0);
+        const u32 version = at(app, table);
+        put(app, kRecords, table);
         if (version != kRecordsVersion)
         {
-            if (!freeBlock(app, ts, *table))
-                return false;
+            freeBlock(app, table);
             put(app, kRecords, 0);
         }
     }
     if (at(app, kRecords) == 0)
     {
-        const std::optional<u32> table = allocate(app, ts, kRecordsBlockName, kRecordsBytes, 0);
-        if (!table)
-            return false;
-        put(app, kRecords, *table);
-        guest::direct<0x4e070c, ea::clearBytes>(app, ts, *table, kRecordsBytes);
-        if (ts.terminate)
-            return false;
+        const u32 table = allocate(app, kRecordsBlockName, kRecordsBytes, 0);
+        put(app, kRecords, table);
+        ea::clearBytes(app, table, kRecordsBytes);
         put(app, at(app, kRecords), kRecordsVersion);
     }
     const u32 table = at(app, kRecords);
     put(app, kRecordsFirst, table + kRecordsFirstAt);
     put(app, kRecordsSecond, table + kRecordsSecondAt);
-    return true;
 }
 
-/* The records' table, if loaded, saved as records.dat (sprintf'd into the
- * frame; made writable first if it is there; savefileadr) and freed.  What
- * its last call leaves in eax is the code's result.  False when the game
- * stopped. */
-bool saveRecordsTable(App* app, ThreadState& ts, u32& eax)
+/* The records' table, if loaded, saved as records.dat (sprintf'd; made
+ * writable first if it is there; savefileadr) and freed.  The length of the
+ * path printed (0 when no table was loaded). */
+u32 saveRecordsTable(App* app)
 {
     if (at(app, kRecords) == 0)
-        return true;
-    const GuestFrame frame(ts, 0x10, 0x100);
-    const u32 path = frame - 0x100;
-    if (!print(app, ts, {path, kRecordsFormat, kRecordsFolder}, &eax))
-        return false;
-    const std::optional<bool> there = fileExists(app, ts, path);
-    if (!there || (*there && !chmodFile(app, ts, path, kWritable)))
-        return false;
-    if (!saveFile(app, ts, path, at(app, kRecords), kRecordsBytes) || !freeBlock(app, ts, at(app, kRecords)))
-        return false;
+        return 0;
+    const std::string path = printed(app, kRecordsFormat, {kRecordsFolder});
+    const bool there = fileExists(app, path.c_str());
+    if (there)
+        crt::host::chmod(app, path.c_str(), kWritable);
+    saveFile(app, path.c_str(), at(app, kRecords), kRecordsBytes);
+    freeBlock(app, at(app, kRecords));
     put(app, kRecords, 0);
-    return true;
+    return u32(path.size());
 }
 
 }  // namespace
-
-/* 0x44f510: loadRecordsTable; eax the second part's address where it loaded
- * them, as it was where they were. */
-nfs::u32 loadRecords(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept(args);
-    const bool loaded = at(app, kRecords) != 0;
-    if (!loadRecordsTable(app, ts))
-        return args.eax;
-    if (!loaded)
-        args.eax = at(app, kRecordsSecond);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x44f5f0: saveRecordsTable. */
-nfs::u32 saveRecords(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept(args);
-    u32 eax = args.eax;
-    if (saveRecordsTable(app, ts, eax))
-        ts.sp += 4;
-    args.eax = eax;
-    return args.eax;
-}
-
-/* 0x472230: the language checked against the game's mode eax -- an empty
- * function, its body compiled away: it compares the language with 1 and 2
- * and eax with 1, and does nothing.  defaultConfig's call of it is gone. */
-nfs::u32 languageStub(App*, ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    return args.eax;
-}
 
 namespace
 {
@@ -908,15 +601,13 @@ constexpr u32 kLanguages = 6;
 /* The language ([0x6fbb4c]) from its name at 0x7a2634 -- english, german,
  * french, spanish, italian, swedish (the names 8 bytes apart at 0x53afd8): 0
  * to 5 -- left as it is for another name.  The last strcmp's difference back. */
-std::optional<u32> pickLanguage(App* app, ThreadState& ts, u32* eax = nullptr)
+u32 pickLanguage(App* app)
 {
     u32 difference = 0;
     for (u32 language = 0; language < kLanguages; ++language)
     {
-        const std::optional<u32> d = compareText(app, ts, kLanguageNames + 8 * language, kLanguageName, eax);
-        if (!d)
-            return std::nullopt;
-        difference = *d;
+        const u32 d = crt::strcmp(app, kLanguageNames + 8 * language, kLanguageName);
+        difference = d;
         if (difference == 0)
             gameSettings(app).language = language;
     }
@@ -938,27 +629,6 @@ u32 cameraViewsFromChosen(App* app)
 }
 
 }  // namespace
-
-/* 0x472250: pickLanguage; eax the last strcmp's. */
-nfs::u32 setLanguage(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 edx = args.edx;
-    const std::optional<u32> difference = pickLanguage(app, ts);
-    if (!difference)
-        return args.eax;
-    args.eax = *difference;
-    args.edx = edx;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x472300: cameraViewsFromChosen; eax the last. */
-nfs::u32 setCameraViews(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = cameraViewsFromChosen(app);
-    ts.sp += 4;
-    return args.eax;
-}
 
 namespace
 {
@@ -989,23 +659,18 @@ u32 lowHalf(u32 word)
  * the two players' colours and tuning, the controls (0x4904f0, each player),
  * and what a demo's command line sets; the controls' menus told (0x485880).
  * With the port's change of the port's track detail change in it: View Distance
- * starts Full.  What its last call leaves in eax is the code's result.  False
- * when the game stopped. */
-bool makeDefaultSettings(App* app, ThreadState& ts, u32& eax)
+ * starts Full. */
+void makeDefaultSettings(App* app)
 {
     // At the code's depth: Error, which a callee may raise, sees where.
-    const GuestFrame frame(ts, 0x18, 0);
     GameSettings& settings = gameSettings(app);
-    if (!leaves(&eax, unlessStopped(ts, guest::direct<0x4e0640, watcom::clib::memset>(
-                                            app, ts, SETTINGS_ADDRESS(fileSize), 0u, kConfigBytes))))
-        return false;
+    crt::memset(
+                                            app, SETTINGS_ADDRESS(fileSize), 0u, kConfigBytes);
     settings.fileSize = kConfigBytes;
-    put(app, SETTINGS_ADDRESS(fileSize) + 4, at(app, kDefaultHead));
-    put(app, SETTINGS_ADDRESS(fileSize) + 8, at(app, kDefaultHead + 4));
-    const std::optional<u32> seed = leaves(&eax, feCore<0x4b56d0, frontend::wina::tickCount>(app, ts));
-    if (!seed)
-        return false;
-    settings.raceSeed = *seed;
+    settings.defaultsStamp[0] = at(app, kDefaultHead);
+    settings.defaultsStamp[1] = at(app, kDefaultHead + 4);
+    const u32 seed = frontend::appwindow::tickCount(app);
+    settings.raceSeed = seed;
     settings.unlockedAll = 0;
     settings.unlockedCars = 0;
     settings.replayMode = 0;
@@ -1016,10 +681,8 @@ bool makeDefaultSettings(App* app, ThreadState& ts, u32& eax)
     const u32 track = lowHalf(settings.track);
     settings.cameraViewsChosen[3] = 0;
     settings.cameraViewsChosen[1] = 2;
-    const std::optional<u32> width = leaves(&eax, feCore<0x4cef00, frontend::misc::recordsHolder>(app, ts, track));
-    if (!width)
-        return false;
-    settings.recordsHolder = lowHalf(*width);
+    const u32 width = frontend::menuscreens::recordsHolder(app, track);
+    settings.recordsHolder = lowHalf(width);
     cameraViewsFromChosen(app);
     settings.laps = 2;
     settings.backwards = 0;
@@ -1034,31 +697,22 @@ bool makeDefaultSettings(App* app, ThreadState& ts, u32& eax)
     const u32 laps = lowHalf(settings.laps);
     settings.unknown19ac = 1;
     settings.pursuitOption = 1;
-    const std::optional<u32> depth = leaves(&eax, feCore<0x4cf160, frontend::menue::lapsToOption>(app, ts, laps));
-    if (!depth)
-        return false;
-    settings.lapsClass = lowHalf(*depth);
-    if (!guest::direct<0x438ad0, makeId>(app, ts, SETTINGS_ADDRESS(players[0].carId), kCarListLength))
-        return false;
-    const u32 first = guest::direct<0x439990, placeById>(app, ts, SETTINGS_ADDRESS(players[0].carId));
-    if (ts.terminate)
-        return false;
+    const u32 depth = frontend::menuwidgets::lapsToOption(app, laps);
+    settings.lapsClass = lowHalf(depth);
+    makeId(app, arena::memory(app, u32(SETTINGS_ADDRESS(players[0].carId))), kCarListLength);
+    const u32 first = placeById(app, arena::memory(app, u32(SETTINGS_ADDRESS(players[0].carId))));
     settings.players[0].car = first;
     settings.players[0].unknown1c = 0;
     settings.players[0].transmission = 1;
-    if (!guest::direct<0x438ad0, makeId>(app, ts, SETTINGS_ADDRESS(players[1].carId), kCarListLength))
-        return false;
-    const u32 second = guest::direct<0x439990, placeById>(app, ts, SETTINGS_ADDRESS(players[1].carId));
-    if (ts.terminate)
-        return false;
+    makeId(app, arena::memory(app, u32(SETTINGS_ADDRESS(players[1].carId))), kCarListLength);
+    const u32 second = placeById(app, arena::memory(app, u32(SETTINGS_ADDRESS(players[1].carId))));
     settings.players[1].car = second;
     settings.players[1].unknown1c = 0;
     settings.opponentClass = 2;
     settings.trafficLevel = 2;
     settings.noTraffic = 0;
     settings.players[1].transmission = 1;
-    if (!pickLanguage(app, ts, &eax))
-        return false;
+    pickLanguage(app);
     // The speedometer: English's (0) in mph, another language's in km/h.
     const u32 speedometer = settings.language == 0 ? 1 : 3;
     for (const std::size_t i : {2, 4, 1, 3, 5, 0})
@@ -1073,11 +727,8 @@ bool makeDefaultSettings(App* app, ThreadState& ts, u32& eax)
     settings.musicMode = 2;
     settings.menuMusicAsked = 0;
     settings.soundSurround = 0;
-    nfs::Args threeDRegisters;
-    const std::optional<u32> threeD = leaves(&eax, guest::pointerCall(app, ts, kIs3DSoundAvailable, threeDRegisters));
-    if (!threeD)
-        return false;
-    settings.soundSetup = *threeD != 0 ? 3 : 0;
+    const u32 threeD = ea::threeDSoundAvailable(app);
+    settings.soundSetup = threeD != 0 ? 3 : 0;
     settings.feedKeys[0] = 1;
     settings.feedKeys[1] = 2;
     settings.feedKeys[2] = 3;
@@ -1111,17 +762,14 @@ bool makeDefaultSettings(App* app, ThreadState& ts, u32& eax)
     settings.players[0].colour[1] = 0;
     settings.players[0].colour[2] = 0;
     for (u32 i = 0; i < kTuningWords; ++i)
-        put(app, SETTINGS_ADDRESS(players[0].tuning) + i * 4, at(app, kDefaultTuning + i * 4));
+        settingsAt<u32>(app, SETTINGS_ADDRESS(players[0].tuning) + i * 4) = at(app, kDefaultTuning + i * 4);
     for (u32 i = 0; i < kTuningWords; ++i)
-        put(app, SETTINGS_ADDRESS(players[1].tuning) + i * 4, at(app, kDefaultTuning + i * 4));
+        settingsAt<u32>(app, SETTINGS_ADDRESS(players[1].tuning) + i * 4) = at(app, kDefaultTuning + i * 4);
     copyText(app, SETTINGS_ADDRESS(phoneNumber), kConfigBlockName);
     // The language checked against the game's mode (0x472230) does nothing.
-    if (!guest::direct<0x4904f0, controls::defaultSets>(app, ts, u32(0))
-        || !guest::direct<0x4904f0, controls::defaultSets>(app, ts, u32(1)))
-        return false;
+    controls::defaultSets(app, u32(0));
+    controls::defaultSets(app, u32(1));
     const u8 command = byte(app, kCommandFlags);
-    // What the code has in eax at the controls' menus' call: 0, or the demo's laps' class.
-    u32 left = 0;
     settings.forceCollision = kForceDefault;
     settings.forceRoad = kForceDefault;
     settings.forceEngine = kForceEngineDefault;
@@ -1135,12 +783,10 @@ bool makeDefaultSettings(App* app, ThreadState& ts, u32& eax)
         const u32 demoLaps = lowHalf(settings.laps);
         settings.raceType = 3;
         settings.track = 3;
-        const std::optional<u32> demoDepth =
-            leaves(&eax, feCore<0x4cf160, frontend::menue::lapsToOption>(app, ts, demoLaps));
-        if (!demoDepth)
-            return false;
+        const u32 demoDepth =
+            frontend::menuwidgets::lapsToOption(app, demoLaps);
         settings.opponentClass = 2;
-        settings.lapsClass = left = lowHalf(*demoDepth);
+        settings.lapsClass = lowHalf(demoDepth);
     }
     else if ((command & kOtherCommand) != 0)
     {
@@ -1148,21 +794,10 @@ bool makeDefaultSettings(App* app, ThreadState& ts, u32& eax)
         settings.raceType = 0;
         settings.track = 3;
     }
-    return leaves(&eax, feCore<0x485880, frontend::simd::hudDefaults>(app, ts)).has_value();
+    frontend::simcameras::hudDefaults(app);
 }
 
 }  // namespace
-
-/* 0x4723f0: makeDefaultSettings. */
-nfs::u32 defaultConfig(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept(args);
-    u32 eax = args.eax;
-    if (makeDefaultSettings(app, ts, eax))
-        ts.sp += 4;
-    args.eax = eax;
-    return args.eax;
-}
 
 namespace
 {
@@ -1171,99 +806,55 @@ namespace
 constexpr u32 kConfigNotSaved = 0x55e88c, kConfigCleared = 0x1860;
 
 /* config.dat saved: a copy of the settings (allocated), its +0x1860
- * cleared, written as "<[0x7a3034]>config.dat" (sprintf'd into the frame;
- * savefileadr) and freed -- unless the game runs from a demo's command line,
- * a replay is shown, there is no room for it (0x4516a0), or [0x55e88c] says
- * not to.  What its last call leaves in eax is the code's result.  False
- * when the game stopped. */
-bool saveSettings(App* app, ThreadState& ts, u32& eax)
+ * cleared, written as "<[0x7a3034]>config.dat" (sprintf'd; savefileadr) and
+ * freed -- unless the game runs from a demo's command line, a replay is
+ * shown, there is no room for it (0x4516a0), or [0x55e88c] says not to.  0
+ * when it ran from a demo's command line or a replay is shown, the room's
+ * answer when it did not save, else the length of the path printed. */
+u32 saveSettings(App* app)
 {
     if ((byte(app, kCommandFlags) & kDemoCommand) != 0 || gameSettings(app).replayMode != 0)
-        return true;
-    const GuestFrame frame(ts, 0x18, 0xfc);
-    const u32 path = frame - 0xfc;
-    const std::optional<u32> room = leaves(&eax, feCore<0x4516a0, frontend::loada::diskHasRoom>(app, ts, kConfigBytes));
-    if (!room)
-        return false;
-    if (*room == 0 || at(app, kConfigNotSaved) != 0)
-        return true;
-    const std::optional<u32> copy = allocate(app, ts, kConfigBlockName, kConfigBytes, 0);
-    if (!copy)
-        return false;
+        return 0;
+    const u32 room = frontend::raceloading::diskHasRoom(app, kConfigBytes);
+    if (room == 0 || at(app, kConfigNotSaved) != 0)
+        return room;
+    const u32 copy = allocate(app, kConfigBlockName, kConfigBytes, 0);
     for (u32 i = 0; i < kConfigBytes; i += 4)
-        put(app, *copy + i, at(app, SETTINGS_ADDRESS(fileSize) + i));
-    put(app, *copy + kConfigCleared, 0);
-    return print(app, ts, {path, kConfigFormat, kSaveFolder}, &eax) && saveFile(app, ts, path, *copy, kConfigBytes)
-           && freeBlock(app, ts, *copy);
+        put(app, copy + i, settingsAt<u32>(app, SETTINGS_ADDRESS(fileSize) + i));
+    put(app, copy + kConfigCleared, 0);
+    const std::string path = printed(app, kConfigFormat, {kSaveFolder});
+    saveFile(app, path.c_str(), copy, kConfigBytes);
+    freeBlock(app, copy);
+    return u32(path.size());
 }
 
-/* The last write time of the file named `name` into the 8 bytes at `to`.
+/* The last write time of the file named `name` into the two words at `to`.
  * The port keeps no times for files: every file's is 0, as is one's that is
- * not there (the code's _lopen takes HFILE_ERROR for a file).  False when
- * the game stopped. */
-bool writeTimeOf(App* app, ThreadState& ts, u32 name, u32 to)
+ * not there (the code's _lopen takes HFILE_ERROR for a file). */
+void writeTimeOf(const char* name, u32 (&to)[2])
 {
-    NFS2_USE(ts);
     NFS2_USE(name);
-    put(app, to, 0);
-    put(app, to + 4, 0);
-    return true;
+    to[0] = 0;
+    to[1] = 0;
 }
 
 }  // namespace
 
 /* 1 if the file named `name` was written before the one named `other`
- * (writeTimeOf each into the frame, the first's earlier), else 0; nullopt
- * when the game stopped. */
-std::optional<u32> writtenBefore(App* app, ThreadState& ts, u32 name, u32 other)
+ * (writeTimeOf each, the first's earlier), else 0. */
+u32 host::writtenBefore(App* app, const char* name, const char* other)
 {
-    const GuestFrame frame(ts, 0xc, 0x10);
-    const u32 first = frame - 0x10, second = frame - 8;
-    if (!asCalled(ts, [&] { return writeTimeOf(app, ts, name, first); })
-        || !asCalled(ts, [&] { return writeTimeOf(app, ts, other, second); }))
-        return std::nullopt;
-    const auto time = [&](u32 at8) { return nfs::u64(at(app, at8 + 4)) << 32 | at(app, at8); };
+    NFS2_USE(app);
+    u32 first[2], second[2];
+    writeTimeOf(name, first);
+    writeTimeOf(other, second);
+    const auto time = [](const u32 (&words)[2]) { return nfs::u64(words[1]) << 32 | words[0]; };
     return time(first) < time(second) ? 1 : 0;
 }
 
-/* 0x472820: saveSettings. */
-nfs::u32 saveConfig(App* app, ThreadState& ts, nfs::Args& args)
+u32 writtenBefore(App* app, u32 name, u32 other)
 {
-    const Kept kept(args);
-    u32 eax = args.eax;
-    if (saveSettings(app, ts, eax))
-        ts.sp += 4;
-    args.eax = eax;
-    return args.eax;
-}
-
-/* 0x4728e0: writeTimeOf the name eax into esi; esi back in eax, esi itself
- * left at the frame's top, past the copy the code makes there. */
-nfs::u32 fileWriteTime(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 ecx = args.ecx, edx = args.edx, to = args.esi;
-    if (!writeTimeOf(app, ts, args.eax, to))
-        return args.eax;
-    args.eax = to;
-    args.ecx = ecx;
-    args.edx = edx;
-    args.esi = ts.sp - 0x14;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x472940: writtenBefore of the names eax and edx; edx as CompareFileTime
- * leaves it.  loadConfig asks it of config.dat and nfs3.exe. */
-nfs::u32 fileOlder(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const u32 ecx = args.ecx;
-    const std::optional<u32> older = writtenBefore(app, ts, args.eax, args.edx);
-    if (!older)
-        return args.eax;
-    args.eax = *older;
-    args.ecx = ecx;
-    ts.sp += 4;
-    return args.eax;
+    return host::writtenBefore(app, arena::text(app, name), arena::text(app, other));
 }
 
 namespace
@@ -1275,91 +866,69 @@ constexpr u32 kConfigBlockFlags = 0x10, kEffectsVolumeNow = 0x552920;
 // The race's kind a demo runs.
 constexpr u32 kDemoRaceType = 3;
 
-/* config.dat loaded at the start ("<[0x7a3034]>config.dat", sprintf'd into
- * the frame; opened unless the game runs from a demo's command line, its
- * handle and the open's two words in the frame): read into a block and
- * copied over the settings if it is 0x20f0 bytes and not older than nfs3.exe
- * (fileOlder through guest::direct), the sound's volume
- * taken from it; else closed and deleted (an old one), and the settings made
- * afresh (makeDefaultSettings), [0x67900c] set -- as for another length or
- * another version.  Then the race's kind for a demo or the other command
- * line, the random seed and byte, the language, the detail ([0x6fbb54],
- * 0x4b62a0), and the controllers (0x472b60) if they are known.  What its
- * last call leaves in eax is the code's result.  False when the game
- * stopped. */
-bool loadSettings(App* app, ThreadState& ts, u32& eax)
+/* config.dat loaded at the start ("<[0x7a3034]>config.dat", sprintf'd;
+ * opened unless the game runs from a demo's command line, its handle and the
+ * open's two words its own): read into a block and copied over the settings
+ * if it is 0x20f0 bytes and not older than nfs3.exe (writtenBefore), the
+ * sound's volume taken from it; else closed and deleted (an old one), and the
+ * settings made afresh (makeDefaultSettings), [0x67900c] set -- as for
+ * another length or another version.  Then the race's kind for a demo or the
+ * other command line, the random seed and byte, the language, the detail
+ * ([0x6fbb54], 0x4b62a0), and the controllers (0x472b60) if they are known.
+ *. */
+void loadSettings(App* app)
 {
     GameSettings& settings = gameSettings(app);
-    const GuestFrame frame(ts, 0x18, 0x208);
-    const u32 path = frame - 0x208, exe = frame - 0x10c;
-    const u32 where = frame - 0x10, handle = frame - 0xc, size = frame - 8;
-    put(app, handle, 0);
-    put(app, where, 0);
-    // The game's executable's path, C:\ and its name, however many bytes it takes.
-    guest::putText(app, exe, os::programPath(app).c_str());
-    if (!print(app, ts, {path, kConfigFormat, kSaveFolder}, &eax) || !runTasks(app, ts, &eax))
-        return false;
+    u32 where = 0, handle = 0, size = 0;  // size: the open writes it whenever it runs, and it is read only after one
+    // The game's executable's path, C:\ and its name.
+    const std::string exe = os::kProgramPath;
+    const std::string path = printed(app, kConfigFormat, {kSaveFolder});
+    runTasks(app);
     if ((byte(app, kCommandFlags) & kDemoCommand) == 0)
     {
-        const std::optional<bool> there = fileExists(app, ts, path);
-        if (!there || (*there && !openHandle(app, ts, path, handle, where, size)))
-            return false;
+        const bool there = fileExists(app, path.c_str());
+        if (there)
+            openHandle(app, path.c_str(), &handle, &where, &size);
     }
-    if (!runTasks(app, ts, &eax))
-        return false;
-    // The effects' volume, where the code took it from config.dat and made
-    // nothing afresh after: still in eax at the random number's call.
-    std::optional<u32> volume;
+    runTasks(app);
     const auto makeAfresh = [&] {
         put(app, kConfigMadeAfresh, 1);
-        return asCalled(ts, [&] { return makeDefaultSettings(app, ts, eax); });
+        makeDefaultSettings(app);
     };
-    if (at(app, handle) == 0)
-    {
-        if (!makeAfresh())
-            return false;
-    }
+    if (handle == 0)
+        makeAfresh();
     else
     {
-        const u32 bytes = at(app, size);
+        const u32 bytes = size;
         u32 older = 1;
         if (bytes == kConfigBytes)
         {
-            const std::optional<u32> o = leaves(&eax, guest::direct<0x472940, writtenBefore>(app, ts, path, exe));
-            if (!o)
-                return false;
-            older = *o;
+            const u32 o =
+                host::writtenBefore(app, path.c_str(), exe.c_str());
+            older = o;
         }
         if (older != 0)
         {
             put(app, kConfigMadeAfresh, 1);
-            if (!closeHandle(app, ts, at(app, handle)) || !unlinkFile(app, ts, path))
-                return false;
-            if (!asCalled(ts, [&] { return makeDefaultSettings(app, ts, eax); }))
-                return false;
+            closeHandle(app, handle);
+            crt::host::unlink(app, path.c_str());
+            makeDefaultSettings(app);
         }
         else
         {
             put(app, kConfigMadeAfresh, 0);
-            const std::optional<u32> block = allocate(app, ts, kConfigBlockName, at(app, size), kConfigBlockFlags);
-            if (!block || !readHandle(app, ts, at(app, handle), *block, at(app, size))
-                || !closeHandle(app, ts, at(app, handle)))
-                return false;
+            const u32 block = allocate(app, kConfigBlockName, size, kConfigBlockFlags);
+            readHandle(app, handle, block, size);
+            closeHandle(app, handle);
             for (u32 i = 0; i < kConfigBytes; i += 4)
-                put(app, SETTINGS_ADDRESS(fileSize) + i, at(app, *block + i));
-            if (!freeBlock(app, ts, *block))
-                return false;
-            volume = settings.effectsVolume;
-            put(app, kEffectsVolumeNow, *volume);
+                settingsAt<u32>(app, SETTINGS_ADDRESS(fileSize) + i) = at(app, block + i);
+            freeBlock(app, block);
+            put(app, kEffectsVolumeNow, settings.effectsVolume);
         }
     }
     // Another length, or another version: made afresh too.
     if (settings.fileSize != kConfigBytes)
-    {
-        volume.reset();
-        if (!makeAfresh())
-            return false;
-    }
+        makeAfresh();
     if (at(app, kGameVersion) != settings.configVersion)
         put(app, kConfigMadeAfresh, 1);
     const u8 command = byte(app, kCommandFlags);
@@ -1367,43 +936,23 @@ bool loadSettings(App* app, ThreadState& ts, u32& eax)
         settings.raceType = kDemoRaceType;
     else if ((command & kOtherCommand) != 0)
         settings.raceType = 0;
-    const std::optional<u32> seed = leaves(&eax, feCore<0x4b56d0, frontend::wina::tickCount>(app, ts));
-    if (!seed)
-        return false;
-    settings.raceSeed = *seed;
-    const std::optional<u32> random = leaves(&eax, feCore<0x4b56d0, frontend::wina::tickCount>(app, ts));
-    if (!random)
-        return false;
-    putByte(app, kRandomByte, u8(*random));
-    guest::direct<0x4e0dee, ea::randomSeeded>(app, ts, settings.raceSeed);
-    if (ts.terminate || !pickLanguage(app, ts, &eax))
-        return false;
+    const u32 seed = frontend::appwindow::tickCount(app);
+    settings.raceSeed = seed;
+    const u32 random = frontend::appwindow::tickCount(app);
+    putByte(app, kRandomByte, u8(random));
+    ea::randomSeeded(app, settings.raceSeed);
+    pickLanguage(app);
     settings.networkGame = 0;
-    const std::optional<u32> remote = leaves(&eax, feCore<0x4b62a0, frontend::loopa::installIsRemote>(app, ts));
-    if (!remote)
-        return false;
-    settings.installIsRemote = *remote;
+    const u32 remote = frontend::gamesession::installIsRemote(app);
+    settings.installIsRemote = remote;
     if (at(app, kControllersKnown) != 0)
     {
-        if (!guest::direct<0x472b60, controls::loadDevices>(app, ts))
-            return false;
+        controls::loadDevices(app);
         put(app, kControllersKnown, 0);
     }
-    return true;
 }
 
 }  // namespace
-
-/* 0x472980: loadSettings. */
-nfs::u32 loadConfig(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept(args);
-    u32 eax = args.eax;
-    if (loadSettings(app, ts, eax))
-        ts.sp += 4;
-    args.eax = eax;
-    return args.eax;
-}
 
 namespace
 {
@@ -1414,105 +963,69 @@ namespace
 constexpr u32 kReplayRead = 0x7cda58, kReplaySeedKept = 0x55fe40, kRaceFrames = 0x7d3684;
 constexpr u32 kReplayLogKept = 0x55d000, kReplayVersion = 2;
 
-/* The race just run saved as replay.rp3 (sprintf'd into the frame) -- if
- * there was one ([0x6fd3ac]), the race not a network's with its own players
- * only, and no network game on (0x4cf040): config.dat's settings copied to
- * its head, its version, whether the frames' log follows and the seed set,
- * checksummed (0x478010, 0x4781b0) and written (savefileadr); the log
- * appended (0x477ac0) to the file opened "rb+".  What its last call leaves
- * in eax is the code's result.  False when the game stopped. */
-bool saveReplayFile(App* app, ThreadState& ts, u32& eax)
+/* The race just run saved as replay.rp3 (sprintf'd) -- if there was one
+ * ([0x6fd3ac]), the race not a network's with its own players only, and no
+ * network game on (0x4cf040): config.dat's settings copied to its head, its
+ * version, whether the frames' log follows and the seed set, checksummed
+ * (0x478010, 0x4781b0) and written (savefileadr); the log appended (0x477ac0)
+ * to the file opened "rb+".  The last call's answer (0 when nothing was
+ * saved: the network answer when it excluded the replay, the names' check when no log follows,
+ * fclose's otherwise). */
+u32 saveReplayFile(App* app)
 {
     const GameSettings& settings = gameSettings(app);
     if (settings.lastTickRaced == 0 || (s32(settings.playMode) > 1 && settings.networkGame != 0))
-        return true;
-    const GuestFrame frame(ts, 0x18, 0x3c);
-    const u32 path = frame - 0x3c;
-    const std::optional<u32> network = leaves(&eax, feCore<0x4cf040, frontend::misc::postgameReplayExcluded>(app, ts));
-    if (!network)
-        return false;
-    if (*network != 0)
-        return true;
-    if (!print(app, ts, {path, kRaceReplayName}, &eax))
-        return false;
+        return 0;
+    const u32 network = frontend::menuscreens::postgameReplayExcluded(app);
+    if (network != 0)
+        return network;
+    const std::string path = printed(app, kRaceReplayName, {});
     if (at(app, kReplayRead) == 0)
         put(app, kReplaySeedKept, at(app, kRaceFrames));
     for (u32 i = 0; i < kConfigBytes; i += 4)
-        put(app, kRaceReplay + i, at(app, SETTINGS_ADDRESS(fileSize) + i));
+        put(app, kRaceReplay + i, settingsAt<u32>(app, SETTINGS_ADDRESS(fileSize) + i));
     put(app, kRaceReplayVersion, kReplayVersion);
     put(app, kRaceReplayLogged, at(app, kReplayLogKept) == 1 ? 1 : 0);
     put(app, kRaceReplaySeed, at(app, kReplaySeedKept));
-    if (!leaves(&eax, feCore<0x478010, frontend::pause::checkSaveable>(app, ts, kRaceReplay)))
-        return false;
-    if (!leaves(&eax, feCore<0x4781b0, frontend::loada::savedNameEntries>(app, ts, kRaceReplay))
-        || !saveFile(app, ts, path, kRaceReplay, kReplayBytes))
-        return false;
+    frontend::pause::checkSaveable(app, kRaceReplay);
+    const u32 namesChecked = frontend::raceloading::savedNameEntries(app, kRaceReplay);
+    saveFile(app, path.c_str(), kRaceReplay, kReplayBytes);
     if (at(app, kReplayLogKept) != 1)
-        return true;
-    const std::optional<u32> file =
-        leaves(&eax, unlessStopped(ts, guest::direct<0x4edfe8, watcom::clib::fopen>(app, ts, path, kReadWrite)));
-    if (!file)
-        return false;
-    if (*file == 0)
-        return true;
-    if (!guest::direct<0x477ac0, writeGhostTo>(app, ts, *file, kReplayBytes))
-        return false;
-    return leaves(&eax, unlessStopped(ts, guest::direct<0x4ee100, watcom::clib::fclose>(app, ts, *file))).has_value();
+        return namesChecked;
+    const u32 file = crt::host::fopen(app, path.c_str(),
+                                                                                    arena::text(app, kReadWrite));
+    if (file == 0)
+        return 0;
+    writeGhostTo(app, file, kReplayBytes);
+    return crt::fclose(app, file);
 }
 
-/* replay.rp3 (sprintf'd into the frame) read into the race's replay
- * (0x7a3e50) -- its frames' log too (0x477b00) if it says one follows -- and
- * checked (0x478090, 0x478100): 1 if it was there and checks out, else 0
- * (and [0x7cda58] cleared when it is not there).  The open's handle and the
- * other two words it gives in the frame.  nullopt when the game stopped. */
-std::optional<u32> readReplayFile(App* app, ThreadState& ts)
+/* replay.rp3 (sprintf'd) read into the race's replay (0x7a3e50) -- its
+ * frames' log too (0x477b00) if it says one follows -- and checked (0x478090,
+ * 0x478100): 1 if it was there and checks out, else 0 (and [0x7cda58] cleared
+ * when it is not there). */
+u32 readReplayFile(App* app)
 {
-    const GuestFrame frame(ts, 0x14, 0x5c);
-    const u32 path = frame - 0x5c, handle = frame - 0xc, size = frame - 8, where = frame - 4;
-    put(app, handle, 0);
-    put(app, where, 0);
-    if (!print(app, ts, {path, kRaceReplayName}) || !openHandle(app, ts, path, handle, where, size))
-        return std::nullopt;
-    const u32 file = at(app, handle);
+    // The open's handle and the other two words it gives.
+    u32 handle = 0, size, where = 0;
+    const std::string path = printed(app, kRaceReplayName, {});
+    openHandle(app, path.c_str(), &handle, &where, &size);
+    const u32 file = handle;
     if (file == 0)
     {
         put(app, kReplayRead, 0);
         return 0;
     }
-    if (!readHandle(app, ts, file, kRaceReplay, kReplayBytes))
-        return std::nullopt;
-    if (at(app, kRaceReplayLogged) != 0 && !guest::direct<0x477b00, readGhostFrom>(app, ts, file))
-        return std::nullopt;
-    if (!closeHandle(app, ts, file))
-        return std::nullopt;
-    const std::optional<u32> valid = leaves(feCore<0x478090, frontend::loada::savedResolvePlayers>(app, ts, kRaceReplay));
-    if (!valid)
-        return std::nullopt;
-    const std::optional<u32> checked = leaves(feCore<0x478100, frontend::loada::savedResolveEntries>(app, ts, kRaceReplay));
-    if (!checked)
-        return std::nullopt;
-    return *valid != 0 && *checked != 0 ? 1 : 0;
+    readHandle(app, file, kRaceReplay, kReplayBytes);
+    if (at(app, kRaceReplayLogged) != 0)
+        readGhostFrom(app, file);
+    closeHandle(app, file);
+    const u32 valid = frontend::raceloading::savedResolvePlayers(app, kRaceReplay);
+    const u32 checked = frontend::raceloading::savedResolveEntries(app, kRaceReplay);
+    return valid != 0 && checked != 0 ? 1 : 0;
 }
 
 }  // namespace
-
-/* 0x4bd1e0: saveReplayFile. */
-nfs::u32 saveRaceReplay(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept(args);
-    u32 eax = args.eax;
-    if (saveReplayFile(app, ts, eax))
-        ts.sp += 4;
-    args.eax = eax;
-    return args.eax;
-}
-
-/* 0x4bd2e0: readReplayFile. */
-nfs::u32 readRaceReplay(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept(args);
-    return returns(ts, args, readReplayFile(app, ts));
-}
 
 namespace
 {
@@ -1527,34 +1040,28 @@ constexpr u32 kC0fbEntries = 6, kBigFEntries = 0x10, kC0fbNumber = 3, kBigFNumbe
 
 /* EA's typeofbigfile (cmn\locatbig.c): the kind of BIG archive at `archive`
  * -- kBigC0fb, kBigF, else 0; none at all, or not one, an Error while
- * [0x56440c] is set.  nullopt when the game stopped. */
-std::optional<u32> bigFileKind(App* app, ThreadState& ts, u32 archive)
+ * [0x56440c] is set. */
+u32 bigFileKind(App* app, u32 archive)
 {
-    const GuestFrame frame(ts, 0x18, 0);
-    if (archive == 0 && at(app, kErrorsFatal) != 0
-        && !error(app, ts, kLocatbigC, kTypeOfBigFileName, 0x11, {kNoBigFile}))
-        return std::nullopt;
+    if (archive == 0 && at(app, kErrorsFatal) != 0)
+        error(app, kLocatbigC, kTypeOfBigFileName, 0x11, {kNoBigFile});
     if (bigEndianAt(app, archive, 2) == kC0fbMark)
         return kBigC0fb;
     if (bigEndianAt(app, archive, 4) == kBigFMark)
         return kBigF;
-    if (at(app, kErrorsFatal) != 0
-        && !error(app, ts, kLocatbigC, kTypeOfBigFileName, 0x21, {kNotBigFile, archive}))
-        return std::nullopt;
+    if (at(app, kErrorsFatal) != 0)
+        error(app, kLocatbigC, kTypeOfBigFileName, 0x21, {kNotBigFile, archive});
     return 0;
 }
 
 /* The length of the BIG archive's header -- 0xc0fb's 16-bit one at 2 and
  * its 4 bytes, BIGF's at 0xc -- or 0 if it is none. */
-std::optional<u32> bigHeaderBytes(App* app, ThreadState& ts, u32 archive)
+u32 bigHeaderBytes(App* app, u32 archive)
 {
-    const GuestFrame frame(ts, 8, 0);
-    const std::optional<u32> kind = asCalled(ts, [&] { return bigFileKind(app, ts, archive); });
-    if (!kind)
-        return std::nullopt;
-    if (*kind == kBigC0fb)
+    const u32 kind = bigFileKind(app, archive);
+    if (kind == kBigC0fb)
         return bigEndianAt(app, archive + 2, 2) + 4;
-    if (*kind == kBigF)
+    if (kind == kBigF)
         return bigEndianAt(app, archive + 0xc, 4);
     return 0;
 }
@@ -1565,9 +1072,14 @@ std::optional<u32> bigHeaderBytes(App* app, ThreadState& ts, u32 archive)
  * is looked for a dword at a time from its fifth byte, by (dword - 0x01010101)
  * & 0x80808080: a byte over 0x80 passes for an end too, and where none of the
  * dword's four is 0 the walk stops there, as the code's does. */
-u32 skipToFourLetters(App* app, u32 entry, u32 end, u32 name)
+u32 skipToFourLetters(App* app, u32 entry, u32 end, const char* name)
 {
-    const u32 letters = at(app, name) | 0x20202020;
+    // The name's first four bytes (a shorter name's rest zero).
+    char first[4] = {};
+    std::strncpy(first, name, 4);
+    u32 four;
+    std::memcpy(&four, first, 4);
+    const u32 letters = four | 0x20202020;
     const auto anEnd = [](u32 dword) { return (dword - 0x1010101) & 0x80808080; };
     while (s32(entry) < s32(end))
     {
@@ -1592,141 +1104,98 @@ u32 skipToFourLetters(App* app, u32 entry, u32 end, u32 name)
  * 0xc0fb's names' first four letters looked at first), or with no name the
  * index'th: its offset to [offsetTo] and its size to [sizeTo] (either may be
  * 0), its name's address back -- 0, and the two 0, if there is none.
- * nullopt when the game stopped. */
-std::optional<BigEntry> findEntry(App* app, ThreadState& ts, u32 archive, u32 name, u32 index, u32 offsetTo,
+ *. */
+BigEntry findEntry(App* app, u32 archive, u32 name, u32 index, u32 offsetTo,
                                   u32 sizeTo)
 {
-    const GuestFrame frame(ts, 0xc, 0x10);
-    const std::optional<u32> header = asCalled(ts, [&] { return bigHeaderBytes(app, ts, archive); });
-    if (!header)
-        return std::nullopt;
-    const u32 end = archive + *header;
-    const std::optional<u32> kind = asCalled(ts, [&] { return bigFileKind(app, ts, archive); });
-    if (!kind)
-        return std::nullopt;
-    BigEntry walked = {0, index, end};
+    return host::findEntry(app, archive, name, index, offsetTo != 0 ? &app->getMemory<u32>(offsetTo) : nullptr,
+                           sizeTo != 0 ? &app->getMemory<u32>(sizeTo) : nullptr);
+}
+
+/* findEntry into host words (null for none). */
+BigEntry host::findEntry(App* app, u32 archive, u32 name, u32 index, u32* offsetTo, u32* sizeTo)
+{
+    return host::findEntryNamed(app, archive, name != 0 ? arena::text(app, name) : nullptr, index, offsetTo,
+                                sizeTo);
+}
+
+/* findEntry of the entry named by a host string (null for none: the index'th), into host words (null for none). */
+BigEntry host::findEntryNamed(App* app, u32 archive, const char* name, u32 index, u32* offsetTo,
+                              u32* sizeTo)
+{
+    const u32 header = bigHeaderBytes(app, archive);
+    const u32 end = archive + header;
+    const u32 kind = bigFileKind(app, archive);
     const auto none = [&] {
-        if (offsetTo != 0)
-            put(app, offsetTo, 0);
-        if (sizeTo != 0)
-            put(app, sizeTo, 0);
-        return walked;
+        if (offsetTo != nullptr)
+            *offsetTo = 0;
+        if (sizeTo != nullptr)
+            *sizeTo = 0;
+        return BigEntry{0};
     };
-    if (*kind != kBigC0fb && *kind != kBigF)
+    if (kind != kBigC0fb && kind != kBigF)
         return none();
-    const u32 number = *kind == kBigC0fb ? kC0fbNumber : kBigFNumber;
-    walked.entry = archive + (*kind == kBigC0fb ? kC0fbEntries : kBigFEntries);
-    if (walked.entry >= end)
+    const u32 number = kind == kBigC0fb ? kC0fbNumber : kBigFNumber;
+    u32 entry = archive + (kind == kBigC0fb ? kC0fbEntries : kBigFEntries);
+    if (entry >= end)
         return none();
     for (u32 counted = 0;; ++counted)
     {
-        if (name != 0 && *kind == kBigC0fb)
-            walked.entry = skipToFourLetters(app, walked.entry, end, name);
-        bool match = name == 0 && counted == index;
-        if (name != 0)
+        if (name != nullptr && kind == kBigC0fb)
+            entry = skipToFourLetters(app, entry, end, name);
+        bool match = name == nullptr && counted == index;
+        if (name != nullptr)
         {
-            const std::optional<u32> difference = leaves(
-                unlessStopped(ts, guest::direct<0x4e9ec0, watcom::clib::stricmp>(app, ts, walked.entry + 2 * number, name)));
-            if (!difference)
-                return std::nullopt;
-            match = *difference == 0;
+            const u32 difference = crt::host::stricmp(app, arena::text(app, entry + 2 * number), name);
+            match = difference == 0;
         }
         if (match)
         {
-            if (offsetTo != 0)
-            {
-                put(app, offsetTo, bigEndianAt(app, walked.entry, number));
-                walked.last = offsetTo;
-            }
-            if (sizeTo != 0)
-            {
-                put(app, sizeTo, bigEndianAt(app, walked.entry + number, number));
-                walked.last = 0x20 - 8 * number;  // the read's shift
-            }
-            walked.name = walked.entry + 2 * number;
-            return walked;
+            if (offsetTo != nullptr)
+                *offsetTo = bigEndianAt(app, entry, number);
+            if (sizeTo != nullptr)
+                *sizeTo = bigEndianAt(app, entry + number, number);
+            return BigEntry{entry + 2 * number};
         }
-        walked.last = lengthOf(app, walked.entry + 2 * number);
-        walked.entry += walked.last + 2 * number + 1;
-        if (walked.entry >= end)
+        entry += lengthOf(app, entry + 2 * number) + 2 * number + 1;
+        if (entry >= end)
             return none();
     }
 }
 
 /* EA's locatebigentry: findEntry's, and an Error for an entry not found
- * while [0x56440c] is set.  Its `entry` what the code leaves in ebx: the
- * Error's function's name for a name not found. */
-std::optional<BigEntry> locateEntry(App* app, ThreadState& ts, u32 archive, u32 name, u32 index, u32 offsetTo,
+ * while [0x56440c] is set. */
+BigEntry locateEntry(App* app, u32 archive, u32 name, u32 index, u32 offsetTo,
                                     u32 sizeTo)
 {
-    const GuestFrame frame(ts, 0xc, 0);
-    // The size's pointer handed on the stack.
-    const std::optional<BigEntry> found =
-        asCalled(ts, [&] { return findEntry(app, ts, archive, name, index, offsetTo, sizeTo); }, 4);
-    if (!found || found->name != 0 || at(app, kErrorsFatal) == 0)
+    const BigEntry found = findEntry(app, archive, name, index, offsetTo, sizeTo);
+    if (found.name != 0 || at(app, kErrorsFatal) == 0)
         return found;
     if (name != 0)
     {
-        if (!error(app, ts, kLocatbigC, kLocateBigEntryName, 0xef, {kEntryNotFound, name}))
-            return std::nullopt;
-        return BigEntry{0, kLocateBigEntryName, 0};
+        error(app, kLocatbigC, kLocateBigEntryName, 0xef, {kEntryNotFound, name});
+        return BigEntry{0};
     }
-    if (!error(app, ts, kLocatbigC, kLocateBigEntryName, 0xf1, {kIndexNotFound, index}))
-        return std::nullopt;
-    return BigEntry{0, found->entry, 0};
+    error(app, kLocatbigC, kLocateBigEntryName, 0xf1, {kIndexNotFound, index});
+    return BigEntry{0};
 }
 
-/* 0x4e9f00, EA's typeofbigfile: bigFileKind of the archive eax. */
-nfs::u32 typeOfBigFile(App* app, ThreadState& ts, nfs::Args& args)
+/* locateEntry of the entry named by a host string (null: the index'th), into host words (null for none).  The
+ * Error's `%s` takes the name at an address, so a name goes into the arena for it. */
+BigEntry host::locateEntryNamed(App* app, u32 archive, const char* name, u32 index, u32* offsetTo,
+                                u32* sizeTo)
 {
-    const std::optional<u32> kind = bigFileKind(app, ts, args.eax);
-    if (!kind)
-        return args.eax;
-    args.eax = *kind;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e9fe0: bigHeaderBytes of the archive eax. */
-nfs::u32 bigHeaderLength(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> bytes = bigHeaderBytes(app, ts, args.eax);
-    if (!bytes)
-        return args.eax;
-    args.eax = *bytes;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4ea040: findEntry in the archive eax of the name edx or the index ebx,
- * [ecx] and [[esp+4]] its offset and size; ret 4.  ebx and ecx as its code
- * leaves them. */
-nfs::u32 findBigEntry(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<BigEntry> found =
-        findEntry(app, ts, args.eax, args.edx, args.ebx, args.ecx, at(app, ts.sp + 4));
-    if (!found)
-        return args.eax;
-    args.eax = found->name;
-    args.ebx = found->entry;
-    args.ecx = found->last;
-    ts.sp += 8;
-    return args.eax;
-}
-
-/* 0x4ea290, EA's locatebigentry: locateEntry, as findBigEntry's arguments;
- * ret 4.  ecx its result too, ebx as its code leaves it. */
-nfs::u32 locateBigEntry(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<BigEntry> found =
-        locateEntry(app, ts, args.eax, args.edx, args.ebx, args.ecx, at(app, ts.sp + 4));
-    if (!found)
-        return args.eax;
-    args.eax = found->name;
-    args.ebx = found->entry;
-    args.ecx = found->name;
-    ts.sp += 8;
-    return args.eax;
+    const BigEntry found = host::findEntryNamed(app, archive, name, index, offsetTo, sizeTo);
+    if (found.name != 0 || at(app, kErrorsFatal) == 0)
+        return found;
+    if (name != nullptr)
+    {
+        const arena::LocalText named(app, name);
+        error(app, kLocatbigC, kLocateBigEntryName, 0xef, {kEntryNotFound, named.address()});
+        return BigEntry{0};
+    }
+    error(app, kLocatbigC, kLocateBigEntryName, 0xf1, {kIndexNotFound, index});
+    return BigEntry{0};
 }
 
 namespace
@@ -1735,86 +1204,60 @@ namespace
 // The lines of savefileadr's two Errors.
 constexpr u32 kOpenFailedLine = 0x60, kWriteFailedLine = 0x6a;
 
-/* What savefileadr gives back: how many bytes it wrote, and the line of the
- * Error it raised (0 for none), whose where its code leaves in ebx and edx. */
-struct Saved
-{
-    u32 written;
-    u32 errorLine;
-};
-
 /* EA's savefileadr (cmn\savefile.c): `count` bytes at `bytes` written to
  * the file named `name`, made anew (openhandlew -- the handle and its two
- * words in the frame -- writehandle, closehandle); how many were written, 0
- * if it did not open -- either failure an Error while [0x56440c] is set.
- * nullopt when the game stopped. */
-std::optional<Saved> saveBlock(App* app, ThreadState& ts, u32 name, u32 bytes, u32 count)
+ * words this function's own -- writehandle, closehandle); how many were
+ * written, 0 if it did not open -- either failure an Error while [0x56440c]
+ * is set.  The name's text, and where the
+ * game's memory holds it: 0 for a host string, which the Errors' words, all
+ * that take it by address, have in the arena (LocalText). */
+u32 saveBlock(App* app, const char* name, u32 nameAt, u32 bytes, u32 count)
 {
-    const GuestFrame frame(ts, 0x10, 0xc);
-    const u32 handle = frame - 0xc;
-    const std::optional<u32> opened = guest::direct<0x4e2ae0, ea::openToWrite>(app, ts, name, handle, handle + 4, handle + 8);
-    if (!opened)
-        return std::nullopt;
-    if (*opened == 0)
+    u32 handle, start, length;
+    const u32 opened =
+        ea::host::openedToWrite(app, name, &handle, &start, &length);
+    if (opened == 0)
     {
         if (at(app, kErrorsFatal) == 0)
-            return Saved{0, 0};
-        if (!error(app, ts, kSavefileC, kSavefileadrName, kOpenFailedLine, {kOpenFailed, name}))
-            return std::nullopt;
-        return Saved{0, kOpenFailedLine};
+            return 0;
+        const arena::LocalText named(app, name, nameAt);
+        error(app, kSavefileC, kSavefileadrName, kOpenFailedLine, {kOpenFailed, named.address()});
+        return 0;
     }
-    const std::optional<u32> written =
-        guest::direct<0x4e2e20, ea::writeChecked>(app, ts, at(app, handle), bytes, count);
-    if (!written || !closeHandle(app, ts, at(app, handle)))
-        return std::nullopt;
-    if (*written != 0 || at(app, kErrorsFatal) == 0)
-        return Saved{*written, 0};
-    if (!error(app, ts, kSavefileC, kSavefileadrName, kWriteFailedLine, {kWriteFailed, name}))
-        return std::nullopt;
-    return Saved{0, kWriteFailedLine};
+    const u32 written =
+        ea::writeChecked(app, handle, bytes, count);
+    closeHandle(app, handle);
+    if (written != 0 || at(app, kErrorsFatal) == 0)
+        return written;
+    const arena::LocalText named(app, name, nameAt);
+    error(app, kSavefileC, kSavefileadrName, kWriteFailedLine, {kWriteFailed, named.address()});
+    return 0;
+}
+
+/* `save`, savefileadr called directly, with its Errors off: [0x56440c] cleared
+ * about it.  How many bytes it wrote. */
+template <typename Save>
+u32 savedQuietly(App* app, Save save)
+{
+    const u32 fatal = at(app, kErrorsFatal);
+    put(app, kErrorsFatal, 0);
+    const u32 written = save();
+    put(app, kErrorsFatal, fatal);
+    return written;
 }
 
 }  // namespace
 
-/* savefileadr with its Errors off: [0x56440c] cleared about it, savefileadr
- * called by address.  How many bytes it wrote;
- * nullopt when the game stopped. */
-std::optional<u32> saveBlockQuietly(App* app, ThreadState& ts, u32 name, u32 bytes, u32 count)
+/* savefileadr with its Errors off (savedQuietly). */
+u32 saveBlockQuietly(App* app, u32 name, u32 bytes, u32 count)
 {
-    const u32 fatal = at(app, kErrorsFatal);
-    put(app, kErrorsFatal, 0);
-    const std::optional<u32> written = saveFile(app, ts, name, bytes, count);
-    if (written)
-        put(app, kErrorsFatal, fatal);
-    return written;
+    return savedQuietly(app, [&] { return saveFile(app, name, bytes, count); });
 }
 
-/* 0x4eeae0, EA's savefileadr: saveBlock of the name eax, the bytes edx, the
- * count ebx.  ebx and edx as its calls leave them, or as its Error's where
- * leaves them. */
-nfs::u32 savefileadr(App* app, ThreadState& ts, nfs::Args& args)
+/* The same of a host string, savefileadr's host version called. */
+u32 host::saveBlockQuietly(App* app, const char* name, u32 bytes, u32 count)
 {
-    const u32 ecx = args.ecx;
-    const std::optional<Saved> saved = saveBlock(app, ts, args.eax, args.edx, args.ebx);
-    if (!saved)
-        return args.eax;
-    if (saved->errorLine == kOpenFailedLine)
-    {
-        args.ebx = kOpenFailedLine;
-        args.edx = kSavefileC;
-    }
-    else if (saved->errorLine == kWriteFailedLine)
-        args.ebx = kSavefileC;
-    args.eax = saved->written;
-    args.ecx = ecx;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4eebb0: saveBlockQuietly, as savefileadr's arguments. */
-nfs::u32 savefileadrQuietly(App* app, ThreadState& ts, nfs::Args& args)
-{
-    return returns(ts, args, saveBlockQuietly(app, ts, args.eax, args.edx, args.ebx));
+    return savedQuietly(app, [&] { return load::host::blockSaved(app, name, bytes, count); });
 }
 
 namespace
@@ -1867,88 +1310,50 @@ u32 cosineOf(App* app, u32 angle)
     return u32(slopeTimes(s32(0 - sine), angle)) + cosine;
 }
 
-/* 0x4f2380: sineOf the angle eax.  The race's and the menus' 3D call it. */
-nfs::u32 fixedSine(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = sineOf(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4f23f0: cosineOf the angle eax. */
-nfs::u32 fixedCosine(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = cosineOf(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
 /* The typed cores of the thunks above, for callers that call them as C++ (native_load_saves.h). */
-bool recordsTableLoaded(App* app, ThreadState& ts)
+void recordsTableLoaded(App* app)
 {
-    return loadRecordsTable(app, ts);
+    loadRecordsTable(app);
 }
 
-std::optional<u32> recordsTableSavedWith(App* app, ThreadState& ts, u32 eax)
+u32 recordsTableSaved(App* app)
 {
-    if (!saveRecordsTable(app, ts, eax))
-        return std::nullopt;
-    return eax;  // what its last call leaves, as the code's result
+    return saveRecordsTable(app);
 }
 
-std::optional<u32> recordsTableSaved(App* app, ThreadState& ts)
+u32 keptReplayLoaded(App* app, const char* name)
 {
-    return recordsTableSavedWith(app, ts, 0);
+    return loadKept(app, name);
 }
 
-std::optional<u32> keptReplayLoaded(App* app, ThreadState& ts, u32 name)
+u32 replayInfoShown(App* app, const char* name)
 {
-    return loadKept(app, ts, name);
+    return showReplayInfo(app, name);
 }
 
-std::optional<u32> replayInfoShown(App* app, ThreadState& ts, u32 name)
+u32 replaysListed(App* app, u32 list, u32 extension)
 {
-    return showReplayInfo(app, ts, name);
+    return listReplayFiles(app, list, extension);
 }
 
-std::optional<u32> replaysListed(App* app, ThreadState& ts, u32 list, u32 extension)
+void configSaved(App* app)
 {
-    return listReplayFiles(app, ts, list, extension);
+    saveSettings(app);
 }
 
-std::optional<u32> configSavedWith(App* app, ThreadState& ts, u32 eax)
+void configLoaded(App* app)
 {
-    if (!saveSettings(app, ts, eax))
-        return std::nullopt;
-    return eax;  // what its last call leaves, as the code's result
+    loadSettings(app);
 }
 
-std::optional<u32> configSaved(App* app, ThreadState& ts)
+void replaySaved(App* app)
 {
-    return configSavedWith(app, ts, 0);
+    saveReplayFile(app);
 }
 
-bool configLoaded(App* app, ThreadState& ts)
+u32 replayRead(App* app)
 {
-    u32 eax = 0;
-    return loadSettings(app, ts, eax);
-}
-
-std::optional<u32> replaySavedWith(App* app, ThreadState& ts, u32 eax)
-{
-    if (!saveReplayFile(app, ts, eax))
-        return std::nullopt;
-    return eax;  // what its last call leaves, as the code's result
-}
-
-std::optional<u32> replaySaved(App* app, ThreadState& ts)
-{
-    return replaySavedWith(app, ts, 0);
-}
-
-std::optional<u32> replayRead(App* app, ThreadState& ts)
-{
-    return readReplayFile(app, ts);
+    return readReplayFile(app);
 }
 
 u32 cameraViewsSet(App* app)
@@ -1956,17 +1361,19 @@ u32 cameraViewsSet(App* app)
     return cameraViewsFromChosen(app);
 }
 
-std::optional<u32> bigFileKindOf(App* app, ThreadState& ts, u32 archive)
+u32 bigFileKindOf(App* app, u32 archive)
 {
-    return bigFileKind(app, ts, archive);
+    return bigFileKind(app, archive);
 }
 
-std::optional<u32> blockSaved(App* app, ThreadState& ts, u32 name, u32 bytes, u32 count)
+u32 blockSaved(App* app, u32 name, u32 bytes, u32 count)
 {
-    const std::optional<Saved> saved = saveBlock(app, ts, name, bytes, count);
-    if (!saved)
-        return std::nullopt;
-    return saved->written;
+    return saveBlock(app, arena::text(app, name), name, bytes, count);
+}
+
+u32 host::blockSaved(App* app, const char* name, u32 bytes, u32 count)
+{
+    return saveBlock(app, name, 0, bytes, count);
 }
 
 }  // namespace load

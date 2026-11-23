@@ -19,7 +19,7 @@ namespace time
  * (nfs::suspendTime), and run faster for a replay checked at speed.  A thread that asks for them
  * at the rate of a loop that only waits on them has the context let go for a millisecond each time,
  * for the others to run. */
-nfs::u32 ticks(App* app, nfs::ThreadState& ts);
+nfs::u32 ticks(App* app);
 
 /* The local date and time.  The port tells no time zone, and no milliseconds (0). */
 struct Date
@@ -43,13 +43,15 @@ namespace timers
 /* The shortest and the longest delay the port's timers keep to, in milliseconds. */
 constexpr nfs::u32 kShortest = 1, kLongest = 1000;
 
-/* A one-shot timer: the game's function at `callback` called once, handed `user`, `delay` ms on,
- * on a thread of the timer's own.  Its handle, or nullopt when the thread that asks is to stop
- * (no timer then). */
-std::optional<Handle> start(App* app, nfs::ThreadState& ts, nfs::u32 delay, nfs::u32 callback, nfs::u32 user);
+/* A one-shot timer: `callback` called once, handed `user`, `delay` ms on, on a thread of the
+ * timer's own: its handle. */
+Handle start(App* app, nfs::u32 delay, nfs::EntryFunction callback, nfs::u32 user);
 
 /* The timer `timer` stopped, if it has not gone off, and let go of; none: nothing. */
 void stop(App* app, Handle timer);
+
+/* Every timer still held let go, when the game ends. */
+void shutdown();
 
 }  // namespace timers
 

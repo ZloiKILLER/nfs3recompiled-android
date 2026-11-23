@@ -20,10 +20,7 @@
  * The game's state, per player: 0x570de0 the rain on (a byte), 0x570f50 its
  * sound, 0x570f48 in a stretch (a byte), 0x570f40 a zone's sound playing (a
  * byte), 0x570f20 the stretch's volume and 0x571050 where it heads, 0x571120
- * and 0x57111c the stretch's pan and where it heads.
- *
- * What the code keeps in esi and edi is kept in Calls' (port_snd_3d.h), for the
- * sounds it starts below to read where they read what the code never set. */
+ * and 0x57111c the stretch's pan and where it heads. */
 namespace nfs3hp
 {
 namespace port
@@ -68,18 +65,14 @@ constexpr Table<int32_t> kZoneTable{0x552d54};
 constexpr Var<uint8_t> kRainAlways{0x552909};
 constexpr Var<int32_t> kHornSpot{0x552d84}, kCheerSpot{0x552d88}, kBellLap{0x552c34}, kBellState{0x552c38};
 constexpr Records<Repeat> kRepeats{0x570f70};
-constexpr u32 kTrainPlace = 0x412988;
+// The train's place (nfs3.exe 0x412988).
+constexpr int32_t kTrainPlace[3] = { int32_t(0xfff0572f), 0xb898e, int32_t(0xfca86539) };
 constexpr Var<double> kTrainUnit{0x536ba8};
-// What it calls: the trace (compiled out), the tunnel's test (by address: the function may leave
-// the eax it was called with, which its typed function's call does not set), the sound rewrites (as C++).
-constexpr u32 kTrace = 0x42d510, kInTunnel = 0x420bf0, kZone = 0x415050;
-constexpr u32 kPlayEffect = 0x4182b0, kSlotPlay = 0x417080, kSlotStop = 0x416f60, kSoundFade = 0x4e9420;
-constexpr u32 kSoundVolume = 0x4e95fc;
 
 // The pans: a side, and what the code makes of the heading.
 constexpr u32 kLeft = 0x3fff, kRight = 0xc000;
 
-int32_t signedAt(App* app, u32 at) { return int32_t(guest::at(app, at)); }
+int32_t signedAt(App* app, u32 at) { return int32_t(arena::at(app, at)); }
 
 /* The code's signed shift towards 0 by 16. */
 int32_t shiftedTowardZero(int32_t n) { return n < 0 ? int32_t(uint32_t(n) + 0xffff) >> 16 : n >> 16; }
@@ -89,14 +82,9 @@ struct Roll
     u32 quotient, remainder;
 };
 
-Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
-                 u32 car, u32 heading)
+int32_t sceneryIn(App* app, Arithmetic arithmetic, u32 car, u32 heading)
 {
-    // Five pushes, and a frame of 0x44.
-    const u32 frame = entryEsp - 5 * 4, below = frame - 0x44;
-    const HeldEbp ebp(ts, frame);
-    Calls game{app, ts, below};
-    const auto player = [&] { return guest::at(app, car + 0x1f0); };
+    const auto player = [&] { return arena::at(app, car + 0x1f0); };
     const auto cell = [&] { return signedAt(app, car + 0x1c); };
     const auto track = [&] { return std::int32_t(gameSettings(app).track); };
     const auto random = [&] { return nextRandom(app); };
@@ -109,55 +97,40 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
 
     if (gameSettings(app).viewedPlayer != gameSettings(app).localPlayer)
     {
-        // The game's trace, compiled out (its words, 0x64, 2 and the text, the caller's to push): nothing, eax
-        // left as the code has it, the car.
-        game.atCall();
-        guest::direct<kTrace, ea::traceOff>(app, ts);
-        if (ts.terminate)
-            return {};
-        return int32_t(car);
+        // The game's trace, compiled out (its words, 0x64, 2 and the text, the caller's to push): nothing.
+        ea::traceOff(app);
+        return 0;
     }
     // In a tunnel (0x420bf0's, of the car's place), the rain (the same with the
     // player's weather, 0x564288).
-    const u32 x = guest::at(app, car + 0x98), y = guest::at(app, car + 0x9c), z = guest::at(app, car + 0xa0);
+    const u32 x = arena::at(app, car + 0x98), y = arena::at(app, car + 0x9c), z = arena::at(app, car + 0xa0);
     // (The place's x, y and z are the car's three words from +0x98.)
-    game.atCall();
-    const std::optional<u32> inTunnel = guest::direct<kInTunnel, trackdata::placeInTunnel>(app, ts, car + 0x98, u32(cell()));
-    if (!inTunnel)
-        return {};
-    const u32 tunnel = *inTunnel;
+    const u32 inTunnel = trackdata::placeInTunnel(app, car + 0x98, u32(cell()));
+    const u32 tunnel = inTunnel;
     const u32 weather = gameSettings(app).playMode == 1 ? player() : 0;
-    const u32 rain = guest::at(app, kWeather.address(int32_t(weather)));
-    game.atCall();
-    const std::optional<u32> inEcho = guest::direct<kInTunnel, trackdata::placeInTunnel>(app, ts, car + 0x98, u32(cell()));
-    if (!inEcho)
-        return {};
-    const u32 echo = *inEcho;
+    const u32 rain = arena::at(app, kWeather.address(int32_t(weather)));
+    const u32 inEcho = trackdata::placeInTunnel(app, car + 0x98, u32(cell()));
+    const u32 echo = inEcho;
     if (rain != 0)
     {
         int32_t level = int32_t(rain);
         if (level > 0x64)
             level = 0x64;
-        const u32 rainNow = guest::at(app, kWeather.address(int32_t(weather)));
+        const u32 rainNow = arena::at(app, kWeather.address(int32_t(weather)));
         const uint8_t on = kRainOn(app, int32_t(weather));
         if (rainNow != 0 && on == 0)
         {
             const u32 pan = gameSettings(app).playMode == 1 ? (weather != 0 ? kRight : kLeft) : 0;
             const int32_t volume = idiv(imul(level, 127), 100);
-            game.atCall();
-            const Result sound =
-                guest::direct<kPlayEffect, bankEffect>(app, ts, below - 8, kRainBank(app), 4, volume, pan, uint8_t(0x40));
-            if (!sound)
-                return {};
-            guest::put(app, kRainSound.address(int32_t(weather)), u32(*sound));
+            const int32_t sound =
+                bankEffect(app, kRainBank(app), 4, volume, pan, uint8_t(0x40));
+            arena::put(app, kRainSound.address(int32_t(weather)), u32(sound));
             app->getMemory<uint8_t>(kRainOn.address(int32_t(weather))) = 1;
         }
         else if (rainNow == 0 && on != 0)
         {
-            game.atCall();
-            if (!guest::direct<kSoundFade, fadeSound>(app, ts, below - 4, guest::at(app, kRainSound.address(int32_t(weather))),
-                                                      5, -1))
-                return {};
+            fadeSound(app, arena::at(app, kRainSound.address(int32_t(weather))),
+                                                      5, -1);
             app->getMemory<uint8_t>(kRainOn.address(int32_t(weather))) = 0;
         }
         else if (rainNow != 0 && on != 0)
@@ -165,17 +138,11 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             // Louder with the effects' volume and the rain.
             const int32_t loudness = imul(level, imul(std::int32_t(gameSettings(app).effectsVolume), 63));
             const int32_t volume = idiv(loudness, 100) >> 7;
-            game.atCall();
-            if (!guest::direct<kSoundVolume, setVolume>(app, ts, below - 4,
-                                                        guest::at(app, kRainSound.address(int32_t(weather))), volume))
-                return {};
+            setVolume(app, arena::at(app, kRainSound.address(int32_t(weather))), volume);
         }
         if (echo != 0 || kRainAlways(app) == 0)
         {
-            game.atCall();
-            if (!guest::direct<kSoundVolume, setVolume>(app, ts, below - 4,
-                                                        guest::at(app, kRainSound.address(int32_t(weather))), 0))
-                return {};
+            setVolume(app, arena::at(app, kRainSound.address(int32_t(weather))), 0);
         }
     }
     // The stretch's slot; the player's side in the split screen.
@@ -198,48 +165,33 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
         const bool mirror = gameSettings(app).mirrored != 0;
         return (heading + (mirror == mirrorFirst ? 0xc000 : 0x3fff)) & 0xffff;
     };
-    const auto play = [&](u32 effect, u32 pitch, u32 pan, u32 volume, u32& result) {
-        game.atCall();
-        const Result r = guest::direct<kPlayEffect, bankEffect>(app, ts, below - 8, kAmbience(app), int32_t(effect),
-                                                                int32_t(volume), pan, uint8_t(pitch));
-        if (!r)
-            return false;
-        result = u32(*r);
-        return true;
-    };
     const auto playOnly = [&](u32 effect, u32 pitch, u32 pan, u32 volume) {
-        u32 ignored;
-        return play(effect, pitch, pan, volume, ignored);
+        bankEffect(app, kAmbience(app), int32_t(effect), int32_t(volume), pan, uint8_t(pitch));
     };
     const auto slotStop = [&](u32 s) {
-        game.atCall();
-        return bool(guest::direct<kSlotStop, slotStopped>(app, ts, below - 4, int32_t(s)));
+        slotStopped(app, int32_t(s));
     };
     // The slot's sound played: the stretch's volume at its slot.
     const auto playSlot = [&](u32 effect, u32 pan) {
-        const u32 volume = guest::at(app, kStretchVolume.address(int32_t(player())));
-        game.atCall();
-        return bool(guest::direct<kSlotPlay, slotPlayed>(app, ts, below - 8, int32_t(slot), int32_t(effect),
-                                                         int32_t(volume), int32_t(volume), pan));
+        const u32 volume = arena::at(app, kStretchVolume.address(int32_t(player())));
+        slotPlayed(app, int32_t(slot), int32_t(effect),
+                                                         int32_t(volume), int32_t(volume), pan);
     };
     // A stretch entered: its sound started (`effect`), the old zone's stopped.
     const auto stretchStart = [&](u32 effect, bool slowPan) {
         const uint8_t zoned = bits(kInStretch.address(int32_t(player())));
         if (bits(kZoneSound.address(int32_t(player()))) != 0)
         {
-            if (!slotStop(slot))
-                return false;
+            slotStop(slot);
             app->getMemory<uint8_t>(kZoneSound.address(int32_t(player()))) = zoned;
         }
-        guest::put(app, kStretchPan.at, 0);
-        guest::put(app, kStretchVolume.address(int32_t(player())), 1);
-        guest::put(app, kStretchTarget.address(int32_t(player())), random() & 0x7f);
-        guest::put(app, kStretchPanTarget.at, slowPan ? random() & 0x1ff : random() % 0xffff);
-        const u32 pan = split ? sidePan : guest::at(app, kStretchPan.at);
-        if (!playSlot(effect, pan))
-            return false;
+        arena::put(app, kStretchPan.at, 0);
+        arena::put(app, kStretchVolume.address(int32_t(player())), 1);
+        arena::put(app, kStretchTarget.address(int32_t(player())), random() & 0x7f);
+        arena::put(app, kStretchPanTarget.at, slowPan ? random() & 0x1ff : random() % 0xffff);
+        const u32 pan = split ? sidePan : arena::at(app, kStretchPan.at);
+        playSlot(effect, pan);
         app->getMemory<uint8_t>(kInStretch.address(int32_t(player()))) = 1;
-        return true;
     };
     // Out of every stretch of the track: no longer in one.
     const auto stretchLeft = [&] {
@@ -253,18 +205,18 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             return stretchStart(effect, slowPan);
         if (!in && track() == forTrack)
             stretchLeft();
-        return true;
     };
-    if (!stretch(0x26c, 0x3a0, 8, 8, false) || !stretch(0x28c, 0x3b1, 3, 6, false) || !stretch(0x28a, 0x3ca, 7, 6, true))
-        return {};
+    stretch(0x26c, 0x3a0, 8, 8, false);
+    stretch(0x28c, 0x3b1, 3, 6, false);
+    stretch(0x28a, 0x3ca, 7, 6, true);
     if (track() == 4)
     {
         const int32_t c = cell();
         const bool in = (c >= 0x2c6 && c <= 0x2e4) || (c >= 0x34c && c <= 0x35a) || (c >= 0x3b2 && c <= 0x3d8);
         if (in)
         {
-            if (bits(kInStretch.address(int32_t(player()))) == 0 && !stretchStart(3, false))
-                return {};
+            if (bits(kInStretch.address(int32_t(player()))) == 0)
+                stretchStart(3, false);
         }
         else
             stretchLeft();
@@ -276,22 +228,20 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
         const u32 effect = track() == 3 || track() == 7 ? 6 : track() == 4 ? 3 : 8;
         if (tunnel != 0)
         {
-            game.atCall();
-            if (!guest::direct<kSoundFade, fadeSound>(app, ts, below - 4, u32(kSlots(app, int32_t(slot)).sound), 0x32,
-                                                      0))
-                return {};
-            guest::put(app, kStretchVolume.address(int32_t(player())), 0);
-            guest::put(app, kStretchTarget.address(int32_t(player())), 0);
+            fadeSound(app, u32(kSlots(app, int32_t(slot)).sound), 0x32,
+                                                      0);
+            arena::put(app, kStretchVolume.address(int32_t(player())), 0);
+            arena::put(app, kStretchTarget.address(int32_t(player())), 0);
         }
-        else if (guest::at(app, kStretchVolume.address(int32_t(player()))) ==
-                 guest::at(app, kStretchTarget.address(int32_t(player()))))
-            guest::put(app, kStretchTarget.address(int32_t(player())), random() & 0x7f);
+        else if (arena::at(app, kStretchVolume.address(int32_t(player()))) ==
+                 arena::at(app, kStretchTarget.address(int32_t(player()))))
+            arena::put(app, kStretchTarget.address(int32_t(player())), random() & 0x7f);
         else
         {
             const int32_t target = kStretchPanTarget(app);
             int32_t pan = kStretchPan(app);
             if (pan == target)
-                guest::put(app, kStretchPanTarget.at, random() & 0x1ff);
+                arena::put(app, kStretchPanTarget.at, random() & 0x1ff);
             else
             {
                 pan += pan < target ? 1 : -1;
@@ -303,33 +253,27 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             }
             const u32 at = kStretchVolume.address(int32_t(player()));
             const int32_t volume = signedAt(app, at);
-            guest::put(app, at, u32(volume < signedAt(app, kStretchTarget.address(int32_t(player()))) ? volume + 1
+            arena::put(app, at, u32(volume < signedAt(app, kStretchTarget.address(int32_t(player()))) ? volume + 1
                                                                                                     : volume - 1));
-            if (!playSlot(effect, split ? sidePan : u32(kStretchPan(app)) << 7))
-                return {};
+            playSlot(effect, split ? sidePan : u32(kStretchPan(app)) << 7);
         }
     }
-    else if (guest::at(app, kStretchVolume.address(int32_t(player()))) != 0)
+    else if (arena::at(app, kStretchVolume.address(int32_t(player()))) != 0)
     {
         const u32 effect = track() == 3 || track() == 7 ? 6 : track() == 4 ? 3 : 8;
         const u32 at = kStretchVolume.address(int32_t(player()));
-        guest::put(app, at, guest::at(app, at) - 1);
-        if (!playSlot(effect, split ? sidePan : u32(kStretchPan(app))))
-            return {};
+        arena::put(app, at, arena::at(app, at) - 1);
+        playSlot(effect, split ? sidePan : u32(kStretchPan(app)));
     }
     else
     {
-        game.atCall();
-        const Result zone = guest::direct<kZone, zoneSoundPlayed>(app, ts, below - 4, int32_t(slot), car,
+        const int32_t zone = zoneSoundPlayed(app, int32_t(slot), car,
                                                                   u32(kZoneTable(app, track())), heading);
-        if (!zone)
-            return {};
-        if (*zone != 0)
+        if (zone != 0)
             app->getMemory<uint8_t>(kZoneSound.address(int32_t(player()))) = 1;
         else if (bits(kZoneSound.address(int32_t(player()))) != 0)
         {
-            if (!slotStop(slot))
-                return {};
+            slotStop(slot);
             app->getMemory<uint8_t>(kZoneSound.address(int32_t(player()))) = 0;
         }
     }
@@ -341,16 +285,14 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             const u32 pitch = random() & 0x7f;
             const u32 volume = roll(0x28).remainder + 0x32;
             const u32 pan = pickedPan();
-            if (!playOnly(0xb, pitch, pan, volume))
-                return {};
+            playOnly(0xb, pitch, pan, volume);
         }
         if (roll(0x1f40).remainder > 0x1edc)
         {
             const u32 pitch = (random() & 0x1f) + 0x40;
             const u32 volume = roll(0x28).remainder + 0x32;
             const u32 pan = pickedPan();
-            if (!playOnly(9, pitch, pan, volume))
-                return {};
+            playOnly(9, pitch, pan, volume);
         }
     }
     // Track 8, away from two stretches: two more.
@@ -364,15 +306,13 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
                 const u32 pan = turnedPan(true);
                 const u32 pitch = (random() & 0x1f) + 0x40;
                 const u32 volume = roll(0x28).remainder + 0x32;
-                if (!playOnly(2, pitch, pan, volume))
-                    return {};
+                playOnly(2, pitch, pan, volume);
             }
             if (roll(0x1f40).remainder > 0x1f2c)
             {
                 const u32 pan = turnedPan(true);
                 const u32 volume = roll(0x28).remainder + 0x1e;
-                if (!playOnly(1, 0x40, pan, volume))
-                    return {};
+                playOnly(1, 0x40, pan, volume);
             }
         }
     }
@@ -388,8 +328,7 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             if (ticks == 0)
             {
                 const u32 pan = split ? sidePan : (call.pan + heading) & 0xffff;
-                if (!playOnly(call.effect, call.pitch, pan, call.volume))
-                    return {};
+                playOnly(call.effect, call.pitch, pan, call.volume);
                 call.ticks = call.gap;
                 --call.times;
             }
@@ -437,8 +376,7 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
                 }
                 const u32 pitch = random() & 0x7f;
                 const u32 volume = (random() & 0x3f) + 0x40;
-                if (!playOnly(8, pitch, pan, volume))
-                    return {};
+                playOnly(8, pitch, pan, volume);
             }
         }
     }
@@ -452,20 +390,18 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
                 const u32 pitch = (random() & 0x3f) + 0x40;
                 const u32 volume = (random() & 0x3f) + 0x40;
                 const u32 pan = pickedPan();
-                if (!playOnly(3, pitch, pan, volume))
-                    return {};
+                playOnly(3, pitch, pan, volume);
             }
         }
     }
     // Track 4, at a gate when the car brakes: a horn, and the call's count.
-    if ((cell() == 0x163 || cell() == 0x164) && track() == 4 && guest::at(app, car + 0x18c) == 0xa &&
+    if ((cell() == 0x163 || cell() == 0x164) && track() == 4 && arena::at(app, car + 0x18c) == 0xa &&
         app->getMemory<uint16_t>(car + 0x74) != 0)
     {
         Repeat& call = kRepeats(app, int32_t(player()));
         call.times = 0x140;
         call.ticks = 0x10;
-        if (!playOnly(0xa, 0x40, split ? sidePan : 0, 0x7f))
-            return {};
+        playOnly(0xa, 0x40, split ? sidePan : 0, 0x7f);
     }
     // Track 4: the train, as it passes.
     if (inside(0x12c, 0x1f4) && track() == 4)
@@ -488,9 +424,9 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
                     const double unit = kTrainUnit(app);
                     const Vec3 place = withArithmetic(arithmetic, [&](auto real) {
                         using Real = decltype(real);
-                        return Vec3{float(times<Real>(double(signedAt(app, kTrainPlace)), unit)),
-                                    float(times<Real>(double(signedAt(app, kTrainPlace + 4)), unit)),
-                                    float(times<Real>(double(signedAt(app, kTrainPlace + 8)), unit))};
+                        return Vec3{float(times<Real>(double(kTrainPlace[0]), unit)),
+                                    float(times<Real>(double(kTrainPlace[1]), unit)),
+                                    float(times<Real>(double(kTrainPlace[2]), unit))};
                     });
                     const int32_t distance = distanceBetween(app, arithmetic, vectorAt(app, kListener), place);
                     const int32_t reach = shiftedTowardZero(distance);
@@ -501,14 +437,11 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
                         pan = sidePan;
                     else
                     {
-                        const Result angle = angleToPlace(app, ts, below - 4, arithmetic, kListener, place);
-                        if (!angle)
-                            return {};
-                        pan = u32(*angle);
+                        const int32_t angle = angleToPlace(app, arithmetic, kListener, place);
+                        pan = u32(angle);
                     }
                     const u32 effect = (random() & 1) + 6;
-                    if (!playOnly(effect, 0x40, pan, u32(volume)))
-                        return {};
+                    playOnly(effect, 0x40, pan, u32(volume));
                 }
             }
             --kRepeats(app, int32_t(player())).times;
@@ -527,15 +460,13 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
         if (kind == 0)
         {
             const u32 pan = pickedPan();
-            if (!playOnly(5, 0x40, pan, volume))
-                return {};
+            playOnly(5, 0x40, pan, volume);
         }
         else
         {
             const u32 pan = pickedPan();
             const u32 effect = (random() & 1) + 8;
-            if (!playOnly(effect, 0x40, pan, volume))
-                return {};
+            playOnly(effect, 0x40, pan, volume);
         }
     }
     // Track 0, in two stretches.
@@ -549,8 +480,7 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
                 const u32 volume = roll(0x64).remainder + 0x1c;
                 const u32 pan = pickedPan();
                 const u32 effect = roll(3).remainder + 0xb;
-                if (!playOnly(effect, pitch, pan, volume))
-                    return {};
+                playOnly(effect, pitch, pan, volume);
             }
         }
     }
@@ -569,17 +499,15 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             }
             const u32 pitch = (random() & 0x1f) + 0x40;
             const u32 volume = roll(0x28).remainder + 0x32;
-            if (!playOnly(0xb, pitch, pan, volume))
-                return {};
+            playOnly(0xb, pitch, pan, volume);
         }
     }
     // Tracks 1 and 5, braking at a spot: a call.
     if (cell() == 0xa6 || cell() == 0xa7)
     {
-        if ((track() == 1 || track() == 5) && guest::at(app, car + 0x18c) == 0xa &&
+        if ((track() == 1 || track() == 5) && arena::at(app, car + 0x18c) == 0xa &&
             app->getMemory<uint16_t>(car + 0x74) != 0)
-            if (!playOnly(3, 0x40, split ? sidePan : 0, 0x7f))
-                return {};
+            playOnly(3, 0x40, split ? sidePan : 0, 0x7f);
     }
     // Track 2: a call repeating, louder each time; or a single one.
     if (inside(0x398, 0x42a) && track() == 2)
@@ -591,8 +519,7 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             call.ticks = ticks;
             if (ticks == 0)
             {
-                if (!playOnly(call.effect, call.pitch, call.pan, call.volume))
-                    return {};
+                playOnly(call.effect, call.pitch, call.pan, call.volume);
                 call.ticks = call.gap;
                 call.pitch = uint8_t(call.pitch + 4);
                 if (call.pitch > 0x7f)
@@ -617,11 +544,9 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             else
             {
                 const u32 pitch = (random() & 0x3f) + 0x40;
-                // The code's ecx stays 0x30 through its division.
                 const u32 volume = 0x30 + roll(0x30).remainder;
                 const u32 pan = pickedPan();
-                if (!playOnly(effect, pitch, pan, volume))
-                    return {};
+                playOnly(effect, pitch, pan, volume);
             }
         }
     }
@@ -635,59 +560,53 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
                 const u32 volume = roll(0x25).remainder + 0x5a;
                 const u32 pan = pickedPan();
                 const u32 effect = (random() & 1) + 0xa;
-                if (!playOnly(effect, 0x40, pan, volume))
-                    return {};
+                playOnly(effect, 0x40, pan, volume);
             }
         }
     }
     // Track 1: three more, by stretch.
     const auto rare = [&](bool in, u32 limit, u32 effect) {
         if (!in || track() != 1)
-            return true;
+            return;
         if (roll(0x1388).remainder <= limit)
-            return true;
+            return;
         const u32 pan = pickedPan();
-        return playOnly(effect, 0x40, pan, 0x7f);
+        playOnly(effect, 0x40, pan, 0x7f);
     };
     {
         const int32_t c = cell();
-        if (!rare(c > 0xc8 && c < 0x13b, 0x1356, 0x12))
-            return {};
+        rare(c > 0xc8 && c < 0x13b, 0x1356, 0x12);
     }
     {
         const int32_t c = cell();
-        if (!rare((c > 0x168 && c < 0x1bd) || (c > 0x355 && c < 0x3b6), 0x137e, 0x10))
-            return {};
+        rare((c > 0x168 && c < 0x1bd) || (c > 0x355 && c < 0x3b6), 0x137e, 0x10);
     }
     // Track 1, at the start, on lap 3: a cheer.
-    if ((cell() == 0xb || cell() == 0xc) && track() == 1 && guest::at(app, car + 0x638) == 3)
+    if ((cell() == 0xb || cell() == 0xc) && track() == 1 && arena::at(app, car + 0x638) == 3)
     {
         if (roll(0x1388).remainder > 0x1324)
         {
             const u32 pan = headingPan(true);
             const u32 pitch = roll(0x50).remainder;
-            if (!playOnly(0xe, pitch, pan, 0x7f))
-                return {};
+            playOnly(0xe, pitch, pan, 0x7f);
         }
     }
     // Track 4: once on its stretch after lap 9, once at its spot on lap 2.
     if (cell() > 0x13b && cell() < 0x143 && track() == 4 && signedAt(app, car + 0x638) > 9 && kHornSpot(app) == 0)
     {
         const u32 pan = headingPan(true);
-        if (!playOnly(0xd, 0x40, pan, 0x7f))
-            return {};
+        playOnly(0xd, 0x40, pan, 0x7f);
         kHornSpot.set(app, 1);
     }
     if (!(cell() >= 0x13b && cell() <= 0x143) && track() == 4)
         kHornSpot.set(app, 0);
-    if (cell() == 0x161 && track() == 4 && guest::at(app, car + 0x638) == 2 && kCheerSpot(app) == 0)
+    if (cell() == 0x161 && track() == 4 && arena::at(app, car + 0x638) == 2 && kCheerSpot(app) == 0)
     {
         const u32 pitch = random() & 0x3f;
-        if (!playOnly(0xf, pitch, split ? sidePan : 0, 0x7f))
-            return {};
+        playOnly(0xf, pitch, split ? sidePan : 0, 0x7f);
         kCheerSpot.set(app, 1);
     }
-    if (cell() == 0x189 && guest::at(app, car + 0x638) == 0xb && track() == 4)
+    if (cell() == 0x189 && arena::at(app, car + 0x638) == 0xb && track() == 4)
     {
         kCheerSpot.set(app, 0);
     }
@@ -697,8 +616,7 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
         if (roll(0x1388).remainder > 0x137e)
         {
             const u32 pan = headingPan(true);
-            if (!playOnly(0xa, 0x40, pan, 0x7f))
-                return {};
+            playOnly(0xa, 0x40, pan, 0x7f);
         }
     }
     if (cell() > 0x3a7 && cell() < 0x3ac && signedAt(app, car + 0x638) > 0xa && track() == 0)
@@ -707,8 +625,7 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
         {
             const u32 pan = headingPan(true);
             const u32 effect = (random() & 1) + 0x10;
-            if (!playOnly(effect, 0x40, pan, 0x7f))
-                return {};
+            playOnly(effect, 0x40, pan, 0x7f);
         }
     }
     // Track 3, at either end: a call repeating, the pan moving on, quieter each
@@ -726,8 +643,7 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             call.ticks = ticks;
             if (ticks == 0)
             {
-                if (!playOnly(call.effect, call.pitch, call.pan, call.volume))
-                    return {};
+                playOnly(call.effect, call.pitch, call.pan, call.volume);
                 call.ticks = call.gap;
                 const u32 moved = call.pan + 0xfa0;
                 call.pan = split ? sidePan : moved & 0xffff;
@@ -758,8 +674,7 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             const u32 volume = roll(0x2d).remainder + 0x50;
             const u32 pan = pickedPan();
             const u32 effect = roll(3).remainder + 0x11;
-            if (!playOnly(effect, 0x40, pan, volume))
-                return {};
+            playOnly(effect, 0x40, pan, volume);
         }
     }
     // Track 3: the bells, once on the lap (0x552c34) before the last, once more
@@ -771,32 +686,29 @@ Result sceneryIn(App* app, ThreadState& ts, u32 entryEsp, Arithmetic arithmetic,
             if (kBellLap(app) <= signedAt(app, car + 0x204))
             {
                 const u32 pan = headingPan(false);
-                if (!playOnly(7, 0x40, pan, 0x7f))
-                    return {};
+                playOnly(7, 0x40, pan, 0x7f);
                 kBellState.set(app, 1);
             }
         }
     }
     if (cell() < 0x359 || cell() > 0x388 || track() != 3)
-        return int32_t(car);
-    const Roll last = roll(0x1388);
-    if (last.remainder <= 0x1356 || kBellState(app) != 1)
-        return int32_t(last.quotient);
+        return 0;
+    const Roll rolled = roll(0x1388);
+    if (rolled.remainder <= 0x1356 || kBellState(app) != 1)
+        return 0;
     const u32 pan = headingPan(false);
-    u32 r;
-    if (!play(8, 0x40, pan, 0x7f, r))
-        return {};
+    playOnly(8, 0x40, pan, 0x7f);
     kBellState.set(app, 2);
-    return int32_t(r);
+    return 0;
 }
 
 }  // namespace
 
 }  // namespace world
 
-Result scenerySoundsOf(App* app, ThreadState& ts, u32 esp, world::Arithmetic a, u32 car, u32 heading)
+void scenerySoundsOf(App* app, world::Arithmetic a, u32 car, u32 heading)
 {
-    return world::sceneryIn(app, ts, esp, a, car, heading);
+    world::sceneryIn(app, a, car, heading);
 }
 
 namespace world
@@ -805,14 +717,6 @@ namespace world
 }  // namespace world
 
 using namespace world;
-
-/* 0x415210: car eax's scenery sounds, edx its heading (a pan's).  eax as the
- * code leaves it. */
-nfs::u32 scenerySounds(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, scenerySoundsOf(app, ts, e.esp, arithmeticOf(ts.fenv.rounding), e.eax, e.edx));
-}
 
 }  // namespace port
 }  // namespace nfs3hp

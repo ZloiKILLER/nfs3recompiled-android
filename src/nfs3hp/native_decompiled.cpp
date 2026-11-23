@@ -1,17 +1,15 @@
+#include "native_decompiled.h"
 #include "game_settings.h"
-#include "native_guest.h"
+#include "native_arena.h"
 
 #include <cstdint>
 
 /* nfs3.exe's functions decompiled one at a time from their x86 code: the
  * game's code calls them by name.
  *
- * These are the functions that use nothing
- * but registers, the stack and globals at fixed addresses (decompiled.json
- * lists the globals).
- *
- * Written as their code is, as the other natives: each push and pop to the
- * guest's stack, the registers as the code leaves them, results in eax. */
+ * These are the functions that use nothing but registers and globals at
+ * fixed addresses (decompiled.json lists the globals): each writes the
+ * globals in the order its code does and gives back what it leaves in eax. */
 namespace nfs3hp
 {
 namespace decompiled
@@ -20,27 +18,14 @@ namespace decompiled
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
-
-void push(nfs::App* app, nfs::ThreadState& ts, u32 value)
-{
-    ts.sp -= 4;
-    put(app, ts.sp, value);
-}
-
-u32 pop(nfs::App* app, nfs::ThreadState& ts)
-{
-    const u32 value = at(app, ts.sp);
-    ts.sp += 4;
-    return value;
-}
 
 u16 half(nfs::App* app, u32 address)
 {
@@ -54,42 +39,6 @@ void putHalf(nfs::App* app, u32 address, u16 value)
 
 }  // namespace
 
-/* The menus' help line (native_frontend_loop.cpp's) and the pointer where the
- * menus have it, on a 640 by 480 screen (native_frontend_screen.cpp's). */
-constexpr u32 kHelpNeedsMove = 0x559238;    // not before the pointer moves on a new screen
-constexpr u32 kHelpLastX = 0x55923c;        // where the pointer was
-constexpr u32 kHelpLastY = 0x559240;
-constexpr u32 kHelpItem = 0x559244;         // the item it is shown for, -1 for none
-constexpr u32 kHelpText = 0x55924c;
-constexpr u32 kMouseX = 0x55e5e4, kMouseY = 0x55e5e8;
-
-/* 0x449a60: the help line cleared for a new screen: no item, no text, and
- * none until the pointer moves from where it is now. */
-nfs::u32 resetMenuHelp(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    push(app, ts, args.ebx);
-    push(app, ts, args.ecx);
-    push(app, ts, args.edx);
-    push(app, ts, args.ebp);
-    args.ebp = ts.sp;
-    args.ecx = 0xffffffff;
-    args.edx = 1;
-    args.eax = at(app, kMouseX);
-    args.ebx = 0;
-    put(app, kHelpItem, args.ecx);
-    put(app, kHelpText, args.ebx);
-    put(app, kHelpLastX, args.eax);
-    args.eax = at(app, kMouseY);
-    put(app, kHelpNeedsMove, args.edx);
-    put(app, kHelpLastY, args.eax);
-    args.ebp = pop(app, ts);
-    args.edx = pop(app, ts);
-    args.ecx = pop(app, ts);
-    args.ebx = pop(app, ts);
-    ts.sp += 4;
-    return args.eax;
-}
-
 /* The settings' effects and engine volumes, and a race's own, which its pause
  * screen moves (native_frontend_options.cpp's names). */
 constexpr u32 kRaceEffectsVolume = 0x552920, kRaceEngineVolume = 0x552924;
@@ -97,56 +46,50 @@ constexpr u32 kRaceVolumesToSettings = 0x552909;  // byte: the race's volumes go
 
 /* 0x418840: the effects and engine volumes handed between the settings and
  * the race: with kRaceVolumesToSettings set, the settings' are kept as the
- * race's and silenced (edx 0); with it clear, the race's go back into the
- * settings (dl 1).  The byte is left the other way round. */
-nfs::u32 swapRaceVolumes(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+ * race's and silenced (0); with it clear, the race's go back into the
+ * settings.  The byte is left the other way round.  Gives the engine volume
+ * it moved last. */
+u32 swapRaceVolumes(nfs::App* app)
 {
-    push(app, ts, args.edx);
-    push(app, ts, args.ebp);
-    args.ebp = ts.sp;
-    std::uint8_t dl;  // edx's low byte, while it runs: edx is pushed and popped round it
-    dl = byte(app, kRaceVolumesToSettings);
-    if (dl != 0)
+    u32 volume;
+    std::uint8_t toSettings = byte(app, kRaceVolumesToSettings);
+    if (toSettings != 0)
     {
-        args.eax = gameSettings(app).effectsVolume;
-        args.edx = 0;
-        put(app, kRaceEffectsVolume, args.eax);
-        args.eax = gameSettings(app).engineVolume;
-        gameSettings(app).effectsVolume = args.edx;
-        put(app, kRaceEngineVolume, args.eax);
-        gameSettings(app).engineVolume = args.edx;
-        dl = 0;
+        volume = gameSettings(app).effectsVolume;
+        put(app, kRaceEffectsVolume, volume);
+        volume = gameSettings(app).engineVolume;
+        gameSettings(app).effectsVolume = 0;
+        put(app, kRaceEngineVolume, volume);
+        gameSettings(app).engineVolume = 0;
+        toSettings = 0;
     }
     else
     {
-        args.eax = at(app, kRaceEffectsVolume);
-        gameSettings(app).effectsVolume = args.eax;
-        args.eax = at(app, kRaceEngineVolume);
-        dl = 1;
-        gameSettings(app).engineVolume = args.eax;
+        volume = at(app, kRaceEffectsVolume);
+        gameSettings(app).effectsVolume = volume;
+        volume = at(app, kRaceEngineVolume);
+        toSettings = 1;
+        gameSettings(app).engineVolume = volume;
     }
-    putByte(app, kRaceVolumesToSettings, dl);
-    args.ebp = pop(app, ts);
-    args.edx = pop(app, ts);
-    ts.sp += 4;
-    return args.eax;
+    putByte(app, kRaceVolumesToSettings, toSettings);
+    return volume;
 }
 
 /* Whether the driver draws on a 3D card: 0 for the software renderers, 1 for
- * the others, as the driver starts (sub_4b59c0, startDriverNative); 0 too while
+ * the others, as the driver starts (0x4b59c0, startDriverNative); 0 too while
  * the Z-buffer is off (hudStates).  With it clear the polygons are sorted by
- * sub_4c7480, not into depth buckets. */
+ * 0x4c7480, not into depth buckets. */
 constexpr u32 kDriverOnCard = 0x7a3a60;
 
 /* The depth offsets, 10 floats from 0x7dcfdc, each handed to the code that
  * draws one kind of thing, or added to or taken from a depth by it:
- *   +0x00  the mean depth a polygon is bucketed by (depthBucketsNative, sub_4c7400, sub_4c7480)
- *   +0x04  taken from the lights' and the shadow's depths (sub_4b81a0, sub_4b8740, sub_4b9bc0)
- *   +0x08, +0x0c, +0x14, +0x18  each to sub_4c7790 in a view's pass (viewPassNative, sub_41c1a0)
- *   +0x10  sub_4c6f00
- *   +0x1c  to sub_4c7940, twice, in a view's pass
- *   +0x20  the lights' glows and the headlights' beams (sub_491190, sub_492370, sub_492980)
- *   +0x24  sub_494170, sub_4cc5c0 */
+ *   +0x00  the mean depth a polygon is bucketed by (depthBucketsNative, 0x4c7400, 0x4c7480)
+ *   +0x04  taken from the lights' and the shadow's depths (0x4b81a0, 0x4b8740, 0x4b9bc0)
+ *   +0x08, +0x0c, +0x14, +0x18  each to 0x4c7790 in a view's pass (viewPassNative, 0x41c1a0)
+ *   +0x10  0x4c6f00
+ *   +0x1c  to 0x4c7940, twice, in a view's pass
+ *   +0x20  the lights' glows and the headlights' beams (0x491190, 0x492370, 0x492980)
+ *   +0x24  0x494170, 0x4cc5c0 */
 constexpr u32 kDepthOffsets = 0x7dcfdc;
 constexpr u32 kFloat4 = 0x40800000, kFloat5Half = 0x40b00000, kFloat6 = 0x40c00000;
 constexpr u32 kFloat9Half = 0x41180000, kFloat10 = 0x41200000;
@@ -183,34 +126,22 @@ void depthOffsetsSet(nfs::App* app)
     }
 }
 
-/* 0x4c7a60: depthOffsetsSet; every register but eax kept, which a software driver leaves 4.0's bits (the
- * code pushed its registers below esp and popped them again: nothing written there now). */
-nfs::u32 setDepthOffsets(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const bool cardBranch = at(app, kDriverOnCard) == 0;
-    depthOffsetsSet(app);
-    if (!cardBranch)
-        args.eax = kFloat4;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* How the sun lights a car's vertices (sub_49da30, native_vertices.cpp's
+/* How the sun lights a car's vertices (0x49da30, native_vertices.cpp's
  * shadeNormalsNative): the normals dotted with the sun's direction, and each of
  * red, green and blue the base colour plus the dot times the slope, capped.
- * The sun's colour as it was given (sub_49d8f0) makes the cap (twice it, 255
+ * The sun's colour as it was given (0x49d8f0) makes the cap (twice it, 255
  * at most) and the slope (the cap less the base). */
-constexpr u32 kSunShadingMode = 0x55e69c;     // sub_49d750's; sub_49de20 does otherwise when it is 1
-constexpr u32 kSunDirection = 0x55e6a0;       // three floats, x y z (sub_49d760)
+constexpr u32 kSunShadingMode = 0x55e69c;     // 0x49d750's; 0x49de20 does otherwise when it is 1
+constexpr u32 kSunDirection = 0x55e6a0;       // three floats, x y z (0x49d760)
 constexpr u32 kSunRed = 0x55e6ac, kSunGreen = 0x55e6b0, kSunBlue = 0x55e6b4;  // the colour given
 constexpr u32 kSunBaseRed = 0x55e6b8, kSunBaseGreen = 0x55e6bc, kSunBaseBlue = 0x55e6c0;
 constexpr u32 kSunCapRed = 0x55e6c4, kSunCapGreen = 0x55e6c8, kSunCapBlue = 0x55e6cc;
 constexpr u32 kSunSlopeRed = 0x55e6d0, kSunSlopeGreen = 0x55e6d4, kSunSlopeBlue = 0x55e6d8;
-// The two colours sub_49d800 sets (darkened by the glare): a polygon's
-// without its flag 8, and with it (sub_49de20, into the vertex's +0x74).
+// The two colours 0x49d800 sets (darkened by the glare): a polygon's
+// without its flag 8, and with it (0x49de20, into the vertex's +0x74).
 constexpr u32 kSunPlainColour = 0x55e6dc, kSunFlaggedColour = 0x55e6e0;
-constexpr u32 kSunAlpha = 0x55e6e4;           // alpha in the top byte (sub_49d720's eax)
-constexpr u32 kSunAlphaMask = 0x55e6e8;       // sub_49d720's edx in the top byte, over 0xffffff
+constexpr u32 kSunAlpha = 0x55e6e4;           // alpha in the top byte (0x49d720's alpha)
+constexpr u32 kSunAlphaMask = 0x55e6e8;       // 0x49d720's mask in the top byte, over 0xffffff
 constexpr u32 kSunMatrix = 0x55e6ec;          // three rows of three floats
 constexpr u32 kFloatOne = 0x3f800000, kFloatMinusOne = 0xbf800000;
 
@@ -252,103 +183,50 @@ void sunLightingReset(nfs::App* app)
     put(app, kSunDirection + 4, kFloatMinusOne);
 }
 
-/* 0x49d640: sunLightingReset; the registers the code keeps (ebx, ecx, edx, esi, edi, ebp pushed and popped,
- * their values on the stack below), eax 0. */
-nfs::u32 resetSunLighting(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    push(app, ts, args.ebx);
-    push(app, ts, args.ecx);
-    push(app, ts, args.edx);
-    push(app, ts, args.esi);
-    push(app, ts, args.edi);
-    push(app, ts, args.ebp);
-    sunLightingReset(app);
-    args.eax = 0;
-    args.ebp = pop(app, ts);
-    args.edi = pop(app, ts);
-    args.esi = pop(app, ts);
-    args.edx = pop(app, ts);
-    args.ecx = pop(app, ts);
-    args.ebx = pop(app, ts);
-    ts.sp += 4;
-    return args.eax;
-}
-
 /* The race's handling tunings, 0x5efda8 to 0x5efde8: dwords, floats but two,
  * each read by the car's physics where named; what each stands for is known
  * only for the last two.
- *   +0x00 1.0      sub_42b7b0, with the car's +0x4f8
- *   +0x04 -0.04    sub_42b7b0
- *   +0x08 0.15     sub_42b7b0, with the car's +0x4f8
- *   +0x0c -0.0035  sub_42b7b0, with the car's +0x4e8
- *   +0x10 1.2      sub_42bcb0
- *   +0x14 3.0      sub_42bcb0
- *   +0x18 700      sub_429260, into the car's +0x8a0 (an integer)
- *   +0x1c 175      sub_429260, into the car's +0x8a0 (an integer)
- *   +0x20 0        sub_428970, as it clears the car's +0x924 (its cornering load)
- *   +0x24 5        sub_428f90, sub_429100: a multiplier (imul)
- *   +0x28 1.5      sub_40bd80, sub_428f90, sub_429100
+ *   +0x00 1.0      0x42b7b0, with the car's +0x4f8
+ *   +0x04 -0.04    0x42b7b0
+ *   +0x08 0.15     0x42b7b0, with the car's +0x4f8
+ *   +0x0c -0.0035  0x42b7b0, with the car's +0x4e8
+ *   +0x10 1.2      0x42bcb0
+ *   +0x14 3.0      0x42bcb0
+ *   +0x18 700      0x429260, into the car's +0x8a0 (an integer)
+ *   +0x1c 175      0x429260, into the car's +0x8a0 (an integer)
+ *   +0x20 0        0x428970, as it clears the car's +0x924 (its cornering load)
+ *   +0x24 5        0x428f90, 0x429100: a multiplier (imul)
+ *   +0x28 1.5      0x40bd80, 0x428f90, 0x429100
  *   +0x2c 0.98     read by no address of its own
- *   +0x30 0.87     sub_4a1610, sub_4a2830: compared with
- *   +0x34 0.5      sub_4a1610, sub_4a1ce0: compared with
+ *   +0x30 0.87     0x4a1610, 0x4a2830: compared with
+ *   +0x34 0.5      0x4a1610, 0x4a1ce0: compared with
  *   +0x38 1/240    kSteerScale (native_controls_race.cpp): the steering's
  *   +0x3c 1/160    kSpringScale: the body roll spring's, against the cornering load
  *   +0x40 10.0     read by no address of its own */
 constexpr u32 kHandlingTunings = 0x5efda8;
 
-/* 0x42c590: the race's handling tunings set to the game's own (above). */
-nfs::u32 resetHandlingTunings(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x42c590: the race's handling tunings set to the game's own (above), in the
+ * order its code writes them.  What the code leaves in eax: +0x2c's bits. */
+u32 resetHandlingTunings(nfs::App* app)
 {
-    push(app, ts, args.ebx);
-    push(app, ts, args.ecx);
-    push(app, ts, args.edx);
-    push(app, ts, args.esi);
-    push(app, ts, args.edi);
-    push(app, ts, args.ebp);
-    args.ebp = ts.sp;
-    args.edx = 0x3f99999a;
-    args.ecx = 0x40400000;
-    args.ebx = 0x3f800000;
-    args.esi = 0xbd23d70a;
-    args.edi = 0x3e19999a;
-    args.eax = 0xbb67ff58;
-    put(app, kHandlingTunings + 0x10, args.edx);
-    put(app, kHandlingTunings + 0x14, args.ecx);
-    put(app, kHandlingTunings + 0x00, args.ebx);
-    put(app, kHandlingTunings + 0x04, args.esi);
-    put(app, kHandlingTunings + 0x08, args.edi);
-    put(app, kHandlingTunings + 0x0c, args.eax);
-    args.edx = 0x2bc;
-    args.ecx = 0xaf;
-    args.esi = 5;
-    args.edi = 0x3fc00000;
-    args.eax = 0x3f7ae148;
-    args.ebx = 0;
-    put(app, kHandlingTunings + 0x18, args.edx);
-    put(app, kHandlingTunings + 0x1c, args.ecx);
-    put(app, kHandlingTunings + 0x20, args.ebx);
-    put(app, kHandlingTunings + 0x24, args.esi);
-    put(app, kHandlingTunings + 0x28, args.edi);
-    put(app, kHandlingTunings + 0x2c, args.eax);
-    args.edx = 0x3f5eb852;
-    args.ecx = 0x3f000000;
-    args.ebx = 0x41200000;
-    args.esi = 0x3b888889;
-    args.edi = 0x3bcccccd;
-    put(app, kHandlingTunings + 0x30, args.edx);
-    put(app, kHandlingTunings + 0x34, args.ecx);
-    put(app, kHandlingTunings + 0x40, args.ebx);
-    put(app, kHandlingTunings + 0x38, args.esi);
-    put(app, kHandlingTunings + 0x3c, args.edi);
-    args.ebp = pop(app, ts);
-    args.edi = pop(app, ts);
-    args.esi = pop(app, ts);
-    args.edx = pop(app, ts);
-    args.ecx = pop(app, ts);
-    args.ebx = pop(app, ts);
-    ts.sp += 4;
-    return args.eax;
+    put(app, kHandlingTunings + 0x10, 0x3f99999a);
+    put(app, kHandlingTunings + 0x14, 0x40400000);
+    put(app, kHandlingTunings + 0x00, 0x3f800000);
+    put(app, kHandlingTunings + 0x04, 0xbd23d70a);
+    put(app, kHandlingTunings + 0x08, 0x3e19999a);
+    put(app, kHandlingTunings + 0x0c, 0xbb67ff58);
+    put(app, kHandlingTunings + 0x18, 0x2bc);
+    put(app, kHandlingTunings + 0x1c, 0xaf);
+    put(app, kHandlingTunings + 0x20, 0);
+    put(app, kHandlingTunings + 0x24, 5);
+    put(app, kHandlingTunings + 0x28, 0x3fc00000);
+    put(app, kHandlingTunings + 0x2c, 0x3f7ae148);
+    put(app, kHandlingTunings + 0x30, 0x3f5eb852);
+    put(app, kHandlingTunings + 0x34, 0x3f000000);
+    put(app, kHandlingTunings + 0x40, 0x41200000);
+    put(app, kHandlingTunings + 0x38, 0x3b888889);
+    put(app, kHandlingTunings + 0x3c, 0x3bcccccd);
+    return 0x3f7ae148;
 }
-
 }  // namespace decompiled
 }  // namespace nfs3hp

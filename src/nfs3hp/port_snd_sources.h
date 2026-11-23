@@ -13,8 +13,7 @@
  * (thunks) are in the files themselves; what they call of the effects
  * (port_sound_effects.cpp) they call as C++.
  *
- * Every core that calls the game's code takes `esp`, the one its game's code
- * had on entry (at the return address), as port.h has it. */
+ * Their locals are their own, none in the arena. */
 namespace nfs3hp
 {
 namespace port
@@ -38,20 +37,20 @@ int32_t sirenActive(App* app, int32_t siren);
 
 /* Siren `siren` started if it is not on (steady, or warbling between its two
  * tones for random whiles); the siren's number as eax when it was on. */
-Result sirenSwitchedOn(App* app, ThreadState& ts, u32 esp, int32_t siren, bool steady);
+int32_t sirenSwitchedOn(App* app, int32_t siren, bool steady);
 
 /* Siren `siren` ticked: its tones turned when their ticks are up, its volume,
  * pitch (16.10) and pan set. */
-Result sirenTicked(App* app, ThreadState& ts, u32 esp, int32_t siren, int32_t volume, int32_t pitch, u32 pan);
+int32_t sirenTicked(App* app, int32_t siren, int32_t volume, int32_t pitch, u32 pan);
 
 /* Siren `siren` off, faded out, its state as it starts. */
-Result sirenSwitchedOff(App* app, ThreadState& ts, u32 esp, int32_t siren);
+int32_t sirenSwitchedOff(App* app, int32_t siren);
 
 /* A car's knock in slot `slot` (below 0: a crash) of kind `kind` on material
  * `material` at force `force`, `distance` and `pan` away: the crash's effect
  * picked and played in slot 0x1f, or the scrape played in the slot as loud and
  * high as the force says, or the slot stopped. */
-Result knockPlayed(App* app, ThreadState& ts, u32 esp, int32_t slot, u32 kind, u32 material, int32_t force,
+int32_t knockPlayed(App* app, int32_t slot, u32 kind, u32 material, int32_t force,
                    int32_t distance, u32 pan);
 
 }  // namespace sources

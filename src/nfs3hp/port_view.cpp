@@ -9,60 +9,24 @@
 #include "native_ea_support.h"
 #include "native_frontend_glue.h"
 #include "native_frontend_loop.h"
-#include "native_frontend_menue.h"
-#include "native_frontend_misc.h"
+#include "native_frontend_menuwidgets.h"
+#include "native_frontend_menuscreens.h"
 #include "native_frontend_view.h"
-#include "native_frontend_simc.h"
-#include "native_frontend_simd.h"
+#include "native_frontend_simviews.h"
+#include "native_frontend_simcameras.h"
 #include "native_graphics.h"
 #include "native_vertices.h"
-#include "native_watcom.h"
+#include "crt.h"
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include "native_guest.h"
-
-namespace nfs3hp
-{
-namespace port
-{
-namespace
-{
-
-/* A call into the game's code through guest::pointerCall: the register arguments of `a`, `stack` pushed, from the
- * game's stack at esp.  Its eax; false when the game stops. */
-inline bool callPointer(App* app, ThreadState& ts, u32 esp, u32 target, Args a, std::initializer_list<u32> stack,
-                        u32& result)
-{
-    ts.sp = esp;
-    nfs::Args registers;
-    registers.eax = a.eax;
-    registers.edx = a.edx;
-    registers.ebx = a.ebx;
-    registers.ecx = a.ecx;
-    const std::optional<u32> value = guest::pointerCall(app, ts, target, registers, stack);
-    if (!value)
-        return false;
-    result = *value;
-    return true;
-}
-
-inline bool callPointer(App* app, ThreadState& ts, u32 esp, u32 target, Args a = {},
-                        std::initializer_list<u32> stack = {})
-{
-    u32 ignored;
-    return callPointer(app, ts, esp, target, a, stack, ignored);
-}
-
-}  // namespace
-}  // namespace port
-}  // namespace nfs3hp
+#include "native_arena.h"
 
 /* The pan-and-zoom view, rewritten (port.h says how; port_view.h says what
  * it holds).  The arithmetic is double, rounded to a float where the game
- * stores a float -- no x87 stack.  Each function is a typed core and a thunk
- * under the game's name. */
+ * stores a float -- no x87 stack.  Each function is a typed core; the menus'
+ * widget handlers keep a thunk under the game's name. */
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #else
@@ -103,14 +67,7 @@ constexpr u32 kPanEdgeHigh = 0x41200000;  // 10.0f
 
 // What the view's keys take: the arrows pan by 2.0, the space bar zooms.
 constexpr u32 kKeyLeft = 0x4b00, kKeyRight = 0x4d00, kKeySpace = 0x20;
-constexpr u32 kMenuShown = 0x44a660;
-constexpr u32 kMouseKey = 0x49c080;       // (object, 0): the mouse as a key, edx its second word
-constexpr u32 kPrepareView = 0x464eb0;    // (held, 0x21, ebx, ecx)
-constexpr u32 kSetRenderState = 0x431900;
-constexpr u32 kBoxFrame = 0x4d8930;       // (x, y, w, h) stdcall: the colour
-constexpr u32 kGrid = 0x464840;           // (x, y, w, h) stdcall: &mapX, &mapY, &scale
 constexpr u32 kEnter = 0xd;
-constexpr u32 kMenuView = 0x21;           // the item whose view this is
 
 // The popup over the race's results: whether any is to be drawn, how many
 // metrics an entry holds and where they are in it, and the fields of the
@@ -122,60 +79,12 @@ constexpr u32 kEntryNone = 4;
 constexpr u32 kBoxLeft = 0x8, kBoxPartA = 0x3c, kBoxPartB = 0x3e, kBoxPartC = 0x40, kBoxWidth = 0x42;
 constexpr u32 kBoxStep = 0x44, kBoxRows = 0x46, kBoxFirst = 0x84, kBoxTop = 0x8a;
 
-// What it calls, by address (the language's text as C++).
-constexpr u32 kPointerInBox = 0x49c1f0;            // (&rect: four int16)
-constexpr u32 kEntryOf = 0x455cd0;                 // (0, index, 0, 0): the entry, or 0
-constexpr u32 kMetricText = 0x4cedd0;              // (value, &text), stdcall
-constexpr u32 kFieldBox = 0x4d8ac0;                // (x, y, w, h), stdcall: four colours
-constexpr u32 kDrawText = 0x452190;                // (text, x, y, font), stdcall: align, colour
-constexpr u32 kSprintf = 0x4df690;
-constexpr u32 kLanguageText = 0x4d1850;
+// What it calls.
 constexpr u32 kFormat = 0x53aeb4;                  // a metric's number
 constexpr u32 kFont = 0x12;
 constexpr u32 kBestColour = 0xffff0000, kOtherColour = 0xff007fff, kTitleColour = 0xffe440;
 constexpr u32 kTitleLine = 5;                      // the language's line for the title
 constexpr u32 kAlignTitle = 5, kAlignValue = 4, kAlignNumber = 3;
-
-// A participant's record: its kind (a word) and the floats the HUD reads.
-constexpr u32 kKind = 0x42;
-constexpr u32 kFloats = 0x48;
-constexpr u32 kKindNone = 1;      // no float to give: 0.0
-constexpr u32 kKindIndexed = 2;   // the float of the index asked for
-
-/* A function with a typed core called as C++ (guest::direct) from the game's stack at `esp`, the core given its
- * own arguments; its result as the core gives it.  A port core's `esp` is the frame base, the game's esp less 4
- * and the stack words its call pushes. */
-template <u32 Address, auto Core, typename... Values>
-auto callCore(App* app, ThreadState& ts, u32 esp, Values... values)
-{
-    ts.sp = esp;
-    return guest::direct<Address, Core>(app, ts, values...);
-}
-
-/* Its result taken as callGame takes eax: false when the game stopped. */
-inline bool taken(ThreadState& ts, u32 value, u32& result)
-{
-    if (ts.terminate)
-        return false;
-    result = value;
-    return true;
-}
-
-inline bool taken(ThreadState& ts, const std::optional<u32>& value, u32& result)
-{
-    if (!value || ts.terminate)
-        return false;
-    result = *value;
-    return true;
-}
-
-inline bool taken(ThreadState& ts, const Result& value, u32& result)
-{
-    if (!value || ts.terminate)
-        return false;
-    result = u32(*value);
-    return true;
-}
 
 float bitsToFloat(u32 bits)
 {
@@ -197,84 +106,37 @@ void storedIncremented(App* app, float value)
 namespace
 {
 
-/* The record's first float. */
-float firstFloat(App* app, u32 record)
-{
-    return load<float>(app, record + kFloats);
-}
-
-/* The record's float number `index` (any 32-bit value: the address wraps). */
-float floatAt(App* app, u32 record, u32 index)
-{
-    return load<float>(app, record + index * 4 + kFloats);
-}
-
-/* The float the record's kind gives: 0.0 for kind 1, the indexed one for kind
- * 2, the first for every other.  `edx` is what the game's code leaves in edx:
- * the index as it was where the indexed float was asked for or none was, 0
- * where the first was taken. */
-float floatByKind(App* app, u32 record, u32 index, u32& edx)
-{
-    const u32 kind = app->getMemory<uint16_t>(record + kKind);
-    edx = index;
-    if (kind == kKindNone)
-        return 0.0f;
-    if (kind == kKindIndexed)
-        return floatAt(app, record, index);
-    edx = 0;
-    return firstFloat(app, record);
-}
-
 /* ---- 0x4651e0 ---- */
 
-/* What the view's key leaves in the registers it changes, and its result. */
-struct KeyOutcome
-{
-    u32 eax, ebx, edx;
-};
-
-/* The view's keys: the left and right arrows pan the view by 2.0, the space
- * bar zooms it by a step, in the direction its pan is on; whatever the pan
- * comes to is kept to a limit (past it, to the edge of -10.0 or 10.0).  Only
- * while the menu's item is shown and the view is up.  Gives 2 for a key it
- * took, else what the menu's call left in ecx. */
-std::optional<KeyOutcome> keyPan(App* app, ThreadState& ts, const Entry& e)
+/* The view's keys for the item `item`, `keyWord` the key: the left and right arrows pan the view
+ * by 2.0, the space bar zooms it by a step, in the direction its pan is on; whatever the pan comes to is kept
+ * to a limit (past it, to the edge of -10.0 or 10.0).  Only while the menu's item is shown and the view is
+ * up.  Gives 2 for a key it took, else 0. */
+u32 keyPan(App* app, u32 item, u32 keyWord)
 {
     u32 shown;
     {
-        if (!taken(ts, callCore<0x44a660, frontend::loop::shownNow>(app, ts, e.frame(2, 0x14), e.eax),
-                   shown))
-            return std::nullopt;
+        shown = u32(frontend::loop::shownNow(app, item));
     }
-    // The call keeps the registers it was given: ebx is the key, ecx 0 (the pan's step in both axes, as bits), edx
-    // the widget's type.
-    const u32 key = e.ebx & 0xffff;
-    u32 ecx = 0;
-    u32 edx = kMenuView;
-    KeyOutcome out{shown, e.ebx, edx};
-    if (shown == 0)
-        return out;
-    if (kPanActive(app) == 0)
-    {
-        out.eax = 0;
-        return out;
-    }
-    float dx = bitsToFloat(ecx);
-    const float dy = bitsToFloat(ecx);
+    const u32 key = keyWord & 0xffff;
+    u32 answer = 0;  // 2 for a key taken
+    if (shown == 0 || kPanActive(app) == 0)
+        return u32(0);
+    float dx = 0.0f;  // the pan's step in both axes
+    const float dy = 0.0f;
     if (key == kKeyLeft)
     {
         dx = 2.0f;
-        ecx = 2;
+        answer = 2;
     }
     if (key == kKeyRight)
     {
         dx = -2.0f;
-        ecx = 2;
-        edx = 0xc0000000;
+        answer = 2;
     }
     if (key == kKeySpace)
     {
-        ecx = 2;
+        answer = 2;
         const double step = double(dx);
         if (0.0 > double(kPanX(app)))
             dx = float(step + step * kZoomStep(app));
@@ -290,115 +152,74 @@ std::optional<KeyOutcome> keyPan(App* app, ThreadState& ts, const Entry& e)
         const u32 edge = 0.0 > double(kPanX(app)) ? kPanEdgeLow : kPanEdgeHigh;
         kPanX.set(app, bitsToFloat(edge));
     }
-    out.eax = ecx;
-    out.edx = edx;
-    return out;
+    return answer;
 }
 
 /* ---- 0x474db0 ---- */
-
-constexpr u32 kUnitVector = 0x4e01c0;              // (in, out): a vector normalized
-constexpr u32 kCrossProduct = 0x4e01a0;            // (b, a, out): the cross product, normalized
 
 /* The mesh the large glyphs are made into: for a face (entry `face` of the
  * triangle list, three vertex numbers) and an edge of it (entries a and b of
  * the three), when the edge is still marked in the adjacency grid (width W: the
  * flag of the edge a-b at [a + W*b], and b-a at [b + W*a]), both marks are
- * cleared and two triangles are put on the list from its end -- the counter
- * counts down: the edge with the vertex d of the face `more + face`, then the
- * other way round, with c -- with the normal of each (the cross product of its
- * two edges from its first vertex, each normalized) put in the normals' list at
- * the same number.  The code's scratch is on the game's stack.  False when the
- * game stops in a call. */
-bool edgeTrianglesAt(App* app, ThreadState& ts, u32 esp, u32 eax, u32 edx, u32 ebx, u32 ecx, const u32* words)
+ * cleared and two triangles are put on the list from its end -- the counter at
+ * `counter` counts down: the edge with the vertex d of the face `more + face`,
+ * then the other way round, with c -- with the normal of each (the cross
+ * product of its two edges from its first vertex, each normalized) put in the
+ * normals' list at the same number. */
+void edgeTrianglesAt(App* app, u32 edgeA, u32 edgeB, u32 edgeC, u32 edgeD, const u32* words, u32* counter)
 {
-    const uint8_t a = uint8_t(eax), b = uint8_t(edx), c = uint8_t(ebx), d = uint8_t(ecx);
+    const uint8_t a = uint8_t(edgeA), b = uint8_t(edgeB), c = uint8_t(edgeC), d = uint8_t(edgeD);
     const u32 flags = words[0], triangles = words[1], vertices = words[2], normals = words[3];
-    const u32 width = words[4], more = words[5], face = words[6], counter = words[7];
-    const u32 ebp = esp - 4 * 3;
-    const u32 base = esp - 4 * 3 - 0x38;
-    const auto local = [&](int32_t offset) { return ebp + u32(offset); };
-    const auto putInt = [&](int32_t offset, u32 value) { app->getMemory<u32>(local(offset)) = value; };
+    const u32 width = words[4], more = words[5], face = words[6];
     const auto byteAt = [&](u32 at) -> u32 { return app->getMemory<uint8_t>(at); };
     const auto setByte = [&](u32 at, u32 value) { app->getMemory<uint8_t>(at) = uint8_t(value); };
     const auto vertex = [&](u32 number) { return vertices + 12 * number; };
 
-    app->getMemory<uint8_t>(local(-4)) = a;
-    app->getMemory<uint8_t>(local(-0x10)) = b;
-    app->getMemory<uint8_t>(local(-0xc)) = c;
-    app->getMemory<uint8_t>(local(-8)) = d;
     const u32 entry = triangles + 3 * face;
     const u32 vertexB = byteAt(entry + b);
-    putInt(-0x14, vertexB);
-    putInt(-0x14, width * vertexB);
     const u32 vertexAAt = entry + a;
-    putInt(-0x18, vertexAAt);
     const u32 vertexA = byteAt(vertexAAt);
     const u32 mark = flags + vertexA + width * vertexB;
     if (app->getMemory<uint8_t>(mark) == 0)
-        return true;
+        return;
     setByte(mark, 0);
     setByte(flags + width * vertexA + vertexB, 0);
 
-    // The vectors from a triangle's first vertex to its second and third, each normalized; the normal.
-    const auto normalOf = [&](u32 number) -> bool {
+    // The vectors from a triangle's first vertex to its second and third, each normalized (makeUnitVector,
+    // 0x4e01c0); the normal, their cross product normalized into the normals' list (unitCross, 0x4e01a0).
+    const auto normalOf = [&](u32 number) {
         const u32 at = triangles + 3 * number;
         const u32 first = vertex(byteAt(at)), second = vertex(byteAt(at + 1)), third = vertex(byteAt(at + 2));
+        float toSecond[3], toThird[3];
         for (u32 axis = 0; axis < 3; ++axis)
-        {
-            const float difference =
+            toSecond[axis] =
                 float(double(load<float>(app, second + 4 * axis)) - double(load<float>(app, first + 4 * axis)));
-            app->getMemory<float>(local(-0x2c) + 4 * axis) = difference;
-        }
         for (u32 axis = 0; axis < 3; ++axis)
-        {
-            const float difference =
+            toThird[axis] =
                 float(double(load<float>(app, third + 4 * axis)) - double(load<float>(app, first + 4 * axis)));
-            app->getMemory<float>(local(-0x38) + 4 * axis) = difference;
-        }
-        callCore<kUnitVector, vertices::makeUnitVector>(app, ts, base,
-                                                        local(-0x2c), local(-0x2c));
-        if (ts.terminate)
-            return false;
-        callCore<kUnitVector, vertices::makeUnitVector>(app, ts, base,
-                                                        local(-0x38), local(-0x38));
-        if (ts.terminate)
-            return false;
-        const u32 out = normals + 12 * app->getMemory<u32>(counter);
-        callCore<kCrossProduct, frontend::simd::unitCross>(app, ts, base,
-                                                           local(-0x38), local(-0x2c), out);
-        return !ts.terminate;
+        vertices::vec::unit(toSecond, toSecond);
+        vertices::vec::unit(toThird, toThird);
+        const u32 out = normals + 12 * *counter;
+        float product[3];
+        frontend::simcameras::host::cross(toThird, toSecond, product);
+        vertices::vec::unit(product, vertices::vec::floats(app, out));
     };
 
-    u32 number = app->getMemory<u32>(counter);
-    putInt(-0x14, number);
+    u32 number = *counter;
     setByte(triangles + 3 * number, byteAt(entry + b));
     setByte(triangles + 3 * number + 1, byteAt(vertexAAt));
     const u32 otherFace = triangles + 3 * (more + face);
-    putInt(-0x20, otherFace);
     const u32 vertexDAt = otherFace + d;
-    putInt(-0x1c, vertexDAt);
     setByte(triangles + 3 * number + 2, byteAt(vertexDAt));
-    if (!normalOf(number))
-        return false;
+    normalOf(number);
     // The second triangle, from the vertex c.
-    number = app->getMemory<u32>(counter) - 1;
-    app->getMemory<u32>(counter) = number;
+    number = *counter - 1;
+    *counter = number;
     setByte(triangles + 3 * number, byteAt(otherFace + c));
     setByte(triangles + 3 * number + 1, byteAt(vertexDAt));
     setByte(triangles + 3 * number + 2, byteAt(vertexAAt));
-    if (!normalOf(number))
-        return false;
-    app->getMemory<u32>(counter) = app->getMemory<u32>(counter) - 1;
-    return true;
-}
-
-/* edgeTrianglesAt as the thunk has it: the registers and the eight words the caller pushed. */
-bool edgeTrianglesOf(App* app, ThreadState& ts, const Entry& e)
-{
-    const u32 words[8] = {e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3),
-                            e.arg(app, 4), e.arg(app, 5), e.arg(app, 6), e.arg(app, 7)};
-    return edgeTrianglesAt(app, ts, e.esp, e.eax, e.edx, e.ebx, e.ecx, &words[0]);
+    normalOf(number);
+    *counter = *counter - 1;
 }
 
 /* ---- 0x475240 ---- */
@@ -408,12 +229,6 @@ constexpr u32 kGlyphArena = 0x53b064;              // the memory class it takes 
 constexpr u32 kGlyphCacheName = 0x53b060;          // the cache file's name's format
 constexpr Var<float> kGlyphScale{0x53b068};
 constexpr u32 kGlyphHeader = 0x2010;               // the resource's header: 255 records of 32 bytes and its bounds
-constexpr u32 kFileExists = 0x4e0e60;              // (name): whether
-constexpr u32 kLoadFile = 0x4e0ec0;                // (name, flags): the file's bytes
-constexpr u32 kReserveMemory = 0x4e1620;           // (class, size, flags): a block
-constexpr u32 kPurgeMemory = 0x4e1890;             // (block)
-constexpr u32 kMemset = 0x4e0640;                  // (buffer, byte, count)
-constexpr u32 kEmitEdges = 0x474db0;               // the edge pair emitter, stdcall 8 words: edgeTrianglesAt
 
 /* The large glyphs' geometry resource for the font named by `name`: from the
  * cache file the font's name makes when there is one (the header's records
@@ -427,19 +242,12 @@ constexpr u32 kEmitEdges = 0x474db0;               // the edge pair emitter, std
  * The records' fields (at base + 32 * glyph): +0x10 the vertex count, +0x11 the
  * triangle count, +0x12 and +0x13 the half and the whole of the vertices'
  * layer, +0x14 to +0x1c the bounds, +0x20 the vertices, +0x24 the triangles'
- * normals, +0x28 the vertices' normals, +0x2c the triangles.  The code's
- * working is on the game's stack at the offsets it has them (it holds ebp 0x82
- * below its frame), and is kept there, in the order the code stores it.  Gives
- * the resource; nothing when the game stops in a call. */
-std::optional<u32> glyphResourceOf(App* app, ThreadState& ts, const Entry& e)
+ * normals, +0x28 the vertices' normals, +0x2c the triangles.  The font's name
+ * at `name` (eax), `flags` (edx) what the loads and the last reservation are
+ * handed; the cache file's name a C++ buffer (the host versions of sprintf, the
+ * file's check, its load and its save take it).  Gives the resource. */
+u32 glyphResourceOf(App* app, u32 name, u32 flags)
 {
-    const u32 name = e.eax;
-    const u32 frameTop = e.frame(5);
-    const u32 base = e.frame(5, 0xfc);
-    const u32 frame = frameTop - 0x82;                // the code's ebp
-    const auto L = [&](int32_t offset) { return frame + u32(offset); };
-    const auto word = [&](int32_t offset) -> u32 { return app->getMemory<u32>(L(offset)); };
-    const auto setWord = [&](int32_t offset, u32 value) { app->getMemory<u32>(L(offset)) = value; };
     const auto byteAt = [&](u32 at) -> u32 { return app->getMemory<uint8_t>(at); };
     const auto setByte = [&](u32 at, u32 value) { app->getMemory<uint8_t>(at) = uint8_t(value); };
     const auto at32 = [&](u32 at) -> u32 { return app->getMemory<u32>(at); };
@@ -448,32 +256,17 @@ std::optional<u32> glyphResourceOf(App* app, ThreadState& ts, const Entry& e)
         for (u32 i = 0; i < count; ++i)
             app->getMemory<uint8_t>(to + i) = app->getMemory<uint8_t>(from + i);
     };
-    const auto bitsOf = [](float value) {
-        u32 bits;
-        std::memcpy(&bits, &value, sizeof bits);
-        return bits;
-    };
     u32 result = 0;
 
-    set32(L(0x36), e.edx);
-    const u32 cacheName = L(-0x7a);
-    result = callCore<kSprintf, watcom::clib::sprintf>(app, ts, base, cacheName,
-                                                       kGlyphCacheName, guest::Words{name});
-    if (ts.terminate)
-        return std::nullopt;
-    const std::optional<bool> there =
-        callCore<kFileExists, ea::fileThere>(app, ts, base, cacheName);
-    if (!there || ts.terminate)
-        return std::nullopt;
-    result = *there ? 1 : 0;
+    char cacheName[0x80];
+    result = crt::host::sprintf(app, cacheName, kGlyphCacheName, arena::Words{name});
+    const bool there = ea::host::fileThere(app, cacheName);
+    result = there ? 1 : 0;
 
     if (result != 0)
     {
         // The baked resource: its records given their pointers into what follows the header.
-        if (!taken(ts, callCore<kLoadFile, ea::loadWhole>(app, ts, base,
-                                                           cacheName, e.edx),
-                   result))
-            return std::nullopt;
+        result = u32(ea::host::loadWhole(app, cacheName, flags));
         const u32 loaded = result;
         kGlyphResource.set(app, loaded);
         u32 cursor = loaded + kGlyphHeader;
@@ -498,71 +291,56 @@ std::optional<u32> glyphResourceOf(App* app, ThreadState& ts, const Entry& e)
     }
 
     // Made from the font's own file.
-    setWord(0x6a, result);
-    setWord(0x42, 0xc4268000);
-    setWord(0x46, 0x44268000);
-    const u32 reserveFlags = (app->getMemory<uint8_t>(L(0x36)) & 0x10) != 0 ? 0 : 0x10;
-    u32 total = word(0x6a);
-    if (!taken(ts, callCore<kReserveMemory, ea::reserved>(app, ts, base,
-                                                           kGlyphArena, kGlyphHeader, reserveFlags),
-               result))
-        return std::nullopt;
+    u32 total = result;                                  // the bytes of the joined block
+    u32 highest = 0xc4268000, lowest = 0x44268000;       // the font's bounds in y, floats' bits
+    const u32 reserveFlags = (uint8_t(flags) & 0x10) != 0 ? 0 : 0x10;
+    result = u32(ea::reserved(app, kGlyphArena, kGlyphHeader, reserveFlags));
     kGlyphResource.set(app, result);
-    setWord(0x4e, reserveFlags);
-    if (!taken(ts, callCore<kLoadFile, ea::loadWhole>(app, ts, base,
-                                                       name, reserveFlags),
-               result))
-        return std::nullopt;
+    result = u32(ea::loadWhole(app, name, reserveFlags));
     const u32 source = result;
     u32 resource = kGlyphResource(app);
     setByte(resource, byteAt(source));
     total += kGlyphHeader;
-    setWord(0x3e, source);
     set32(resource + 4, 0x3f800000);
     u32 cursor = source + 2;
     setByte(resource + 1, byteAt(source + 1));
-    setWord(0x6a, total);
-    setWord(0x66, byteAt(source));
+    u32 glyph = byteAt(source);
+    // The last glyph's vertices of both layers: every glyph of this loop sets it first thing, and the loop
+    // that reads it (below) runs over the same glyphs, so it never runs without it set.
+    u32 both = 0;
 
     for (;;)
     {
-        const int32_t end = int32_t(byteAt(word(0x3e) + 1) + byteAt(word(0x3e)));
-        if (end <= int32_t(word(0x66)))
+        const int32_t end = int32_t(byteAt(source + 1) + byteAt(source));
+        if (end <= int32_t(glyph))
             break;
-        const u32 offset = word(0x66) << 5;
+        const u32 offset = glyph << 5;
         u32 record = kGlyphResource(app) + offset;
         setByte(record + 0x10, byteAt(cursor + 1));
-        setWord(0x6e, byteAt(cursor + 1));
+        const u32 faces = byteAt(cursor + 1);            // its triangles
         setByte(record + 0x12, byteAt(cursor));
-        setWord(0x7a, byteAt(cursor));
+        const u32 layer = byteAt(cursor);                // a layer's vertices
         setByte(record + 0x13, byteAt(cursor) + byteAt(cursor));
-        const u32 wide = (word(0x7a) + word(0x7a)) & 0xff;     // the whole layer's vertices
+        const u32 wide = (layer + layer) & 0xff;         // the whole layer's vertices
         cursor += 2;
-        setWord(0x4a, wide);
-        if (word(0x7a) == 0)
+        both = wide;
+        if (layer == 0)
         {
             setByte(record + 0x11, 0);
             set32(record + 0x2c, 0);
             set32(record + 0x20, 0);
-            setWord(0x66, word(0x66) + 1);
+            ++glyph;
             continue;
         }
         // The vertices of the glyph: a block for both layers, and the bounds.
         const u32 verticesSize = 24 * wide;
-        if (!taken(ts, callCore<kReserveMemory, ea::reserved>(app, ts, base,
-                                                               kGlyphArena, verticesSize, word(0x4e)),
-                   result))
-            return std::nullopt;
+        result = u32(ea::reserved(app, kGlyphArena, verticesSize, reserveFlags));
         const u32 vertices = result;
         set32(kGlyphResource(app) + offset + 0x20, vertices);
-        setWord(0x5a, vertices);
-        setWord(0x6a, word(0x6a) + verticesSize);
-        setWord(0x56, 0x497423f0);
-        setWord(0x32, 0x497423f0);
-        setWord(0x2a, 0xc7c34f80);
-        setWord(0x3a, 0xc7c34f80);
-        setWord(0x2e, vertices + 12 * wide);
-        const int32_t width = int32_t(word(0x7a));
+        total += verticesSize;
+        u32 lowY = 0x497423f0, lowX = 0x497423f0, highY = 0xc7c34f80, highX = 0xc7c34f80;
+        const u32 upperLayer = vertices + 12 * wide;
+        const int32_t width = int32_t(layer);
         for (int32_t v = 0; v < width; ++v)
         {
             const u32 upper = vertices + 12 * (u32(width) + u32(v));
@@ -575,41 +353,34 @@ std::optional<u32> glyphResourceOf(App* app, ThreadState& ts, const Entry& e)
             set32(upper + 8, 0x3f800000);
             cursor += 8;
             const double x = double(load<float>(app, lower)), y = double(load<float>(app, lower + 4));
-            if (!(x >= double(bitsToFloat(word(0x32)))))
-                setWord(0x32, at32(lower));
-            else if (x > double(bitsToFloat(word(0x3a))))
-                setWord(0x3a, at32(lower));
-            if (!(y >= double(bitsToFloat(word(0x56)))))
-                setWord(0x56, at32(lower + 4));
-            else if (y > double(bitsToFloat(word(0x2a))))
-                setWord(0x2a, at32(lower + 4));
+            if (!(x >= double(bitsToFloat(lowX))))
+                lowX = at32(lower);
+            else if (x > double(bitsToFloat(highX)))
+                highX = at32(lower);
+            if (!(y >= double(bitsToFloat(lowY))))
+                lowY = at32(lower + 4);
+            else if (y > double(bitsToFloat(highY)))
+                highY = at32(lower + 4);
         }
         resource = kGlyphResource(app);
-        record = resource + (word(0x66) << 5);
-        set32(record + 0x18, word(0x2a));
-        app->getMemory<float>(record + 0x14) =
-            float(double(bitsToFloat(word(0x3a))) * double(kGlyphScale(app)));
-        set32(record + 0x1c, word(0x56));
-        if (double(bitsToFloat(word(0x2a))) > double(bitsToFloat(word(0x42))))
-            setWord(0x42, word(0x2a));
-        if (!(double(bitsToFloat(word(0x56))) >= double(bitsToFloat(word(0x46)))))
-            setWord(0x46, word(0x56));
+        record = resource + (glyph << 5);
+        set32(record + 0x18, highY);
+        app->getMemory<float>(record + 0x14) = float(double(bitsToFloat(highX)) * double(kGlyphScale(app)));
+        set32(record + 0x1c, lowY);
+        if (double(bitsToFloat(highY)) > double(bitsToFloat(highest)))
+            highest = highY;
+        if (!(double(bitsToFloat(lowY)) >= double(bitsToFloat(lowest))))
+            lowest = lowY;
 
         // The adjacency grid: which edges are used once.
-        const u32 grid_size = word(0x7a) * word(0x7a);
-        if (!taken(ts, callCore<kReserveMemory, ea::reserved>(app, ts, base,
-                                                               kGlyphArena, grid_size, word(0x4e)),
-                   result))
-            return std::nullopt;
+        const u32 grid_size = layer * layer;
+        result = u32(ea::reserved(app, kGlyphArena, grid_size, reserveFlags));
         const u32 grid = result;
-        result = callCore<kMemset, watcom::clib::memset>(app, ts, base, grid, 0u, grid_size);
-        if (ts.terminate)
-            return std::nullopt;
+        result = crt::memset(app, grid, 0u, grid_size);
         u32 edges = 0;
-        setWord(0x76, 0);
         u32 walk = cursor;
-        const u32 w = word(0x7a);
-        for (int32_t t = 0; t < int32_t(word(0x6e)); ++t, walk += 3)
+        const u32 w = layer;
+        for (int32_t t = 0; t < int32_t(faces); ++t, walk += 3)
         {
             const u32 corners[3] = {byteAt(walk), byteAt(walk + 1), byteAt(walk + 2)};
             for (int side = 0; side < 3; ++side)
@@ -623,344 +394,192 @@ std::optional<u32> glyphResourceOf(App* app, ThreadState& ts, const Entry& e)
                 if (mark == 0)
                 {
                     ++edges;
-                    setWord(0x76, edges);
                     setByte(cell, 1);
                     setByte(own, 2);
                 }
                 else if (mark == 2)
                 {
                     --edges;
-                    setWord(0x76, edges);
                     setByte(cell, 0);
                     setByte(own, 0);
                 }
             }
         }
         // The triangles of the glyph: front, back, and the edges' quads.
-        const u32 trianglesCount = 2 * (word(0x6e) + edges);
-        setWord(0x1a, 3 * trianglesCount);
-        if (!taken(ts, callCore<kReserveMemory, ea::reserved>(app, ts, base,
-                                                               kGlyphArena, 3 * trianglesCount, word(0x4e)),
-                   result))
-            return std::nullopt;
-        setWord(0x16, result);
-        setWord(0x62, result);
-        setWord(0x22, 12 * trianglesCount);
-        if (!taken(ts, callCore<kReserveMemory, ea::reserved>(app, ts, base,
-                                                               kGlyphArena, 12 * trianglesCount, word(0x4e)),
-                   result))
-            return std::nullopt;
+        const u32 trianglesCount = 2 * (faces + edges);
+        result = u32(ea::reserved(app, kGlyphArena, 3 * trianglesCount, reserveFlags));
+        const u32 triangles = result;
+        result = u32(ea::reserved(app, kGlyphArena, 12 * trianglesCount, reserveFlags));
         const u32 normals = result;
-        setWord(0x5e, normals);
-        setWord(0x6a, word(0x6a) + 3 * trianglesCount + 12 * trianglesCount);
-        setWord(0x22, kGlyphResource(app));
-        record = kGlyphResource(app) + (word(0x66) << 5);
+        total += 3 * trianglesCount + 12 * trianglesCount;
+        record = kGlyphResource(app) + (glyph << 5);
         set32(record + 0x24, normals);
-        set32(record + 0x2c, word(0x16));
-        setByte(record + 0x11, uint8_t(uint8_t(word(0x6e)) + uint8_t(word(0x76))) * 2);
-        setWord(0x1e, trianglesCount - 1);
-        setWord(0x72, 0);
-        for (int32_t t = 0; t < int32_t(word(0x6e)); setWord(0x72, word(0x72) + 1), t = int32_t(word(0x72)))
+        set32(record + 0x2c, triangles);
+        setByte(record + 0x11, uint8_t(uint8_t(faces) + uint8_t(edges)) * 2);
+        u32 counter = trianglesCount - 1;  // the edges' triangles, counted down from the list's end
+        for (int32_t t = 0; t < int32_t(faces); ++t)
         {
-            const u32 front = word(0x62) + 3 * u32(t);
+            const u32 front = triangles + 3 * u32(t);
             setByte(front, byteAt(cursor));
             setByte(front + 1, byteAt(cursor + 1));
             setByte(front + 2, byteAt(cursor + 2));
-            const u32 frontNormal = word(0x5e) + 12 * u32(t);
+            const u32 frontNormal = normals + 12 * u32(t);
             set32(frontNormal, 0);
             set32(frontNormal + 4, 0);
             set32(frontNormal + 8, 0xbf800000);
-            const uint8_t shift = uint8_t(word(0x7a));
+            const uint8_t shift = uint8_t(layer);
             const uint8_t behind = uint8_t(byteAt(front + 2) + shift);
-            app->getMemory<uint8_t>(L(0x7e)) = behind;
-            const u32 back = word(0x62) + 3 * (u32(t) + word(0x6e));
+            const u32 back = triangles + 3 * (u32(t) + faces);
             setByte(back, behind);
             setByte(back + 1, uint8_t(byteAt(front + 1) + shift));
             setByte(back + 2, uint8_t(byteAt(front) + shift));
-            const u32 backNormal = word(0x5e) + 12 * (u32(t) + word(0x6e));
+            const u32 backNormal = normals + 12 * (u32(t) + faces);
             set32(backNormal, 0);
             set32(backNormal + 4, 0);
             set32(backNormal + 8, 0x3f800000);
-            const u32 counter = L(0x1e);
-            const u32 triangles = word(0x62), verticesAt = word(0x5a), normalsAt = word(0x5e);
-            const u32 faces = word(0x6e), tt = u32(t), ww = word(0x7a);
             cursor += 3;
-            // The emitter as C++ (guest::direct), the registers set as the call by address sets them; its frame
-            // where the game's lies, past the eight words it is handed.
-            const u32 words[8] = {grid, triangles, verticesAt, normalsAt, ww, faces, tt, counter};
-            const auto emitEdges = [&](Args a) {
-                return callCore<kEmitEdges, edgeTrianglesEmitted>(app, ts, base, base - 4 - 4 * 8, a.eax, a.edx,
-                                                                  a.ebx, a.ecx, &words[0])
-                    && !ts.terminate;
+            // The emitter as C++, the registers set as the call sets them; the
+            // counter handed by pointer.
+            const u32 words[7] = {grid, triangles, vertices, normals, layer, faces, u32(t)};
+            const auto emitEdges = [&](u32 edgeA, u32 edgeB, u32 edgeC, u32 edgeD) {
+                return edgeTrianglesEmitted(app, edgeA, edgeB, edgeC, edgeD, &words[0], &counter);
             };
-            if (!emitEdges({0, 1, 2, 1}))
-                return std::nullopt;
-            if (!emitEdges({1, 2, 1, 0}))
-                return std::nullopt;
-            if (!emitEdges({2, 0, 0, 2}))
-                return std::nullopt;
+            emitEdges(0, 1, 2, 1);
+            emitEdges(1, 2, 1, 0);
+            emitEdges(2, 0, 0, 2);
         }
-        if (!taken(ts, callCore<kPurgeMemory, ea::purgeBlock>(app, ts, base, grid), result))
-            return std::nullopt;
-        // The vertices' normals: the sum of the normals of the triangles a vertex is a corner of.
-        const u32 sumX = L(6), sumY = L(0xa), sumZ = L(0xe);
-        for (int32_t v = 0; v < int32_t(word(0x4a)); ++v)
+        result = u32(ea::purgeBlock(app, grid));
+        // The vertices' normals: the sum of the normals of the triangles a vertex is a corner of, made one long
+        // (makeUnitVector, 0x4e01c0) into the upper layer's.
+        for (int32_t v = 0; v < int32_t(both); ++v)
         {
-            set32(sumY, 0);
-            set32(sumZ, 0);
-            set32(sumX, 0);
-            const u32 count = 2 * (word(0x6e) + word(0x76));
+            float sum[3];
+            sum[1] = 0.0f;
+            sum[2] = 0.0f;
+            sum[0] = 0.0f;
+            const u32 count = 2 * (faces + edges);
             for (u32 q = 0; q < count; ++q)
             {
-                const u32 triangle = word(0x62) + 3 * q;
-                setWord(0x22, byteAt(triangle));
-                const u32 normal = word(0x5e) + 12 * q;
+                const u32 triangle = triangles + 3 * q;
+                const u32 normal = normals + 12 * q;
                 if (u32(v) == byteAt(triangle) || u32(v) == byteAt(triangle + 1) || byteAt(triangle + 2) == u32(v))
                 {
-                    app->getMemory<float>(sumX) = float(double(load<float>(app, sumX)) + double(load<float>(app, normal)));
-                    app->getMemory<float>(sumY) =
-                        float(double(load<float>(app, sumY)) + double(load<float>(app, normal + 4)));
-                    app->getMemory<float>(sumZ) =
-                        float(double(load<float>(app, sumZ)) + double(load<float>(app, normal + 8)));
+                    sum[0] = float(double(sum[0]) + double(load<float>(app, normal)));
+                    sum[1] = float(double(sum[1]) + double(load<float>(app, normal + 4)));
+                    sum[2] = float(double(sum[2]) + double(load<float>(app, normal + 8)));
                 }
             }
-            callCore<kUnitVector, vertices::makeUnitVector>(app, ts, base,
-                                                            sumX, word(0x2e) + 12 * u32(v));
-            if (ts.terminate)
-                return std::nullopt;
+            vertices::vec::unit(sum, vertices::vec::floats(app, upperLayer + 12 * u32(v)));
         }
-        setWord(0x66, word(0x66) + 1);
+        ++glyph;
     }
 
     // Done with the font's file; the resource is moved into one block.
-    if (!taken(ts, callCore<kPurgeMemory, ea::purgeBlock>(app, ts, base, word(0x3e)), result))
-        return std::nullopt;
+    result = u32(ea::purgeBlock(app, source));
     resource = kGlyphResource(app);
-    set32(resource + 8, word(0x42));
-    set32(resource + 0xc, word(0x46));
-    if (!taken(ts, callCore<kReserveMemory, ea::reserved>(app, ts, base,
-                                                           kGlyphArena, word(0x6a), word(0x36)),
-               result))
-        return std::nullopt;
+    set32(resource + 8, highest);
+    set32(resource + 0xc, lowest);
+    result = u32(ea::reserved(app, kGlyphArena, total, flags));
     const u32 joined = result;
     copy(joined, resource, kGlyphHeader);
-    if (!taken(ts, callCore<kPurgeMemory, ea::purgeBlock>(app, ts, base, resource), result))
-        return std::nullopt;
+    result = u32(ea::purgeBlock(app, resource));
     kGlyphResource.set(app, joined);
     cursor = joined + kGlyphHeader;
-    setWord(0x52, byteAt(joined));
+    u32 moved = byteAt(joined);  // the glyph whose blocks are moved
     for (;;)
     {
         resource = kGlyphResource(app);
         const int32_t end = int32_t(byteAt(resource + 1) + byteAt(resource));
-        if (end <= int32_t(word(0x52)))
+        if (end <= int32_t(moved))
             break;
-        u32 offset = word(0x52) << 5;
+        u32 offset = moved << 5;
         u32 record = resource + offset;
         if (byteAt(record + 0x12) != 0)
         {
             const u32 size = 24 * byteAt(record + 0x13);
-            setWord(0x12, size);
             copy(cursor, at32(record + 0x20), size);
-            if (!taken(ts, callCore<kPurgeMemory, ea::purgeBlock>(app, ts, base, at32(resource + offset + 0x20)), result))
-                return std::nullopt;
+            result = u32(ea::purgeBlock(app, at32(resource + offset + 0x20)));
             record = kGlyphResource(app) + offset;
             set32(record + 0x20, cursor);
-            set32(record + 0x28, cursor + 12 * word(0x4a));
-            cursor += word(0x12);
+            set32(record + 0x28, cursor + 12 * both);
+            cursor += size;
         }
-        offset = word(0x52) << 5;
+        offset = moved << 5;
         record = kGlyphResource(app) + offset;
-        setWord(0x26, offset);
         if (byteAt(record + 0x11) != 0)
         {
             const u32 trianglesSize = 3 * byteAt(record + 0x11);
             copy(cursor, at32(record + 0x2c), trianglesSize);
-            if (!taken(ts, callCore<kPurgeMemory, ea::purgeBlock>(app, ts, base, at32(kGlyphResource(app) + offset + 0x2c)), result))
-                return std::nullopt;
+            result = u32(ea::purgeBlock(app, at32(kGlyphResource(app) + offset + 0x2c)));
             record = kGlyphResource(app) + offset;
             set32(record + 0x2c, cursor);
             cursor += trianglesSize;
             const u32 normalsSize = 12 * byteAt(record + 0x11);
             copy(cursor, at32(record + 0x24), normalsSize);
-            if (!taken(ts, callCore<kPurgeMemory, ea::purgeBlock>(app, ts, base, at32(kGlyphResource(app) + offset + 0x24)), result))
-                return std::nullopt;
+            result = u32(ea::purgeBlock(app, at32(kGlyphResource(app) + offset + 0x24)));
             set32(kGlyphResource(app) + offset + 0x24, cursor);
             cursor += normalsSize;
         }
-        setWord(0x52, word(0x52) + 1);
+        ++moved;
     }
-    if (!taken(ts, callCore<0x4eeae0, load::blockSaved>(app, ts, base, cacheName, kGlyphResource(app), word(0x6a)), result))
-        return std::nullopt;
+    result = u32(load::host::blockSaved(app, cacheName, kGlyphResource(app), total));
     return kGlyphResource(app);
 }
 
 /* ---- 0x4733c0 ---- */
 
-constexpr u32 kCarColourCount = 0x439760;          // (car): how many colours it has
-constexpr u32 kCarColourBytes = 0x439810;          // (car, index, 0, &c0) stdcall: &c1, &c2, &c3
-constexpr u32 kVectorLength = 0x4e06a0;            // (&{x, y, z}): its length on the x87's stack
 constexpr u32 kFarthest = 0x459c4000;              // float 5000.0: the distance to beat
 constexpr u32 kNoColour = 0xff00ff00;
 
-/* The colour of the car that is nearest to the target (0xRRGGBB in edx), by
- * the length of the difference of the bytes of its first three channels, the
- * last colour left out of the count as the code has it; the four bytes of the
- * one found go to the object (+0x20 to +0x23), or the default green when the
- * car has no colour to choose from.  The working is on the stack as the code
- * has it.  False when the game stops in a call. */
-bool nearestColour(App* app, ThreadState& ts, const Entry& e)
+/* The colour of the car of the object `object` (eax) that is nearest to the
+ * target (0xRRGGBB in edx), by the length of the difference of the bytes of its
+ * first three channels, the last colour left out of the count as the code has
+ * it; the four bytes of the one found go to the object (+0x20 to +0x23), or the
+ * default green when the car has no colour to choose from.  Each colour's bytes
+ * come from port_fields' carColourBytes. */
+void nearestColour(App* app, u32 object, u32 target)
 {
-    const u32 object = e.eax;
-    const u32 ebp = e.frame(5);
-    const u32 base = e.frame(5, 0x34);
-    const auto local = [&](int32_t offset) { return ebp + u32(offset); };
-    const auto putInt = [&](int32_t offset, u32 value) { app->getMemory<u32>(local(offset)) = value; };
-    const auto putFloat = [&](int32_t offset, double value) -> float {
-        const float stored = float(value);
-        app->getMemory<float>(local(offset)) = stored;
-        return stored;
-    };
-    const u32 car = app->getMemory<u32>(object + 0x14);
+    // The object is a cast entry, named in the settings block.
+    const u32 car = placeAt<u32>(app, object + 0x14);
 
-        u32 count;
-    if (!taken(ts, callCore<kCarColourCount, port::fields::colourCount>(app, ts, base, base - 4, car), count))
-        return false;
+    const u32 count = u32(port::fields::colourCount(app, car));
     // The code goes on with ebx, ecx and edx as the call keeps them: the target (edx as it came in), 0 and 5000.0.
-    const u32 target = e.edx;
-    putInt(-0x18, 0);
-    putInt(-0xc, kFarthest);
-    const int32_t last = int32_t(count - 1);
-    putInt(-0x10, u32(last));
-    if (!(last > 0))
+    u32 nearest = 0;              // the index of the nearest so far
+    u32 nearestBits = kFarthest;  // its distance, a float's bits
+    const int32_t lastIndex = int32_t(count - 1);
+    if (!(lastIndex > 0))
     {
-        app->getMemory<u32>(object + 0x20) = kNoColour;
-        return true;
+        placeAt<u32>(app, object + 0x20) = kNoColour;
+        return;
     }
-    putInt(-0x14, (target >> 16) & 0xff);
-    const double red = putFloat(-0x28, double((target >> 16) & 0xff));
-    putInt(-0x14, target & 0xff);
-    const double blue = putFloat(-0x20, double(target & 0xff));
-    putInt(-0x14, (target >> 8) & 0xff);
-    const double green = putFloat(-0x24, double((target >> 8) & 0xff));
-    for (int32_t index = 0; index < last; ++index)
+    const double red = float(double((target >> 16) & 0xff));
+    const double blue = float(double(target & 0xff));
+    const double green = float(double((target >> 8) & 0xff));
+    // The colour's four bytes: the first channel, the second, the third, the fourth (kept from the last colour
+    // taken where a colour gives none).
+    std::uint8_t bytes[4] = {};
+    for (int32_t index = 0; index < lastIndex; ++index)
     {
-        if (!callPointer(app, ts, base, kCarColourBytes, {car, u32(index), 0, local(-0x1a)},
-                      {local(-0x1b), local(-0x1c), local(-0x19)}))
-            return false;
-        const u32 first = app->getMemory<uint8_t>(local(-0x1a));
-        const u32 second = app->getMemory<uint8_t>(local(-0x1b));
-        const u32 third = app->getMemory<uint8_t>(local(-0x1c));
-        putInt(-4, first);
-        putInt(-4, second);
-        putFloat(-0x34, red - double(first));
-        putInt(-4, third);
-        putFloat(-0x30, green - double(second));
-        putFloat(-0x2c, blue - double(third));
-        ts.sp = base;
-        const double distance = guest::direct<kVectorLength, vertices::vectorLength>(app, ts, local(-0x34));
-        if (ts.terminate)
-            return false;
-        const float stored = putFloat(-8, distance);
-        if (!(distance >= double(app->getMemory<float>(local(-0xc)))))
+        port::fields::carColourBytes(app, car, index, 0, bytes);
+        const u32 first = bytes[0];
+        const u32 second = bytes[1];
+        const u32 third = bytes[2];
+        float difference[3];
+        difference[0] = float(red - double(first));
+        difference[1] = float(green - double(second));
+        difference[2] = float(blue - double(third));
+        // Its length (vectorLength, 0x4e06a0).
+        const double distance = vertices::vec::length(difference);
+        const float stored = float(distance);
+        if (!(distance >= double(bitsToFloat(nearestBits))))
         {
-            putInt(-0x18, u32(index));
-            putInt(-0xc, load<u32>(app, local(-8)));
+            nearest = u32(index);
+            std::memcpy(&nearestBits, &stored, sizeof nearestBits);
         }
-        (void)stored;
     }
-    return callPointer(app, ts, base, kCarColourBytes,
-                    {car, app->getMemory<u32>(local(-0x18)), 0, object + 0x20}, {object + 0x21, object + 0x22, object + 0x23});
-}
-
-/* ---- 0x420ff0 ---- */
-
-constexpr Var<double> kPositionScale{0x536df4};      // a position's float to the track's integer units
-constexpr Table<u32> kTrackTable{0x5efa48};        // by the record's [+4]: a track's data, whose +0x1c is a section
-constexpr Var<u32> kSections{0x5dd948};            // the sections, 36 bytes each
-constexpr Var<int32_t> kSectionCount{0x5dd940};
-constexpr u32 kSectionSize = 36;
-
-/* fistp at the nearest, or the x87's "integer indefinite" past the integer's range. */
-int32_t roundedToInteger(double value)
-{
-    const double rounded = std::nearbyint(value);
-    if (!(rounded >= -2147483648.0 && rounded <= 2147483647.0))
-        return int32_t(0x80000000);
-    return int32_t(rounded);
-}
-
-/* A product of two 16.16 fixed-point numbers, rounded as the code does: the
- * 64-bit product's middle 32 bits, plus the bit under them. */
-int32_t fixedProduct(int32_t a, int32_t b)
-{
-    const int64_t product = int64_t(a) * int64_t(b);
-    const uint32_t low = uint32_t(product);
-    const uint32_t high = uint32_t(product >> 32);
-    return int32_t((low >> 16) + (high << 16) + ((low >> 15) & 1));
-}
-
-/* Whether the section ahead of (or behind) the one the record stands in is of
- * kind 2, where "ahead" is the way the record faces along the section's own
- * direction (the dot product of its offset from the section's start and the
- * three signed bytes that name the direction, in 16.16): its kind is a nibble
- * of the section's byte 0xe -- the low one if it is set, else the high one for
- * the way ahead, the other way round behind.  The record's position is
- * written as the code writes it, to its stack. */
-u32 aheadKindTwo(App* app, const Entry& e)
-{
-    const u32 record = e.eax;
-    const u32 ebp = e.frame(6);
-    const auto putInt = [&](int32_t offset, int32_t value) { app->getMemory<int32_t>(ebp + u32(offset)) = value; };
-    const double scale = kPositionScale(app);
-    int32_t position[3];
-    for (int i = 0; i < 3; ++i)
-    {
-        position[i] = roundedToInteger(double(load<float>(app, record + 8 + 4 * u32(i))) * scale);
-        putInt(-0x20, position[i]);
-    }
-    putInt(-4, position[2]);
-    const u32 track = kTrackTable(app, int32_t(app->getMemory<u32>(record + 4)));
-    const int32_t section = app->getMemory<int32_t>(track + 0x1c);
-    const u32 start = kSections(app) + u32(section) * kSectionSize;
-    const auto minus = [](int32_t a, int32_t b) { return int32_t(uint32_t(a) - uint32_t(b)); };
-    const int32_t offset[3] = {minus(position[0], app->getMemory<int32_t>(start)),
-                               minus(position[1], app->getMemory<int32_t>(start + 4)),
-                               minus(position[2], app->getMemory<int32_t>(start + 8))};
-    putInt(-0x1c, offset[0]);
-    putInt(-0x18, offset[1]);
-    putInt(-0x14, offset[2]);
-    int32_t direction[3];
-    for (int i = 0; i < 3; ++i)
-        direction[i] = int32_t(int8_t(app->getMemory<uint8_t>(start + 0x18 + u32(i)))) * 512;
-    putInt(-0x10, direction[0]);
-    putInt(-0xc, direction[1]);
-    putInt(-8, direction[2]);
-    const int32_t along = int32_t(uint32_t(fixedProduct(direction[0], offset[0])) +
-                                  uint32_t(fixedProduct(direction[1], offset[1])) +
-                                  uint32_t(fixedProduct(direction[2], offset[2])));
-    const int32_t count = kSectionCount(app);
-    int32_t next;
-    if (app->getMemory<int32_t>(kTrackTable(app, int32_t(app->getMemory<u32>(record + 4))) + 0x998) != 0)
-    {
-        next = int32_t(uint32_t(section) + 8);
-        if (next >= count)
-            next = int32_t(uint32_t(next) - uint32_t(count));
-    }
-    else
-    {
-        next = int32_t(uint32_t(section) - 8);
-        if (next < 0)
-            next = int32_t(uint32_t(next) + uint32_t(count));
-    }
-    const uint8_t kinds = app->getMemory<uint8_t>(kSections(app) + u32(next) * kSectionSize + 0xe);
-    const uint8_t low = kinds & 0xf, high = kinds >> 4;
-    uint8_t chosen;
-    if (along > 0)
-        chosen = low != 0 ? low : high;
-    else
-        chosen = high != 0 ? high : low;
-    return chosen == 2 ? 1 : 0;
+    std::uint8_t chosen[4];
+    if (port::fields::carColourBytes(app, car, int32_t(nearest), 0, chosen) == 0)
+        std::memcpy(placeOf(app, object + 0x20), chosen, 4);
 }
 
 /* ---- 0x464840 ---- */
@@ -976,10 +595,6 @@ constexpr u32 kVertex = 0x55a444, kVertexSize = 0x20, kVertexOutcode = 0x14;   /
 constexpr u32 kTileTexture = 0x678960, kTileTextureStride = 44;
 constexpr Var<int32_t> kClipNearZ{0x7d34f8}, kClipMinX{0x7d34fc}, kClipMaxY{0x7d3500}, kClipMinY{0x7d3504},
     kClipMaxX{0x7d350c};
-constexpr u32 kSquareRoot = 0x4ea920;              // (float) stdcall: the root on the x87's stack
-constexpr u32 kSetClip = 0x4bebe0;                 // (x, y, w, h)
-constexpr u32 kQuad = 0x4c12e0;                    // (v0, v1, v2, v3): four vertices drawn clipped
-constexpr u32 kPictureFlush = 0x431bc0;
 constexpr u32 kRenderTextureState = 0x2c2, kRenderTile = 1;
 
 /* Half, towards zero, as the code halves a 32-bit integer. */
@@ -1010,35 +625,24 @@ uint8_t outcodeOf(App* app, u32 vertex)
     return bits;
 }
 
-/* The square root the game gives for a float: simc's squareRootOf, which leaves every register as it
+/* The square root the game gives for a float: simviews's squareRootOf, which leaves every register as it
  * was. */
-bool rootOf(App* app, ThreadState& ts, u32 esp, float value, float& root)
+void rootOf(App* app, float value, float& root)
 {
     u32 bits;
     std::memcpy(&bits, &value, sizeof bits);
-    root = float(callCore<kSquareRoot, frontend::simc::squareRootOf>(app, ts, esp, bits));
-    return !ts.terminate;
+    root = float(frontend::simviews::squareRootOf(app, bits));
 }
 
 /* The ground's grid in a box (x, y, w, h) of the screen: tiles of 16 by 16,
  * five columns of textures wide, from the map's offset (*mapX, *mapY, kept to
  * what the box shows) and the zoom (*scale, at least 1.0), each tile's corners
  * put in perspective by the roots of the ground's radius round them, clipped
- * (outcodes) and drawn.  The code keeps its working in 0x6c bytes of the game's
- * stack and stores each as it goes; so does this, in the order it does.  False
- * when the game stops in a call. */
-bool drawGridAt(App* app, ThreadState& ts, u32 esp, u32 x, u32 y, u32 w, u32 h, u32 mapX, u32 mapY,
-                u32 scale)
+ * (outcodes) and drawn.  Each value the code stores as a float is rounded to
+ * one as it does; the screen's viewport is kept to be put back (port_text's
+ * viewport, into C++ variables). */
+void drawGridAt(App* app, u32 x, u32 y, u32 w, u32 h, u32 mapX, u32 mapY, u32 scale)
 {
-    const u32 ebp = esp - 4 * 3;
-    const u32 base = esp - 4 * 3 - 0x6c;
-    const auto local = [&](int32_t offset) { return ebp + u32(offset); };
-    const auto putInt = [&](int32_t offset, int32_t value) { app->getMemory<int32_t>(local(offset)) = value; };
-    const auto putFloat = [&](int32_t offset, double value) -> float {
-        const float stored = float(value);
-        app->getMemory<float>(local(offset)) = stored;
-        return stored;
-    };
     const auto vertexAt = [](int index) { return kVertex + kVertexSize * u32(index); };
     const auto put = [&](u32 at, double value) -> float {
         const float stored = float(value);
@@ -1046,100 +650,71 @@ bool drawGridAt(App* app, ThreadState& ts, u32 esp, u32 x, u32 y, u32 w, u32 h, 
         return stored;
     };
 
-    putInt(-0x44, int32_t(y));
-    putInt(-0x38, int32_t(h));
     const int32_t halfRange = halved(0x100 - int32_t(h));
-    putInt(-0x3c, halfRange);
-    putInt(-0x48, int32_t(kGridFloor));
-    putInt(-4, int32_t(x) + halved(int32_t(w)));
-    putInt(-0x24, int32_t(kGridDistance));
-    const double centreX = putFloat(-0x34, double(int32_t(x) + halved(int32_t(w))));
-    putInt(-4, halved(int32_t(h)) + int32_t(y));
-    const double centreY = putFloat(-0x10, double(halved(int32_t(h)) + int32_t(y)));
-    callCore<0x4beb80, text::viewportOf>(app, ts, base, local(-0x68), local(-0x64), local(-0x6c), local(-0x60));
-    if (ts.terminate)
-        return false;
-        if (!callCore<kSetClip, graphics::clipSet>(app, ts, base, x, y, w, h) || ts.terminate)
-        return false;
+    const double centreX = float(double(int32_t(x) + halved(int32_t(w))));
+    const double centreY = float(double(halved(int32_t(h)) + int32_t(y)));
+    // The viewport's left, top, width and height.
+    int32_t viewLeft, viewTop, viewWidth, viewHeight;
+    text::host::viewport(app, viewLeft, viewTop, viewWidth, viewHeight);
+    graphics::clipSet(app, x, y, w, h);
     // The zoom, at least 1.0; the box's width times it, times the box's constant.
     if (1.0 > double(app->getMemory<float>(scale)))
         app->getMemory<u32>(scale) = kGridOne;
-    putInt(-4, int32_t(w));
     const u32 scaleBits = app->getMemory<u32>(scale);
-    putInt(-8, int32_t(scaleBits));
-    const double zoom =
-        putFloat(-8, double(int32_t(w)) * double(kGridWidthScale(app)) * double(bitsToFloat(scaleBits)));
+    const double zoom = float(double(int32_t(w)) * double(kGridWidthScale(app)) * double(bitsToFloat(scaleBits)));
     // The offset down the box kept within what it shows.
     if (app->getMemory<int32_t>(mapY) > halfRange)
         app->getMemory<int32_t>(mapY) = halfRange;
     if (-halfRange > app->getMemory<int32_t>(mapY))
         app->getMemory<int32_t>(mapY) = -halfRange;
-    callCore<kSetRenderState, graphics::sendState>(app, ts, base,
-                                                   kRenderTextureState, 1u);
-    if (ts.terminate)
-        return false;
+    graphics::sendState(app, kRenderTextureState, 1u);
     const double distance = double(bitsToFloat(kGridDistance));
     const double floorRadius = double(bitsToFloat(kGridFloor));
     const bool translucent = (app->getMemory<uint8_t>(kTranslucency) & 2) != 0;
 
     int32_t row = 0;
-    putInt(-0x14, row);
     for (;;)
     {
-        putInt(-0x1c, 0);
         const int32_t baseY = (row << 8) + app->getMemory<int32_t>(mapY) - 0x80;
-        putInt(-0x54, baseY);
         for (int32_t column = 0; column < 5;)
         {
             const int32_t sum = app->getMemory<int32_t>(mapX) + (column << 8);
-            putInt(-0xc, sum);
             int32_t offsetX;
             if (sum < 0)
             {
                 const int32_t remainder = int32_t(0u - uint32_t(sum)) % 0x500;
-                putInt(-0xc, remainder);
                 offsetX = 0x500 - remainder - 0x1a0;
             }
             else
                 offsetX = sum % 0x500 - 0x1a0;
-            putInt(-0x20, 0);
-            putInt(-0xc, offsetX);
             for (int32_t line = 0; line < 16;)
             {
                 const int32_t top = baseY + (line << 4);
-                putInt(-0x30, top);
                 if (-(halved(int32_t(h)) + 0x10) <= top && !(halved(int32_t(h)) < top))
                 {
-                    putInt(-0x18, 0);
                     for (int32_t tile = 0; tile < 16;)
                     {
                         const int32_t left = offsetX + (tile << 4);
                         if (left >= -176 && !(left > 160))
                         {
                             // The tile's corners, by the roots of the ground's radius round them.
-                            putInt(-4, left);
-                            const float a = putFloat(-0x28, double(left));
+                            const float a = float(double(left));
                             const double leftSquare = double(left) * double(a);
-                            putInt(-4, left + 0x10);
-                            const float b = putFloat(-0x2c, double(left + 0x10));
-                            putInt(-4, top);
-                            const float c = putFloat(-0x40, double(top));
-                            putInt(-4, top + 0x10);
+                            const float b = float(double(left + 0x10));
+                            const float c = float(double(top));
                             float root1, root2;
-                            if (!rootOf(app, ts, base, float(floorRadius - leftSquare), root1))
-                                return false;
-                            const float d = putFloat(-0x4c, double(top + 0x10));
-                            const float first = putFloat(-0x50, double(root1));
-                            if (!rootOf(app, ts, base, float(floorRadius - double(b) * double(b)), root2))
-                                return false;
-                            const float second = putFloat(-0x58, double(root2));
+                            rootOf(app, float(floorRadius - leftSquare), root1);
+                            const float d = float(double(top + 0x10));
+                            const float first = float(double(root1));
+                            rootOf(app, float(floorRadius - double(b) * double(b)), root2);
+                            const float second = float(double(root2));
                             if (!translucent)
                             {
                                 const double inverseFirst = 1.0 / double(first), inverseSecond = 1.0 / double(second);
                                 const double cScaled = double(c) * distance;
-                                const float cScaledStored = putFloat(-0x5c, cScaled);
+                                const float cScaledStored = float(cScaled);
                                 const double dScaled = distance * double(d);
-                                const float dScaledStored = putFloat(-4, dScaled);
+                                const float dScaledStored = float(dScaled);
                                 put(vertexAt(0) + 0, ((double(a) * distance) * inverseFirst) * zoom + centreX);
                                 put(vertexAt(0) + 4, (cScaled * inverseFirst) * zoom + centreY);
                                 put(vertexAt(1) + 0, ((double(b) * distance) * inverseSecond) * zoom + centreX);
@@ -1162,9 +737,7 @@ bool drawGridAt(App* app, ThreadState& ts, u32 esp, u32 x, u32 y, u32 w, u32 h, 
                             }
                             // The tile's texture coordinates, and the tile's texture.
                             const double step = kGridStep(app);
-                            putInt(-4, tile);
                             const double tileU = double(tile) * step, tileV = double(line) * step;
-                            putInt(-4, line);
                             put(0x55a45c, tileU);
                             put(0x55a460, tileV);
                             const double farU = step + tileU;
@@ -1181,36 +754,25 @@ bool drawGridAt(App* app, ThreadState& ts, u32 esp, u32 x, u32 y, u32 w, u32 h, 
                             app->getMemory<float>(0x55a4c0) = app->getMemory<float>(0x55a4a0);
                             const int32_t tileNumber = column + 5 * row;
                             const u32 texture = app->getMemory<u32>(kTileTexture + kTileTextureStride * u32(tileNumber));
-                            callCore<kSetRenderState, graphics::sendState>(app, ts, base,
-                                                                           kRenderTile, texture);
-                            if (ts.terminate)
-                                return false;
+                            graphics::sendState(app, kRenderTile, texture);
                             for (int corner = 0; corner < 4; ++corner)
                                 app->getMemory<uint8_t>(vertexAt(corner) + kVertexOutcode) = outcodeOf(app, vertexAt(corner));
-                            if (!callPointer(app, ts, base, kQuad, {vertexAt(0), vertexAt(1), vertexAt(2), vertexAt(3)}))
-                                return false;
+                            vertices::quadClipped(app, vertexAt(0), vertexAt(1), vertexAt(2),
+                                                                   vertexAt(3));
                         }
                         ++tile;
-                        putInt(-0x18, tile);
                     }
                 }
                 ++line;
-                putInt(-0x20, line);
             }
             ++column;
-            putInt(-0x1c, column);
         }
         ++row;
-        putInt(-0x14, row);
         if (row >= 1)
             break;
     }
-    const u32 left = app->getMemory<u32>(local(-0x68)), top = app->getMemory<u32>(local(-0x64));
-    const u32 width = app->getMemory<u32>(local(-0x6c)), height = app->getMemory<u32>(local(-0x60));
-        if (!callCore<kSetClip, graphics::clipSet>(app, ts, base, left, top, width, height) || ts.terminate)
-        return false;
-    callCore<kPictureFlush, collide::screenStates>(app, ts, base);
-    return !ts.terminate;
+    graphics::clipSet(app, viewLeft, viewTop, viewWidth, viewHeight);
+    collide::screenStates(app);
 }
 
 /* ---- 0x464fd0 ---- */
@@ -1224,69 +786,48 @@ int32_t chopToInteger(double value)
     return int32_t(value);
 }
 
-/* The view's frame: the mouse read as a key, the view's mode set up, and --
- * where the menu shows the view -- the pan applied to the map's offset, the
- * frame and then the grid drawn in the 320 by 192 box over the object, and the
- * mouse's drag turned into the offset: pressing starts it (the pan back to 0,
- * the mouse noted, bit 2 of the object's flag byte set), moving while held
- * shifts the offset by the mouse's move, letting go clears the bit.  Gives
- * what the mouse call left in edx.  False when the game stops in a call. */
-std::optional<u32> frameOfView(App* app, ThreadState& ts, const Entry& e)
+/* The view's frame for the object `object` (eax), `panFlag` the pan's state the menu hands: the mouse read as a
+ * key, the view's mode set up, and -- where the menu shows the view -- the pan applied to the map's offset,
+ * the frame and then the grid drawn in the 320 by 192 box over the object, and the mouse's drag turned into
+ * the offset: pressing starts it (the pan back to 0, the mouse noted, bit 2 of the object's flag byte set),
+ * moving while held shifts the offset by the mouse's move, letting go clears the bit.  Gives what the mouse
+ * call left as the pan state. */
+u32 frameOfView(App* app, u32 object, u32 panFlag)
 {
-    const u32 object = e.eax;
-    const u32 ebp = e.frame(5);
-    const u32 base = e.frame(5, 0x10);
-    const u32 mouseFlag = ebp - 4, enterHeld = ebp - 8;
 
-        u32 key;
-    if (!taken(ts, callCore<kMouseKey, frontend::glue::mouseKey>(app, ts, base), key))
-        return std::nullopt;
-    // edx and ecx as the mouse's call keeps them: 0 and the edx the frame came in with.
-    app->getMemory<u32>(mouseFlag) = 0;
-    app->getMemory<u32>(enterHeld) = key == kEnter ? 1 : 0;
-    callCore<0x464eb0, frontend::view::loadInterior>(app, ts, base,
-                                                     app->getMemory<u32>(enterHeld));
-    if (ts.terminate)
-        return std::nullopt;
-        kPanActive.set(app, e.edx);
+    u32 key;
+    key = u32(frontend::glue::mouseKey(app));
+    // the mouse call keeps the pan state the frame came in with.
+    const u32 mouseFlag = 0;
+    const u32 enterHeld = key == kEnter ? 1 : 0;
+    frontend::view::loadInterior(app);
+    kPanActive.set(app, panFlag);
     u32 shown;
-    if (!taken(ts, callCore<0x44a660, frontend::loop::shownNow>(app, ts, base, object), shown))
-        return std::nullopt;
+    shown = u32(frontend::loop::shownNow(app, object));
     if (shown != 0)
     {
-                const u32 ecx = e.edx;
         // The map's offset, moved by the pan; each as the integer the code chops it to.
         const double x = double(int32_t(kMapX(app))) + double(kPanX(app));
         const double y = double(int32_t(kMapY(app))) + double(kPanY(app));
         kMapX.set(app, u32(chopToInteger(x)));
         kMapY.set(app, u32(chopToInteger(y)));
-        const u32 colour = ecx != 0 ? 0xffffe440 : 0xff000040;
+        const u32 colour = panFlag != 0 ? 0xffffe440 : 0xff000040;
         const bool translucent = (app->getMemory<uint8_t>(kTranslucency) & 2) != 0;
         const u32 left = u32(int16_t(app->getMemory<uint16_t>(object + 6)));
         const u32 top = u32(int16_t(app->getMemory<uint16_t>(object + 8)));
         if (translucent)
         {
-            callCore<kSetRenderState, graphics::sendState>(app, ts, base, 6u, 1u);
-            if (ts.terminate)
-                return std::nullopt;
+            graphics::sendState(app, 6u, 1u);
         }
-        if (!callCore<kBoxFrame, draw2d::outline>(app, ts, base, base - 4 - 4,
-                                                  int32_t(left), int32_t(top), 0x140, 0xc0, colour)
-            || ts.terminate)
-            return std::nullopt;
+        draw2d::outline(app, int32_t(left), int32_t(top), 0x140, 0xc0, colour);
         if (translucent)
         {
-            callCore<kSetRenderState, graphics::sendState>(app, ts, base, 6u, 0u);
-            if (ts.terminate)
-                return std::nullopt;
+            graphics::sendState(app, 6u, 0u);
         }
-        if (!callCore<kGrid, gridDrawnAt>(app, ts, base, base - 4 - 4 * 3, left, top,
-                                          u32(0x140), u32(0xc0), kMapX.at, kMapY.at, kPanBase.at)
-            || ts.terminate)
-            return std::nullopt;
+        gridDrawnAt(app, left, top, u32(0x140), u32(0xc0), kMapX.at, kMapY.at, kPanBase.at);
         if (kDragging(app) == 0)
         {
-            if (app->getMemory<u32>(enterHeld) != 0 && kPanActive(app) != 0)
+            if (enterHeld != 0 && kPanActive(app) != 0)
             {
                 kPanX.set(app, 0.0f);
                 kPanY.set(app, 0.0f);
@@ -1296,7 +837,7 @@ std::optional<u32> frameOfView(App* app, ThreadState& ts, const Entry& e)
                 app->getMemory<uint8_t>(object + 5) = uint8_t(app->getMemory<uint8_t>(object + 5) | 4);
             }
         }
-        else if (app->getMemory<u32>(enterHeld) == 0)
+        else if (enterHeld == 0)
         {
             kDragging.set(app, 0);
             app->getMemory<uint8_t>(object + 5) = uint8_t(app->getMemory<uint8_t>(object + 5) & 0xfb);
@@ -1309,31 +850,31 @@ std::optional<u32> frameOfView(App* app, ThreadState& ts, const Entry& e)
             kDragMouseY.set(app, kMouseY(app));
         }
     }
-    return app->getMemory<u32>(mouseFlag);
+    return mouseFlag;
 }
 
 /* ---- 0x46cf30 ---- */
 
 /* The popup over the race's results for the participant whose box the pointer
- * is in: the metrics of that participant's entry, a line of text each, the
- * highest in red.  It works on a box of four int16 on the game's stack (left,
- * top, width, height), stepped down the rows until the pointer is in one; the
- * index of the highest metric is kept on the stack too, and read from there as
- * the code leaves it when none is above zero.  False when the game stops in a
- * call. */
-bool popupMetrics(App* app, ThreadState& ts, const Entry& e)
+ * is in, the record `record`: the metrics of that participant's entry, a line
+ * of text each, the highest in red.  It works on a box of four int16 (left, top,
+ * width, height), stepped down the rows until the pointer is in one; the index of the
+ * highest metric is kept in a local.  When none is above zero the original reads that
+ * index unwritten, what the stack held; here it is none, no line in red.  The box and
+ * the lines' text are in the arena, where glue's pointerInBox and the menus' text drawing
+ * take them by address. */
+void popupMetrics(App* app, u32 record)
 {
-    const u32 record = e.eax;
-    const u32 ebp = e.frame(6);                 // the frame pointer the code holds
-    const u32 base = e.frame(6, 0x118);         // esp past its locals
-    const u32 box = ebp - 0x18;                 // four int16
-    const u32 best = ebp - 0xc, bestValue = ebp - 0x10, count = ebp - 4, entryAt = ebp - 8, text = ebp - 0x118;
+    const arena::Locals record_(app, 0x108);
+    const u32 text = record_.address();           // 0x100 bytes
+    const u32 box = text + 0x100;                 // four int16
+    u32 best = 0, bestValue = 0;                  // the highest metric's number, and its value (a float's bits)
     const auto word = [&](u32 at) -> uint16_t { return app->getMemory<uint16_t>(at); };
     const auto field = [&](int index) -> int32_t { return int16_t(word(box + 2 * u32(index))); };
     const auto recordWord = [&](u32 offset) -> uint16_t { return word(record + offset); };
 
     if (gameSettings(app).raceType == 3)
-        return true;
+        return;
     // The box: the record's parts added up, as 16 bits.
     app->getMemory<uint16_t>(box + 2) =
         uint16_t(recordWord(kBoxTop) + recordWord(kBoxPartA) + recordWord(kBoxPartB) + recordWord(kBoxPartC));
@@ -1344,220 +885,109 @@ bool popupMetrics(App* app, ThreadState& ts, const Entry& e)
     int32_t step = 0;
     for (; step < rows; ++step)
     {
-        const u32 inBox =
-            callCore<kPointerInBox, frontend::glue::pointerInBox>(app, ts, base, box);
-        if (ts.terminate)
-            return false;
+        const u32 inBox = frontend::glue::pointerInBox(app, box);
         if (inBox != 0)
             break;
         app->getMemory<uint16_t>(box) = uint16_t(word(box) + recordWord(kBoxStep));
     }
     if (step >= rows)
-        return true;
+        return;
     // The entry of the participant that row is for.
     u32 entry;
-    if (!taken(ts, callCore<0x455cd0, frontend::misc::resultsNth>(app, ts, base, 0,
-                                                                 u32(step + int16_t(recordWord(kBoxFirst))), 0, 0),
-               entry))
-        return false;
-    app->getMemory<u32>(entryAt) = entry;
+    entry = u32(frontend::menuscreens::resultsNth(app, 0,
+                                                                 u32(step + int16_t(recordWord(kBoxFirst))), 0, 0));
     if (entry == 0 || app->getMemory<u32>(entry + kEntryKind) == kEntryNone)
-        return true;
+        return;
     const u32 metrics = gameSettings(app).laps;
-    app->getMemory<u32>(count) = metrics;
-    app->getMemory<u32>(bestValue) = 0;
+    bestValue = 0;
+    best = 0xffffffff;  // none
     for (int32_t j = 0; j < int32_t(metrics); ++j)
     {
         const u32 at = entry + u32(j) * 4 + kMetricValues;
-        if (double(load<float>(app, at)) > double(app->getMemory<float>(bestValue)))
+        float bestFloat;
+        std::memcpy(&bestFloat, &bestValue, sizeof bestFloat);
+        if (double(load<float>(app, at)) > double(bestFloat))
         {
-            app->getMemory<u32>(best) = u32(j);
-            app->getMemory<u32>(bestValue) = load<u32>(app, at);
+            best = u32(j);
+            bestValue = load<u32>(app, at);
         }
     }
     // The panel behind the metrics, and the title over them.
     static const uint32_t kPanelColours[4] = {0xa0000040, 0xa0000040, 0xd0222222, 0xd0222222};
-    if (!callCore<kFieldBox, draw2d::drawFieldBoxOf>(
-            app, ts, base,
-            base - 4 - 4 * 4, int32_t(field(1) + 2), int32_t(field(0) + 2), int32_t(field(2) - 3),
-            int32_t(metrics * 15 + 0x20), kPanelColours)
-        || ts.terminate)
-        return false;
+    draw2d::drawFieldBoxOf(
+            app, int32_t(field(1) + 2), int32_t(field(0) + 2), int32_t(field(2) - 3),
+            int32_t(metrics * 15 + 0x20), kPanelColours);
     const u32 titleY = u32(field(1) + field(2) / 2), titleX = u32(field(0) + 8);
-        u32 line;
-    if (!taken(ts,
-               callCore<kLanguageText, text::lineText>(app, ts, base - 8, base - 8 - 4, std::int32_t(kTitleLine),
-                                                       titleY),
-               line))
-        return false;
-    if (!callCore<kDrawText, text::menuTextDrawn>(app, ts, base, base - 4 - 4 * 2, line,
-                                                  int32_t(titleY), int32_t(titleX), kFont, int32_t(kAlignTitle),
-                                                  kTitleColour)
-        || ts.terminate)
-        return false;
+    const u32 line = u32(text::lineText(app, std::int32_t(kTitleLine), titleY));
+    text::menuTextDrawn(app, line, int32_t(titleY), int32_t(titleX), kFont,
+                                                  int32_t(kAlignTitle), kTitleColour);
     // A line to a metric: its value, written to the buffer and drawn, then its number.
-    u32 edi = u32(field(0) + 0x18);
+    u32 rowY = u32(field(0) + 0x18);
     for (int32_t j = 0; j < int32_t(metrics); ++j)
     {
         const u32 at = entry + u32(j) * 4;
         // The callee keeps ebx, which holds the best one's number.
-        const u32 bestNumber = app->getMemory<u32>(best);
+        const u32 bestNumber = best;
         u32 metricResult;
-        if (!taken(ts, callCore<0x4cedd0, frontend::menue::metricText>(app, ts, base - 8,
-                                                                       load<float>(app, at + kMetricValues), text),
-                   metricResult))
-            return false;
+        metricResult = u32(frontend::menuwidgets::metricText(app, load<float>(app, at + kMetricValues),
+                                                                       text));
         const u32 valueColour = u32(j) == bestNumber ? kBestColour : kOtherColour;
         const u32 valueY = u32(field(1) + field(2) - 8);
-        if (!callCore<kDrawText, text::menuTextDrawn>(app, ts, base, base - 4 - 4 * 2, text,
-                                                      int32_t(valueY), int32_t(edi), kFont, int32_t(kAlignValue),
-                                                      valueColour)
-            || ts.terminate)
-            return false;
-        callCore<kSprintf, watcom::clib::sprintf>(app, ts, base, text, kFormat,
-                                                  guest::Words{u32(j + 1)});
-        if (ts.terminate)
-            return false;
-        const u32 numberColour = u32(j) == app->getMemory<u32>(best) ? kBestColour : kOtherColour;
+        text::menuTextDrawn(app, text, int32_t(valueY), int32_t(rowY), kFont,
+                                                      int32_t(kAlignValue), valueColour);
+        crt::sprintf(app, text, kFormat, arena::Words{u32(j + 1)});
+        const u32 numberColour = u32(j) == best ? kBestColour : kOtherColour;
         const u32 numberY = u32(field(1) + 8);
-        if (!callCore<kDrawText, text::menuTextDrawn>(app, ts, base, base - 4 - 4 * 2,
-                                                      text, int32_t(numberY), int32_t(edi), kFont,
-                                                      int32_t(kAlignNumber), numberColour)
-            || ts.terminate)
-            return false;
-        edi += 0xf;
+        text::menuTextDrawn(app, text, int32_t(numberY), int32_t(rowY), kFont,
+                                                      int32_t(kAlignNumber), numberColour);
+        rowY += 0xf;
     }
-    return true;
 }
 
 }  // namespace
 
-/* 0x46cf30's, as C++ (port_view.h): popupMetrics for the record `record`,
- * its frame from `esp`; eax as it came. */
-Result metricPopupOf(App* app, ThreadState& ts, u32 esp, u32 record)
+/* 0x46cf30's, as C++ (port_view.h): popupMetrics for the record `record`; the record. */
+int32_t metricPopupOf(App* app, u32 record)
 {
-    nfs::Args none;
-    none.eax = record;
-    Entry e(ts, none);
-    e.esp = esp;
-    if (!popupMetrics(app, ts, e))
-        return {};
+    popupMetrics(app, record);
     return int32_t(record);
 }
 
-/* ---- The thunks ---- */
-
-nfs::u32 storeIncremented(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x475240's, as C++ (port_view.h): glyphResourceOf for the font named at `name` (eax), `flags` (edx) as the
+ * code hands them. */
+u32 glyphResourceAt(App* app, u32 name, u32 flags)
 {
-    const Entry e(ts, args);
-    storedIncremented(app, bitsToFloat(e.arg(app, 0)));
-    return e.back(ts, args, e.eax, 4);
+    return glyphResourceOf(app, name, flags);
 }
 
-nfs::u32 recordFloat(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x4733c0's, as C++ (port_view.h): nearestColour for the object `object` (eax) and the colour `target`
+ * (edx). */
+void colourNearestAt(App* app, u32 object, u32 target)
 {
-    const Entry e(ts, args);
-    args.floatSet = true;
-    args.floatResult = double(firstFloat(app, e.eax));
-    return e.back(ts, args, e.eax);
+    nearestColour(app, object, target);
 }
 
-nfs::u32 recordFloatAt(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x4651e0's and 0x464fd0's, as C++ (port_view.h): the view's key, the view's frame. */
+u32 panKeyOf(App* app, u32 item, u32 key)
 {
-    const Entry e(ts, args);
-    args.floatSet = true;
-    args.floatResult = double(floatAt(app, e.eax, e.edx));
-    return e.back(ts, args, e.eax);
+    return keyPan(app, item, key);
 }
 
-nfs::u32 panKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+u32 viewFrameOf(App* app, u32 item, u32 selected)
 {
-    const Entry e(ts, args);
-    const auto out = keyPan(app, ts, e);
-    if (!out)
-        return args.eax;
-    const u32 result = e.back(ts, args, out->eax);
-    args.ebx = out->ebx;
-    args.edx = out->edx;
-    return result;
-}
-
-nfs::u32 glyphResource(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const auto result = glyphResourceOf(app, ts, e);
-    if (result)
-        return e.back(ts, args, *result);
-    return args.eax;
-}
-
-nfs::u32 edgeTriangles(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    if (edgeTrianglesOf(app, ts, e))
-        return e.back(ts, args, e.eax, 0x20);
-    return args.eax;
-}
-
-nfs::u32 colourNearest(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    if (nearestColour(app, ts, e))
-        return e.back(ts, args, e.eax);
-    return args.eax;
-}
-
-nfs::u32 sectionAheadIsTwo(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, aheadKindTwo(app, e));
-}
-
-nfs::u32 gridDrawn(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    if (drawGridAt(app, ts, e.esp, e.eax, e.edx, e.ebx, e.ecx, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2)))
-        return e.back(ts, args, e.eax, 12);
-    return args.eax;
+    return frameOfView(app, item, selected);
 }
 
 /* 0x474db0's and 0x464840's, as C++ (port_view.h). */
-bool edgeTrianglesEmitted(App* app, ThreadState& ts, u32 esp, u32 eax, u32 edx, u32 ebx, u32 ecx,
-                          const u32* words)
+void edgeTrianglesEmitted(App* app, u32 edgeA, u32 edgeB, u32 edgeC, u32 edgeD, const u32* words,
+                          u32* counter)
 {
-    return edgeTrianglesAt(app, ts, esp, eax, edx, ebx, ecx, words);
+    edgeTrianglesAt(app, edgeA, edgeB, edgeC, edgeD, words, counter);
 }
 
-bool gridDrawnAt(App* app, ThreadState& ts, u32 esp, u32 x, u32 y, u32 width, u32 height, u32 mapX, u32 mapY,
-                 u32 scale)
+void gridDrawnAt(App* app, u32 x, u32 y, u32 width, u32 height, u32 mapX, u32 mapY, u32 scale)
 {
-    return drawGridAt(app, ts, esp, x, y, width, height, mapX, mapY, scale);
-}
-
-nfs::u32 viewFrame(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const auto result = frameOfView(app, ts, e);
-    if (result)
-        return e.back(ts, args, *result);
-    return args.eax;
-}
-
-nfs::u32 metricPopup(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, metricPopupOf(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 recordFloatByKind(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    u32 edx;
-    args.floatSet = true;
-    args.floatResult = double(floatByKind(app, e.eax, e.edx, edx));
-    const u32 result = e.back(ts, args, e.eax);
-    args.edx = edx;
-    return result;
+    drawGridAt(app, x, y, width, height, mapX, mapY, scale);
 }
 
 }  // namespace view

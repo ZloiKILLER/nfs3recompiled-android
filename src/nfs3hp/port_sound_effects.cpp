@@ -1,6 +1,7 @@
 #include "game_settings.h"
 #include "port_snd.h"
 #include "port_snd_calls.h"
+#include "port_snd_stream_calls.h"
 #include "port_sound_calls.h"
 #include "port_sound_effects.h"
 #include "port_sound_music.h"
@@ -15,10 +16,8 @@
  *
  * Each function's integer arithmetic is the game's to the bit (its
  * multiplications by 55 and 63, its shifts by 14, its divisions toward 0).
- * It calls EA's SND library (port_snd.h) and its fellow effects as C++, the
- * game's music and the effect bus, which are not rewritten yet, as the game's
- * code does.  The game's code keeps its frame pointer in ebp, where SND reads
- * an angle and a sample's place it never set: so do the rewrites (HeldEbp). */
+ * It calls EA's SND library (port_snd.h), its fellow effects, the game's music
+ * and the effect bus as C++. */
 namespace nfs3hp
 {
 namespace port
@@ -66,10 +65,8 @@ enum BankIndex : int32_t
     kSpeechBank10 = 10,  // 0x57119c
 };
 
-// What the effects call: the streamed music's volume and the effect bus (SND's, by address), the game's own
-// music and race sound (as C++).
-constexpr u32 kMusicLevel = 0x4e8b60, kBusInit = 0x4e9c70, kSetBusLevel = 0x4e9dfc;
-constexpr u32 kMusicStop = 0x4109d0, kRaceSoundInit = 0x4129c0;
+// What the effects call: the streamed music's volume and the effect bus (SND's), the game's own music and race
+// sound, as C++.
 
 int32_t bankHandle(App* app, int32_t i) { return kGameBanks(app, i).handle; }
 
@@ -137,18 +134,16 @@ bool isSpeech(App* app, int32_t bank, int32_t effect)
     return is(kBank9) && gameSettings(app).raceOptionCopRadio != 0;
 }
 
-/* A sound played: options from SND's defaults, filled by `fill`, where the
- * game's code has them on its stack at `at` (esp there).  Its handle, the
- * effects playing one more. */
+/* A sound played: options from SND's defaults, filled by `fill`.  Its handle,
+ * the effects playing one more. */
 template <class Fill>
-Result play(App* app, ThreadState& ts, u32 at, Fill fill)
+int32_t play(App* app, Fill fill)
 {
     PlayOptions o;
     playDefaults(o);
     fill(o);
-    const Result handle = playSound(app, ts, at - 4, o);
-    if (handle)
-        kPlaying.set(app, kPlaying(app) + 1);
+    const int32_t handle = playSound(app, o);
+    kPlaying.set(app, kPlaying(app) + 1);
     return handle;
 }
 
@@ -158,10 +153,9 @@ Result play(App* app, ThreadState& ts, u32 at, Fill fill)
  * `pitch` -- the volume scaled by its kind's (the engine's for bank 0's
  * effect 2, the speech's for the speech's banks, the effects' else).  -1 with
  * the effects off. */
-Result bankEffect(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t effect, int32_t volume, uint32_t pan,
+int32_t bankEffect(App* app, int32_t bank, int32_t effect, int32_t volume, uint32_t pan,
                   uint8_t pitch)
 {
-    const HeldEbp ebp(ts, esp - 0xc);
     if (kEffectsOn(app) == 0)
         return -1;
     int32_t level;
@@ -174,7 +168,7 @@ Result bankEffect(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t effe
         level = int32_t(uint32_t(volume) * uint32_t(gameSettings(app).effectsVolume)) / 0x7f;
     else
         level = scaled(std::int32_t(gameSettings(app).effectsVolume), 55, volume);
-    return play(app, ts, esp - 0xc - 0x14, [&](PlayOptions& o) {
+    return play(app, [&](PlayOptions& o) {
         o.bank = int8_t(bank);
         o.patch = effect;
         o.volume = int8_t(level);
@@ -184,45 +178,38 @@ Result bankEffect(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t effe
 }
 
 /* 0x418790's: the effect bus's level down (0). */
-Result busLevelDown(App* app, ThreadState& ts, u32 esp)
+int32_t busLevelDown(App* app)
 {
-    ts.sp = esp - 8;
-    return guest::direct<kSetBusLevel, setBusMaster>(app, ts, esp - 8 - 4, 0, 0);
+    return setBusMaster(app, 0, 0);
 }
 
 /* 0x418770's: the effect bus's level up (127). */
-Result busLevelUp(App* app, ThreadState& ts, u32 esp)
+int32_t busLevelUp(App* app)
 {
-    ts.sp = esp - 8;
-    return guest::direct<kSetBusLevel, setBusMaster>(app, ts, esp - 8 - 4, 0, 0x7f);
+    return setBusMaster(app, 0, 0x7f);
 }
 
 /* Silence -- the music and every sound stopped -- then the master volume
- * brought up a step at a time below `to`, the bus down when it is used.  The
- * code's ebp is `esp`, which SND's master volume reads. */
-static Result silenceAndRaise(App* app, ThreadState& ts, u32 esp, int32_t to)
+ * brought up a step at a time below `to`, the bus down when it is used. */
+static int32_t silenceAndRaise(App* app, int32_t to)
 {
-    if (!masterVolumeFrom(app, ts, esp - 4, 0, esp))
-        return {};
-    ts.sp = esp;
-    if (!guest::direct<kMusicStop, musicStopped>(app, ts, esp - 4, 0u))
-        return {};
-    Result r = stopAllSounds(app, ts, esp - 4);
-    for (int32_t level = 0; r && level < to; ++level)
-        r = masterVolumeFrom(app, ts, esp - 4, level, esp);
-    if (r && kBusUsed(app) != 0)
-        r = busLevelDown(app, ts, esp - 4);
+    setMasterVolume(app, 0);
+    musicStopped(app);
+    int32_t r = stopAllSounds(app);
+    for (int32_t level = 0; level < to; ++level)
+        r = setMasterVolume(app, level);
+    if (kBusUsed(app) != 0)
+        r = busLevelDown(app);
     return r;
 }
 
 /* 0x416f60's: slot `slot`'s sound faded out (5 ticks) and the slot empty; the
  * effects playing, one less (that count back; else the slot as given). */
-Result slotStopped(App* app, ThreadState& ts, u32 esp, int32_t slot)
+int32_t slotStopped(App* app, int32_t slot)
 {
     if (kEffectsOn(app) == 0 || slot == -1 || kSlots(app, slot).sound == -1)
         return slot;
-    if (!fadeSound(app, ts, esp - 0x14 - 4, u32(kSlots(app, slot).sound), 5, -1))
-        return {};
+    fadeSound(app, u32(kSlots(app, slot).sound), 5, -1);
     kSlots.set(app, slot, {-1, -1});
     const int32_t playing = kPlaying(app) - 1;
     kPlaying.set(app, playing);
@@ -234,11 +221,9 @@ Result slotStopped(App* app, ThreadState& ts, u32 esp, int32_t slot)
  * the effect for some, else from the slot's own bank -- the slot's old sound
  * stopped; or, the slot playing that effect already, its volume, pitch and
  * place changed.  The last call's answer. */
-Result slotPlayed(App* app, ThreadState& ts, u32 esp, int32_t slot, int32_t effect, int32_t volume, int32_t pitch,
+int32_t slotPlayed(App* app, int32_t slot, int32_t effect, int32_t volume, int32_t pitch,
                   u32 pan)
 {
-    const u32 frame = esp - 0xc;  // ebp as the code has it
-    const u32 at = frame - 8;
     const auto clamp = [](int32_t v) { return v < 0 ? 0 : v > 0x7f ? 0x7f : v; };
     pitch = clamp(pitch);
     volume = clamp(volume);
@@ -262,14 +247,12 @@ Result slotPlayed(App* app, ThreadState& ts, u32 esp, int32_t slot, int32_t effe
     else
         bank = bankHandle(app, kSlotBanks(app, slot));
     const auto start = [&](int32_t level, uint8_t pitchOf) {
-        return bankEffect(app, ts, at - 8, bank, effect, level, pan, pitchOf);
+        return bankEffect(app, bank, effect, level, pan, pitchOf);
     };
     if (slot == 0x1f || slot == 0x13 || slot == 0x21)
     {
-        const Result r = start(volume, 0x40);
-        if (!r)
-            return {};
-        kSlots.set(app, slot, {*r, effect});
+        const int32_t r = start(volume, 0x40);
+        kSlots.set(app, slot, {r, effect});
         kPlaying.set(app, kPlaying(app) - 1);
         return r;
     }
@@ -279,14 +262,11 @@ Result slotPlayed(App* app, ThreadState& ts, u32 esp, int32_t slot, int32_t effe
     {
         if (old.sound != -1 && slot > 3)
         {
-            if (!stopSound(app, ts, at - 4, u32(old.sound)))
-                return {};
+            stopSound(app, u32(old.sound));
             kPlaying.set(app, kPlaying(app) - 1);
         }
-        const Result r = start(engine ? 0 : volume, uint8_t(pitch));
-        if (!r)
-            return {};
-        kSlots.set(app, slot, {*r, effect});
+        const int32_t r = start(engine ? 0 : volume, uint8_t(pitch));
+        kSlots.set(app, slot, {r, effect});
         return r;
     }
     int32_t level;
@@ -297,26 +277,22 @@ Result slotPlayed(App* app, ThreadState& ts, u32 esp, int32_t slot, int32_t effe
     else
         level = scaled(std::int32_t(gameSettings(app).effectsVolume), 55, volume);
     const u32 sound = u32(old.sound);
-    Result r = setVolumeFrom(app, ts, at - 4, sound, level, frame);
-    // SND's bend's error text reads ebx, esi and edi as the code has them: the slot's offset (8 a slot), the slot,
-    // the effect.
-    if (r)
-        r = setBendFrom(app, ts, at - 4, sound, pitch, u32(slot) * 8, u32(slot), u32(effect));
-    if (r && gameSettings(app).soundSetup == 2)
-        r = placeSound(app, ts, at - 4, sound, pan, 0);
-    if (r && kSurround(app) != 0)
-        return placeSound(app, ts, at - 4, sound, kStereo(app) != 0 ? pan : 0, 0);
-    if (r)
-        r = panSound(app, ts, at - 4, sound, kStereo(app) != 0 ? stereoPan(pan) : 0x40);
-    return r;
+    setVolume(app, sound, level);
+    // SND's bend's error text names the slot's offset (8 a slot), the slot and the effect.
+    setBendFrom(app, sound, pitch, u32(slot) * 8, u32(slot), u32(effect));
+    if (gameSettings(app).soundSetup == 2)
+        placeSound(app, sound, pan, 0);
+    if (kSurround(app) != 0)
+        return placeSound(app, sound, kStereo(app) != 0 ? pan : 0, 0);
+    return panSound(app, sound, kStereo(app) != 0 ? stereoPan(pan) : 0x40);
 }
 
-/* 0x416fc0's: slot `slot` plays effect `effect`, pitch `ecx` times `ebx` (16.16,
+/* 0x416fc0's: slot `slot` plays effect `effect`, pitch `pitchBase` times `pitchFactor` (16.16,
  * toward 0), `volume`, `pan`, for `player` -- in the split screen the player's
  * side instead of the pan (the second player's slots 14 on) -- the horn (4) of
  * the first car left out half the time by the random (its quotient by 100
  * back then). */
-Result slotEffectPlayed(App* app, ThreadState& ts, u32 esp, int32_t slot, int32_t effect, u32 ecx, u32 ebx,
+int32_t slotEffectPlayed(App* app, int32_t slot, int32_t effect, u32 pitchBase, u32 pitchFactor,
                         u32 volume, u32 pan, u32 player)
 {
     if (gameSettings(app).playMode == 1)
@@ -325,7 +301,7 @@ Result slotEffectPlayed(App* app, ThreadState& ts, u32 esp, int32_t slot, int32_
         if (player != 0)
             slot += 0xe;
     }
-    const int32_t product = imul(int32_t(ecx), int32_t(ebx));
+    const int32_t product = imul(int32_t(pitchBase), int32_t(pitchFactor));
     const int32_t pitch = int32_t(uint32_t(product) + (product < 0 ? 0xffffu : 0u)) >> 16;
     if (gameSettings(app).track == 0 && effect == 4)
     {
@@ -333,26 +309,23 @@ Result slotEffectPlayed(App* app, ThreadState& ts, u32 esp, int32_t slot, int32_
         if (n % 0x64 > 0x32)
             return int32_t(n / 0x64);
     }
-    return slotPlayed(app, ts, esp - 3 * 4 - 4 - 8, slot, effect, int32_t(volume), pitch, pan);
+    return slotPlayed(app, slot, effect, int32_t(volume), pitch, pan);
 }
 
 /* 0x418280's: effect 5 of the car's bank at full volume, in the middle. */
-Result carEffectFive(App* app, ThreadState& ts, u32 esp)
+int32_t carEffectFive(App* app)
 {
-    return bankEffect(app, ts, esp - 4 * 4 - 8, bankHandle(app, kCarBank), 5, 0x7f, 0, 0x40);
+    return bankEffect(app, bankHandle(app, kCarBank), 5, 0x7f, 0, 0x40);
 }
 
 /* 0x4184f0's: effect `effect` of bank `bank` at `volume` scaled by the speech's,
  * pan `pan`, pitch `pitch`.  -1 with the effects off. */
-Result speechEffect(App* app, ThreadState& ts, u32 esp, int32_t bank, int32_t effect, int32_t volume, uint32_t pan,
+int32_t speechEffect(App* app, int32_t bank, int32_t effect, int32_t volume, uint32_t pan,
                     uint8_t pitch)
 {
-    const u32 frame = esp - 2 * 4;
-    // SND's play reads ebp for a sample's place it never set: the code's frame pointer.
-    const HeldEbp ebp(ts, frame);
     if (kEffectsOn(app) == 0)
         return -1;
-    return play(app, ts, frame - 0x14, [&](PlayOptions& o) {
+    return play(app, [&](PlayOptions& o) {
         o.bank = int8_t(bank);
         o.patch = effect;
         o.volume = int8_t(scaled(std::int32_t(gameSettings(app).speechVolume), 0x7f, volume));
@@ -404,19 +377,15 @@ u32 vectorAngle(App* app, int32_t along, int32_t across)
     return a;
 }
 
-/* The effects -- each its thunk (the game's registers and stack in, the
- * result in eax out) around what it does. */
+/* The effects as the other files call them. */
 
-/* 0x4181d0's: menu effect `effect` of the first bank at `volume`, the game's
- * code's frame (4 words pushed) below `esp`.  SNDplay's handle (the effect
- * itself, as the code leaves eax, with sounds off). */
-Result playMenuEffectOf(App* app, ThreadState& ts, u32 esp, int32_t effect, int32_t volume)
+/* 0x4181d0's: menu effect `effect` of the first bank at `volume`.  SNDplay's
+ * handle (the effect itself with sounds off). */
+int32_t playMenuEffectOf(App* app, int32_t effect, int32_t volume)
 {
-    const u32 frame = esp - 4 * 4;
-    const HeldEbp ebp(ts, frame);
-    Result handle = effect;
+    int32_t handle = effect;
     if (kMenuSoundsOff(app) == 0 && kEffectsOn(app) != 0)
-        handle = play(app, ts, frame - 0x10, [&](PlayOptions& o) {
+        handle = play(app, [&](PlayOptions& o) {
             o.bank = int8_t(bankHandle(app, kMenuBank));
             o.volume = int8_t(scaled(std::int32_t(gameSettings(app).effectsVolume), 55, volume));
             o.patch = effect;
@@ -435,54 +404,7 @@ Result playMenuEffectOf(App* app, ThreadState& ts, u32 esp, int32_t effect, int3
     return handle;
 }
 
-/* 0x4181d0: menu effect eax of the first bank at volume edx.  SNDplay's
- * handle (the effect itself, as the code leaves eax, with sounds off). */
-nfs::u32 playMenuEffect(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playMenuEffectOf(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx)));
-}
-
-/* 0x4182b0 (stdcall 4): effect edx of bank eax at volume ecx, pan ebx, pitch
- * the stack's word. */
-nfs::u32 playEffect(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             bankEffect(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ecx), e.ebx,
-                        uint8_t(e.arg(app, 0))),
-             4);
-    return args.eax;
-}
-
-/* 0x418280: effect 5 of the car's bank at full volume, in the middle. */
-nfs::u32 playCarEffectFive(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, carEffectFive(app, ts, e.esp));
-}
-
-/* 0x4184f0 (stdcall 4): effect edx of bank eax at volume ecx scaled by the
- * speech's, pan ebx, pitch the stack's word.  -1 with the effects off. */
-nfs::u32 playSpeechEffect(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             speechEffect(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ecx), e.ebx,
-                          uint8_t(e.arg(app, 0))),
-             4);
-    return args.eax;
-}
-
-/* 0x4185e0: a side's angle eax (0..127; edx above 0 for the right) as a pan
- * (0..0xffff). */
-nfs::u32 panFromSide(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, panFromSideOf(app, int32_t(e.eax), int32_t(e.edx)));
-}
-
-/* 0x4185e0's core: the pan of side angle `angle` (edx `side`: above 0 for the right). */
+/* 0x4185e0's core: the pan of side angle `angle` (`side` above 0 for the right). */
 u32 panFromSideOf(App*, int32_t angle, int32_t side)
 {
     if (side <= 0)
@@ -493,143 +415,65 @@ u32 panFromSideOf(App*, int32_t angle, int32_t side)
     return u32(pan);
 }
 
-/* 0x418610: the master volume to nothing. */
-nfs::u32 masterSilent(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x418610's: the master volume to nothing. */
+int32_t masterSilentOf(App* app)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, masterVolumeFrom(app, ts, e.frame(1) - 4, 0, e.frame(1)));
+    return setMasterVolume(app, 0);
 }
 
-/* 0x418620: the master volume back (0x78), the music's too when it is not
- * muted. */
-nfs::u32 masterBack(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x418620's: the master volume back (0x78), the music's too when it is not
+ * muted.  The stream's volume's answer, else the master volume's. */
+int32_t masterBackOf(App* app)
 {
-    const Entry e(ts, args);
-    // The stream's volume (0x4e8b60, by its address) reads ebp: the code's frame.
-    const HeldEbp ebp(ts, e.frame(2));
-    const Result r = masterVolumeFrom(app, ts, e.frame(2) - 4, 0x78, e.frame(2));
-    if (!r || kMusicUnmuted(app) == 0)
-        return e.finish(ts, args, r);
-    u32 music;
-    if (!pointerGame(app, ts, e.frame(2), kMusicLevel, {u32(musicVolume(app))}, {}, music))
-        return args.eax;
-    return e.back(ts, args, music);
+    const int32_t r = setMasterVolume(app, 0x78);
+    if (kMusicUnmuted(app) == 0)
+        return r;
+    return stream::setStreamVolume(app, musicVolume(app));
 }
 
-/* 0x4186a0: silence, then the master volume back up to 127. */
-nfs::u32 silenceForMenus(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x4186a0's: silence, then the master volume back up to 127. */
+int32_t silenceForMenusOf(App* app)
 {
-    const Entry e(ts, args);
-    const HeldEbp ebp(ts, e.frame(2));
-    return e.finish(ts, args, silenceAndRaise(app, ts, e.frame(2), 0x80));
+    return silenceAndRaise(app, 0x80);
 }
 
-/* 0x4186f0: silence, then the master volume back up to 0x77, and the race's
+/* 0x4186f0's: silence, then the master volume back up to 0x77, and the race's
  * sounds reset. */
-nfs::u32 silenceForRace(App* app, ThreadState& ts, nfs::Args& args)
+Result silenceForRaceOf(App* app)
 {
-    const Entry e(ts, args);
-    const HeldEbp ebp(ts, e.frame(2));
-    if (!silenceAndRaise(app, ts, e.frame(2), 0x78))
-        return args.eax;
-    ts.sp = e.frame(2);
-    return e.finish(ts, args, guest::direct<kRaceSoundInit, raceSoundsSetUp>(app, ts, e.frame(2) - 4, 0u));
+    silenceAndRaise(app, 0x78);
+    return raceSoundsSetUp(app);
 }
 
-/* 0x418740: the effect bus set to type 0x14, its level 0. */
-nfs::u32 busInit(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x418740's core: the effect bus set to type 0x14, its level 0. */
+int32_t busInitOf(App* app)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, busInitOf(app, ts, e.esp));
+    initEffectBus(app, 0, 0x14u, -1, -1, 0x7f);
+    return setBusMaster(app, 0, 0);
 }
 
-/* 0x418740's core: the effect bus set to type 0x14, its level 0; esp the frame base. */
-Result busInitOf(App* app, ThreadState& ts, u32 esp)
+/* 0x4187a0's: the race's slots stopped: 4..11 and 14..36.  The last slot's
+ * answer. */
+int32_t slotsStoppedOf(App* app)
 {
-    const u32 frame = esp - 4 * 4;
-    ts.sp = frame;
-    if (!guest::direct<kBusInit, initEffectBus>(app, ts, frame - 4 - 4, 0, 0x14u, -1, -1, 0x7f))
-        return std::nullopt;
-    ts.sp = frame;
-    return guest::direct<kSetBusLevel, setBusMaster>(app, ts, frame - 4, 0, 0);
-}
-
-/* 0x418770, 0x418790: the bus's level up (127) and down (0). */
-nfs::u32 busUp(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, busLevelUp(app, ts, e.esp));
-}
-
-nfs::u32 busDown(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, busLevelDown(app, ts, e.esp));
-}
-
-/* 0x4187a0: the race's slots stopped: 4..11 and 14..36. */
-nfs::u32 slotsStop(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    Result r;
+    int32_t r = 0;
     for (int32_t slot = 4; slot <= 0xb; ++slot)
-        if (!(r = slotStopped(app, ts, e.frame(2) - 4, slot)))
-            return args.eax;
+        r = slotStopped(app, slot);
     for (int32_t slot = 0xe; slot < 0x25; ++slot)
-        if (!(r = slotStopped(app, ts, e.frame(2) - 4, slot)))
-            return args.eax;
-    return e.finish(ts, args, r);
+        r = slotStopped(app, slot);
+    return r;
 }
 
-/* 0x4187e0: the music muted, or back at its volume. */
-nfs::u32 musicMuteToggle(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x4187e0's: the music muted, or back at its volume.  Muted, the code
+ * writes a byte of the caller's (0 from the game's callers) as the mark.  The
+ * stream's volume's answer. */
+int32_t musicMuteToggled(App* app, u32 mutedMark)
 {
-    const Entry e(ts, args);
-    u32 r;
     const bool unmuted = kMusicUnmuted(app) != 0;
-    if (!pointerGame(app, ts, e.frame(2), kMusicLevel, {unmuted ? 0 : u32(musicVolume(app)), 0}, {}, r))
-        return args.eax;
-    // Muted, the code writes dl as the call leaves it (0 it set before).
-    kMusicUnmuted.set(app, unmuted ? uint8_t(args.edx) : 1);
-    return e.back(ts, args, r);
-}
-
-/* 0x416f60: slot eax stopped. */
-nfs::u32 slotStop(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, slotStopped(app, ts, e.esp, int32_t(e.eax)));
-}
-
-/* 0x416fc0 (stdcall 12): slot eax plays effect edx, pitch ecx times ebx, volume,
- * pan and player the stack's words. */
-nfs::u32 slotEffect(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             slotEffectPlayed(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), e.ecx, e.ebx, e.arg(app, 0),
-                              e.arg(app, 1), e.arg(app, 2)),
-             0xc);
-    return args.eax;
-}
-
-/* 0x417080 (stdcall 4): slot eax plays effect edx at volume ecx, pitch ebx,
- * pan the stack's word. */
-nfs::u32 slotPlay(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             slotPlayed(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ecx), int32_t(e.ebx),
-                        e.arg(app, 0)),
-             4);
-    return args.eax;
-}
-
-/* 0x4e8f28: the angle of the vector (eax, edx), 0x400 a turn. */
-nfs::u32 SNDangle(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, vectorAngle(app, int32_t(e.eax), int32_t(e.edx)));
+    const int32_t r = stream::setStreamVolume(app,
+                                                                       unmuted ? 0 : musicVolume(app));
+    kMusicUnmuted.set(app, unmuted ? uint8_t(mutedMark) : 1);
+    return r;
 }
 
 }  // namespace port

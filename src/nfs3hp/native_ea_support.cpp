@@ -3,19 +3,17 @@
 #include "native_ea_support.h"
 #include "native_ea_threads.h"
 #include "native_game.h"
-#include "native_guest.h"
-#include "native_watcom.h"
+#include "native_arena.h"
+#include "crt.h"
+#include "native_frontend.h"
+#include "native_frontend_ealibrary.h"
 #include "os_threads.h"
 #include <lib/app.h>
+#include <SDL3/SDL.h>
 
+#include <cstring>
 #include <optional>
-
-/* The esp a guest call's scope began with put back at its end: what guest::EspKept did of it (the other
- * registers are the thunks' args now). */
-namespace
-{
-using nfs3hp::guest::EspKept;
-}  // namespace
+#include <string>
 
 /* EA's trace and log, files loaded whole into memory, and .viv archives.  Each
  * address is bound to the function of that name here (EA_SUPPORT_NATIVES), and the
@@ -47,20 +45,15 @@ using nfs3hp::guest::EspKept;
  * looks a file's name, without its path, up in it.
  *
  * Each is a typed function under a name of its own, with a thunk under the
- * game's name for the callers still on registers and the dispatch: it leaves
- * the registers as the game's code does.  Other files' typed functions
- * whose callers take nothing of them but their answer -- the trace's lock
- * made, the window's rows moved, a file opened and closed to see it is there,
- * a loaded file closed -- are called as C++ (guest::direct, their headers).
- * Every other function of the game's, and Windows' through its imports, is
- * called by address, with its arguments in the registers (Watcom's eax, edx,
- * ebx, ecx) and on the guest's stack as the code hands them over -- among
- * them the archive's block reserved and freed, and a loaded file's open,
- * block, read and free, whose edx (and ebx) the code leaves as they leave
- * them, which their headers do not give back; a core keeps the registers its
- * code pushes and pops around them (Kept), and leaves the rest as the calls
- * leave them, as the code does.  A frame whose address a callee is handed stays on
- * the guest's stack at the code's depth (GuestFrame). */
+ * game's name where its address is still called (the trace at a cell from
+ * the console's table, the archive's look-up): it leaves the registers as the
+ * game's code does.  Other files' typed functions -- the trace's lock made,
+ * the window's rows moved, a file opened, read and closed, a block reserved
+ * and freed, the runtime's -- are called as C++ (their
+ * headers).  What the code keeps in its frame and hands a callee by address
+ * -- a size, a handle's words, a name, a text -- is a C++ local here, the
+ * callees taking host pointers; a name's text and, where the game's memory
+ * holds it, its address, for the callees that still take it by address. */
 namespace nfs3hp
 {
 namespace ea
@@ -69,16 +62,15 @@ namespace ea
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 
 // The trace's: its level, its lock; the monitor's page, the cursor, the
 // window's top row, the attribute, the tab's width.
@@ -109,100 +101,26 @@ constexpr u32 kLoadFile = 0x549928, kLoadFunction = 0x549938, kLoadLine = 0x4b;
 constexpr u32 kReadBinary = 0x5376e4, kNoName = 0x537690;
 constexpr u32 kVivCount = 8, kVivHeaderSize = 0xc, kVivEntries = 0x10, kVivEntryName = 8;
 constexpr u32 kVivSlack = 0x30, kVivBlockFlags = 0x10, kSeekSet = 0, kVivNameBytes = 0x1d;
-// What is called by address.
-constexpr u32 kFillZero = 0x4e070c;
-constexpr u32 kOpen = 0x4e28d0, kRead = 0x4e2de0;
-constexpr u32 kAllocate = 0x4e1620, kFree = 0x4e1890, kLoadWhole = 0x4e0ec0;
-
-/* Room on the guest's stack for what a callee is handed the address of: the
- * code's frame (`pushed` bytes of registers under esp on entry, then
- * `bytes`), esp under it while the core runs and back after (as
- * native_collide.cpp's). */
-class GuestFrame
-{
-public:
-    GuestFrame(ThreadState& ts, u32 pushed, u32 bytes) : ts_(ts), esp_(ts.sp), base_(ts.sp - pushed)
-    {
-        ts.sp = base_ - bytes;
-    }
-    GuestFrame(const GuestFrame&) = delete;
-    GuestFrame& operator=(const GuestFrame&) = delete;
-    ~GuestFrame() { ts_.sp = esp_; }
-    u32 operator-(u32 offset) const { return base_ - offset; }
-
-private:
-    ThreadState& ts_;
-    const u32 esp_;
-    const u32 base_;
-};
-
-/* `Core`, the game's `Address`, called as C++ (guest::direct): its result;
- * nullopt when the game stopped in it. */
-template <u32 Address, auto Core, typename... Args>
-std::optional<u32> loaded(App* app, ThreadState& ts, Args... arguments)
-{
-    const auto result = guest::direct<Address, Core>(app, ts, u32(arguments)...);
-    if (ts.terminate)
-        return std::nullopt;
-    return u32(result);
-}
-
-/* Where the game's fill (0x4e070c) leaves eax, `count` bytes at `at`
- * cleared: past them -- but for a last odd one, which it ends on -- after
- * its steps up to an 8-byte boundary; where it was for a count below 0. */
-u32 fillEnd(u32 at, s32 count)
-{
-    if (at & 7)
-    {
-        if ((at & 1) && count >= 1)
-        {
-            at += 1;
-            count -= 1;
-        }
-        if ((at & 2) && count >= 2)
-        {
-            at += 2;
-            count -= 2;
-        }
-        if ((at & 4) && count >= 4)
-        {
-            at += 4;
-            count -= 4;
-        }
-    }
-    if (count < 0)
-        return at;
-    return at + u32(count) - (u32(count) & 1);
-}
 
 /* The trace's lock, made the first time it is wanted (native_ea_threads.h's
- * newLock): what the code has in eax after, `eax` handed (the lock, if made).
- * nullopt when the game stopped. */
-std::optional<u32> traceLockMade(App* app, ThreadState& ts, u32 eax)
+ * newLock). */
+void traceLockMade(App* app)
 {
     if (at(app, kTraceLock) != 0)
-        return eax;
-    const std::optional<u32> lock = guest::direct<0x4eb2e0, ea::newLock>(app, ts);
-    if (!lock)
-        return std::nullopt;
-    put(app, kTraceLock, *lock);
-    return *lock;
+        return;
+    const u32 lock = ea::newLock(app);
+    put(app, kTraceLock, lock);
 }
 
-/* The trace's lock taken or given back (os::locks), handed `eax`: what it leaves in eax -- the
- * lock's functions leave it as they are handed it.  nullopt when the game stopped. */
-std::optional<u32> traceEnter(App* app, ThreadState& ts, u32 eax)
+/* The trace's lock taken or given back (os::locks). */
+void traceEnter(App* app)
 {
-    if (!os::locks::enter(app, ts, at(app, kTraceLock)))
-        return std::nullopt;
-    return eax;
+    os::locks::enter(app, at(app, kTraceLock));
 }
 
-std::optional<u32> traceLeave(App* app, ThreadState& ts, u32 eax)
+void traceLeave(App* app)
 {
-    if (!os::locks::leave(app, ts, at(app, kTraceLock)))
-        return std::nullopt;
-    return eax;
+    os::locks::leave(app, at(app, kTraceLock));
 }
 
 /* A word of an archive's, big-endian, as the host has it. */
@@ -213,79 +131,94 @@ u32 bigEndian(u32 word)
 
 }  // namespace
 
-/* The .viv archive named `name` opened, its FILE to [`file`]: its header's
- * size (big-endian at 0xc) read into the frame (under ebx, ecx, esi, edi and
- * ebp pushed), a block of it and 0x30 more allocated and cleared, the header
- * read into it whole and its first word, the files' count and the header's
- * size byte-swapped.  The block, or 0 -- the file closed and [`file`] 0 when
- * there is no block. */
-std::optional<u32> vivOpened(App* app, ThreadState& ts, u32 name, u32 file)
+/* The .viv archive named `name` opened, its FILE to *file: its header's
+ * size (big-endian at 0xc) read into the code's frame, a block of it and
+ * 0x30 more allocated and cleared, the header read into it whole and its
+ * first word, the files' count and the header's size byte-swapped.  The
+ * block, or 0 -- the file closed and *file 0 when there is no block. */
+u32 host::vivOpened(App* app, u32 name, u32* file)
 {
-    const GuestFrame frame(ts, 0x14, 4);
-    const u32 sizeAt = frame - 4;
-    const auto stream = loaded<0x4edfe8, watcom::clib::fopen>(app, ts, name, kReadBinary);
-    if (!stream)
-        return std::nullopt;
-    put(app, file, *stream);
-    if (*stream == 0)
-        return 0;
-    if (!loaded<0x4e9088, watcom::clib::fseek>(app, ts, *stream, kVivHeaderSize, kSeekSet)
-        || !loaded<0x4e9200, watcom::clib::fread>(app, ts, sizeAt, 4u, 1u, at(app, file)))
-        return std::nullopt;
-    const u32 bytes = bigEndian(at(app, sizeAt)) + kVivSlack;
-    const auto block = guest::direct<kAllocate, ea::reserved>(app, ts, kNoName, bytes, kVivBlockFlags);
-    if (!block)
-        return std::nullopt;
-    if (*block == 0)
-    {
-        if (!loaded<0x4ee100, watcom::clib::fclose>(app, ts, at(app, file)))
-            return std::nullopt;
-        put(app, file, 0);
-        return 0;
-    }
-    if (!loaded<0x4e0640, watcom::clib::memset>(app, ts, *block, 0u, bytes)
-        || !loaded<0x4e9088, watcom::clib::fseek>(app, ts, at(app, file), 0u, kSeekSet)
-        || !loaded<0x4e9200, watcom::clib::fread>(app, ts, *block, bytes, 1u, at(app, file)))
-        return std::nullopt;
-    put(app, *block, bigEndian(at(app, *block)));
-    put(app, *block + kVivHeaderSize, bigEndian(at(app, *block + kVivHeaderSize)));
-    put(app, *block + kVivCount, bigEndian(at(app, *block + kVivCount)));
-    return *block;
+    return host::vivOpened(app, arena::text(app, name), file);
 }
 
-/* The archive's block `block` freed and its FILE at [`file`] closed, [`file`]
- * 0: what fclose gives back. */
-std::optional<u32> vivClosed(App* app, ThreadState& ts, u32 block, u32 file)
+/* The same of a host string. */
+u32 host::vivOpened(App* app, const char* name, u32* file)
 {
-    if (!guest::direct<kFree, ea::purgeBlock>(app, ts, block))
-        return std::nullopt;
-    const auto closed = loaded<0x4ee100, watcom::clib::fclose>(app, ts, at(app, file));
-    if (!closed)
-        return std::nullopt;
-    put(app, file, 0);
-    return *closed;
+    const u32 stream = crt::host::fopen(app, name, arena::text(app, kReadBinary));
+    *file = stream;
+    if (stream == 0)
+        return 0;
+    crt::fseek(app, stream, kVivHeaderSize, kSeekSet);
+    u32 size = 0;
+    crt::host::fread(app, &size, 4, 1, *file);
+    const u32 bytes = bigEndian(size) + kVivSlack;
+    const auto block = ea::reserved(app, kNoName, bytes, kVivBlockFlags);
+    if (block == 0)
+    {
+        crt::fclose(app, *file);
+        *file = 0;
+        return 0;
+    }
+    crt::memset(app, block, 0u, bytes);
+    crt::fseek(app, *file, 0u, kSeekSet);
+    crt::fread(app, block, bytes, 1u, *file);
+    put(app, block, bigEndian(at(app, block)));
+    put(app, block + kVivHeaderSize, bigEndian(at(app, block + kVivHeaderSize)));
+    put(app, block + kVivCount, bigEndian(at(app, block + kVivCount)));
+    return block;
+}
+
+/* The same, the FILE to [file]. */
+u32 vivOpened(App* app, u32 name, u32 file)
+{
+    return host::vivOpened(app, name, &app->getMemory<u32>(file));
+}
+
+/* The archive's block `block` freed and its FILE at *file closed, *file 0:
+ * what fclose gives back. */
+u32 host::vivClosed(App* app, u32 block, u32* file)
+{
+    ea::purgeBlock(app, block);
+    const u32 closed = crt::fclose(app, *file);
+    *file = 0;
+    return closed;
+}
+
+/* The same, the FILE at [file]. */
+u32 vivClosed(App* app, u32 block, u32 file)
+{
+    return host::vivClosed(app, block, &app->getMemory<u32>(file));
 }
 
 namespace
 {
 
+/* _stricmp's difference of the names `a` and `b`: A to Z taken as a to z. */
+u32 namesDiffer(const char* a, const char* b)
+{
+    const auto lower = [](u8 c) { return u8(c >= 'A' && c <= 'Z' ? c + 0x20 : c); };
+    for (;; ++a, ++b)
+    {
+        const u8 c = lower(u8(*a)), d = lower(u8(*b));
+        if (c != d || d == 0)
+            return u32(c) - u32(d);
+    }
+}
+
 /* The file named `wanted` (case aside, _stricmp) looked for among the
  * entries of the archive's header `header`.  Found, its offset byte-swapped
- * to [`offsetTo`] and its size to [`sizeTo`]; else both 0. */
-std::optional<VivSearch> vivEntry(App* app, ThreadState& ts, u32 header, u32 wanted, u32 offsetTo, u32 sizeTo)
+ * to *offsetTo and its size to *sizeTo; else both 0. */
+VivSearch vivEntry(App* app, u32 header, const char* wanted, u32* offsetTo, u32* sizeTo)
 {
     u32 entry = header + kVivEntries;
     for (u32 index = 0; index < at(app, header + kVivCount); ++index)
     {
         const u32 name = entry + kVivEntryName;
-        const auto differs = loaded<0x4e9ec0, watcom::clib::stricmp>(app, ts, wanted, name);
-        if (!differs)
-            return std::nullopt;
-        if (*differs == 0)
+        if (namesDiffer(wanted, arena::text(app, name)) == 0)
         {
             const u32 sizeWord = at(app, entry + 4);
-            put(app, offsetTo, bigEndian(at(app, entry)));
-            put(app, sizeTo, bigEndian(sizeWord));
+            *offsetTo = bigEndian(at(app, entry));
+            *sizeTo = bigEndian(sizeWord);
             return VivSearch{entry, true, sizeWord};
         }
         entry = name;
@@ -293,24 +226,39 @@ std::optional<VivSearch> vivEntry(App* app, ThreadState& ts, u32 header, u32 wan
             ++entry;
         ++entry;
     }
-    put(app, offsetTo, 0);
-    put(app, sizeTo, 0);
+    *offsetTo = 0;
+    *sizeTo = 0;
     return VivSearch{entry, false, 0};
 }
 
 }  // namespace
 
 /* The file named at `path` -- after its last backslash, 0x1d bytes of it,
- * copied into the frame (under esi, edi and ebp pushed) -- looked up in the
- * archive's header `header` (vivEntry). */
-std::optional<VivSearch> vivFile(App* app, ThreadState& ts, u32 header, u32 path, u32 offsetTo, u32 sizeTo)
+ * copied into the code's frame (strncpy) -- looked up in the archive's
+ * header `header` (vivEntry).  The frame's 0x24 bytes past the copy are 0:
+ * a name of 0x1d bytes or more, which strncpy leaves without its ending,
+ * the code compares on into what its frame held (the game's names are
+ * shorter). */
+VivSearch host::vivFile(App* app, u32 header, const char* path, u32* offsetTo, u32* sizeTo)
 {
-    const GuestFrame frame(ts, 0xc, 0x24);
-    const u32 name = frame - 0x24;
-    const auto slash = loaded<0x4ee2f0, watcom::clib::strrchr>(app, ts, path, u32('\\'));
-    if (!slash || !loaded<0x4e0e30, watcom::clib::strncpy>(app, ts, name, *slash != 0 ? *slash + 1 : path, kVivNameBytes))
-        return std::nullopt;
-    return vivEntry(app, ts, header, name, offsetTo, sizeTo);
+    char name[0x24] = {};
+    const char* const slash = std::strrchr(path, '\\');
+    std::strncpy(name, slash != nullptr ? slash + 1 : path, kVivNameBytes);
+    return vivEntry(app, header, name, offsetTo, sizeTo);
+}
+
+/* 0x4679f0: the entry named `wanted` (as given, no path stripped) looked for in the archive's header
+ * `header`, its offset to [offsetTo] and its size to [sizeTo]. */
+VivSearch host::vivEntryNamed(App* app, u32 header, const char* wanted, u32* offsetTo, u32* sizeTo)
+{
+    return vivEntry(app, header, wanted, offsetTo, sizeTo);
+}
+
+/* The same of the path at `path`, the offset and size to [offsetTo] and [sizeTo]. */
+VivSearch vivFile(App* app, u32 header, u32 path, u32 offsetTo, u32 sizeTo)
+{
+    return host::vivFile(app, header, arena::text(app, path), &app->getMemory<u32>(offsetTo),
+                         &app->getMemory<u32>(sizeTo));
 }
 
 namespace
@@ -318,71 +266,48 @@ namespace
 
 /* The window's rows below its top moved up one (native_ea_memory.h's moveMemory),
  * the last cleared (0x4e070c), the cursor at its start -- once the cursor is
- * past the page.  `left` what the code leaves in eax: the clearing's.  False
- * when the game stopped. */
-bool scrolled(App* app, ThreadState& ts, u32& left)
+ * past the page. */
+void scrolled(App* app)
 {
     if (s32(at(app, kMonoCursor)) < s32(kPageBytes))
-        return true;
+        return;
     const u32 top = byte(app, kMonoTop);
     const u32 page = at(app, kMonoPage);
-    if (!guest::direct<0x4ea4f0, ea::moveMemory>(app, ts, page + top * kRowBytes, page + (top + 1) * kRowBytes,
-                                                 (kRows - 1 - top) * kRowBytes))
-        return false;
-    const u32 last = at(app, kMonoPage) + kLastRow;
-    guest::direct<kFillZero, ea::clearBytes>(app, ts, last, kRowBytes);
-    if (ts.terminate)
-        return false;
+    ea::moveMemory(app, page + top * kRowBytes, page + (top + 1) * kRowBytes,
+                                                 (kRows - 1 - top) * kRowBytes);
+    ea::clearBytes(app, at(app, kMonoPage) + kLastRow, kRowBytes);
     put(app, kMonoCursor, kLastRow);
-    left = fillEnd(last, s32(kRowBytes));
-    return true;
 }
 
 /* The monitor's page cleared, a dword at a time, under the trace's lock,
- * while the trace's level is 2 or more.  The cursor stays.  `left` what the
- * code leaves in eax, handed over as it is (the lock's calls give it back as
- * they find it, now and then): what the lock's leave gives back, eax the
- * clearing's end before it.  False when the game stopped. */
-bool pageCleared(App* app, ThreadState& ts, u32& left)
+ * while the trace's level is 2 or more.  The cursor stays. */
+void pageCleared(App* app)
 {
     if (s32(at(app, kTraceLevel)) < kTraceWrites)
-        return true;
-    const std::optional<u32> made = traceLockMade(app, ts, left);
-    if (!made || !traceEnter(app, ts, *made))
-        return false;
+        return;
+    traceLockMade(app);
+    traceEnter(app);
     for (u32 offset = 0; offset < kPageBytes; offset += 4)
         put(app, at(app, kMonoPage) + offset, 0);
-    const auto given = traceLeave(app, ts, kPageBytes);
-    if (!given)
-        return false;
-    left = *given;
-    return true;
+    traceLeave(app);
 }
 
-/* The text at `text` written at the monitor's cursor, while the trace's
- * level is 2 or more: each byte from 0x20 a cell in the attribute (the window
- * scrolled first if the cursor is past the page); 8 a cell back, 9 on to the
- * next tab, 0xa the next row's start (scrolled), 0xb the window's top, 0xc
- * the page cleared and the window's top; 0x0e the next byte the attribute.
- * What the code leaves in eax back (`left`): each
- * cell's word summed in eax out of what eax and edx held before, their upper
- * halves with it (`carried`, edx's), and each control's own. */
-std::optional<u32> monoText(App* app, ThreadState& ts, u32 text)
+/* The text `text` written at the monitor's cursor: each byte from 0x20 a
+ * cell in the attribute (the window scrolled first if the cursor is past the
+ * page); 8 a cell back, 9 on to the next tab, 0xa the next row's start
+ * (scrolled), 0xb the window's top, 0xc the page cleared and the window's
+ * top; 0x0e the next byte the attribute.  The code does it while the trace's
+ * level is 2 or more, which its callers have asked already (nfs3.exe's data
+ * has 2, and nothing of the game's sets it). */
+void monoText(App* app, const char* text)
 {
-    if (s32(at(app, kTraceLevel)) < kTraceWrites)
-        return text;
-    u32 length = 0;
-    while (byte(app, text + length) != 0)
-        ++length;
-    u32 left = 0;
-    u32 carried = text;
+    const u32 length = u32(std::strlen(text));
     bool attributeNext = false;
     for (u32 i = 0; s32(i) < s32(length); ++i)
     {
-        const u8 c = byte(app, text + i);
+        const u8 c = u8(text[i]);
         if (attributeNext)
         {
-            left = c;
             attributeNext = false;
             putByte(app, kMonoAttribute, c);
             continue;
@@ -391,22 +316,16 @@ std::optional<u32> monoText(App* app, ThreadState& ts, u32 text)
         const u32 cursor = at(app, kMonoCursor);
         if (c >= kFirstPrinted)
         {
-            if (!scrolled(app, ts, left))
-                return std::nullopt;
+            scrolled(app);
             const u32 next = at(app, kMonoCursor) + 2;
-            left = ((((left & 0xff0000) << 8) | u32(byte(app, kMonoAttribute)) << 8) + ((carried & 0xffff0000) | c));
-            carried = at(app, kMonoPage);
+            const u32 cell = (u32(byte(app, kMonoAttribute)) << 8) | c;
             put(app, kMonoCursor, next);
-            app->getMemory<u16>(carried + next - 2) = u16(left);
+            app->getMemory<u16>(at(app, kMonoPage) + next - 2) = u16(cell);
             continue;
         }
         const u8 control = u8(c - kBackspace);
         if (control > kLastControl)
-        {
-            left = (left & 0xffffff00) | control;
             continue;
-        }
-        left = control;
         switch (control)
         {
         case 0:  // backspace
@@ -420,51 +339,75 @@ std::optional<u32> monoText(App* app, ThreadState& ts, u32 text)
                 break;
             const s32 rowStart = s32(cursor) / s32(kRowBytes) * s32(kRowBytes);
             const s32 column = (s32(cursor) - rowStart) / 2;
-            left = u32((column / s32(tab) + 1) * s32(tab) * 2);
-            carried = u32(column % s32(tab));
-            put(app, kMonoCursor, left + u32(rowStart));
+            const u32 columnBytes = u32((column / s32(tab) + 1) * s32(tab) * 2);
+            put(app, kMonoCursor, columnBytes + u32(rowStart));
             break;
         }
         case 2:  // newline: the next row's start, the window scrolled at the bottom
-            left = u32(s32(cursor) / s32(kRowBytes));
-            carried = u32(s32(cursor) % s32(kRowBytes));
-            put(app, kMonoCursor, (left + 1) * kRowBytes);
-            if (!scrolled(app, ts, left))
-                return std::nullopt;
+        {
+            const u32 row = u32(s32(cursor) / s32(kRowBytes));
+            put(app, kMonoCursor, (row + 1) * kRowBytes);
+            scrolled(app);
             break;
+        }
         case 3:  // the window's top
             put(app, kMonoCursor, byte(app, kMonoTop) * kRowBytes);
             break;
         case 4:  // the page cleared, the window's top
-            if (!pageCleared(app, ts, left))
-                return std::nullopt;
+            pageCleared(app);
             put(app, kMonoCursor, byte(app, kMonoTop) * kRowBytes);
             break;
         }
     }
-    return left;
 }
 
-/* EA's trace, printf's way, the format at `format` and its arguments at
- * `arguments`, written to the monitor (monoText) under the trace's lock --
- * formatted (vsprintf: eax the buffer, edx the format, ebx the va_list's
- * address) into the 0x100 bytes of the frame, the va_list's slot above it.
- * `eax` what the code has in eax on entry.  What the lock's leave leaves
- * in eax, handed what monoText leaves; nullopt when the game stopped. */
-std::optional<u32> tracePrinted(App* app, ThreadState& ts, u32 eax, u32 format, u32 arguments)
+/* A format's arguments as the trace's callers hand them: the words a typed
+ * caller has, or the va_list -- the arena address of the next one -- of a
+ * call whose caller pushed them. */
+struct Arguments
 {
-    const GuestFrame frame(ts, 0, 0x104);
-    const u32 list = frame - 4, buffer = frame - 0x104;
-    const std::optional<u32> made = traceLockMade(app, ts, eax);
-    if (!made || !traceEnter(app, ts, *made))
-        return std::nullopt;
-    put(app, list, arguments);
-    if (!loaded<0x4df674, watcom::clib::vsprintf>(app, ts, buffer, format, list))
-        return std::nullopt;
-    const auto left = monoText(app, ts, buffer);
-    if (!left)
-        return std::nullopt;
-    return traceLeave(app, ts, *left);
+    const arena::Words* words;
+    u32 list;
+};
+
+/* The text vsprintf makes of `format` (the game's memory's, or a host
+ * string) with `arguments`, into the code's 0x100 bytes of frame (the text
+ * longer than that runs on in the room after them). */
+template <typename Format>
+std::string traceText(App* app, Format format, const Arguments& arguments)
+{
+    std::string text;
+    if (arguments.words != nullptr)
+    {
+        if constexpr (std::is_same_v<Format, u32>)
+            text = crt::host::format(app, format, *arguments.words);
+        else
+            text = crt::host::formatText(app, format, *arguments.words);
+    }
+    else
+    {
+        std::string buffer(0x1000, '\0');
+        u32 list = arguments.list;
+        if constexpr (std::is_same_v<Format, u32>)
+            crt::host::vsprintf(app, buffer.data(), format, list);
+        else
+            crt::host::vsprintfText(app, buffer.data(), format, list);
+        text = buffer.c_str();
+    }
+    return text;
+}
+
+/* EA's trace, printf's way, the format `format` and its `arguments`, written
+ * to the monitor (monoText) under the trace's lock -- formatted (vsprintf)
+ * into the code's frame. */
+template <typename Format>
+void tracePrinted(App* app, Format format, const Arguments& arguments)
+{
+    traceLockMade(app);
+    traceEnter(app);
+    const std::string text = traceText(app, format, arguments);
+    monoText(app, text.c_str());
+    traceLeave(app);
 }
 
 /* The cursor moved to `column` and `row`, if they are on the page. */
@@ -475,44 +418,32 @@ void cursorTo(App* app, u32 column, u32 row)
 }
 
 /* 0x4e0980's: tracePrinted at `column` and `row` (the cursor moved there,
- * once the lock is taken, if they are on the page), the format's arguments at
- * `arguments`; the frame under ebx, esi and ebp pushed (and the return
- * address's slot at esp).  What the code leaves in eax: `eax` as it is handed
- * while the trace's level is under 2, else what the lock's leave leaves,
- * the lock handed in it.  nullopt when the game stopped. */
-std::optional<u32> printedAt(App* app, ThreadState& ts, u32 eax, u32 column, u32 row, u32 format,
-                               u32 arguments)
+ * once the lock is taken, if they are on the page), the format's
+ * `arguments`; nothing while the trace's level is under 2. */
+template <typename Format>
+void printedAt(App* app, u32 column, u32 row, Format format, const Arguments& arguments)
 {
     if (s32(at(app, kTraceLevel)) < kTraceWrites)
-        return eax;
+        return;
     // The cursor is moved after the lock is taken: tracePrinted's own steps,
     // with the move between them.
-    const GuestFrame frame(ts, 0xc, 0x104);
-    const u32 list = frame - 4, buffer = frame - 0x104;
-    const std::optional<u32> made = traceLockMade(app, ts, eax);
-    if (!made || !traceEnter(app, ts, *made))
-        return std::nullopt;
+    traceLockMade(app);
+    traceEnter(app);
     cursorTo(app, column, row);
-    put(app, list, arguments);
-    if (!loaded<0x4df674, watcom::clib::vsprintf>(app, ts, buffer, format, list) || !monoText(app, ts, buffer))
-        return std::nullopt;
-    return traceLeave(app, ts, at(app, kTraceLock));
+    const std::string text = traceText(app, format, arguments);
+    monoText(app, text.c_str());
+    traceLeave(app);
 }
 
 /* The scrolling window's top row `row` (0 to 24, else as it was), under the
- * trace's lock: what the lock's leave gives back, handed what
- * the lock's enter did (the row, or the lock if it was made). */
-std::optional<u32> windowTopSet(App* app, ThreadState& ts, u32 row)
+ * trace's lock. */
+void windowTopSet(App* app, u32 row)
 {
-    const std::optional<u32> made = traceLockMade(app, ts, row);
-    if (!made)
-        return std::nullopt;
-    const std::optional<u32> entered = traceEnter(app, ts, *made);
-    if (!entered)
-        return std::nullopt;
+    traceLockMade(app);
+    traceEnter(app);
     if (s32(row) >= 0 && s32(row) < kRows)
         putByte(app, kMonoTop, u8(row));
-    return traceLeave(app, ts, *entered);
+    traceLeave(app);
 }
 
 /* The monitor's page `page`: 0xb0000 + page * 0x8000, kept and back. */
@@ -525,53 +456,39 @@ u32 monitorPage(App* app, u32 page)
 
 }  // namespace
 
-/* 0x4e0980: printedAt, its column, row, format and the format's arguments
- * (`words`) where the game's call pushes them: called as C++ (guest::direct),
- * the return address's slot already under esp, they go above a slot of their
- * own under them, as the game's call has them. */
-std::optional<u32> monoPrintedAt(App* app, ThreadState& ts, u32 eax, u32 column, u32 row, u32 format,
-                                   guest::Words words)
+/* 0x4e0980: printedAt, its column, row, format and the format's arguments (`words`). */
+void monoPrintedAt(App* app, u32 column, u32 row, u32 format, arena::Words words)
 {
-    const u32 esp = ts.sp;
-    const u32 slot = esp + 4 - 4 * (4 + words.count);
-    put(app, slot + 4, column);
-    put(app, slot + 8, row);
-    put(app, slot + 0xc, format);
-    for (unsigned i = 0; i < words.count; ++i)
-        put(app, slot + 0x10 + 4 * i, words.word[i]);
-    ts.sp = slot;
-    const std::optional<u32> left = printedAt(app, ts, eax, column, row, format, slot + 0x10);
-    ts.sp = esp;
-    return left;
+    printedAt(app, column, row, format, Arguments{&words, 0});
 }
 
-/* 0x4e08f0: EA's trace, printf's way, `format` and its arguments (`words`) where the game's call pushes them
- * (as monoPrintedAt has them): tracePrinted while the trace's level is 2 or more, else `eax` as handed. */
-std::optional<u32> monoPrinted(App* app, ThreadState& ts, u32 eax, u32 format, guest::Words words)
+/* The same of a host string's format. */
+void host::monoPrintedAt(App* app, u32 column, u32 row, const char* format, arena::Words words)
 {
-    const u32 esp = ts.sp;
-    const u32 slot = esp + 4 - 4 * (2 + words.count);
-    put(app, slot + 4, format);
-    for (unsigned i = 0; i < words.count; ++i)
-        put(app, slot + 8 + 4 * i, words.word[i]);
-    ts.sp = slot;
-    std::optional<u32> left = eax;
-    if (s32(at(app, kTraceLevel)) >= kTraceWrites)
-    {
-        const EspKept kept(ts);
-        left = tracePrinted(app, ts, eax, format, slot + 8);
-    }
-    ts.sp = esp;
-    return left;
+    printedAt(app, column, row, format, Arguments{&words, 0});
 }
 
-/* 0x4e0ca0: pageCleared, `eax` handed: what the code leaves in eax. */
-std::optional<u32> monoCleared(App* app, ThreadState& ts, u32 eax)
+/* 0x4e08f0: EA's trace, printf's way, `format` and its arguments (`words`): tracePrinted while the trace's
+ * level is 2 or more. */
+void monoPrinted(App* app, u32 format, arena::Words words)
 {
-    u32 left = eax;
-    if (!pageCleared(app, ts, left))
-        return std::nullopt;
-    return left;
+    if (s32(at(app, kTraceLevel)) < kTraceWrites)
+        return;
+    tracePrinted(app, format, Arguments{&words, 0});
+}
+
+/* The same of a host string's format. */
+void host::monoPrinted(App* app, const char* format, arena::Words words)
+{
+    if (s32(at(app, kTraceLevel)) < kTraceWrites)
+        return;
+    tracePrinted(app, format, Arguments{&words, 0});
+}
+
+/* 0x4e0ca0: the monitor's page cleared (pageCleared). */
+void monoCleared(App* app)
+{
+    pageCleared(app);
 }
 
 /* 0x4e0d50: the attribute the monitor's text is written in, `attribute`'s
@@ -595,20 +512,21 @@ u32 randomSeeded(App* app, u32 seed)
     return seed;
 }
 
-/* Whether the file named `name` is there: opened (openToRead, its handle,
- * where and size into the frame under ebx, ecx, edx and esi pushed) with the
- * complaint at a missing one off, closed again (closeChecked). */
-std::optional<bool> fileThere(App* app, ThreadState& ts, u32 name)
+namespace
 {
-    const GuestFrame frame(ts, 0x10, 0xc);
-    const u32 handleAt = frame - 0xc, whereAt = frame - 8, sizeAt = frame - 4;
+
+/* Whether the file named `name` is there: opened (openToRead, its handle,
+ * where and size into the code's frame) with the complaint at a missing one
+ * off -- so no Error takes the name by address -- closed again
+ * (closeChecked). */
+bool thereOpened(App* app, const char* name)
+{
+    u32 handle = 0, where = 0, size = 0;
     const u32 complain = at(app, kComplain);
     put(app, kComplain, 0);
-    if (!guest::direct<0x4e28d0, ea::openToRead>(app, ts, name, handleAt, whereAt, sizeAt))
-        return std::nullopt;
-    const u32 handle = at(app, handleAt);
-    if (handle != 0 && !guest::direct<0x4e2da0, ea::closeChecked>(app, ts, handle))
-        return std::nullopt;
+    ea::host::openedToRead(app, name, &handle, &where, &size);
+    if (handle != 0)
+        ea::closeChecked(app, handle);
     put(app, kComplain, complain);
     return handle != 0;
 }
@@ -617,372 +535,99 @@ std::optional<bool> fileThere(App* app, ThreadState& ts, u32 name)
  * with `flags`; its size kept at 0x5643f8.  The load's hook (0x567868), if
  * set, is handed the block, the name and the flags, and what it gives back is
  * the block (none: the block freed).  The block, or 0.  The open's handle,
- * where and size are in the frame, under ebx, ecx, esi, edi and ebp pushed.
+ * where and size are the code's frame's words.  The name's text, and its
+ * address where the game's memory holds it (0 for a host string): the block
+ * is named by its text, and the hook and Error, which take it by address,
+ * find a host string's in the arena (LocalText) until they have host forms.
  * Port: the music stream is no longer topped up before and after the load
  * (0x4ff7c0, 0x4ff7e0), which kept one CD drive from seeking under the music;
  * the stream reads on between the load's blocks. */
-std::optional<u32> loadWhole(App* app, ThreadState& ts, u32 name, u32 flags)
+u32 loadOf(App* app, const char* name, u32 nameAt, u32 flags)
 {
-    const GuestFrame frame(ts, 0x14, 0xc);
-    const u32 sizeAt = frame - 0xc, whereAt = frame - 8, handleAt = frame - 4;
-    const auto opened = guest::direct<kOpen, ea::openToRead>(app, ts, name, handleAt, whereAt, sizeAt);
-    if (!opened)
-        return std::nullopt;
-    if (*opened == 0 || at(app, sizeAt) == 0)
+    u32 size = 0, where = 0, handle = 0;
+    const auto opened = nameAt != 0 ? ea::openedToRead(app, nameAt, &handle, &where, &size)
+                                    : ea::host::openedToRead(app, name, &handle, &where, &size);
+    if (opened == 0 || size == 0)
     {
         // Not there, or empty: closed if it was opened.
-        const u32 handle = at(app, handleAt);
-        if (handle != 0 && !guest::direct<0x4e2da0, ea::closeChecked>(app, ts, handle))
-            return std::nullopt;
+        if (handle != 0)
+            ea::closeChecked(app, handle);
         return 0;
     }
-    const u32 bytes = at(app, sizeAt);
+    const u32 bytes = size;
     put(app, kWhere, kLoadFile);
     put(app, kWhereLine, kLoadLine);
     put(app, kWhereFunction, kLoadFunction);
-    const auto block = guest::direct<kAllocate, ea::reserved>(app, ts, name, bytes, flags);
-    if (!block)
-        return std::nullopt;
-    if (*block != 0)
+    const auto block = ea::reservedNamed(app, name, nameAt, bytes, flags);
+    if (block != 0)
     {
-        if (!guest::direct<kRead, ea::readChecked>(app, ts, at(app, handleAt), *block, at(app, sizeAt)))
-            return std::nullopt;
-        put(app, kLoadedSize, at(app, sizeAt));
+        ea::readChecked(app, handle, block, size);
+        put(app, kLoadedSize, size);
     }
-    if (!guest::direct<0x4e2da0, ea::closeChecked>(app, ts, at(app, handleAt)))
-        return std::nullopt;
-    if (at(app, kLoadHook) == 0 || *block == 0)
-        return *block;
-    // The hook, a pointer in the game's memory: the block, the name and the flags in eax, edx and ebx.
-    const auto other = guest::pointerCall(app, ts, at(app, kLoadHook), {*block, name, flags});
-    if (!other)
-        return std::nullopt;
-    if (*other == 0 && !guest::direct<kFree, ea::purgeBlock>(app, ts, *block))
-        return std::nullopt;
-    return *other;
+    ea::closeChecked(app, handle);
+    if (at(app, kLoadHook) == 0 || block == 0)
+        return block;
+    // The hook is a flag in the game's memory: 0 in nfs3.exe's data; eamisc::eaSetLoadHook switches it on,
+    // and the check of a block's CRC then runs as C++ on the block and the name, which is all it reads.
+    u32 other;
+    {
+        const arena::LocalText named(app, name, nameAt);
+        other = frontend::ealibrary::blockCheckCrc(app, block, named.address());
+    }
+    if (other == 0)
+        ea::purgeBlock(app, block);
+    return other;
+}
+
+}  // namespace
+
+/* Whether the file named `name` is there (thereOpened). */
+bool fileThere(App* app, u32 name)
+{
+    return thereOpened(app, arena::text(app, name));
+}
+
+/* The same of a host string. */
+bool host::fileThere(App* app, const char* name)
+{
+    return thereOpened(app, name);
+}
+
+/* loadOf the file named at `name`. */
+u32 loadWhole(App* app, u32 name, u32 flags)
+{
+    return loadOf(app, arena::text(app, name), name, flags);
+}
+
+/* loadOf a host string. */
+u32 host::loadWhole(App* app, const char* name, u32 flags)
+{
+    return loadOf(app, name, 0, flags);
 }
 
 /* loadWhole with the complaint at a missing file off. */
-std::optional<u32> loadQuietly(App* app, ThreadState& ts, u32 name, u32 flags)
+u32 loadQuietly(App* app, u32 name, u32 flags)
 {
     const u32 complain = at(app, kComplain);
     put(app, kComplain, 0);
-    const auto block = guest::direct<kLoadWhole, ea::loadWhole>(app, ts, name, flags);
-    if (!block)
-        return std::nullopt;
+    const auto block = ea::loadWhole(app, name, flags);
     put(app, kComplain, complain);
-    return *block;
+    return block;
 }
 
-nfs::u32 gameTrace(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 openViv(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 closeViv(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 findInViv(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 findVivEntry(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoPrintf(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoPrintfAt(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoWrite(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoScroll(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoClear(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoSetTop(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoSetAttribute(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoSetTab(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoPage(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 monoNoCursor(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 seedRandom(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 fileExists(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 loadFile(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 loadFileQuietly(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
+/* The same of a host string. */
+u32 host::loadQuietly(App* app, const char* name, u32 flags)
+{
+    const u32 complain = at(app, kComplain);
+    put(app, kComplain, 0);
+    const auto block = ea::host::loadWhole(app, name, flags);
+    put(app, kComplain, complain);
+    return block;
+}
 
 /* 0x42d510's core: the game's own trace, compiled out: nothing. */
 void traceOff(App*)
 {
-}
-
-/* 0x42d510: the game's own trace (a level, a channel, a format and its
- * arguments on the stack), compiled out: nothing (its frame only). */
-nfs::u32 gameTrace(nfs::App*, nfs::ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x43b830: vivOpened of the archive named eax, its FILE to [edx]: the
- * block, or 0; edx left the files' count where there is a block. */
-nfs::u32 openViv(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::optional<u32> block;
-    {
-        const EspKept kept(ts);
-        block = vivOpened(app, ts, args.eax, args.edx);
-    }
-    if (!block)
-        return args.eax;
-    if (*block != 0)
-        args.edx = at(app, *block + kVivCount);
-    args.eax = *block;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x43b9b0: vivClosed of block eax and the FILE at [edx]. */
-nfs::u32 closeViv(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::optional<u32> closed;
-    {
-        const EspKept kept(ts);
-        closed = vivClosed(app, ts, args.eax, args.edx);
-    }
-    if (!closed)
-        return args.eax;
-    args.eax = *closed;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* What a look-up leaves in the registers, as the code does: ecx the entry;
- * found, eax the size word's top byte and edx the size; else eax the header
- * (edx as _stricmp left it). */
-
-/* 0x43b9d0: vivFile of the name at edx in the header eax: its offset to
- * [ebx], its size to [ecx]. */
-nfs::u32 findInViv(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 header = args.eax;
-    std::optional<VivSearch> search;
-    {
-        const EspKept kept(ts);
-        search = vivFile(app, ts, header, args.edx, args.ebx, args.ecx);
-    }
-    if (!search)
-        return args.eax;
-    args.ecx = search->entry;
-    if (search->found)
-    {
-        args.eax = search->sizeWord >> 24;
-        args.edx = bigEndian(search->sizeWord);
-    }
-    else
-    {
-        args.eax = header;
-    }
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4679f0: vivEntry of the name at edx in the header eax: its offset to
- * [ebx], its size to [ecx]. */
-nfs::u32 findVivEntry(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 header = args.eax;
-    std::optional<VivSearch> search;
-    {
-        const EspKept kept(ts);
-        search = vivEntry(app, ts, header, args.edx, args.ebx, args.ecx);
-    }
-    if (!search)
-        return args.eax;
-    args.ecx = search->entry;
-    if (search->found)
-    {
-        args.eax = search->sizeWord >> 24;
-        args.edx = bigEndian(search->sizeWord);
-    }
-    else
-    {
-        args.eax = header;
-    }
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e08f0: EA's trace, printf's way (the format and its arguments on the
- * stack): tracePrinted, while the trace's level is 2 or more.  eax as the lock's leave gives it back (as it was, with
- * nothing written). */
-nfs::u32 monoPrintf(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    if (s32(at(app, kTraceLevel)) >= kTraceWrites)
-    {
-        std::optional<u32> given;
-        {
-            const EspKept kept(ts);
-            given = tracePrinted(app, ts, args.eax, at(app, ts.sp + 4), ts.sp + 8);
-        }
-        if (!given)
-            return args.eax;
-        args.eax = *given;
-    }
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0980: printedAt of column [esp + 4] and row [esp + 8], the format
- * after them. */
-nfs::u32 monoPrintfAt(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::optional<u32> left;
-    {
-        const EspKept kept(ts);
-        left = printedAt(app, ts, args.eax, at(app, ts.sp + 4), at(app, ts.sp + 8), at(app, ts.sp + 0xc),
-                         ts.sp + 0x10);
-    }
-    if (!left)
-        return args.eax;
-    args.eax = *left;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0a60: monoText of the text at eax: eax as the code leaves it. */
-nfs::u32 monoWrite(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::optional<u32> left;
-    {
-        const EspKept kept(ts);
-        left = monoText(app, ts, args.eax);
-    }
-    if (!left)
-        return args.eax;
-    args.eax = *left;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0c10: the window scrolled if the cursor is past the page (scrolled):
- * eax as the clearing leaves it, else as it was. */
-nfs::u32 monoScroll(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    u32 left = args.eax;
-    {
-        const EspKept kept(ts);
-        if (!scrolled(app, ts, left))
-            return args.eax;
-    }
-    args.eax = left;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0ca0: monoCleared: eax as the lock's leave gives it back (as it
- * was, with nothing cleared). */
-nfs::u32 monoClear(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::optional<u32> left;
-    {
-        const EspKept kept(ts);
-        left = monoCleared(app, ts, args.eax);
-    }
-    if (!left)
-        return args.eax;
-    args.eax = *left;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0d00: windowTopSet to eax.  No caller in the game. */
-nfs::u32 monoSetTop(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::optional<u32> given;
-    {
-        const EspKept kept(ts);
-        given = windowTopSet(app, ts, args.eax);
-    }
-    if (!given)
-        return args.eax;
-    args.eax = *given;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0d50: monoAttributeSet, al; eax as it was. */
-nfs::u32 monoSetAttribute(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = monoAttributeSet(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0d60: the tab's width, al, if eax is 1 or more.  No caller. */
-nfs::u32 monoSetTab(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    if (s32(args.eax) >= 1)
-        putByte(app, kMonoTab, nfs::u8(args.eax));
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0d70: monitorPage eax: eax left the page's address.  No caller. */
-nfs::u32 monoPage(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = monitorPage(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0d80: the bytes at eax and edx 0 -- a cursor's column and row asked of
- * a monitor that has none, it seems.  No caller: dead. */
-nfs::u32 monoNoCursor(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    putByte(app, args.eax, 0);
-    putByte(app, args.edx, 0);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0dee: randomSeeded from eax (snd::eaRandom, 0x4e0d88, just before it,
- * draws from them): eax left the last word.  Not the trace's: it only follows
- * it in the library. */
-nfs::u32 seedRandom(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = randomSeeded(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0e60: fileThere of the file named eax: 1, or 0. */
-nfs::u32 fileExists(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::optional<bool> there;
-    {
-        const EspKept kept(ts);
-        there = fileThere(app, ts, args.eax);
-    }
-    if (!there)
-        return args.eax;
-    args.eax = *there ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0ec0 (loadfileadr, cmn\loadfile.c): loadWhole of the file named eax,
- * flags edx: the block, or 0. */
-nfs::u32 loadFile(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::optional<u32> block;
-    {
-        const EspKept kept(ts);
-        block = loadWhole(app, ts, args.eax, args.edx);
-    }
-    if (!block)
-        return args.eax;
-    args.eax = *block;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4e0fe0: loadQuietly of the file named eax, flags edx. */
-nfs::u32 loadFileQuietly(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    std::optional<u32> block;
-    {
-        const EspKept kept(ts);
-        block = loadQuietly(app, ts, args.eax, args.edx);
-    }
-    if (!block)
-        return args.eax;
-    args.eax = *block;
-    ts.sp += 4;
-    return args.eax;
 }
 
 }  // namespace ea

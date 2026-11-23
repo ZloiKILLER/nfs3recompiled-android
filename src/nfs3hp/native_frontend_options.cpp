@@ -1,6 +1,9 @@
 #include "native_frontend_options.h"
+#include "menu_handlers.h"
+#include "menu_records.h"
+#include "port.h"
 #include "native_aiplan.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "native_game.h"
 #include "game_settings.h"
 #include "native_controls_devices.h"
@@ -10,7 +13,7 @@
 #include "native_frontend_dialogs.h"
 #include "native_frontend_glue.h"
 #include "native_frontend_loop.h"
-#include "native_frontend_menua.h"
+#include "native_frontend_menulists.h"
 #include "port_buttons.h"
 #include "port_dialogs.h"
 #include "port_fields.h"
@@ -25,41 +28,12 @@
 #include "port_text.h"
 #include "dynamic_fullscreen.h"
 #include "native_graphics.h"
+#include <SDL3/SDL.h>
 #include <cstring>
 #include <iterator>
+#include <string>
 #include <utility>
-#include "native_guest.h"
-
-namespace nfs3hp
-{
-namespace
-{
-
-/* A call through a pointer or to a function of the game's that has no typed core: Watcom's register
- * arguments (eax, edx, ebx, ecx in turn) and the stack words as `arguments` have them, through
- * guest::pointerCall; its eax, and Terminated when the game stopped in it. */
-nfs::u32 callAt(fe::Guest& guest, nfs::u32 target, const fe::Arguments& arguments = fe::Arguments())
-{
-    nfs::ThreadState& ts = guest.ts();
-    nfs::Args registers;
-    nfs::u32* const into[4] = { &registers.eax, &registers.edx, &registers.ebx, &registers.ecx };
-    for (std::size_t i = 0; i < arguments.registerCount; ++i)
-        *into[i] = arguments.registers[i];
-    const nfs::u32 esp = ts.sp;
-    for (std::size_t i = arguments.stackCount; i-- > 0;)
-    {
-        ts.sp -= 4;
-        guest.setDword(ts.sp, arguments.stack[i]);
-    }
-    const std::optional<nfs::u32> result = guest::pointerCall(guest.app(), ts, target, registers);
-    if (!result)
-        throw fe::Terminated();
-    ts.sp = esp;
-    return *result;
-}
-
-}  // namespace
-}  // namespace nfs3hp
+#include "native_arena.h"
 
 namespace nfs3hp
 {
@@ -67,10 +41,10 @@ namespace
 {
 
 /* The game's float operations on plain values: fild, the single-precision sum, difference and
- * product (fp::), what jb and ja read after fcom, and the truncation of sub_4dfd56 and fistp. */
+ * product (fp::), what jb and ja read after fcom, and the truncation of 0x4dfd56 and fistp. */
 struct FloatMath
 {
-    explicit FloatMath(fe::Guest& guest) : m_guest(guest) {}
+    explicit FloatMath(fe::Arena& arena) : m_guest(arena) {}
 
     static nfs::Float integer(std::int32_t value) { return nfs::Float(nfs::s32(value)); }
     nfs::Float load(nfs::u32 address) const { return nfs::Float(m_guest.floatAt(address)); }
@@ -81,12 +55,12 @@ struct FloatMath
     bool below(const nfs::Float& a, const nfs::Float& b) { return !(a >= b); }  // or unordered
     std::int32_t truncated(const nfs::Float& value)
     {
-        const double chopped = fe::direct<0x4dfd56, watcom::clib::chop>(m_guest.app(), m_guest.ts(), double(value));
+        const double chopped = crt::chop(m_guest.app(), double(value));
         return fp::toInteger<nfs::s32>(chopped);
     }
 
 private:
-    fe::Guest& m_guest;
+    fe::Arena& m_guest;
 };
 
 }  // namespace
@@ -114,31 +88,46 @@ private:
  * function its moves go to (+0x78).  Those are here too, and the few functions
  * only these screens call.
  *
- * The settings stay in guest memory where the rest of the game reads them.
+ * The settings stay in arena memory where the rest of the game reads them.
  * A screen keeps a copy of them as it opens, and its Cancel button puts the
- * copy back as it closes.  The widgets -- buttons, lists, sliders -- stay the
- * game's code, called by address.
+ * copy back as it closes.  The widgets -- buttons, lists, sliders -- are the
+ * menus' own (port_buttons, port_fields, native_frontend_glue).
  *
- * Plan step 5: each function a typed core in frontend::options (native_frontend_options.h), in a
- * frame of its own where the game's function has one (fe::Frame: what it calls runs at the stack
- * addresses it did), and a thunk under the game's name for the calls by address.  A core of
- * this file calls another as C++ (guest::direct); the rest of the game still by address.  Where
- * several of the game's functions share a body, the body stays a helper and each has a core. */
+ * Each function a typed C++ function in frontend::options (native_frontend_options.h), its handlers
+ * run through their IDs (menu_handlers_screens1.cpp) and handed to items and sliders as IDs
+ * (menu::id).  It calls the other menu functions and the libraries' typed cores as C++.  Where several of the game's functions share
+ * a body, the body stays a helper and each has a function of its own. */
 namespace nfs3hp
 {
 
 namespace
 {
 
-using fe::Guest;
-using fe::GuestString;
+using fe::Arena;
+using fe::ArenaString;
 using fe::Item;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
+using nfs::u32;
 
 /* ---------------------------------------------------------------------------
  * What the screens share
  * ------------------------------------------------------------------------- */
+
+/* An item's record, a slider's, and a screen's. */
+menu::Item& itemAt(App* app, u32 item)
+{
+    return port::record<menu::Item>(app, item);
+}
+
+menu::SliderItem& sliderAt(App* app, u32 item)
+{
+    return port::record<menu::SliderItem>(app, item);
+}
+
+menu::Screen& screenAt(App* app, u32 screen)
+{
+    return port::record<menu::Screen>(app, screen);
+}
 
 constexpr nfs::u32 kInRace = 0x559234;          // the menus are a race's pause screens
 // The rows a screen's items stand in, by their ypos: x and y, int16 every four
@@ -146,89 +135,71 @@ constexpr nfs::u32 kInRace = 0x559234;          // the menus are a race's pause 
 constexpr nfs::u32 kRowX = 0x559c6c;
 constexpr nfs::u32 kRowY = 0x559c94;
 
-// The menu engine's and the widgets' functions.
-constexpr nfs::u32 kShownNow = 0x44a660;         // an item is shown on this pass
-constexpr nfs::u32 kDialogShown = 0x4438b0;
-constexpr nfs::u32 kButtonKey = 0x461270;        // a button's own key handler
-constexpr nfs::u32 kCascadeKey = 0x4624a0;       // a list's that pops up in place
-constexpr nfs::u32 kListKey = 0x463ff0;          // a list's that is always open
-// A slider (widget 0x46c...): its value, 0 to 1, by the index of its end (two
-// ends for a range); the function its moves go to; how it draws.
-constexpr nfs::u32 kSliderDraw = 0x46cae0;       // eax the item, edx 1 when selected
-constexpr nfs::u32 kSliderOnMove = 0x78;
-constexpr nfs::u32 kOnDraw = 0x2c;
-constexpr nfs::u32 kOnKey = 0x30;
-constexpr std::uint32_t kButton = 5;               // the widget's type, the item's first dword
 constexpr std::uint16_t kKeyEnter = 0x0d;
 
 // The game's.
 constexpr std::uint32_t kFloat0_6 = 0x3f19999a;    // 0.6f
-// Zeroes edx bytes at eax.
-constexpr nfs::u32 kFillZero = 0x4e070c;
-constexpr nfs::u32 kSprintf = 0x4df690;
 
 /* A screen's selected item: its index from the screen's first, in the table
  * of items. */
-nfs::u32 selectedItem(const Guest& guest, nfs::u32 menu)
+nfs::u32 selectedItem(const Arena& arena, nfs::u32 menu)
 {
-    const std::int32_t first = std::int16_t(guest.word(menu + fe::menu::kFirstItem));
-    const std::int32_t selected = std::int16_t(guest.word(menu + fe::menu::kSelected));
-    return fe::item::kTable + fe::item::kSize * nfs::u32(first + selected);
+    const menu::Screen& screen = screenAt(arena.app(), menu);
+    return menu::kItems + menu::kItemSize * nfs::u32(screen.firstItem + screen.selected);
 }
 
 /* As a screen closes: whether its selected item is the button `codelink`, the
  * one that left it. */
-bool leftBy(Guest& guest, ThreadState& ts, nfs::u32 menu, const GuestString& codelink)
+bool leftBy(Arena& arena, nfs::u32 menu, const ArenaString& codelink)
 {
-    const nfs::u32 item = selectedItem(guest, menu);
-    return guest.dword(item) == kButton
-           && *fe::direct<0x4429c0, port::menus::codelinkMatched>(guest.app(), ts, ts.sp - 4,
-                                                                  guest.dword(item + fe::item::kCodelink),
-                                                                  codelink.address, 0)
-                  != 0;
+    const menu::Item& item = itemAt(arena.app(), selectedItem(arena, menu));
+    return item.type == menu::kButton && item.codelink != 0
+           && port::menus::host::codelinkNames(arena.app(), arena::text(arena.app(), item.codelink), codelink.text);
 }
 
-bool inRace(const Guest& guest)
+bool inRace(const Arena& arena)
 {
-    return guest.dword(kInRace) != 0;
+    return arena.dword(kInRace) != 0;
 }
 
-bool networkRace(const Guest& guest)
+bool networkRace(const Arena& arena)
 {
-    return std::int32_t(gameSettings(guest).playMode) > 1;
+    return std::int32_t(gameSettings(arena).playMode) > 1;
 }
 
 /* Greyed out and hidden, the state and flags bytes as one word. */
-void greyAndHide(Guest& guest, Item item)
+void greyAndHide(Arena& arena, Item item)
 {
-    guest.setWord(item.address() + fe::item::kState,
-                  std::uint16_t(guest.word(item.address() + fe::item::kState) | 0x1001));
+    menu::Item& record = itemAt(arena.app(), item.address());
+    record.setStateWord(std::uint16_t(record.stateWord() | menu::kGreyedAndHiddenWord));
 }
 
-void showAgain(Guest& guest, Item item)
+void showAgain(Arena& arena, Item item)
 {
-    guest.setWord(item.address() + fe::item::kState,
-                  std::uint16_t(guest.word(item.address() + fe::item::kState) & 0xeffe));
+    menu::Item& record = itemAt(arena.app(), item.address());
+    record.setStateWord(std::uint16_t(record.stateWord() & ~menu::kGreyedAndHiddenWord));
 }
 
 /* `count` dwords from `from` to `to`, as rep movsd copies them. */
-void copyDwords(Guest& guest, nfs::u32 to, nfs::u32 from, std::uint32_t count)
+void copyDwords(Arena& arena, nfs::u32 to, nfs::u32 from, std::uint32_t count)
 {
-    for (std::uint32_t i = 0; i < count; ++i)
-        guest.setDword(to + 4 * i, guest.dword(from + 4 * i));
+    arena.copyDwords(to, from, count);
 }
 
 /* A key for an item, handed on to the widget's own handler: eax the item, edx
- * the screen, ebx the key, as the menu loop hands them. */
-nfs::u32 passKey(Guest& guest, nfs::u32 handler, nfs::u32 item, nfs::u32 menu, std::uint16_t key)
+ * the screen, ebx the key, as the menu loop hands them.  A button's, a cascade's and a list's
+ * (menu::id::buttonKey, cascadeKey, dropListKey, the only ones handed here), through their dispatch
+ * (menu_handlers.h). */
+nfs::u32 passKey(Arena& arena, nfs::u32 handler, nfs::u32 item, nfs::u32 menu, std::uint16_t key)
 {
-    return callAt(guest, handler, fe::args({ item, menu, nfs::u32(std::int32_t(std::int16_t(key))) }));
+    const nfs::u32 widened = nfs::u32(std::int32_t(std::int16_t(key)));
+    return menu::onKey(arena.app(), handler, item, menu, widened);
 }
 
 /* A slider's value, as 0x46c9b0 gives it. */
-nfs::Float readSliderValue(Guest& guest, ThreadState& ts, nfs::u32 item, nfs::u32 end)
+nfs::Float readSliderValue(Arena& arena, nfs::u32 item, nfs::u32 end)
 {
-    return fe::direct<0x46c9b0, frontend::glue::sliderValue>(guest.app(), ts, item, end);
+    return frontend::glue::sliderValue(arena.app(), item, end);
 }
 
 /* A float as the dword pushed for it. */
@@ -240,51 +211,49 @@ nfs::u32 floatBits(float value)
 }
 
 /* A slider set to the float `value` (a two-axis one's end `end`), which 0x46c950 takes pushed. */
-void setSliderValue(Guest& guest, ThreadState& ts, nfs::u32 item, float value, nfs::u32 end)
+void setSliderValue(Arena& arena, nfs::u32 item, float value, nfs::u32 end)
 {
-    fe::direct<0x46c950, port::fields::sliderSetValueOf>(guest.app(), ts, ts.sp - 12, item, floatBits(value),
-                                                         end);
+    port::fields::sliderSetValueOf(arena.app(), item, floatBits(value), end);
 }
 
-/* The function a slider's moves go to, 0 for none. */
-void setSliderOnMove(Guest& guest, ThreadState& ts, nfs::u32 item, nfs::u32 function)
+/* The function a slider's moves go to (its ID), 0 for none. */
+void setSliderOnMove(Arena& arena, nfs::u32 item, nfs::u32 function)
 {
-    fe::direct<0x46cac0, frontend::glue::sliderSetOnMove>(guest.app(), ts, item, function);
+    frontend::glue::sliderSetOnMove(arena.app(), item, function);
 }
 
-/* The screen behind dimmed for a race's pause screen: the shade pushed where the game's code pushes
- * it, under the frame; eax handed on as it is. */
-void dimBehind(Guest& guest, ThreadState& ts)
+/* The screen behind dimmed for a race's pause screen, by the shade the game's code pushes (the dimming
+ * puts a race's own there). */
+void dimBehind(Arena& arena)
 {
-    const nfs::u32 slot = guest.frame() - 4;
-    guest.setDword(slot, kFloat0_6);
-    fe::direct<0x451530, port::text::dimmed>(guest.app(), ts, slot, 0);  // eax: its result is not read
+    nfs::u32 shade = kFloat0_6;
+    port::text::host::dimmed(arena.app(), shade);
 }
 
 /* Whether an item is shown (the 0xf the game's code hands it in edx it does not read). */
-nfs::u32 itemShown(Guest& guest, ThreadState& ts, nfs::u32 item)
+nfs::u32 itemShown(Arena& arena, nfs::u32 item)
 {
-    return fe::direct<0x44a660, frontend::loop::shownNow>(guest.app(), ts, item);
+    return frontend::loop::shownNow(arena.app(), item);
 }
 
 /* `count` bytes from `from` to `to`, memmove's. */
-void copyBytes(Guest& guest, ThreadState& ts, nfs::u32 to, nfs::u32 from, nfs::u32 count)
+void copyBytes(Arena& arena, nfs::u32 to, nfs::u32 from, nfs::u32 count)
 {
-    fe::direct<0x4ea4f0, ea::moveMemory>(guest.app(), ts, to, from, count);
+    ea::moveMemory(arena.app(), to, from, count);
 }
 
 /* The x87's compare and what je reads after it: equal, or unordered. */
-bool same(Guest& guest, const nfs::Float& a, const nfs::Float& b)
+bool same(Arena& arena, const nfs::Float& a, const nfs::Float& b)
 {
     return !(a < b) && !(a > b);
 }
 
 /* The credits button of a screen, greyed out in a race over a network. */
-void greyCreditsInNetworkRace(Guest& guest, nfs::u32 menu, const GuestString& credits)
+void greyCreditsInNetworkRace(Arena& arena, nfs::u32 menu, const ArenaString& credits)
 {
-    if (Item item = fe::findItem(guest, menu, credits))
+    if (Item item = fe::findItem(arena, menu, credits))
     {
-        if (networkRace(guest))
+        if (networkRace(arena))
             item.setDisabled(true);
     }
 }
@@ -293,29 +262,28 @@ void greyCreditsInNetworkRace(Guest& guest, nfs::u32 menu, const GuestString& cr
  * options
  * ------------------------------------------------------------------------- */
 
-constexpr GuestString kAudioButton{ 0x5389ec, "AudioB" };
-constexpr GuestString kLoadButton{ 0x5389f4, "LOAD" };
-constexpr GuestString kOptionsCredits{ 0x537d8c, "credits" };
+constexpr ArenaString kAudioButton{ 0x5389ec, "AudioB" };
+constexpr ArenaString kLoadButton{ 0x5389f4, "LOAD" };
+constexpr ArenaString kOptionsCredits{ 0x537d8c, "credits" };
 
 }  // namespace
 
-/* sub_442aa0, options as it opens: no sound screen without sound, and in a
+/* 0x442aa0, options as it opens: no sound screen without sound, and in a
  * race over a network neither loading nor the credits. */
-nfs::u32 frontend::options::onOptionsEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onOptionsEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    if (Item audio = fe::findItem(guest, menu, kAudioButton))
+    Arena arena(app);
+    if (Item audio = fe::findItem(arena, menu, kAudioButton))
     {
-        if (gameSettings(guest).installIsRemote != 0)
+        if (gameSettings(arena).installIsRemote != 0)
             audio.setDisabled(true);
     }
-    if (Item load = fe::findItem(guest, menu, kLoadButton))
+    if (Item load = fe::findItem(arena, menu, kLoadButton))
     {
-        if (networkRace(guest))
-            greyAndHide(guest, load);
+        if (networkRace(arena))
+            greyAndHide(arena, load);
     }
-    greyCreditsInNetworkRace(guest, menu, kOptionsCredits);
+    greyCreditsInNetworkRace(arena, menu, kOptionsCredits);
     return 0;
 }
 
@@ -334,22 +302,14 @@ constexpr nfs::u32 kFeedTimeKept = 0x5f3914;
 constexpr nfs::u32 kFeedPositionKept = 0x5f3910;
 constexpr nfs::u32 kFeedSpeedKept = 0x5f3918;
 
-constexpr GuestString kFeedCredits{ 0x537494, "credits" };
-constexpr GuestString kFeedTimeButton{ 0x53749c, "AF_BFEEDTIME" };
-constexpr GuestString kFeedTimeList{ 0x5374ac, "AF_CFEEDTIME" };
-constexpr GuestString kFeedPositionButton{ 0x5374bc, "AF_BPOSITION" };
-constexpr GuestString kFeedPositionList{ 0x5374cc, "AF_CPOSITION" };
-constexpr GuestString kFeedSpeedButton{ 0x5374dc, "AF_BSPEED" };
-constexpr GuestString kFeedSpeedList{ 0x5374e8, "AF_CSPEED" };
-constexpr GuestString kFeedCancel{ 0x5374f4, "CANCEL_AUDFEED_OPTIONS" };
-
-// The key handlers the screen hands its items.
-constexpr nfs::u32 kFeedTimeButtonKey = 0x437300;
-constexpr nfs::u32 kFeedTimeListKey = 0x437350;
-constexpr nfs::u32 kFeedPositionButtonKey = 0x437390;
-constexpr nfs::u32 kFeedPositionListKey = 0x4373e0;
-constexpr nfs::u32 kFeedSpeedButtonKey = 0x437420;
-constexpr nfs::u32 kFeedSpeedListKey = 0x437470;
+constexpr ArenaString kFeedCredits{ 0x537494, "credits" };
+constexpr ArenaString kFeedTimeButton{ 0x53749c, "AF_BFEEDTIME" };
+constexpr ArenaString kFeedTimeList{ 0x5374ac, "AF_CFEEDTIME" };
+constexpr ArenaString kFeedPositionButton{ 0x5374bc, "AF_BPOSITION" };
+constexpr ArenaString kFeedPositionList{ 0x5374cc, "AF_CPOSITION" };
+constexpr ArenaString kFeedSpeedButton{ 0x5374dc, "AF_BSPEED" };
+constexpr ArenaString kFeedSpeedList{ 0x5374e8, "AF_CSPEED" };
+constexpr ArenaString kFeedCancel{ 0x5374f4, "CANCEL_AUDFEED_OPTIONS" };
 
 /* A feed's key moved on, round from 9 to 0, until no other feed has it. */
 void moveOff(nfs::u32& feed, const nfs::u32& other1, const nfs::u32& other2)
@@ -365,41 +325,41 @@ void moveOff(nfs::u32& feed, const nfs::u32& other1, const nfs::u32& other2)
 
 }  // namespace
 
-/* sub_437250: the three feeds on keys of their own, the time first. */
-nfs::u32 frontend::options::separateFeeds(App* app, ThreadState& ts)
+/* 0x437250: the three feeds on keys of their own, the time first. */
+nfs::u32 frontend::options::separateFeeds(App* app)
 {
-    Guest guest(app, ts);
-    nfs::u32* const feeds = gameSettings(guest).feedKeys;
+    Arena arena(app);
+    nfs::u32* const feeds = gameSettings(arena).feedKeys;
     moveOff(feeds[0], feeds[1], feeds[2]);
     moveOff(feeds[1], feeds[0], feeds[2]);
     moveOff(feeds[2], feeds[0], feeds[1]);
-    return gameSettings(guest).feedKeys[2];
+    return gameSettings(arena).feedKeys[2];
 }
 
 namespace
 {
 
-/* sub_437300, sub_437390, sub_437420: a feed's button.  Enter moves it to the
+/* 0x437300, 0x437390, 0x437420: a feed's button.  Enter moves it to the
  * next key, and on until no other feed has that one. */
-nfs::u32 onFeedButtonKey(Guest& guest, nfs::u32 item, nfs::u32 menu, std::uint16_t key, const nfs::u32& feed,
+nfs::u32 onFeedButtonKey(Arena& arena, nfs::u32 item, nfs::u32 menu, std::uint16_t key, const nfs::u32& feed,
                            const nfs::u32& other1, const nfs::u32& other2)
 {
     if (key != kKeyEnter)
-        return passKey(guest, kButtonKey, item, menu, key);
+        return passKey(arena, menu::id::buttonKey, item, menu, key);
     nfs::u32 result;
     do
-        result = passKey(guest, kButtonKey, item, menu, key);
+        result = passKey(arena, menu::id::buttonKey, item, menu, key);
     while (feed == other1 || feed == other2);
     return result;
 }
 
-/* sub_437350, sub_4373e0, sub_437470: a feed's list.  A key another feed has
+/* 0x437350, 0x4373e0, 0x437470: a feed's list.  A key another feed has
  * is not taken: the feed stays where it was. */
-nfs::u32 onFeedListKey(Guest& guest, nfs::u32 item, nfs::u32 menu, std::uint16_t key, nfs::u32& feed,
+nfs::u32 onFeedListKey(Arena& arena, nfs::u32 item, nfs::u32 menu, std::uint16_t key, nfs::u32& feed,
                          const nfs::u32& other1, const nfs::u32& other2)
 {
     const nfs::u32 was = feed;
-    const nfs::u32 result = passKey(guest, kCascadeKey, item, menu, key);
+    const nfs::u32 result = passKey(arena, menu::id::cascadeKey, item, menu, key);
     const nfs::u32 now = feed;
     if (was != now && (now == other1 || now == other2))
         feed = was;
@@ -408,47 +368,45 @@ nfs::u32 onFeedListKey(Guest& guest, nfs::u32 item, nfs::u32 menu, std::uint16_t
 
 }  // namespace
 
-/* sub_4374b0, audfeed as it opens: the feeds kept for Cancel, each item its
+/* 0x4374b0, audfeed as it opens: the feeds kept for Cancel, each item its
  * key handler. */
-nfs::u32 frontend::options::onFeedEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onFeedEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    guest.setDword(kFeedTimeKept, gameSettings(guest).feedKeys[0]);
-    guest.setDword(kFeedSpeedKept, gameSettings(guest).feedKeys[2]);
-    guest.setDword(kFeedPositionKept, gameSettings(guest).feedKeys[1]);
-    greyCreditsInNetworkRace(guest, menu, kFeedCredits);
+    Arena arena(app);
+    arena.setDword(kFeedTimeKept, gameSettings(arena).feedKeys[0]);
+    arena.setDword(kFeedSpeedKept, gameSettings(arena).feedKeys[2]);
+    arena.setDword(kFeedPositionKept, gameSettings(arena).feedKeys[1]);
+    greyCreditsInNetworkRace(arena, menu, kFeedCredits);
     const struct
     {
-        const GuestString& codelink;
-        nfs::u32 handler;
+        const ArenaString& codelink;
+        menu::ItemKeyId handler;
     } items[] = {
-        { kFeedTimeButton, kFeedTimeButtonKey },         { kFeedTimeList, kFeedTimeListKey },
-        { kFeedPositionButton, kFeedPositionButtonKey }, { kFeedPositionList, kFeedPositionListKey },
-        { kFeedSpeedButton, kFeedSpeedButtonKey },       { kFeedSpeedList, kFeedSpeedListKey },
+        { kFeedTimeButton, menu::id::feedTimeButtonKey },         { kFeedTimeList, menu::id::feedTimeListKey },
+        { kFeedPositionButton, menu::id::feedPositionButtonKey }, { kFeedPositionList, menu::id::feedPositionListKey },
+        { kFeedSpeedButton, menu::id::feedSpeedButtonKey },       { kFeedSpeedList, menu::id::feedSpeedListKey },
     };
     for (const auto& entry : items)
     {
-        if (Item item = fe::findItem(guest, menu, entry.codelink))
-            guest.setDword(item.address() + kOnKey, entry.handler);
+        if (Item item = fe::findItem(arena, menu, entry.codelink))
+            itemAt(app, item.address()).onKey = entry.handler;
     }
     return 0;
 }
 
-/* sub_437590, audfeed as it closes: Cancel puts the feeds back; anything else
+/* 0x437590, audfeed as it closes: Cancel puts the feeds back; anything else
  * keeps them, on keys of their own. */
-nfs::u32 frontend::options::onFeedExit(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onFeedExit(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    if (leftBy(guest, ts, menu, kFeedCancel))
+    Arena arena(app);
+    if (leftBy(arena, menu, kFeedCancel))
     {
-        gameSettings(guest).feedKeys[0] = guest.dword(kFeedTimeKept);
-        gameSettings(guest).feedKeys[2] = guest.dword(kFeedSpeedKept);
-        gameSettings(guest).feedKeys[1] = guest.dword(kFeedPositionKept);
+        gameSettings(arena).feedKeys[0] = arena.dword(kFeedTimeKept);
+        gameSettings(arena).feedKeys[2] = arena.dword(kFeedSpeedKept);
+        gameSettings(arena).feedKeys[1] = arena.dword(kFeedPositionKept);
         return 0;
     }
-    guest::direct<0x437250, separateFeeds>(app, ts);
+    frontend::options::separateFeeds(app);
     return 0;
 }
 
@@ -459,10 +417,10 @@ namespace
  * funkeys and hardkeys
  * ------------------------------------------------------------------------- */
 
-constexpr GuestString kKeysCredits{ 0x537494, "credits" };
+constexpr ArenaString kKeysCredits{ 0x537494, "credits" };
 /* Their lines of text, each placed by a row: the first by the ninth, a little
  * further right, the others by the first eight. */
-constexpr GuestString kKeyTexts[] = {
+constexpr ArenaString kKeyTexts[] = {
     { 0x53750c, "FUNTXT_1" },  { 0x537518, "FUNTXT_2" }, { 0x537524, "FUNTXT_3" },
     { 0x537530, "FUNTXT_4" },  { 0x53753c, "FUNTXT_56" }, { 0x537548, "FUNTXT_7" },
     { 0x537554, "FUNTXT_8" },  { 0x537560, "FUNTXT_9" }, { 0x53756c, "FUNTXT_10" },
@@ -473,20 +431,21 @@ constexpr std::uint16_t kKeyTextIndent = 0x96;
 // Set as these screens open (the menu loop's kFadeIn).
 constexpr nfs::u32 kFadeIn = 0x559c68;
 
-/* sub_437600 (funkeys) and sub_4377d0 (hardkeys), alike as they open: the
+/* 0x437600 (funkeys) and 0x4377d0 (hardkeys), alike as they open: the
  * lines of text placed in rows. */
-nfs::u32 onKeysEnter(Guest& guest, nfs::u32 menu)
+nfs::u32 onKeysEnter(Arena& arena, nfs::u32 menu)
 {
-    guest.setDword(kFadeIn, 1);
-    greyCreditsInNetworkRace(guest, menu, kKeysCredits);
+    arena.setDword(kFadeIn, 1);
+    greyCreditsInNetworkRace(arena, menu, kKeysCredits);
     for (std::uint32_t i = 0; i < std::size(kKeyTexts); ++i)
     {
-        if (Item text = fe::findItem(guest, menu, kKeyTexts[i]))
+        if (Item text = fe::findItem(arena, menu, kKeyTexts[i]))
         {
             const std::uint32_t row = i == 0 ? kFirstKeyTextRow : i - 1;
             const std::uint16_t indent = i == 0 ? kFirstKeyTextIndent : kKeyTextIndent;
-            guest.setWord(text.address() + fe::item::kX, std::uint16_t(guest.word(kRowX + 4 * row) + indent));
-            guest.setWord(text.address() + fe::item::kY, guest.word(kRowY + 4 * row));
+            menu::Item& placed = itemAt(arena.app(), text.address());
+            placed.x = std::int16_t(arena.word(kRowX + 4 * row) + indent);
+            placed.y = std::int16_t(arena.word(kRowY + 4 * row));
         }
     }
     return 0;
@@ -541,103 +500,102 @@ constexpr std::uint32_t kSliderEffect = 7;
 constexpr std::uint8_t kSliderEffectPitch = 0x40;
 constexpr std::uint32_t kMusicStream = 0xa;
 constexpr std::uint32_t kMenuMusicStream = 1;
-constexpr nfs::u32 kHas3dSound = 0x40faf0;
-constexpr nfs::u32 kApplySound = 0x4103a0;       // eax a setting, edx which
-constexpr nfs::u32 kStartRaceMusic = 0x4107c0;
-constexpr nfs::u32 kRestartSound = 0x40fcf0;
+
+/* The music after a change of setting `setting` (`menuBack` the menus' tune back), port_sound_music.cpp's
+ * core as C++. */
+void applySound(Arena& arena, nfs::u32 setting, nfs::u32 menuBack)
+{
+    port::musicAfterSettingOf(arena.app(), setting, menuBack);
+}
 constexpr std::uint32_t kSoundRestartedText = 0x1e6;
 
 // Around the sound's restart: the window taken, the picture flipped (by address).
 
-// The sliders' own functions.
-constexpr nfs::u32 kVolumeSliderDraw = 0x437a90;
-constexpr nfs::u32 kMenuMusicMoved = 0x437990;
-constexpr nfs::u32 kRaceMusicMoved = 0x4379b0;
-constexpr nfs::u32 kEffectsMoved = 0x4379d0;
-constexpr nfs::u32 kEngineMoved = 0x437a20;
-constexpr nfs::u32 kSpeechMoved = 0x437a70;
-
 constexpr double kVolumeToSlider = 1.0 / 127.0;    // the double at 0x537600
 constexpr double kSliderToVolume = 127.0;          // at 0x537578 and after
 
-constexpr GuestString kAudioCredits{ 0x5375a0, "credits" };
-constexpr GuestString kMenuMusicCodelink{ 0x5375a8, "ASLD_MENUMUSIC" };
-constexpr GuestString kRaceMusicCodelink{ 0x5375b8, "ASLD_RACEMUSIC" };
-constexpr GuestString kEffectsCodelink{ 0x5375c8, "ASLD_SOUNDFX" };
-constexpr GuestString kEngineCodelink{ 0x5375d8, "ASLD_ENGINEVOLUME" };
-constexpr GuestString kSpeechCodelink{ 0x5375ec, "ASLD_SPEECHVOLUME" };
-constexpr GuestString kAudioCancel{ 0x537608, "CANCEL_AUDIO_OPTIONS" };
+constexpr ArenaString kAudioCredits{ 0x5375a0, "credits" };
+constexpr ArenaString kMenuMusicCodelink{ 0x5375a8, "ASLD_MENUMUSIC" };
+constexpr ArenaString kRaceMusicCodelink{ 0x5375b8, "ASLD_RACEMUSIC" };
+constexpr ArenaString kEffectsCodelink{ 0x5375c8, "ASLD_SOUNDFX" };
+constexpr ArenaString kEngineCodelink{ 0x5375d8, "ASLD_ENGINEVOLUME" };
+constexpr ArenaString kSpeechCodelink{ 0x5375ec, "ASLD_SPEECHVOLUME" };
+constexpr ArenaString kAudioCancel{ 0x537608, "CANCEL_AUDIO_OPTIONS" };
 
-/* A dword of the guest's that is not in the settings, where a helper takes either. */
-nfs::u32& guestDword(const Guest& guest, nfs::u32 address)
+/* A dword of the arena's that is not in the settings, where a helper takes either. */
+nfs::u32& arenaDword(const Arena& arena, nfs::u32 address)
 {
-    return *&guest.app()->getMemory<nfs::u32>(address);
+    return *&arena.app()->getMemory<nfs::u32>(address);
 }
 
 /* The music's stream (SNDstreamautovol): its voice to `volume` over `ticks`. */
-void streamVolume(Guest& guest, ThreadState& ts, nfs::u32 ticks, nfs::u32 volume)
+void streamVolume(Arena& arena, nfs::u32 ticks, nfs::u32 volume)
 {
-    fe::direct<0x4e7470, port::stream::fadeStream>(guest.app(), ts, ts.sp - 4, std::int32_t(ticks),
+    port::stream::fadeStream(arena.app(), std::int32_t(ticks),
                                                    std::int32_t(volume));
 }
 
 /* A volume slider found, kept, drawn by the screen's own function, set to the
  * volume and told where its moves go. */
-void setUpVolumeSlider(Guest& guest, ThreadState& ts, nfs::u32 menu, const GuestString& codelink, nfs::u32 slot,
-                       const nfs::u32& volume, nfs::u32 moved)
+void setUpVolumeSlider(Arena& arena, nfs::u32 menu, const ArenaString& codelink, nfs::u32 slot,
+                       const nfs::u32& volume, menu::SliderMovedId moved)
 {
-    const nfs::u32 item = fe::findItem(guest, menu, codelink).address();
-    guest.setDword(slot, item);
+    const nfs::u32 item = fe::findItem(arena, menu, codelink).address();
+    arena.setDword(slot, item);
     if (item == 0)
         return;
-    guest.setDword(item + kOnDraw, kVolumeSliderDraw);
-    FloatMath x87(guest);
+    itemAt(arena.app(), item).onDraw = menu::id::volumeSliderDraw;
+    FloatMath x87(arena);
     const float value =
         float(x87.mul(FloatMath::integer(std::int32_t(volume)), nfs::Float(kVolumeToSlider)));
-    setSliderOnMove(guest, ts, item, moved);
-    setSliderValue(guest, ts, guest.dword(slot), value, 0);
+    setSliderOnMove(arena, item, moved);
+    setSliderValue(arena, arena.dword(slot), value, 0);
 }
 
 }  // namespace
 
-/* sub_437e00, audio as it opens (psaudio too): the settings kept, the sliders
+/* 0x437e00, audio as it opens (psaudio too): the settings kept, the sliders
  * set to the volumes. */
-nfs::u32 frontend::options::onAudioEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onAudioEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 36);
+    Arena arena(app);
     if (menu == 0)
         return 0;
-    if (inRace(guest))
-        dimBehind(guest, ts);
-    if (callAt(guest, kHas3dSound) == 0)
-        guest.setWord(kSound3d, 0);
-    if (!inRace(guest))
-        greyCreditsInNetworkRace(guest, menu, kAudioCredits);
+    if (inRace(arena))
+        dimBehind(arena);
+    if (ea::threeDSoundAvailable(arena.app()) == 0)
+        arena.setWord(kSound3d, 0);
+    if (!inRace(arena))
+        greyCreditsInNetworkRace(arena, menu, kAudioCredits);
 
-    guest.setDword(kSoundSetupKept, gameSettings(guest).soundSetup);
-    guest.setDword(kRaceMusicHeld, 0);
-    guest.setDword(kMenuMusicHeld, 0);
-    guest.setDword(kEffectsHeld, 0);
-    guest.setDword(kSoundOutputKept, gameSettings(guest).musicMode);
-    guest.setDword(kEngineHeld, 0);
-    guest.setDword(kSetting1ecKept, gameSettings(guest).menuMusicAsked);
-    guest.setDword(kSpeechHeld, 0);
-    guest.setDword(kSample, 0);
+    arena.setDword(kSoundSetupKept, gameSettings(arena).soundSetup);
+    arena.setDword(kRaceMusicHeld, 0);
+    arena.setDword(kMenuMusicHeld, 0);
+    arena.setDword(kEffectsHeld, 0);
+    arena.setDword(kSoundOutputKept, gameSettings(arena).musicMode);
+    arena.setDword(kEngineHeld, 0);
+    arena.setDword(kSetting1ecKept, gameSettings(arena).menuMusicAsked);
+    arena.setDword(kSpeechHeld, 0);
+    arena.setDword(kSample, 0);
 
-    setUpVolumeSlider(guest, ts, menu, kMenuMusicCodelink, kMenuMusicSlider, gameSettings(guest).menuMusicVolume, kMenuMusicMoved);
-    setUpVolumeSlider(guest, ts, menu, kRaceMusicCodelink, kRaceMusicSlider, gameSettings(guest).raceMusicVolume, kRaceMusicMoved);
-    setUpVolumeSlider(guest, ts, menu, kEffectsCodelink, kEffectsSlider,
-                      inRace(guest) ? guestDword(guest, kRaceEffectsVolume) : gameSettings(guest).effectsVolume, kEffectsMoved);
-    setUpVolumeSlider(guest, ts, menu, kEngineCodelink, kEngineSlider,
-                      inRace(guest) ? guestDword(guest, kRaceEngineVolume) : gameSettings(guest).engineVolume, kEngineMoved);
-    setUpVolumeSlider(guest, ts, menu, kSpeechCodelink, kSpeechSlider, gameSettings(guest).speechVolume, kSpeechMoved);
+    setUpVolumeSlider(arena, menu, kMenuMusicCodelink, kMenuMusicSlider, gameSettings(arena).menuMusicVolume,
+                      menu::id::menuMusicMoved);
+    setUpVolumeSlider(arena, menu, kRaceMusicCodelink, kRaceMusicSlider, gameSettings(arena).raceMusicVolume,
+                      menu::id::raceMusicMoved);
+    setUpVolumeSlider(arena, menu, kEffectsCodelink, kEffectsSlider,
+                      inRace(arena) ? arenaDword(arena, kRaceEffectsVolume) : gameSettings(arena).effectsVolume,
+                      menu::id::effectsVolumeMoved);
+    setUpVolumeSlider(arena, menu, kEngineCodelink, kEngineSlider,
+                      inRace(arena) ? arenaDword(arena, kRaceEngineVolume) : gameSettings(arena).engineVolume,
+                      menu::id::engineVolumeMoved);
+    setUpVolumeSlider(arena, menu, kSpeechCodelink, kSpeechSlider, gameSettings(arena).speechVolume,
+                      menu::id::speechVolumeMoved);
 
-    if (!inRace(guest))
-        streamVolume(guest, ts, kMenuMusicStream, gameSettings(guest).menuMusicVolume);
-    guest.setDword(kRaceEngineKept, guest.dword(kRaceEngineVolume));
-    copyDwords(guest, kSoundSettingsKept, SETTINGS_ADDRESS(unknown090), kSoundSettingsDwords);
-    guest.setDword(kRaceEffectsKept, guest.dword(kRaceEffectsVolume));
+    if (!inRace(arena))
+        streamVolume(arena, kMenuMusicStream, gameSettings(arena).menuMusicVolume);
+    arena.setDword(kRaceEngineKept, arena.dword(kRaceEngineVolume));
+    copyDwords(arena, kSoundSettingsKept, SETTINGS_ADDRESS(unknown090), kSoundSettingsDwords);
+    arena.setDword(kRaceEffectsKept, arena.dword(kRaceEffectsVolume));
     return 0;
 }
 
@@ -645,121 +603,116 @@ namespace
 {
 
 /* Fades the effect a slider plays, if any, and forgets it. */
-void stopSample(Guest& guest, ThreadState& ts)
+void stopSample(Arena& arena)
 {
-    fe::direct<0x4e9420, port::fadeSound>(guest.app(), ts, ts.sp - 4, guest.dword(kSample), 5, -1);
-    guest.setDword(kSample, 0);
+    port::fadeSound(arena.app(), arena.dword(kSample), 5, -1);
+    arena.setDword(kSample, 0);
 }
 
 /* The output's change applied, if there was one, outside a race. */
-void applyOutputChange(Guest& guest)
+void applyOutputChange(Arena& arena)
 {
-    if (!inRace(guest) && guest.dword(kOutputChanged) != 0)
+    if (!inRace(arena) && arena.dword(kOutputChanged) != 0)
     {
-        guest.setDword(kOutputChanged, 0);
-        callAt(guest, kApplySound, fe::args({ gameSettings(guest).menuMusicAsked, 1 }));
+        arena.setDword(kOutputChanged, 0);
+        applySound(arena, gameSettings(arena).menuMusicAsked, 1);
     }
 }
 
 }  // namespace
 
-/* sub_438070, audio as it closes.  In a race the race's own volumes go back
+/* 0x438070, audio as it closes.  In a race the race's own volumes go back
  * to the settings, and its music starts if it was turned up from nothing.
  * Cancel puts back what the screen kept. */
-nfs::u32 frontend::options::onAudioExit(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onAudioExit(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 24);
-    if (!inRace(guest))
-        streamVolume(guest, ts, kMusicStream, gameSettings(guest).menuMusicVolume);
+    Arena arena(app);
+    if (!inRace(arena))
+        streamVolume(arena, kMusicStream, gameSettings(arena).menuMusicVolume);
     for (const nfs::u32 cleared : { kRaceMusicSlider, kEffectsSlider, kEngineSlider, kSpeechSlider, kRaceMusicHeld,
                                       kMenuMusicHeld, kEffectsHeld, kEngineHeld, kSpeechHeld, kMenuMusicSlider })
-        guest.setDword(cleared, 0);
+        arena.setDword(cleared, 0);
 
-    if (inRace(guest))
+    if (inRace(arena))
     {
-        if (guest.byte(kRaceVolumesToSettings) != 0)
+        if (arena.byte(kRaceVolumesToSettings) != 0)
         {
-            gameSettings(guest).effectsVolume = guest.dword(kRaceEffectsVolume);
-            gameSettings(guest).engineVolume = guest.dword(kRaceEngineVolume);
+            gameSettings(arena).effectsVolume = arena.dword(kRaceEffectsVolume);
+            gameSettings(arena).engineVolume = arena.dword(kRaceEngineVolume);
         }
-        if (guest.byte(kRaceMusicPlaying) == 0)
+        if (arena.byte(kRaceMusicPlaying) == 0)
         {
-            const nfs::u32 volume = gameSettings(guest).raceMusicVolume;
+            const nfs::u32 volume = gameSettings(arena).raceMusicVolume;
             if (volume != 0)
             {
-                const nfs::u32 otherForm = std::int32_t(gameSettings(guest).musicMode) > 2 ? 1 : 0;
-                callAt(guest, kStartRaceMusic, fe::args({ gameSettings(guest).track, volume, otherForm }));
-                guest.setByte(kRaceMusicPlaying, 1);
+                const nfs::u32 otherForm = std::int32_t(gameSettings(arena).musicMode) > 2 ? 1 : 0;
+                port::raceMusicStarted(app, gameSettings(arena).track, volume,
+                                                                    otherForm);
+                arena.setByte(kRaceMusicPlaying, 1);
             }
         }
     }
 
-    if (leftBy(guest, ts, menu, kAudioCancel))
+    if (leftBy(arena, menu, kAudioCancel))
     {
-        const std::uint8_t toSettings = guest.byte(kRaceVolumesToSettings);
-        guest.setDword(kRaceEffectsVolume, guest.dword(kRaceEffectsKept));
-        copyDwords(guest, SETTINGS_ADDRESS(unknown090), kSoundSettingsKept, kSoundSettingsDwords);
-        guest.setDword(kRaceEngineVolume, guest.dword(kRaceEngineKept));
+        const std::uint8_t toSettings = arena.byte(kRaceVolumesToSettings);
+        arena.setDword(kRaceEffectsVolume, arena.dword(kRaceEffectsKept));
+        copyDwords(arena, SETTINGS_ADDRESS(unknown090), kSoundSettingsKept, kSoundSettingsDwords);
+        arena.setDword(kRaceEngineVolume, arena.dword(kRaceEngineKept));
         if (toSettings != 0)
         {
-            gameSettings(guest).effectsVolume = guest.dword(kRaceEffectsVolume);
-            gameSettings(guest).engineVolume = guest.dword(kRaceEngineVolume);
+            gameSettings(arena).effectsVolume = arena.dword(kRaceEffectsVolume);
+            gameSettings(arena).engineVolume = arena.dword(kRaceEngineVolume);
         }
-        applyOutputChange(guest);
-        stopSample(guest, ts);
+        applyOutputChange(arena);
+        stopSample(arena);
         return 0;
     }
-    stopSample(guest, ts);
-    applyOutputChange(guest);
+    stopSample(arena);
+    applyOutputChange(arena);
     return 0;
 }
 
-/* sub_438260, audio on every pass: a change of the setup starts the sound
+/* 0x438260, audio on every pass: a change of the setup starts the sound
  * over, a message up meanwhile; the output and the other setting are applied
  * as they change. */
-nfs::u32 frontend::options::onAudioFrame(App* app, ThreadState& ts)
+nfs::u32 frontend::options::onAudioFrame(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 24);
-    if (guest.dword(kSoundSetupKept) != gameSettings(guest).soundSetup)
+    Arena arena(app);
+    if (arena.dword(kSoundSetupKept) != gameSettings(arena).soundSetup)
     {
-        guest.setDword(kSoundSetupKept, gameSettings(guest).soundSetup);
-        fe::messageBox(guest, kSoundRestartedText);
-        // The message drawn once before the sound stops, the screen under it.  What eax holds for
-        // each call that hands it on is what the call before left there, as the game's code has it.
-        const nfs::u32 esp = ts.sp - 4;
-        fe::direct<0x445f00, frontend::dialogs::fadedIn>(app, ts);
-        fe::direct<0x4d9120, graphics::windowTakenAndCleared>(app, ts);
-        const nfs::u32 menu = fe::direct<0x44aeb0, port::loop::currentMenuOf>(app, ts);
-        const nfs::u32 drawn = nfs::u32(*fe::direct<0x44a4f0, port::loop::drawItemsOf>(app, ts, esp, menu));
-                // What it leaves in eax goes on -- its al, the rest of eax (drawItems's) as it came.
-        const nfs::u32 shown = (drawn & ~0xffu) | guest::direct<kDialogShown, port::dialogs::dialogShownOf>(app, ts);
-        if ((shown & 0xff) != 0)
-            fe::direct<0x445f50, port::dialogs::dialogPassOf>(app, ts, esp, shown);
-        const nfs::u32 afterRestart = *fe::direct<0x4d9140, graphics::flipAndWait>(app, ts);
-        const nfs::u32 stopped = nfs::u32(*fe::direct<0x4109d0, port::musicStopped>(app, ts, esp, afterRestart));
-        fe::direct<0x410aa0, port::musicStreamEndOf>(app, ts, esp, stopped, 0, 0);
-        const nfs::u32 removed = nfs::u32(*fe::direct<0x410b20, port::banksRemoveOf>(app, ts, esp));
-        fe::direct<0x40feb0, port::soundExitOf>(app, ts, esp, port::Args{ removed, 0, 0, 0 });
-        fe::direct<kRestartSound, aiplan::restartLibrary>(guest.app(), guest.ts(), gameSettings(guest).soundSetup, 1);
-        const nfs::u32 bank = nfs::u32(*fe::direct<0x4136e0, port::raceBankLoadOf>(app, ts, esp));
-        fe::direct<0x410330, port::musicStreamMade>(app, ts, esp, bank, 0);
-        const nfs::u32 applied = callAt(guest, kApplySound, fe::args({ gameSettings(guest).menuMusicAsked, 1 }));
-        fe::direct<0x445f10, port::dialogs::closeDialogOf>(app, ts, applied);
+        arena.setDword(kSoundSetupKept, gameSettings(arena).soundSetup);
+        fe::messageBox(arena, kSoundRestartedText);
+        // The message drawn once before the sound stops, the screen under it.
+        frontend::dialogs::fadedIn(app);
+        graphics::windowTakenAndCleared(app);
+        const nfs::u32 menu = port::loop::currentMenuOf(app);
+        port::loop::drawItemsOf(app, menu);
+        if (port::dialogs::dialogShownOf(app) != 0)
+            port::dialogs::dialogPassOf(app);
+        graphics::flipAndWait(app);
+        port::musicStopped(app);
+        port::musicStreamEndOf(app);
+        port::banksRemoveOf(app);
+        port::soundExitFrom(app);
+        aiplan::restartLibrary(arena.app(), gameSettings(arena).soundSetup, 1);
+        port::raceBankLoadOf(app);
+        port::musicStreamMade(app);
+        applySound(arena, gameSettings(arena).menuMusicAsked, 1);
+        port::dialogs::closeDialogOf(app);
     }
-    const nfs::u32 output = gameSettings(guest).musicMode;
-    if (output != guest.dword(kSoundOutputKept))
+    const nfs::u32 output = gameSettings(arena).musicMode;
+    if (output != arena.dword(kSoundOutputKept))
     {
-        guest.setDword(kSoundOutputKept, output);
-        callAt(guest, kApplySound, fe::args({ output, 0 }));
-        guest.setDword(kOutputChanged, 1);
+        arena.setDword(kSoundOutputKept, output);
+        applySound(arena, output, 0);
+        arena.setDword(kOutputChanged, 1);
     }
-    const nfs::u32 setting = gameSettings(guest).menuMusicAsked;
-    if (setting != guest.dword(kSetting1ecKept))
+    const nfs::u32 setting = gameSettings(arena).menuMusicAsked;
+    if (setting != arena.dword(kSetting1ecKept))
     {
-        guest.setDword(kSetting1ecKept, setting);
-        callAt(guest, kApplySound, fe::args({ setting, 1 }));
+        arena.setDword(kSetting1ecKept, setting);
+        applySound(arena, setting, 1);
     }
     return 0;
 }
@@ -767,19 +720,19 @@ nfs::u32 frontend::options::onAudioFrame(App* app, ThreadState& ts)
 namespace
 {
 
-/* sub_437990 and the four after it: a volume slider moved, its value back to
+/* 0x437990 and the four after it: a volume slider moved, its value back to
  * 0..127, cut towards zero.  The effects' and the engine's are the race's own
  * in a race. */
-nfs::u32 onVolumeMoved(Guest& guest, ThreadState& ts, nfs::u32 item, nfs::u32* volume, nfs::u32* raceVolume)
+nfs::u32 onVolumeMoved(Arena& arena, nfs::u32 item, nfs::u32* volume, nfs::u32* raceVolume)
 {
-    nfs::Float value = readSliderValue(guest, ts, item, 0);
+    nfs::Float value = readSliderValue(arena, item, 0);
     if (raceVolume != nullptr)
     {
         value = nfs::Float(float(value));   // kept as a float first: fstp dword, fld dword
-        if (inRace(guest))
+        if (inRace(arena))
             volume = raceVolume;
     }
-    FloatMath x87(guest);
+    FloatMath x87(arena);
     *volume = nfs::u32(x87.truncated(x87.mul(value, nfs::Float(kSliderToVolume))));
     // eax as the slider's value leaves it: the slider, which its code keeps there.
     return item;
@@ -787,30 +740,29 @@ nfs::u32 onVolumeMoved(Guest& guest, ThreadState& ts, nfs::u32 item, nfs::u32* v
 
 }  // namespace
 
-/* sub_437a90, a volume slider drawn.  Selected, it plays at its volume: the
+/* 0x437a90, a volume slider drawn.  Selected, it plays at its volume: the
  * music sliders the music, the others an effect, started the first time. */
-nfs::u32 frontend::options::onVolumeSliderDraw(App* app, ThreadState& ts, u32 item, u32 selected)
+nfs::u32 frontend::options::onVolumeSliderDraw(App* app, u32 item, u32 selected)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 20);
+    Arena arena(app);
     // By address, and the slider's drawing below: the function leaves edx as these calls hand it.
-    if (fe::direct<kShownNow, frontend::loop::shownNow>(guest.app(), guest.ts(), item) == 0)
+    if (frontend::loop::shownNow(arena.app(), item) == 0)
         return 0;
     if (selected != 0)
     {
-        if (item == guest.dword(kMenuMusicSlider) || item == guest.dword(kRaceMusicSlider))
+        if (item == arena.dword(kMenuMusicSlider) || item == arena.dword(kRaceMusicSlider))
         {
-            const bool menuMusic = item == guest.dword(kMenuMusicSlider);
+            const bool menuMusic = item == arena.dword(kMenuMusicSlider);
             const nfs::u32 held = menuMusic ? kMenuMusicHeld : kRaceMusicHeld;
-            if (guest.dword(held) == 0)
+            if (arena.dword(held) == 0)
             {
-                if (!inRace(guest))
-                    stopSample(guest, ts);
-                guest.setDword(held, 1);
+                if (!inRace(arena))
+                    stopSample(arena);
+                arena.setDword(held, 1);
             }
-            if (!inRace(guest))
-                streamVolume(guest, ts, kMusicStream,
-                             menuMusic ? gameSettings(guest).menuMusicVolume : gameSettings(guest).raceMusicVolume);
+            if (!inRace(arena))
+                streamVolume(arena, kMusicStream,
+                             menuMusic ? gameSettings(arena).menuMusicVolume : gameSettings(arena).raceMusicVolume);
         }
         else
         {
@@ -827,24 +779,26 @@ nfs::u32 frontend::options::onVolumeSliderDraw(App* app, ThreadState& ts, u32 it
             };
             for (const Effect& effect : effects)
             {
-                if (item != guest.dword(effect.slider))
+                if (item != arena.dword(effect.slider))
                     continue;
-                if (guest.dword(effect.held) == 0)
+                if (arena.dword(effect.held) == 0)
                 {
-                    if (!inRace(guest))
-                        streamVolume(guest, ts, kMusicStream, gameSettings(guest).raceMusicVolume);
-                    guest.setDword(effect.held, 1);
+                    if (!inRace(arena))
+                        streamVolume(arena, kMusicStream, gameSettings(arena).raceMusicVolume);
+                    arena.setDword(effect.held, 1);
                     // The effect: bank, number, volume, pan 0 (ebx), pitch kSliderEffectPitch (pushed).
-                    if (!inRace(guest) && guest.dword(kSample) == 0)
-                        guest.setDword(kSample, nfs::u32(*fe::direct<0x4182b0, port::bankEffect>(
-                                                    app, ts, ts.sp - 8, std::int32_t(guest.dword(kEffectsBank)),
+                    if (!inRace(arena) && arena.dword(kSample) == 0)
+                        arena.setDword(kSample, nfs::u32(port::bankEffect(
+                                                    app, std::int32_t(arena.dword(kEffectsBank)),
                                                     std::int32_t(kSliderEffect),
-                                                    std::int32_t(gameSettings(guest).*effect.volume), 0u,
+                                                    std::int32_t(gameSettings(arena).*effect.volume), 0u,
                                                     kSliderEffectPitch)));
                 }
-                if (!inRace(guest) && guest.dword(kSample) != 0)
-                    fe::direct<0x4e95fc, port::setVolume>(app, ts, ts.sp - 4, guest.dword(kSample),
-                                                          std::int32_t(gameSettings(guest).*effect.volume));
+                if (!inRace(arena) && arena.dword(kSample) != 0)
+                {
+                    port::setVolume(app, arena.dword(kSample),
+                                                          std::int32_t(gameSettings(arena).*effect.volume));
+                }
                 break;
             }
         }
@@ -857,22 +811,21 @@ nfs::u32 frontend::options::onVolumeSliderDraw(App* app, ThreadState& ts, u32 it
                                     { kEngineSlider, kEngineHeld },
                                     { kSpeechSlider, kSpeechHeld } })
         {
-            if (item == guest.dword(slider.first))
+            if (item == arena.dword(slider.first))
             {
-                guest.setDword(slider.second, 0);
+                arena.setDword(slider.second, 0);
                 break;
             }
         }
     }
     // None held: the menu's music at its own volume, the effect let go.
-    if (guest.dword(kMenuMusicHeld) == 0 && guest.dword(kRaceMusicHeld) == 0 && guest.dword(kEffectsHeld) == 0
-        && guest.dword(kEngineHeld) == 0 && guest.dword(kSpeechHeld) == 0 && !inRace(guest))
+    if (arena.dword(kMenuMusicHeld) == 0 && arena.dword(kRaceMusicHeld) == 0 && arena.dword(kEffectsHeld) == 0
+        && arena.dword(kEngineHeld) == 0 && arena.dword(kSpeechHeld) == 0 && !inRace(arena))
     {
-        streamVolume(guest, ts, kMusicStream, gameSettings(guest).menuMusicVolume);
-        stopSample(guest, ts);
+        streamVolume(arena, kMusicStream, gameSettings(arena).menuMusicVolume);
+        stopSample(arena);
     }
-        return nfs::u32(*fe::direct<kSliderDraw, port::fields::sliderDrawOf>(guest.app(), guest.ts(), guest.ts().sp - 4,
-                                                                          item, selected));
+    return nfs::u32(port::fields::sliderDrawOf(arena.app(), item, selected));
 }
 
 namespace
@@ -889,7 +842,7 @@ constexpr nfs::u32 kControllerSize = 0x88;
 constexpr std::uint32_t kAxes = 8;
 constexpr std::uint8_t kHasForceFeedback = 0x08;   // in the first byte
 
-/* The players' controls (sub_4904d0): one player's 0x34 bytes at 0x6fd240,
+/* The players' controls (0x4904d0): one player's 0x34 bytes at 0x6fd240,
  * or both players' from 0x6fd20c; as the screen opens 0x68 bytes from there
  * are kept. */
 constexpr nfs::u32 kControlsKept = 0x5f3cd0;
@@ -905,17 +858,14 @@ constexpr nfs::u32 kArtFolder = 0x7a2db4;
 constexpr nfs::u32 kJoyShapes = 0x5f3d38;       // int16 each
 constexpr std::uint32_t kJoyShapeCount = 12;
 
-constexpr GuestString kControlsCancel{ 0x53778c, "cancel" };
-constexpr GuestString kJoysFile{ 0x537794, "joys.qfs" };
-constexpr GuestString kPathFormat{ 0x5377a0, "%s%s" };
-constexpr GuestString kJoyShapeFormat{ 0x5377a8, "jy%2d" };
-constexpr GuestString kForceFeedbackButton{ 0x5377b0, "CTRL1_FORCEFEED" };
-constexpr GuestString kDeadZoneButton{ 0x5377c0, "CTRL1_DEADZONE" };
-constexpr GuestString kResetButton{ 0x5377d0, "reset" };
+constexpr ArenaString kControlsCancel{ 0x53778c, "cancel" };
+constexpr ArenaString kJoysFile{ 0x537794, "joys.qfs" };
+constexpr ArenaString kPathFormat{ 0x5377a0, "%s%s" };
+constexpr ArenaString kJoyShapeFormat{ 0x5377a8, "jy%2d" };
+constexpr ArenaString kForceFeedbackButton{ 0x5377b0, "CTRL1_FORCEFEED" };
+constexpr ArenaString kDeadZoneButton{ 0x5377c0, "CTRL1_DEADZONE" };
+constexpr ArenaString kResetButton{ 0x5377d0, "reset" };
 
-constexpr nfs::u32 kControlsCancelKey = 0x43d3f0;
-constexpr nfs::u32 kResetClicked = 0x43d460;
-constexpr nfs::u32 kResetAnswered = 0x43d410;
 // The question before the reset: its line, its two buttons.
 constexpr nfs::u32 kResetLines = 0x5f3db8;
 constexpr nfs::u32 kResetButtons = 0x5f3dbc;
@@ -925,65 +875,60 @@ constexpr std::uint32_t kNo = 0xc5;
 
 }  // namespace
 
-/* sub_43d4d0, control1 as it opens: the controls kept, the controllers'
+/* 0x43d4d0, control1 as it opens: the controls kept, the controllers'
  * pictures found, force feedback and the dead zones only with a controller
  * that has them. */
-nfs::u32 frontend::options::onControlsEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onControlsEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 0x64);
+    Arena arena(app);
     if (menu == 0)
         return 0;
-    guest.setDword(kControlsCancelled, 0);
-    if (Item cancel = fe::findItem(guest, menu, kControlsCancel))
-        guest.setDword(cancel.address() + kOnKey, kControlsCancelKey);
-    const nfs::u32 controls = fe::direct<0x4904d0, controls::controlSets>(app, ts, gameSettings(guest).playMode);
-    copyBytes(guest, ts, kControlsKept, controls, kControlsBytes);
+    arena.setDword(kControlsCancelled, 0);
+    if (Item cancel = fe::findItem(arena, menu, kControlsCancel))
+        itemAt(app, cancel.address()).onKey = menu::id::controlsCancelKey;
+    const nfs::u32 controls = controls::controlSets(app, gameSettings(arena).playMode);
+    copyBytes(arena, kControlsKept, controls, kControlsBytes);
 
-    const nfs::u32 name = guest.frame();   // char[0x50]
-    const nfs::u32 art = guest.dword(kFrontendArt);
-    fe::direct<kSprintf, watcom::clib::sprintf>(guest.app(), guest.ts(), name, kPathFormat.address, guest::Words{kArtFolder, kJoysFile.address});
-    // ebx handed on as the copy's count left it; the game's code clears edx here for its loop.
-    guest.setDword(kFrontendArt,
-                   nfs::u32(*fe::direct<0x44ac90, port::buttons::shapesLoaded>(app, ts, ts.sp - 4, name,
-                                                                                 kControlsBytes)));
+    // The file's path and the shapes' names are host strings.
+    const nfs::u32 art = arena.dword(kFrontendArt);
+    const std::string path =
+        crt::host::format(arena.app(), kPathFormat.address, arena::Words{kArtFolder, kJoysFile.address});
+    arena.setDword(kFrontendArt, nfs::u32(port::buttons::host::shapesLoaded(app, path.c_str())));
     for (std::uint32_t i = 0; i < kJoyShapeCount; ++i)
     {
-        fe::direct<kSprintf, watcom::clib::sprintf>(guest.app(), guest.ts(), name, kJoyShapeFormat.address, guest::Words{i + 1});
-        if (guest.byte(name + 2) == ' ')
-            guest.setByte(name + 2, '0');
-        guest.setWord(kJoyShapes + 2 * i,
-                      std::uint16_t(*fe::direct<0x4d5db0, port::shapes::shapeNamed>(app, ts, ts.sp - 4, name)));
+        std::string name = crt::host::format(arena.app(), kJoyShapeFormat.address, arena::Words{i + 1});
+        if (name[2] == ' ')
+            name[2] = '0';
+        arena.setWord(kJoyShapes + 2 * i, std::uint16_t(port::shapes::host::shapeNamed(app, name.c_str())));
     }
-    guest.setDword(kFrontendArt, art);
+    arena.setDword(kFrontendArt, art);
 
-    Item force = fe::findItem(guest, menu, kForceFeedbackButton);
-    if ((std::uint8_t(gameSettings(guest).devices[0].kind) & kHasForceFeedback) == 0 && force)
+    Item force = fe::findItem(arena, menu, kForceFeedbackButton);
+    if ((std::uint8_t(gameSettings(arena).devices[0].kind) & kHasForceFeedback) == 0 && force)
         force.setDisabled(true);
-    Item deadZone = fe::findItem(guest, menu, kDeadZoneButton);
-    if (gameSettings(guest).devices[0].kind == 0 && deadZone)
+    Item deadZone = fe::findItem(arena, menu, kDeadZoneButton);
+    if (gameSettings(arena).devices[0].kind == 0 && deadZone)
         deadZone.setDisabled(true);
-    if (Item reset = fe::findItem(guest, menu, kResetButton))
-        reset.setOnClick(kResetClicked);
+    if (Item reset = fe::findItem(arena, menu, kResetButton))
+        reset.setOnClick(menu::id::controlsResetClicked);
     return 0;
 }
 
-/* sub_43d5f0, control1 as it closes: after Cancel the controls go back --
+/* 0x43d5f0, control1 as it closes: after Cancel the controls go back --
  * in split screen only the first player's half, as the original has it --
  * and otherwise, outside a race, they are applied. */
-nfs::u32 frontend::options::onControlsExit(App* app, ThreadState& ts)
+nfs::u32 frontend::options::onControlsExit(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16);
-    const nfs::u32 controls = fe::direct<0x4904d0, controls::controlSets>(app, ts, gameSettings(guest).playMode);
-    if (guest.dword(kControlsCancelled) != 0)
+    Arena arena(app);
+    const nfs::u32 controls = controls::controlSets(app, gameSettings(arena).playMode);
+    if (arena.dword(kControlsCancelled) != 0)
     {
-        const std::uint32_t bytes = gameSettings(guest).playMode == 1 ? kControlsBytes : kOnePlayersControls;
-        copyBytes(guest, ts, controls, kControlsKept, bytes);
+        const std::uint32_t bytes = gameSettings(arena).playMode == 1 ? kControlsBytes : kOnePlayersControls;
+        copyBytes(arena, controls, kControlsKept, bytes);
     }
-    else if (!inRace(guest))
+    else if (!inRace(arena))
     {
-        fe::direct<0x43c040, frontend::glue::noteDigitalControls>(app, ts);
+        frontend::glue::noteDigitalControls(app);
     }
     return 0;
 }
@@ -991,27 +936,26 @@ nfs::u32 frontend::options::onControlsExit(App* app, ThreadState& ts)
 namespace
 {
 
-/* sub_43d3f0 (control1's Cancel), sub_442db0 (deadzone's), sub_447b40
+/* 0x43d3f0 (control1's Cancel), 0x442db0 (deadzone's), 0x447b40
  * (force's): Enter marks the screen cancelled, or not kept; the key goes on
  * to the button. */
-nfs::u32 onCancelKey(Guest& guest, nfs::u32 item, nfs::u32 menu, std::uint16_t key, nfs::u32 flag,
+nfs::u32 onCancelKey(Arena& arena, nfs::u32 item, nfs::u32 menu, std::uint16_t key, nfs::u32 flag,
                        nfs::u32 value)
 {
     if (key == kKeyEnter)
-        guest.setDword(flag, value);
-    return passKey(guest, kButtonKey, item, menu, key);
+        arena.setDword(flag, value);
+    return passKey(arena, menu::id::buttonKey, item, menu, key);
 }
 
 }  // namespace
 
-/* sub_43d460, the reset button: a question first. */
-nfs::u32 frontend::options::onResetClicked(App* app, ThreadState& ts)
+/* 0x43d460, the reset button: a question first. */
+nfs::u32 frontend::options::onResetClicked(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16);
-    guest.setDword(kResetLines, fe::text(guest, kResetQuestion));
-    guest.setDword(kResetButtons, fe::text(guest, kYes));
-    guest.setDword(kResetButtons + 4, fe::text(guest, kNo));
+    Arena arena(app);
+    arena.setDword(kResetLines, fe::text(arena, kResetQuestion));
+    arena.setDword(kResetButtons, fe::text(arena, kYes));
+    arena.setDword(kResetButtons + 4, fe::text(arena, kNo));
     fe::Question question;
     question.lineCount = 1;
     question.lines = kResetLines;
@@ -1020,34 +964,33 @@ nfs::u32 frontend::options::onResetClicked(App* app, ThreadState& ts)
     question.buttonHelp = 0;
     question.focus = 0;
     question.column = 0;
-    question.callback = kResetAnswered;
-    fe::openQuestion(guest, question);
+    question.callback = menu::id::controlsResetAnswered;
+    fe::openQuestion(arena, question);
     return fe::kDialogHandled;
 }
 
-/* sub_43d410, the question answered: Yes puts the controls back to their
+/* 0x43d410, the question answered: Yes puts the controls back to their
  * defaults, the one player's or both. */
-nfs::u32 frontend::options::onResetAnswered(App* app, ThreadState& ts, u32 answer, u32 close)
+nfs::u32 frontend::options::onResetAnswered(App* app, u32 answer, u32 close)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    guest.setByte(close, 0);
+    Arena arena(app);
+    arena.setByte(close, 0);
     if (answer == fe::kDialogEnter)
     {
-        const std::uint32_t focus = fe::dialogFocus(guest);
+        const std::uint32_t focus = fe::dialogFocus(arena);
         if (focus == 0)
         {
-            fe::direct<0x4904f0, controls::defaultSets>(app, ts, gameSettings(guest).playMode == 1 ? 1u : 0u);
-            guest.setByte(close, 1);
+            controls::defaultSets(app, gameSettings(arena).playMode == 1 ? 1u : 0u);
+            arena.setByte(close, 1);
         }
         else if (focus == 1)
         {
-            guest.setByte(close, 1);
+            arena.setByte(close, 1);
         }
     }
     else if (answer == fe::kDialogEscape)
     {
-        guest.setByte(close, 1);
+        arena.setByte(close, 1);
     }
     return fe::kDialogHandled;
 }
@@ -1068,7 +1011,7 @@ constexpr nfs::u32 kAxisSliders = 0x558a10;     // eight items
 constexpr nfs::u32 kAxisLastEnds = 0x558a30;    // two floats each, as last applied
 constexpr nfs::u32 kControllerShown = 0x558a70;
 constexpr nfs::u32 kControllerChosen = 0x558a74;
-constexpr nfs::u32 kControllerState = 0x558a78; // what sub_4358f0 reads the controller into
+constexpr nfs::u32 kControllerState = 0x558a78; // what 0x4358f0 reads the controller into
 constexpr nfs::u32 kAxisPositions = 0x558ac8;   // ints, 0 to 65535
 // The ends as the screen opened, 64 bytes for each controller; put back as
 // it closes unless kDeadZoneKept, which Cancel's Enter clears.
@@ -1086,10 +1029,9 @@ constexpr std::uint32_t kControllerListEntries = 16;
 constexpr std::uint32_t kFirstControllerName = 0x855;
 constexpr std::uint32_t kControllerListColourValue = 0xff649dfd;
 
-// A slider laid out in a race's pause screen: x, and y by its row.
+// A slider laid out in a race's pause screen: x, and y by its row (SliderItem::row its row among the
+// shown ones, SliderItem::ownPlace 1 outside a race).
 constexpr std::uint16_t kPauseSliderX = 0xf2;
-constexpr nfs::u32 kSliderOrder = 0x40;         // int16: its row among the shown ones
-constexpr nfs::u32 kSliderOutside = 0x3d;       // byte: 1 outside a race
 
 constexpr float kHundredth = 0.01f;               // at 0x538a40 and 0x538d44
 constexpr float kHundred = 100.0f;                // at 0x538a10, 0x538ca0 and after
@@ -1097,24 +1039,18 @@ constexpr float kMinimumGap = 0.1f;               // at 0x538a14
 constexpr float kMinusMinimumGap = -0.1f;         // at 0x538a18
 constexpr float kPositionScale = 1.0f / 65536.0f; // at 0x538a1c
 
-constexpr GuestString kDeadZoneCredits{ 0x538a44, "credits" };
-constexpr GuestString kDeadZoneCancel{ 0x538a4c, "DEAD_CANCEL" };
-constexpr GuestString kAxisCodelinks[kAxes] = {
+constexpr ArenaString kDeadZoneCredits{ 0x538a44, "credits" };
+constexpr ArenaString kDeadZoneCancel{ 0x538a4c, "DEAD_CANCEL" };
+constexpr ArenaString kAxisCodelinks[kAxes] = {
     { 0x538a58, "SLDER_XAXIS" },    { 0x538a64, "SLDER_YAXIS" },    { 0x538a70, "SLDER_ZAXIS" },
     { 0x538a7c, "SLDER_ROTXAXIS" }, { 0x538a8c, "SLDER_ROTYAXIS" }, { 0x538a9c, "SLDER_ROTZAXIS" },
     { 0x538aac, "SLDER_SLIDEA" },   { 0x538abc, "SLDER_SLIDEB" },
 };
-constexpr GuestString kControllerChoice{ 0x538acc, "DZ_JOYSEL" };
+constexpr ArenaString kControllerChoice{ 0x538acc, "DZ_JOYSEL" };
 // Items the screen has and hides.
-constexpr GuestString kHiddenItems[] = {
+constexpr ArenaString kHiddenItems[] = {
     { 0x538a20, "TEST" }, { 0x538a28, "WHAT_R0" }, { 0x538a30, "WHAT_R1" }, { 0x538a38, "WHAT_R2" },
 };
-
-constexpr nfs::u32 kDeadZoneCancelKey = 0x442db0;
-constexpr nfs::u32 kChooseController = 0x443260;
-constexpr nfs::u32 kChooseControllerInRace = 0x443290;
-constexpr nfs::u32 kAxisMoved = 0x442ef0;
-constexpr nfs::u32 kAxisDraw = 0x442ff0;
 
 nfs::u32 controllerRanges(nfs::u32 controller)
 {
@@ -1123,186 +1059,182 @@ nfs::u32 controllerRanges(nfs::u32 controller)
 
 }  // namespace
 
-/* sub_43d9a0: the list, one entry for each controller there is. */
-nfs::u32 frontend::options::fillControllerList(App* app, ThreadState& ts)
+/* 0x43d9a0: the list, one entry for each controller there is. */
+nfs::u32 frontend::options::fillControllerList(App* app)
 {
-    Guest guest(app, ts);
+    Arena arena(app);
     for (std::uint32_t i = 0; i < kControllerListEntries; ++i)
     {
-        if (std::int32_t(i) < std::int32_t(gameSettings(guest).deviceCount))
+        if (std::int32_t(i) < std::int32_t(gameSettings(arena).deviceCount))
         {
-            guest.setWord(kControllerListText + 2 * i, std::uint16_t(i + kFirstControllerName));
-            guest.setWord(kControllerListShown + 2 * i, 1);
-            guest.setDword(kControllerListColour + 4 * i, kControllerListColourValue);
+            arena.setWord(kControllerListText + 2 * i, std::uint16_t(i + kFirstControllerName));
+            arena.setWord(kControllerListShown + 2 * i, 1);
+            arena.setDword(kControllerListColour + 4 * i, kControllerListColourValue);
         }
         else
         {
-            guest.setWord(kControllerListShown + 2 * i, 0);
+            arena.setWord(kControllerListShown + 2 * i, 0);
         }
     }
     return kControllerListEntries;
 }
 
-/* sub_442e60: which axis a slider is, 0 for none. */
-nfs::u32 frontend::options::axisIndex(App* app, ThreadState& ts, u32 item)
+/* 0x442e60: which axis a slider is, 0 for none. */
+nfs::u32 frontend::options::axisIndex(App* app, u32 item)
 {
-    const Guest guest(app, ts);
+    const Arena arena(app);
     for (std::uint32_t axis = 0; axis < kAxes; ++axis)
     {
-        if (item == guest.dword(kAxisSliders + 4 * axis))
+        if (item == arena.dword(kAxisSliders + 4 * axis))
             return axis;
     }
     return 0;
 }
 
-/* sub_442dd0: an axis's two ends, from a slider's (0 to 1, from the top),
+/* 0x442dd0: an axis's two ends, from a slider's (0 to 1, from the top),
  * to the controller's record in hundredths, each applied when it changed.
  * The slider's first end is the record's second. */
-nfs::u32 frontend::options::applyAxis(App* app, ThreadState& ts, float first, float second, u32 controller, u32 axis)
+nfs::u32 frontend::options::applyAxis(App* app, float first, float second, u32 controller, u32 axis)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 32);
-    FloatMath x87(guest);
+    Arena arena(app);
+    FloatMath x87(arena);
     const nfs::Float hundred = nfs::Float(kHundred);
     const nfs::Float firstScaled = x87.mul(nfs::Float(first), hundred);
     const nfs::Float secondScaled = x87.mul(hundred, nfs::Float(second));
     const std::int32_t firstEnd = x87.truncated(firstScaled);
     const std::int32_t secondEnd = x87.truncated(secondScaled);
-    const nfs::u32 ends = controllerRanges(controller) + 8 * axis;
-    nfs::u32 result = guest.dword(ends + 4);
-    if (guest.dword(ends + 4) != nfs::u32(firstEnd))
+    nfs::u32* const ends = gameSettings(arena).deviceAt(controller * kControllerSize).axisRange[axis];
+    nfs::u32 result = ends[1];
+    if (ends[1] != nfs::u32(firstEnd))
     {
-        guest.setDword(ends + 4, nfs::u32(firstEnd));
-        result = *fe::direct<0x435b40, controls::zoneSet>(app, ts, controller, axis, nfs::u32(1),
+        ends[1] = nfs::u32(firstEnd);
+        result = controls::zoneSet(app, controller, axis, nfs::u32(1),
                                                           nfs::u32(firstEnd));
     }
-    if (nfs::u32(secondEnd) != guest.dword(ends))
+    if (nfs::u32(secondEnd) != ends[0])
     {
-        guest.setDword(ends, nfs::u32(secondEnd));
-        result = *fe::direct<0x435b40, controls::zoneSet>(app, ts, controller, axis, nfs::u32(0),
+        ends[0] = nfs::u32(secondEnd);
+        result = controls::zoneSet(app, controller, axis, nfs::u32(0),
                                                           nfs::u32(secondEnd));
     }
     return result;
 }
 
-/* sub_442ef0, an axis's slider moved: its two ends kept a tenth apart, the
+/* 0x442ef0, an axis's slider moved: its two ends kept a tenth apart, the
  * one that did not move giving way, and applied. */
-nfs::u32 frontend::options::onAxisMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::onAxisMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 40);
-    const nfs::u32 onMove = guest.dword(item + kSliderOnMove);
-    const nfs::u32 axis = guest::direct<0x442e60, axisIndex>(app, ts, item);
-    const float first = float(readSliderValue(guest, ts, item, 0));
-    const float second = float(readSliderValue(guest, ts, item, 1));
+    Arena arena(app);
+    const nfs::u32 onMove = sliderAt(app, item).changed;
+    const nfs::u32 axis = frontend::options::axisIndex(app, item);
+    const float first = float(readSliderValue(arena, item, 0));
+    const float second = float(readSliderValue(arena, item, 1));
     const nfs::Float firstFromBottom = fp::sub(nfs::Float(1.0), nfs::Float(first));
     const float gap = float(fp::abs(fp::sub(firstFromBottom, nfs::Float(second))));
-    FloatMath x87(guest);
+    FloatMath x87(arena);
     if (x87.below(firstFromBottom, nfs::Float(second)) || x87.below(nfs::Float(gap), nfs::Float(kMinimumGap)))
     {
-        setSliderOnMove(guest, ts, item, 0);
+        setSliderOnMove(arena, item, 0);
         const nfs::u32 last = kAxisLastEnds + 8 * axis;
-        if (!same(guest, nfs::Float(first), nfs::Float(guest.floatAt(last))))
+        if (!same(arena, nfs::Float(first), nfs::Float(arena.floatAt(last))))
         {
             const float moved =
                 float(fp::add(fp::sub(nfs::Float(1.0), nfs::Float(second)), nfs::Float(kMinusMinimumGap)));
-            setSliderValue(guest, ts, item, moved, 0);
+            setSliderValue(arena, item, moved, 0);
         }
-        else if (!same(guest, nfs::Float(second), nfs::Float(guest.floatAt(last + 4))))
+        else if (!same(arena, nfs::Float(second), nfs::Float(arena.floatAt(last + 4))))
         {
             const float moved =
                 float(fp::add(fp::sub(nfs::Float(1.0), nfs::Float(first)), nfs::Float(kMinusMinimumGap)));
-            setSliderValue(guest, ts, item, moved, 1);
+            setSliderValue(arena, item, moved, 1);
         }
-        setSliderOnMove(guest, ts, item, onMove);
+        setSliderOnMove(arena, item, onMove);
     }
-    const float firstNow = float(readSliderValue(guest, ts, item, 0));
-    const float secondNow = float(readSliderValue(guest, ts, item, 1));
-    guest.setDword(kAxisLastEnds + 8 * axis, floatBits(firstNow));
-    guest.setDword(kAxisLastEnds + 8 * axis + 4, floatBits(secondNow));
-    return guest::direct<0x442dd0, applyAxis>(app, ts, firstNow, secondNow, guest.dword(kControllerChosen), axis);
+    const float firstNow = float(readSliderValue(arena, item, 0));
+    const float secondNow = float(readSliderValue(arena, item, 1));
+    arena.setDword(kAxisLastEnds + 8 * axis, floatBits(firstNow));
+    arena.setDword(kAxisLastEnds + 8 * axis + 4, floatBits(secondNow));
+    return frontend::options::applyAxis(app, firstNow, secondNow, arena.dword(kControllerChosen), axis);
 }
 
-/* sub_442ff0, an axis's slider drawn: its third end where the controller
+/* 0x442ff0, an axis's slider drawn: its third end where the controller
  * stands now. */
-nfs::u32 frontend::options::onAxisDraw(App* app, ThreadState& ts, u32 item, u32 selected)
+nfs::u32 frontend::options::onAxisDraw(App* app, u32 item, u32 selected)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 24);
+    Arena arena(app);
     // By address, and the slider's drawing below: the function leaves edx as these calls hand it.
-    if (fe::direct<kShownNow, frontend::loop::shownNow>(guest.app(), guest.ts(), item) == 0)
+    if (frontend::loop::shownNow(arena.app(), item) == 0)
         return 0;
-    const nfs::u32 axis = guest::direct<0x442e60, axisIndex>(app, ts, item);
-    const nfs::u32 onMove = guest.dword(item + kSliderOnMove);
-    setSliderOnMove(guest, ts, item, 0);
-    fe::direct<0x4358f0, controls::readState>(app, ts, guest.dword(kControllerChosen), kControllerState);
-    FloatMath x87(guest);
-    const nfs::Float position = x87.mul(FloatMath::integer(std::int32_t(guest.dword(kAxisPositions + 4 * axis))),
+    const nfs::u32 axis = frontend::options::axisIndex(app, item);
+    const nfs::u32 onMove = sliderAt(app, item).changed;
+    setSliderOnMove(arena, item, 0);
+    controls::readState(app, arena.dword(kControllerChosen), kControllerState);
+    FloatMath x87(arena);
+    const nfs::Float position = x87.mul(FloatMath::integer(std::int32_t(arena.dword(kAxisPositions + 4 * axis))),
                                         nfs::Float(kPositionScale));
     const float value = float(x87.sub(nfs::Float(1.0), position));
-    setSliderValue(guest, ts, item, value, 2);   // edx, onMove here, is for the next call
-    setSliderOnMove(guest, ts, item, onMove);
-        return nfs::u32(*fe::direct<kSliderDraw, port::fields::sliderDrawOf>(guest.app(), guest.ts(), guest.ts().sp - 4,
-                                                                          item, selected));
+    setSliderValue(arena, item, value, 2);
+    setSliderOnMove(arena, item, onMove);
+    return nfs::u32(port::fields::sliderDrawOf(arena.app(), item, selected));
 }
 
-/* sub_443070: a controller's axes shown, a slider for each it has, laid out
+/* 0x443070: a controller's axes shown, a slider for each it has, laid out
  * one under the other in a race's pause screen. */
-nfs::u32 frontend::options::showController(App* app, ThreadState& ts, u32 menu, u32 controller)
+nfs::u32 frontend::options::showController(App* app, u32 menu, u32 controller)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 28);
+    Arena arena(app);
     if (menu == 0)
         return 0;
-    guest.setDword(kControllerShown, controller);
-    guest.setDword(kControllerChosen, controller);
+    arena.setDword(kControllerShown, controller);
+    arena.setDword(kControllerChosen, controller);
     const nfs::u32 record = SETTINGS_ADDRESS(devices) + controller * kControllerSize;
     std::uint16_t order = 0;
-    FloatMath x87(guest);
+    FloatMath x87(arena);
     for (std::uint32_t axis = 0; axis < kAxes; ++axis)
     {
-        const nfs::u32 slider = guest.dword(kAxisSliders + 4 * axis);
+        const nfs::u32 slider = arena.dword(kAxisSliders + 4 * axis);
         if (slider == 0)
             continue;
-        if (inRace(guest))
+        menu::SliderItem& axisSlider = sliderAt(app, slider);
+        if (inRace(arena))
         {
-            guest.setWord(slider + fe::item::kX, kPauseSliderX);
-            guest.setWord(slider + fe::item::kY, guest.word(kRowY + 4 * nfs::u32(std::int32_t(std::int16_t(order)))));
-            guest.setByte(slider + kSliderOutside, 0);
+            axisSlider.x = std::int16_t(kPauseSliderX);
+            axisSlider.y = std::int16_t(arena.word(kRowY + 4 * nfs::u32(std::int32_t(std::int16_t(order)))));
+            axisSlider.ownPlace = 0;
         }
         else
         {
-            guest.setByte(slider + kSliderOutside, 1);
+            axisSlider.ownPlace = 1;
         }
-        if (record != 0 && (gameSettings(guest).deviceAt(controller * kControllerSize).axisMask & (1u << axis)) != 0)
+        if (record != 0 && (gameSettings(arena).deviceAt(controller * kControllerSize).axisMask & (1u << axis)) != 0)
         {
-            const nfs::u32* const ends = gameSettings(guest).devices[guest.dword(kControllerChosen)].axisRange[axis];
-            setSliderOnMove(guest, ts, slider, kAxisMoved);
-            guest.setDword(slider + kOnDraw, kAxisDraw);
-            Item(guest, slider).setHidden(false);
-            guest.setWord(slider + kSliderOrder, order);
+            const nfs::u32* const ends = gameSettings(arena).devices[arena.dword(kControllerChosen)].axisRange[axis];
+            setSliderOnMove(arena, slider, menu::id::axisMoved);
+            axisSlider.onDraw = menu::id::axisDraw;
+            Item(arena, slider).setHidden(false);
+            axisSlider.row = std::int16_t(order);
             // Not told of its own ends being set.
-            setSliderOnMove(guest, ts, slider, 0);
+            setSliderOnMove(arena, slider, 0);
             const float first = float(
                 x87.mul(FloatMath::integer(std::int32_t(ends[1])), nfs::Float(kHundredth)));
-            setSliderValue(guest, ts, slider, first, 0);
+            setSliderValue(arena, slider, first, 0);
             const float second =
                 float(x87.mul(FloatMath::integer(std::int32_t(ends[0])), nfs::Float(kHundredth)));
-            setSliderValue(guest, ts, slider, second, 1);   // edx, kAxisMoved here, is for the next call
+            setSliderValue(arena, slider, second, 1);
             ++order;
-            setSliderOnMove(guest, ts, slider, kAxisMoved);
+            setSliderOnMove(arena, slider, menu::id::axisMoved);
         }
         else
         {
-            setSliderOnMove(guest, ts, slider, 0);
-            guest.setDword(slider + kOnDraw, kSliderDraw);
-            Item(guest, slider).setHidden(true);
+            setSliderOnMove(arena, slider, 0);
+            axisSlider.onDraw = menu::id::sliderDraw;
+            Item(arena, slider).setHidden(true);
         }
     }
     nfs::u32 found = 0;
-    for (const GuestString& codelink : kHiddenItems)
+    for (const ArenaString& codelink : kHiddenItems)
     {
-        Item item = fe::findItem(guest, menu, codelink);
+        Item item = fe::findItem(arena, menu, codelink);
         if (item)
             item.setHidden(true);
         found = item.address();
@@ -1313,71 +1245,68 @@ nfs::u32 frontend::options::showController(App* app, ThreadState& ts, u32 menu, 
 namespace
 {
 
-/* sub_443260 (the list in the menus) and sub_443290 (the button in a race),
+/* 0x443260 (the list in the menus) and 0x443290 (the button in a race),
  * DZ_JOYSEL's key: another controller chosen, its axes shown. */
-nfs::u32 onChooseControllerKey(App* app, ThreadState& ts, Guest& guest, nfs::u32 handler, nfs::u32 item,
+nfs::u32 onChooseControllerKey(App* app, Arena& arena, nfs::u32 handler, nfs::u32 item,
                                  nfs::u32 menu, std::uint16_t key)
 {
-    const nfs::u32 result = passKey(guest, handler, item, menu, key);
-    const nfs::u32 chosen = guest.dword(kControllerChosen);
-    if (chosen != guest.dword(kControllerShown))
-        guest::direct<0x443070, frontend::options::showController>(app, ts, menu, chosen);
-    else
-        {}
+    const nfs::u32 result = passKey(arena, handler, item, menu, key);
+    const nfs::u32 chosen = arena.dword(kControllerChosen);
+    if (chosen != arena.dword(kControllerShown))
+        frontend::options::showController(app, menu, chosen);
     return result;
 }
 
 }  // namespace
 
-/* sub_4432c0, deadzone as it opens (psdeadz too): every controller's ends
+/* 0x4432c0, deadzone as it opens (psdeadz too): every controller's ends
  * kept, the sliders found, the first controller shown. */
-nfs::u32 frontend::options::onDeadZoneEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onDeadZoneEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 20);
+    Arena arena(app);
     if (menu == 0)
         return 0;
-    if (inRace(guest))
-        dimBehind(guest, ts);
-    guest::direct<0x43d9a0, fillControllerList>(app, ts);
-    greyCreditsInNetworkRace(guest, menu, kDeadZoneCredits);
-    guest.setDword(kDeadZoneKept, 1);
-    if (Item cancel = fe::findItem(guest, menu, kDeadZoneCancel))
-        guest.setDword(cancel.address() + kOnKey, kDeadZoneCancelKey);
-    for (nfs::u32 controller = 0; std::int32_t(controller) < std::int32_t(gameSettings(guest).deviceCount);
+    if (inRace(arena))
+        dimBehind(arena);
+    frontend::options::fillControllerList(app);
+    greyCreditsInNetworkRace(arena, menu, kDeadZoneCredits);
+    arena.setDword(kDeadZoneKept, 1);
+    if (Item cancel = fe::findItem(arena, menu, kDeadZoneCancel))
+        itemAt(app, cancel.address()).onKey = menu::id::deadZoneCancelKey;
+    for (nfs::u32 controller = 0; std::int32_t(controller) < std::int32_t(gameSettings(arena).deviceCount);
          ++controller)
-        copyBytes(guest, ts, kRangesKept + kRangesKeptSize * controller, controllerRanges(controller),
+        copyBytes(arena, kRangesKept + kRangesKeptSize * controller, controllerRanges(controller),
                   kRangesKeptSize);
-    fe::direct<kFillZero, ea::clearBytes>(guest.app(), guest.ts(), kDeadZoneData, kDeadZoneDataBytes);
+    ea::clearBytes(arena.app(), kDeadZoneData, kDeadZoneDataBytes);
     for (std::uint32_t axis = 0; axis < kAxes; ++axis)
-        guest.setDword(kAxisSliders + 4 * axis, fe::findItem(guest, menu, kAxisCodelinks[axis]).address());
-    guest::direct<0x443070, showController>(app, ts, menu, nfs::u32(0));
-    if (Item choice = fe::findItem(guest, menu, kControllerChoice))
-        guest.setDword(choice.address() + kOnKey, inRace(guest) ? kChooseControllerInRace : kChooseController);
+        arena.setDword(kAxisSliders + 4 * axis, fe::findItem(arena, menu, kAxisCodelinks[axis]).address());
+    frontend::options::showController(app, menu, nfs::u32(0));
+    if (Item choice = fe::findItem(arena, menu, kControllerChoice))
+        itemAt(app, choice.address()).onKey = inRace(arena) ? menu::id::deadZoneChooseKeyInRace
+                                                            : menu::id::deadZoneChooseKey;
     return 0;
 }
 
-/* sub_443430, deadzone as it closes: after Cancel every controller's ends go
+/* 0x443430, deadzone as it closes: after Cancel every controller's ends go
  * back and are applied again. */
-nfs::u32 frontend::options::onDeadZoneExit(App* app, ThreadState& ts)
+nfs::u32 frontend::options::onDeadZoneExit(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 28);
-    if (guest.dword(kDeadZoneKept) != 0)
+    Arena arena(app);
+    if (arena.dword(kDeadZoneKept) != 0)
         return 0;
-    for (nfs::u32 controller = 0; std::int32_t(controller) < std::int32_t(gameSettings(guest).deviceCount);
+    for (nfs::u32 controller = 0; std::int32_t(controller) < std::int32_t(gameSettings(arena).deviceCount);
          ++controller)
     {
         const nfs::u32 kept = kRangesKept + kRangesKeptSize * controller;
-        copyBytes(guest, ts, controllerRanges(controller), kept, kRangesKeptSize);
+        copyBytes(arena, controllerRanges(controller), kept, kRangesKeptSize);
         for (std::uint32_t axis = 0; axis < kAxes; ++axis)
         {
-            if ((gameSettings(guest).devices[controller].axisMask & (1u << axis)) == 0)
+            if ((gameSettings(arena).devices[controller].axisMask & (1u << axis)) == 0)
                 continue;
-            fe::direct<0x435b40, controls::zoneSet>(app, ts, controller, nfs::u32(axis), nfs::u32(1),
-                                                    guest.dword(kept + 8 * axis + 4));
-            fe::direct<0x435b40, controls::zoneSet>(app, ts, controller, nfs::u32(axis), nfs::u32(0),
-                                                    guest.dword(kept + 8 * axis));
+            controls::zoneSet(app, controller, nfs::u32(axis), nfs::u32(1),
+                                                    arena.dword(kept + 8 * axis + 4));
+            controls::zoneSet(app, controller, nfs::u32(axis), nfs::u32(0),
+                                                    arena.dword(kept + 8 * axis));
         }
     }
     return 0;
@@ -1407,185 +1336,178 @@ constexpr nfs::u32 kForceCancelled = 0x661210;
 constexpr nfs::u32 kEdition = 0x55eb2e;
 constexpr std::uint8_t kNoRoadGrip = 0x10;
 
-// A slider laid out in a race's pause screen.
+// A slider laid out in a race's pause screen: its x, and its title's place (SliderItem::titleX, titleY).
 constexpr std::uint16_t kPauseForceSliderX = 0x140;
-constexpr nfs::u32 kSliderLength = 0x64;        // int16
-constexpr nfs::u32 kSliderBarY = 0x66;          // int16
 constexpr std::uint16_t kPauseSliderLength = 0x40;
 constexpr std::uint8_t kStrengthBrightness = 0x7f;
 constexpr float kStrengthToBrightness = 128.0f;   // at 0x538ca4
 
-constexpr GuestString kForceCredits{ 0x538cbc, "FORCE_CREDITS" };
-constexpr GuestString kForceCodelinks[] = {
+constexpr ArenaString kForceCredits{ 0x538cbc, "FORCE_CREDITS" };
+constexpr ArenaString kForceCodelinks[] = {
     { 0x538ccc, "FORCE_STICKVOLUME" }, { 0x538ce0, "FORCE_ROADEFFECTS" }, { 0x538cf4, "FORCE_COLLISION" },
     { 0x538d04, "FORCE_ENGINE" },      { 0x538d14, "FORCE_BODYROLL" },    { 0x538d24, "FORCE_ROADGRIP" },
 };
-constexpr GuestString kForceCancel{ 0x538d34, "FORCE_CANCEL" };
-
-constexpr nfs::u32 kForceCancelKey = 0x447b40;
-constexpr nfs::u32 kStrengthMoved = 0x447b60;
-constexpr nfs::u32 kRoadEffectsMoved = 0x447c40;
-constexpr nfs::u32 kCollisionMoved = 0x447c70;
-constexpr nfs::u32 kEngineForceMoved = 0x447ca0;
-constexpr nfs::u32 kBodyRollMoved = 0x447cd0;
-constexpr nfs::u32 kRoadGripMoved = 0x447d50;
+constexpr ArenaString kForceCancel{ 0x538d34, "FORCE_CANCEL" };
 
 }  // namespace
 
-/* sub_447dd0, force as it opens (psforce too): the sliders set from the
+/* 0x447dd0, force as it opens (psforce too): the sliders set from the
  * settings, which are kept. */
-nfs::u32 frontend::options::onForceEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onForceEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 32);
+    Arena arena(app);
     if (menu == 0)
         return 0;
-    if (inRace(guest))
-        dimBehind(guest, ts);
-    fe::direct<kFillZero, ea::clearBytes>(guest.app(), guest.ts(), kForceSliders, kForceSliderBytes);
-    if (Item credits = fe::findItem(guest, menu, kForceCredits))
+    if (inRace(arena))
+        dimBehind(arena);
+    ea::clearBytes(arena.app(), kForceSliders, kForceSliderBytes);
+    if (Item credits = fe::findItem(arena, menu, kForceCredits))
     {
-        if (networkRace(guest))
+        if (networkRace(arena))
             credits.setDisabled(true);
     }
     for (std::uint32_t i = 0; i < std::size(kForceCodelinks); ++i)
-        guest.setDword(kForceSliders + 4 * i, fe::findItem(guest, menu, kForceCodelinks[i]).address());
+        arena.setDword(kForceSliders + 4 * i, fe::findItem(arena, menu, kForceCodelinks[i]).address());
 
     struct Slider
     {
         std::uint16_t row;
         nfs::u32* setting;
-        nfs::u32 moved;
+        menu::SliderMovedId moved;
     };
     const Slider sliders[] = {
-        { 0, &gameSettings(guest).devices[0].gain, kStrengthMoved },  { 2, &gameSettings(guest).forceRoad, kRoadEffectsMoved },
-        { 3, &gameSettings(guest).forceCollision, kCollisionMoved },  { 4, &gameSettings(guest).forceEngine, kEngineForceMoved },
-        { 6, &gameSettings(guest).forceBodyRoll, kBodyRollMoved },    { 7, &gameSettings(guest).forceRoadGrip, kRoadGripMoved },
+        { 0, &gameSettings(arena).devices[0].gain, menu::id::forceStrengthMoved },
+        { 2, &gameSettings(arena).forceRoad, menu::id::forceRoadEffectsMoved },
+        { 3, &gameSettings(arena).forceCollision, menu::id::forceCollisionMoved },
+        { 4, &gameSettings(arena).forceEngine, menu::id::forceEngineMoved },
+        { 6, &gameSettings(arena).forceBodyRoll, menu::id::forceBodyRollMoved },
+        { 7, &gameSettings(arena).forceRoadGrip, menu::id::forceRoadGripMoved },
     };
-    FloatMath x87(guest);
+    FloatMath x87(arena);
     for (std::uint32_t i = 0; i < std::size(sliders); ++i)
     {
         const nfs::u32 slot = kForceSliders + 4 * i;
-        const nfs::u32 slider = guest.dword(slot);
+        const nfs::u32 slider = arena.dword(slot);
         if (slider == 0)
             continue;
         const Slider& s = sliders[i];
-        if (inRace(guest))
+        menu::SliderItem& forceSlider = sliderAt(app, slider);
+        if (inRace(arena))
         {
-            const std::uint16_t y = guest.word(kRowY + 4 * s.row);
-            guest.setByte(slider + kSliderOutside, 0);
-            guest.setWord(slider + kSliderOrder, s.row);
-            guest.setWord(slider + fe::item::kX, kPauseForceSliderX);
-            guest.setWord(slider + kSliderLength, kPauseSliderLength);
-            guest.setWord(slider + fe::item::kY, y);
-            guest.setWord(slider + kSliderBarY, y);
+            const std::uint16_t y = arena.word(kRowY + 4 * s.row);
+            forceSlider.ownPlace = 0;
+            forceSlider.row = std::int16_t(s.row);
+            forceSlider.x = std::int16_t(kPauseForceSliderX);
+            forceSlider.titleX = std::int16_t(kPauseSliderLength);
+            forceSlider.y = std::int16_t(y);
+            forceSlider.titleY = std::int16_t(y);
         }
         else
         {
-            guest.setByte(slider + kSliderOutside, 1);
-            guest.setWord(slider + kSliderOrder, s.row);
+            forceSlider.ownPlace = 1;
+            forceSlider.row = std::int16_t(s.row);
         }
         // The strength is signed, the effects read as unsigned (fild qword).
         const nfs::Float setting = i == 0 ? FloatMath::integer(std::int32_t(*s.setting))
                                           : nfs::Float(double(*s.setting));
         const float value = float(x87.mul(setting, nfs::Float(kHundredth)));
-        if (s.moved == kRoadGripMoved)
+        if (s.moved == menu::id::forceRoadGripMoved)
         {
-            setSliderValue(guest, ts, guest.dword(slot), value, 0);
-            if (guest.byte(kEdition) & kNoRoadGrip)
-                Item(guest, guest.dword(slot)).setHidden(true);
+            setSliderValue(arena, arena.dword(slot), value, 0);
+            if (arena.byte(kEdition) & kNoRoadGrip)
+                Item(arena, arena.dword(slot)).setHidden(true);
             else
-                setSliderOnMove(guest, ts, guest.dword(slot), s.moved);
+                setSliderOnMove(arena, arena.dword(slot), s.moved);
         }
         else
         {
-            setSliderValue(guest, ts, guest.dword(slot), value, 0);   // edx, s.moved, is for the next call
-            setSliderOnMove(guest, ts, guest.dword(slot), s.moved);
+            setSliderValue(arena, arena.dword(slot), value, 0);
+            setSliderOnMove(arena, arena.dword(slot), s.moved);
         }
     }
 
-    if (Item cancel = fe::findItem(guest, menu, kForceCancel))
-        guest.setDword(cancel.address() + kOnKey, kForceCancelKey);
-    copyBytes(guest, ts, kForceEffectsKept, SETTINGS_ADDRESS(forceCollision), kForceEffectsBytes);
-    guest.setDword(kStrengthKept, gameSettings(guest).devices[0].gain);
-    guest.setDword(kForceCancelled, 0);
+    if (Item cancel = fe::findItem(arena, menu, kForceCancel))
+        itemAt(app, cancel.address()).onKey = menu::id::forceCancelKey;
+    copyBytes(arena, kForceEffectsKept, SETTINGS_ADDRESS(forceCollision), kForceEffectsBytes);
+    arena.setDword(kStrengthKept, gameSettings(arena).devices[0].gain);
+    arena.setDword(kForceCancelled, 0);
     return 0;
 }
 
-/* sub_4481c0, force as it closes: Cancel puts the settings back; the strength
+/* 0x4481c0, force as it closes: Cancel puts the settings back; the strength
  * is applied either way. */
-nfs::u32 frontend::options::onForceExit(App* app, ThreadState& ts)
+nfs::u32 frontend::options::onForceExit(App* app)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    if (guest.dword(kForceCancelled) == 1)
+    Arena arena(app);
+    if (arena.dword(kForceCancelled) == 1)
     {
-        copyBytes(guest, ts, SETTINGS_ADDRESS(forceCollision), kForceEffectsKept, kForceEffectsBytes);
-        gameSettings(guest).devices[0].gain = guest.dword(kStrengthKept);
+        copyBytes(arena, SETTINGS_ADDRESS(forceCollision), kForceEffectsKept, kForceEffectsBytes);
+        gameSettings(arena).devices[0].gain = arena.dword(kStrengthKept);
     }
-    fe::direct<kFillZero, ea::clearBytes>(guest.app(), guest.ts(), kForceSliders, kForceSliderBytes);
-    fe::direct<0x435df0, controls::gain>(app, ts, nfs::u32(0), gameSettings(guest).devices[0].gain);
+    ea::clearBytes(arena.app(), kForceSliders, kForceSliderBytes);
+    controls::gain(app, nfs::u32(0), gameSettings(arena).devices[0].gain);
     return 0;
 }
 
-/* sub_447b60, the strength moved: kept in hundredths, and the other sliders'
+/* 0x447b60, the strength moved: kept in hundredths, and the other sliders'
  * bars drawn the brighter for it. */
-nfs::u32 frontend::options::onStrengthMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::onStrengthMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 36);
-    const nfs::Float value = readSliderValue(guest, ts, item, 0);
-    FloatMath x87(guest);
+    Arena arena(app);
+    const nfs::Float value = readSliderValue(arena, item, 0);
+    FloatMath x87(arena);
     const nfs::Float hundredths = x87.mul(value, nfs::Float(kHundred));
     const nfs::Float scaled = x87.mul(value, nfs::Float(kStrengthToBrightness));
     const std::int32_t strength = x87.truncated(hundredths);
     const std::int32_t brightness = x87.truncated(scaled);
-    gameSettings(guest).devices[0].gain = nfs::u32(strength);
+    gameSettings(arena).devices[0].gain = nfs::u32(strength);
     const std::uint8_t colour = std::uint8_t((nfs::u32(brightness) & 0xff) + kStrengthBrightness);
-    nfs::u32 last = 0;
+    nfs::u32 slider = 0;
     for (std::uint32_t i = 1; i < std::size(kForceCodelinks); ++i)
     {
-        last = guest.dword(kForceSliders + 4 * i);
-        if (last != 0)
-            fe::direct<0x46cca0, frontend::glue::sliderSetColour>(app, ts, last, nfs::u32(colour), nfs::u32(1));
+        slider = arena.dword(kForceSliders + 4 * i);
+        if (slider != 0)
+        {
+            frontend::glue::sliderSetColour(app, slider, nfs::u32(colour), nfs::u32(1));
+        }
     }
-    return last;
+    return slider;  // the handler's answer: the last slider coloured
 }
 
 namespace
 {
 
-/* sub_447c40, sub_447c70, sub_447ca0: an effect moved, kept in hundredths. */
-nfs::u32 onForceMoved(Guest& guest, ThreadState& ts, nfs::u32 item, nfs::u32& setting)
+/* 0x447c40, 0x447c70, 0x447ca0: an effect moved, kept in hundredths. */
+nfs::u32 onForceMoved(Arena& arena, nfs::u32 item, nfs::u32& setting)
 {
-    FloatMath x87(guest);
-    const std::int32_t value = x87.truncated(x87.mul(readSliderValue(guest, ts, item, 0), nfs::Float(kHundred)));
+    FloatMath x87(arena);
+    const std::int32_t value = x87.truncated(x87.mul(readSliderValue(arena, item, 0), nfs::Float(kHundred)));
     setting = nfs::u32(value);
     return nfs::u32(value);
 }
 
-/* sub_447cd0 (body roll) and sub_447d50 (road grip): moved from 0, the other
+/* 0x447cd0 (body roll) and 0x447d50 (road grip): moved from 0, the other
  * goes to 0, its slider too. */
-nfs::u32 onExclusiveForceMoved(Guest& guest, ThreadState& ts, nfs::u32 item, nfs::u32& setting, nfs::u32& other,
+nfs::u32 onExclusiveForceMoved(Arena& arena, nfs::u32 item, nfs::u32& setting, nfs::u32& other,
                                  nfs::u32 otherSlider)
 {
-    FloatMath x87(guest);
-    const nfs::Float scaled = x87.mul(readSliderValue(guest, ts, item, 0), nfs::Float(kHundred));
-    const nfs::u32 bodyRoll = guest.dword(kBodyRollSlider);
+    FloatMath x87(arena);
+    const nfs::Float scaled = x87.mul(readSliderValue(arena, item, 0), nfs::Float(kHundred));
+    const nfs::u32 bodyRoll = arena.dword(kBodyRollSlider);
     const std::int32_t value = x87.truncated(scaled);
-    setSliderOnMove(guest, ts, bodyRoll, 0);
-    setSliderOnMove(guest, ts, guest.dword(kRoadGripSlider), 0);
+    setSliderOnMove(arena, bodyRoll, 0);
+    setSliderOnMove(arena, arena.dword(kRoadGripSlider), 0);
     if (value != 0)
     {
-        const nfs::u32 slider = guest.dword(otherSlider);
+        const nfs::u32 slider = arena.dword(otherSlider);
         setting = nfs::u32(value);
         other = 0;
-        setSliderValue(guest, ts, slider, 0.0f, 0);
+        setSliderValue(arena, slider, 0.0f, 0);
     }
-    setSliderOnMove(guest, ts, guest.dword(kRoadGripSlider), kRoadGripMoved);
-    const nfs::u32 last = guest.dword(kBodyRollSlider);
-    setSliderOnMove(guest, ts, last, kBodyRollMoved);
-    return last;   // eax as the last one's code leaves it: its slider
+    setSliderOnMove(arena, arena.dword(kRoadGripSlider), menu::id::forceRoadGripMoved);
+    const nfs::u32 slider = arena.dword(kBodyRollSlider);
+    setSliderOnMove(arena, slider, menu::id::forceBodyRollMoved);
+    return slider;   // the handler's answer: the body roll's slider
 }
 
 /* ---------------------------------------------------------------------------
@@ -1596,12 +1518,12 @@ nfs::u32 onExclusiveForceMoved(Guest& guest, ThreadState& ts, nfs::u32 item, nfs
  * screen opens. */
 constexpr nfs::u32 kGraphicsKept = 0x6627b0;
 constexpr std::uint32_t kGraphicsSettingsDwords = 16;
-// The screen modes the driver offers, listed by sub_4482c0: 0x114 bytes each.
+// The screen modes the driver offers, listed by 0x4482c0: 0x114 bytes each.
 constexpr nfs::u32 kModes = 0x661220;
 constexpr nfs::u32 kModeSize = 0x114;
 constexpr nfs::u32 kModeCount = 0x559218;
 constexpr nfs::u32 kModeHasDepthBuffer = 0x10;
-// What the display can do (byte; 1 << the driver's type, sub_4b6020): 0x06
+// What the display can do (byte; 1 << the driver's type, 0x4b6020): 0x06
 // the car's shading and the perspective.
 constexpr nfs::u32 kDisplayFlags = 0x7a3a58;
 constexpr std::uint8_t kDisplayShading = 0x06;
@@ -1609,117 +1531,113 @@ constexpr nfs::u32 kDisplayBuffering = 0x7a3a68;
 // The z buffer's items, found as advgrph opens.
 constexpr nfs::u32 kDepthBufferItem = 0x6627f0;
 constexpr nfs::u32 kDepthBufferText = 0x6627f4;
-constexpr nfs::u32 kSliderValueField = 0x54;      // float
-constexpr nfs::u32 kEffectsIntensityMoved = 0x448570;
 
-constexpr GuestString kCarShade{ 0x538d60, "CARSHADE" };
-constexpr GuestString kCarShadeText{ 0x538d6c, "CARSHADE_TEXT" };
-constexpr GuestString kGraphicsCredits{ 0x538d7c, "credits" };
-constexpr GuestString kGraphicsCancel{ 0x538d84, "CANCEL_GRAPHICS_OPTIONS" };
-constexpr GuestString kProjectedTextButton{ 0x538d9c, "PROJ_TEXT_BUTTON" };
-constexpr GuestString kProjectedTextList{ 0x538db0, "PROJ_TEXT_CASCADE" };
-constexpr GuestString kGermanOnly{ 0x538dc4, "germanonly" };
-constexpr GuestString kPerspectiveList{ 0x538dd0, "GRAPH_PERSP_CASCADE" };
-constexpr GuestString kPerspective{ 0x538de4, "GRAPH_PERSP" };
-constexpr GuestString kTrackLightingList{ 0x538df0, "GRAPH_TRACKLIGHTING_CASCADE" };
-constexpr GuestString kTrackLighting{ 0x538e0c, "GRAPH_TRACKLIGHTING" };
-constexpr GuestString kDepthBuffer{ 0x538e20, "Z_BUFFER" };
-constexpr GuestString kDepthBufferTextCodelink{ 0x538e2c, "Z_BUFFER_TEXT" };
-constexpr GuestString kEffectsIntensityCodelink{ 0x538e3c, "SFX_INTENSITY" };
-constexpr GuestString kAdvancedCancel{ 0x538e4c, "CANCEL_ADVGRAPHICS_OPTIONS" };
+constexpr ArenaString kCarShade{ 0x538d60, "CARSHADE" };
+constexpr ArenaString kCarShadeText{ 0x538d6c, "CARSHADE_TEXT" };
+constexpr ArenaString kGraphicsCredits{ 0x538d7c, "credits" };
+constexpr ArenaString kGraphicsCancel{ 0x538d84, "CANCEL_GRAPHICS_OPTIONS" };
+constexpr ArenaString kProjectedTextButton{ 0x538d9c, "PROJ_TEXT_BUTTON" };
+constexpr ArenaString kProjectedTextList{ 0x538db0, "PROJ_TEXT_CASCADE" };
+constexpr ArenaString kGermanOnly{ 0x538dc4, "germanonly" };
+constexpr ArenaString kPerspectiveList{ 0x538dd0, "GRAPH_PERSP_CASCADE" };
+constexpr ArenaString kPerspective{ 0x538de4, "GRAPH_PERSP" };
+constexpr ArenaString kTrackLightingList{ 0x538df0, "GRAPH_TRACKLIGHTING_CASCADE" };
+constexpr ArenaString kTrackLighting{ 0x538e0c, "GRAPH_TRACKLIGHTING" };
+constexpr ArenaString kDepthBuffer{ 0x538e20, "Z_BUFFER" };
+constexpr ArenaString kDepthBufferTextCodelink{ 0x538e2c, "Z_BUFFER_TEXT" };
+constexpr ArenaString kEffectsIntensityCodelink{ 0x538e3c, "SFX_INTENSITY" };
+constexpr ArenaString kAdvancedCancel{ 0x538e4c, "CANCEL_ADVGRAPHICS_OPTIONS" };
 
-bool displayShading(const Guest& guest)
+bool displayShading(const Arena& arena)
 {
-    return (guest.byte(kDisplayFlags) & kDisplayShading) != 0;
+    return (arena.byte(kDisplayFlags) & kDisplayShading) != 0;
 }
 
 }  // namespace
 
-/* sub_448440, graphics as it opens: the modes listed, the settings kept, no
+/* 0x448440, graphics as it opens: the modes listed, the settings kept, no
  * car shading where the display has none. */
-nfs::u32 frontend::options::onGraphicsEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onGraphicsEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 24);
-    fe::direct<0x4482c0, frontend::menua::listModes>(app, ts);
-    if (std::int32_t(gameSettings(guest).screenMode) >= std::int32_t(guest.dword(kModeCount)))
-        gameSettings(guest).screenMode = 0;
-    copyDwords(guest, kGraphicsKept, SETTINGS_ADDRESS(configVersion), kGraphicsSettingsDwords);
-    if (Item shade = fe::findItem(guest, menu, kCarShade))
+    Arena arena(app);
+    frontend::menulists::listModes(app);
+    if (std::int32_t(gameSettings(arena).screenMode) >= std::int32_t(arena.dword(kModeCount)))
+        gameSettings(arena).screenMode = 0;
+    copyDwords(arena, kGraphicsKept, SETTINGS_ADDRESS(configVersion), kGraphicsSettingsDwords);
+    if (Item shade = fe::findItem(arena, menu, kCarShade))
     {
-        if (displayShading(guest))
+        if (displayShading(arena))
             shade.setDisabled(true);
     }
-    if (Item text = fe::findItem(guest, menu, kCarShadeText))
+    if (Item text = fe::findItem(arena, menu, kCarShadeText))
     {
-        if (displayShading(guest))
-            greyAndHide(guest, text);
+        if (displayShading(arena))
+            greyAndHide(arena, text);
     }
-    greyCreditsInNetworkRace(guest, menu, kGraphicsCredits);
+    greyCreditsInNetworkRace(arena, menu, kGraphicsCredits);
     return 0;
 }
 
-/* sub_4484e0, graphics as it closes: Cancel puts the settings back; anything
+/* 0x4484e0, graphics as it closes: Cancel puts the settings back; anything
  * else takes the mode chosen. */
-nfs::u32 frontend::options::onGraphicsExit(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onGraphicsExit(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 20);
-    if (leftBy(guest, ts, menu, kGraphicsCancel))
+    Arena arena(app);
+    if (leftBy(arena, menu, kGraphicsCancel))
     {
-        copyDwords(guest, SETTINGS_ADDRESS(configVersion), kGraphicsKept, kGraphicsSettingsDwords);
+        copyDwords(arena, SETTINGS_ADDRESS(configVersion), kGraphicsKept, kGraphicsSettingsDwords);
         return 0;
     }
-    fe::direct<0x4482c0, frontend::menua::listModes>(app, ts);
-    const nfs::u32 chosen = kModes + kModeSize * gameSettings(guest).screenMode;
+    frontend::menulists::listModes(app);
+    const nfs::u32 chosen = kModes + kModeSize * gameSettings(arena).screenMode;
     // port: Dynamic Fullscreen kept as its marker, its width being the screen's
-    gameSettings(guest).screenWidth = dynamicFullscreenMode(guest.dword(chosen)) ? kDynamicFullscreenWidth
-                                                                                 : guest.dword(chosen + 4);
+    gameSettings(arena).screenWidth = dynamicFullscreenMode(arena.dword(chosen)) ? kDynamicFullscreenWidth
+                                                                                 : arena.dword(chosen + 4);
     return 0;
 }
 
-/* sub_448610, advgrph as it opens: what the display and the mode cannot do
+/* 0x448610, advgrph as it opens: what the display and the mode cannot do
  * greyed out. */
-nfs::u32 frontend::options::onAdvancedEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onAdvancedEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 0x12c);
-    copyDwords(guest, kGraphicsKept, SETTINGS_ADDRESS(configVersion), kGraphicsSettingsDwords);
-    const nfs::u32 mode = guest.frame();   // a mode's 0x114 bytes
-    // The game's code has the screen in eax and the credits' codelink in edx here, for its next call.
-    fe::direct<0x448330, frontend::menua::copyChosenMode>(app, ts, mode);
-    greyCreditsInNetworkRace(guest, menu, kGraphicsCredits);
-    if (Item german = fe::findItem(guest, menu, kGermanOnly))
-        german.setHidden(gameSettings(guest).language != 1);
-    if (!displayShading(guest))
+    Arena arena(app);
+    copyDwords(arena, kGraphicsKept, SETTINGS_ADDRESS(configVersion), kGraphicsSettingsDwords);
+    // The mode chosen, a copy of its 0x114 bytes (in the game's frame; a C++ array here).  The game's
+    // code has the screen in eax and the credits' codelink in edx here, for its next call.
+    frontend::menulists::ModeCopy mode{};
+    frontend::menulists::copyChosenModeTo(app, mode);
+    greyCreditsInNetworkRace(arena, menu, kGraphicsCredits);
+    if (Item german = fe::findItem(arena, menu, kGermanOnly))
+        german.setHidden(gameSettings(arena).language != 1);
+    if (!displayShading(arena))
     {
-        if (Item item = fe::findItem(guest, menu, kPerspectiveList))
-            greyAndHide(guest, item);
-        if (Item item = fe::findItem(guest, menu, kPerspective))
+        if (Item item = fe::findItem(arena, menu, kPerspectiveList))
+            greyAndHide(arena, item);
+        if (Item item = fe::findItem(arena, menu, kPerspective))
             item.setDisabled(true);
-        if (Item item = fe::findItem(guest, menu, kTrackLightingList))
-            greyAndHide(guest, item);
-        if (Item item = fe::findItem(guest, menu, kTrackLighting))
+        if (Item item = fe::findItem(arena, menu, kTrackLightingList))
+            greyAndHide(arena, item);
+        if (Item item = fe::findItem(arena, menu, kTrackLighting))
             item.setDisabled(true);
     }
-    guest.setDword(kDepthBufferItem, fe::findItem(guest, menu, kDepthBuffer).address());
-    Item text = fe::findItem(guest, menu, kDepthBufferTextCodelink);
-    guest.setDword(kDepthBufferText, text.address());
-    Item depth(guest, guest.dword(kDepthBufferItem));
+    arena.setDword(kDepthBufferItem, fe::findItem(arena, menu, kDepthBuffer).address());
+    Item text = fe::findItem(arena, menu, kDepthBufferTextCodelink);
+    arena.setDword(kDepthBufferText, text.address());
+    Item depth(arena, arena.dword(kDepthBufferItem));
     if (depth && text)
     {
-        if (guest.dword(mode + kModeHasDepthBuffer) == 0)
+        if (mode[kModeHasDepthBuffer / 4] == 0)
         {
             depth.setDisabled(true);
-            greyAndHide(guest, text);
+            greyAndHide(arena, text);
         }
         else
         {
             depth.setDisabled(false);
-            showAgain(guest, text);
+            showAgain(arena, text);
         }
     }
-    if (Item intensity = fe::findItem(guest, menu, kEffectsIntensityCodelink))
+    if (Item intensity = fe::findItem(arena, menu, kEffectsIntensityCodelink))
     {
         /* Port: the original greys the slider out unless kDisplayFlags has
          * 0x40 -- 1 << the driver's type, and 0x40 is Direct3D's.
@@ -1727,681 +1645,208 @@ nfs::u32 frontend::options::onAdvancedEnter(App* app, ThreadState& ts, u32 menu)
          * driver, so the slider is always there (the port's menu unlock change
          * does the same to the game's code; the port's alpha intensity change makes
          * the value count). */
-        guest.setFloat(intensity.address() + kSliderValueField,
-                       float(nfs::Float(gameSettings(guest).alphaIntensity)));
-        setSliderOnMove(guest, ts, intensity.address(), kEffectsIntensityMoved);
+        sliderAt(app, intensity.address()).values[0] = floatBits(float(nfs::Float(gameSettings(arena).alphaIntensity)));
+        setSliderOnMove(arena, intensity.address(), menu::id::effectsIntensityMoved);
     }
     return 0;
 }
 
-/* sub_4485a0, advgrph on every pass: projected text only with the buffering
+/* 0x4485a0, advgrph on every pass: projected text only with the buffering
  * that allows it and the setting on. */
-nfs::u32 frontend::options::onAdvancedFrame(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::onAdvancedFrame(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
+    Arena arena(app);
     auto allowed = [&]() {
-        return guest.dword(kDisplayBuffering) != 0 && gameSettings(guest).projectedText != 0;
+        return arena.dword(kDisplayBuffering) != 0 && gameSettings(arena).projectedText != 0;
     };
-    if (Item button = fe::findItem(guest, menu, kProjectedTextButton))
+    if (Item button = fe::findItem(arena, menu, kProjectedTextButton))
         button.setDisabled(!allowed());
-    if (Item list = fe::findItem(guest, menu, kProjectedTextList))
+    if (Item list = fe::findItem(arena, menu, kProjectedTextList))
     {
         if (allowed())
-            showAgain(guest, list);
+            showAgain(arena, list);
         else
-            greyAndHide(guest, list);
+            greyAndHide(arena, list);
     }
     return 0;
 }
 
-/* sub_448770, advgrph as it closes: Cancel puts the settings back. */
-nfs::u32 frontend::options::onAdvancedExit(App* app, ThreadState& ts, u32 menu)
+/* 0x448770, advgrph as it closes: Cancel puts the settings back. */
+nfs::u32 frontend::options::onAdvancedExit(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 20);
-    if (leftBy(guest, ts, menu, kAdvancedCancel))
-        copyDwords(guest, SETTINGS_ADDRESS(configVersion), kGraphicsKept, kGraphicsSettingsDwords);
+    Arena arena(app);
+    if (leftBy(arena, menu, kAdvancedCancel))
+        copyDwords(arena, SETTINGS_ADDRESS(configVersion), kGraphicsKept, kGraphicsSettingsDwords);
     return 0;
 }
 
-/* sub_448570, the effects' intensity moved, while it is shown. */
-nfs::u32 frontend::options::onEffectsIntensityMoved(App* app, ThreadState& ts, u32 item)
+/* 0x448570, the effects' intensity moved, while it is shown. */
+nfs::u32 frontend::options::onEffectsIntensityMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    if (itemShown(guest, ts, item) == 0)
+    Arena arena(app);
+    if (itemShown(arena, item) == 0)
         return 0;
-    gameSettings(guest).alphaIntensity = float(readSliderValue(guest, ts, item, 0));
+    gameSettings(arena).alphaIntensity = float(readSliderValue(arena, item, 0));
     // eax as the slider's value leaves it: the slider, which its code keeps there.
     return item;
 }
 
-namespace
-{
-
-/* ---------------------------------------------------------------------------
- * The strings each function hands to the game
- * ------------------------------------------------------------------------- */
-
-const GuestString kOptionsStrings[] = { kAudioButton, kLoadButton, kOptionsCredits };
-const GuestString kFeedEnterStrings[] = {
-    kFeedCredits,  kFeedTimeButton, kFeedTimeList,  kFeedPositionButton,
-    kFeedPositionList, kFeedSpeedButton, kFeedSpeedList,
-};
-const GuestString kFeedExitStrings[] = { kFeedCancel };
-const GuestString kKeysStrings[] = {
-    kKeysCredits,  kKeyTexts[0], kKeyTexts[1], kKeyTexts[2], kKeyTexts[3],
-    kKeyTexts[4],  kKeyTexts[5], kKeyTexts[6], kKeyTexts[7], kKeyTexts[8],
-};
-const GuestString kAudioEnterStrings[] = {
-    kAudioCredits, kMenuMusicCodelink, kRaceMusicCodelink, kEffectsCodelink, kEngineCodelink, kSpeechCodelink,
-};
-const GuestString kAudioExitStrings[] = { kAudioCancel };
-const GuestString kControlsStrings[] = {
-    kControlsCancel, kJoysFile, kPathFormat, kJoyShapeFormat, kForceFeedbackButton, kDeadZoneButton, kResetButton,
-};
-const GuestString kDeadZoneStrings[] = {
-    kDeadZoneCredits,  kDeadZoneCancel,   kAxisCodelinks[0], kAxisCodelinks[1], kAxisCodelinks[2],
-    kAxisCodelinks[3], kAxisCodelinks[4], kAxisCodelinks[5], kAxisCodelinks[6], kAxisCodelinks[7],
-    kControllerChoice,
-};
-const GuestString kShowControllerStrings[] = { kHiddenItems[0], kHiddenItems[1], kHiddenItems[2], kHiddenItems[3] };
-const GuestString kForceStrings[] = {
-    kForceCredits,      kForceCodelinks[0], kForceCodelinks[1], kForceCodelinks[2],
-    kForceCodelinks[3], kForceCodelinks[4], kForceCodelinks[5], kForceCancel,
-};
-const GuestString kGraphicsEnterStrings[] = { kCarShade, kCarShadeText, kGraphicsCredits };
-const GuestString kGraphicsExitStrings[] = { kGraphicsCancel };
-const GuestString kAdvancedEnterStrings[] = {
-    kGraphicsCredits, kGermanOnly,  kPerspectiveList, kPerspective,     kTrackLightingList,
-    kTrackLighting,   kDepthBuffer, kDepthBufferTextCodelink, kEffectsIntensityCodelink,
-};
-const GuestString kAdvancedFrameStrings[] = { kProjectedTextButton, kProjectedTextList };
-const GuestString kAdvancedExitStrings[] = { kAdvancedCancel };
-
-constexpr std::uint8_t kRestoreNone = 0;
-constexpr std::uint8_t kEcxEdx = fe::kRestoreEcx | fe::kRestoreEdx;
-constexpr std::uint8_t kAllButEbx = fe::kRestoreEcx | fe::kRestoreEdx | fe::kRestoreEsi | fe::kRestoreEdi;
-constexpr std::uint8_t kAllButEdx = fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEsi | fe::kRestoreEdi;
-
-/* A core run under the game's name, its arguments read as the game's code hands them: a screen's
- * handler the screen in eax; an item's key handler the item in eax, the screen in edx, the key in
- * bx; a slider's function the item in eax, and for a drawing one whether it is selected in edx. */
-template <typename Core>
-nfs::u32 wholeForMenu(App* app, ThreadState& ts, nfs::Args& args, fe::Site& site, Core core, nfs::u32 menu)
-{
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return core(app, ts, menu); });
-}
-
-template <typename Core>
-nfs::u32 wholeForKey(App* app, ThreadState& ts, nfs::Args& args, fe::Site& site, Core core, nfs::u32 item, nfs::u32 menu, nfs::u32 ebx)
-{
-    const std::uint16_t key = std::uint16_t(ebx);
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return core(app, ts, item, menu, key); });
-}
-
-template <typename Core>
-nfs::u32 wholeForItem(App* app, ThreadState& ts, nfs::Args& args, fe::Site& site, Core core, nfs::u32 item)
-{
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return core(app, ts, item); });
-}
-
-template <typename Core>
-nfs::u32 wholeForDraw(App* app, ThreadState& ts, nfs::Args& args, fe::Site& site, Core core, nfs::u32 item, nfs::u32 selected)
-{
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return core(app, ts, item, selected); });
-}
-
-template <typename Core>
-nfs::u32 wholeForNone(App* app, ThreadState& ts, nfs::Args& args, fe::Site& site, Core core)
-{
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return core(app, ts); });
-}
-
-}
-
-/* Each function: the game's function, what its ret pops, what its prologue
- * pushes, the strings it hands to the game and the registers it pushes. */
-
-nfs::u32 frontend::optionsOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_442aa0", 0, 0, kOptionsStrings, std::size(kOptionsStrings), kEcxEdx };
-    return wholeForMenu(app, ts, args, site, options::onOptionsEnter, args.eax);
-}
-
-nfs::u32 frontend::feedOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4374b0", 0, 0, kFeedEnterStrings, std::size(kFeedEnterStrings), kEcxEdx };
-    return wholeForMenu(app, ts, args, site, options::onFeedEnter, args.eax);
-}
-
-nfs::u32 frontend::feedOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437590", 0, 0, kFeedExitStrings, std::size(kFeedExitStrings), fe::kRestoreEdx };
-    return wholeForMenu(app, ts, args, site, options::onFeedExit, args.eax);
-}
-
-nfs::u32 frontend::feedSeparate(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437250", 0, 0, nullptr, 0,
-                          fe::kRestoreEbx | fe::kRestoreEdx | fe::kRestoreEdi };
-    return wholeForNone(app, ts, args, site, options::separateFeeds);
-}
-
 /* The feeds' keys: a button's and a list's for each, one body each (onFeedButtonKey,
  * onFeedListKey) with the feed and the other two. */
-nfs::u32 frontend::options::feedTimeButtonKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::feedTimeButtonKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16);
-    return onFeedButtonKey(guest, item, menu, key, gameSettings(guest).feedKeys[0], gameSettings(guest).feedKeys[1],
-                           gameSettings(guest).feedKeys[2]);
+    Arena arena(app);
+    return onFeedButtonKey(arena, item, menu, key, gameSettings(arena).feedKeys[0], gameSettings(arena).feedKeys[1],
+                           gameSettings(arena).feedKeys[2]);
 }
 
-nfs::u32 frontend::options::feedPositionButtonKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::feedPositionButtonKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16);
-    return onFeedButtonKey(guest, item, menu, key, gameSettings(guest).feedKeys[1], gameSettings(guest).feedKeys[0],
-                           gameSettings(guest).feedKeys[2]);
+    Arena arena(app);
+    return onFeedButtonKey(arena, item, menu, key, gameSettings(arena).feedKeys[1], gameSettings(arena).feedKeys[0],
+                           gameSettings(arena).feedKeys[2]);
 }
 
-nfs::u32 frontend::options::feedSpeedButtonKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::feedSpeedButtonKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16);
-    return onFeedButtonKey(guest, item, menu, key, gameSettings(guest).feedKeys[2], gameSettings(guest).feedKeys[0],
-                           gameSettings(guest).feedKeys[1]);
+    Arena arena(app);
+    return onFeedButtonKey(arena, item, menu, key, gameSettings(arena).feedKeys[2], gameSettings(arena).feedKeys[0],
+                           gameSettings(arena).feedKeys[1]);
 }
 
-nfs::u32 frontend::options::feedTimeListKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::feedTimeListKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    return onFeedListKey(guest, item, menu, key, gameSettings(guest).feedKeys[0], gameSettings(guest).feedKeys[1],
-                         gameSettings(guest).feedKeys[2]);
+    Arena arena(app);
+    return onFeedListKey(arena, item, menu, key, gameSettings(arena).feedKeys[0], gameSettings(arena).feedKeys[1],
+                         gameSettings(arena).feedKeys[2]);
 }
 
-nfs::u32 frontend::options::feedPositionListKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::feedPositionListKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    return onFeedListKey(guest, item, menu, key, gameSettings(guest).feedKeys[1], gameSettings(guest).feedKeys[0],
-                         gameSettings(guest).feedKeys[2]);
+    Arena arena(app);
+    return onFeedListKey(arena, item, menu, key, gameSettings(arena).feedKeys[1], gameSettings(arena).feedKeys[0],
+                         gameSettings(arena).feedKeys[2]);
 }
 
-nfs::u32 frontend::options::feedSpeedListKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::feedSpeedListKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    return onFeedListKey(guest, item, menu, key, gameSettings(guest).feedKeys[2], gameSettings(guest).feedKeys[0],
-                         gameSettings(guest).feedKeys[1]);
-}
-
-namespace
-{
-constexpr std::uint8_t kButtonKeyRestores = fe::kRestoreEcx | fe::kRestoreEsi | fe::kRestoreEdi;
-}
-
-nfs::u32 frontend::feedTimeButtonKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437300", 0, 0, nullptr, 0, kButtonKeyRestores };
-    return wholeForKey(app, ts, args, site, options::feedTimeButtonKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 frontend::feedPositionButtonKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437390", 0, 0, nullptr, 0, kButtonKeyRestores };
-    return wholeForKey(app, ts, args, site, options::feedPositionButtonKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 frontend::feedSpeedButtonKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437420", 0, 0, nullptr, 0, kButtonKeyRestores };
-    return wholeForKey(app, ts, args, site, options::feedSpeedButtonKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 frontend::feedTimeListKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437350", 0, 0, nullptr, 0, fe::kRestoreEcx };
-    return wholeForKey(app, ts, args, site, options::feedTimeListKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 frontend::feedPositionListKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4373e0", 0, 0, nullptr, 0, fe::kRestoreEcx };
-    return wholeForKey(app, ts, args, site, options::feedPositionListKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 frontend::feedSpeedListKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437470", 0, 0, nullptr, 0, fe::kRestoreEcx };
-    return wholeForKey(app, ts, args, site, options::feedSpeedListKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 frontend::audioOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437e00", 0, 0, kAudioEnterStrings, std::size(kAudioEnterStrings), kAllButEbx };
-    return wholeForMenu(app, ts, args, site, options::onAudioEnter, args.eax);
-}
-
-nfs::u32 frontend::audioOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_438070", 0, 0, kAudioExitStrings, std::size(kAudioExitStrings) };
-    return wholeForMenu(app, ts, args, site, options::onAudioExit, args.eax);
-}
-
-nfs::u32 frontend::audioOnFrame(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_438260", 0, 0, nullptr, 0 };
-    return wholeForNone(app, ts, args, site, options::onAudioFrame);
-}
-
-nfs::u32 frontend::audioVolumeDraw(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437a90", 0, 0, nullptr, 0, kAllButEdx };
-    return wholeForDraw(app, ts, args, site, options::onVolumeSliderDraw, args.eax, args.edx);
+    Arena arena(app);
+    return onFeedListKey(arena, item, menu, key, gameSettings(arena).feedKeys[2], gameSettings(arena).feedKeys[0],
+                         gameSettings(arena).feedKeys[1]);
 }
 
 /* The volume sliders' moves: one body (onVolumeMoved) with the volume each moves, and for the
  * effects and the engine the race's own. */
-nfs::u32 frontend::options::audioMenuMusicMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::audioMenuMusicMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    return onVolumeMoved(guest, ts, item, &gameSettings(guest).menuMusicVolume, nullptr);
+    Arena arena(app);
+    return onVolumeMoved(arena, item, &gameSettings(arena).menuMusicVolume, nullptr);
 }
 
-nfs::u32 frontend::options::audioRaceMusicMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::audioRaceMusicMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    return onVolumeMoved(guest, ts, item, &gameSettings(guest).raceMusicVolume, nullptr);
+    Arena arena(app);
+    return onVolumeMoved(arena, item, &gameSettings(arena).raceMusicVolume, nullptr);
 }
 
-nfs::u32 frontend::options::audioEffectsMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::audioEffectsMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    return onVolumeMoved(guest, ts, item, &gameSettings(guest).effectsVolume, &guestDword(guest, kRaceEffectsVolume));
+    Arena arena(app);
+    return onVolumeMoved(arena, item, &gameSettings(arena).effectsVolume, &arenaDword(arena, kRaceEffectsVolume));
 }
 
-nfs::u32 frontend::options::audioEngineMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::audioEngineMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    return onVolumeMoved(guest, ts, item, &gameSettings(guest).engineVolume, &guestDword(guest, kRaceEngineVolume));
+    Arena arena(app);
+    return onVolumeMoved(arena, item, &gameSettings(arena).engineVolume, &arenaDword(arena, kRaceEngineVolume));
 }
 
-nfs::u32 frontend::options::audioSpeechMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::audioSpeechMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    return onVolumeMoved(guest, ts, item, &gameSettings(guest).speechVolume, nullptr);
-}
-
-nfs::u32 frontend::audioMenuMusicMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437990", 0, 0, nullptr, 0, fe::kRestoreEdx };
-    return wholeForItem(app, ts, args, site, options::audioMenuMusicMoved, args.eax);
-}
-
-nfs::u32 frontend::audioRaceMusicMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4379b0", 0, 0, nullptr, 0, fe::kRestoreEdx };
-    return wholeForItem(app, ts, args, site, options::audioRaceMusicMoved, args.eax);
-}
-
-nfs::u32 frontend::audioEffectsMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4379d0", 0, 0, nullptr, 0, fe::kRestoreEdx };
-    return wholeForItem(app, ts, args, site, options::audioEffectsMoved, args.eax);
-}
-
-nfs::u32 frontend::audioEngineMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437a20", 0, 0, nullptr, 0, fe::kRestoreEdx };
-    return wholeForItem(app, ts, args, site, options::audioEngineMoved, args.eax);
-}
-
-nfs::u32 frontend::audioSpeechMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437a70", 0, 0, nullptr, 0, fe::kRestoreEdx };
-    return wholeForItem(app, ts, args, site, options::audioSpeechMoved, args.eax);
-}
-
-nfs::u32 frontend::graphicsOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_448440", 0, 0, kGraphicsEnterStrings, std::size(kGraphicsEnterStrings) };
-    return wholeForMenu(app, ts, args, site, options::onGraphicsEnter, args.eax);
-}
-
-nfs::u32 frontend::graphicsOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4484e0", 0, 0, kGraphicsExitStrings, std::size(kGraphicsExitStrings), kAllButEbx };
-    return wholeForMenu(app, ts, args, site, options::onGraphicsExit, args.eax);
-}
-
-nfs::u32 frontend::graphicsOnFrame(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    // sub_448430: nothing.
-    static fe::Site site{ "sub_448430", 0, 4, nullptr, 0, kRestoreNone };
-    return fe::runThunk(app, ts, args, site, [](Guest&) { return nfs::u32(0); });
-}
-
-nfs::u32 frontend::advancedOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_448610", 0, 0, kAdvancedEnterStrings, std::size(kAdvancedEnterStrings) };
-    return wholeForMenu(app, ts, args, site, options::onAdvancedEnter, args.eax);
-}
-
-nfs::u32 frontend::advancedOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_448770", 0, 0, kAdvancedExitStrings, std::size(kAdvancedExitStrings), kAllButEbx };
-    return wholeForMenu(app, ts, args, site, options::onAdvancedExit, args.eax);
-}
-
-nfs::u32 frontend::advancedOnFrame(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4485a0", 0, 0, kAdvancedFrameStrings, std::size(kAdvancedFrameStrings), kEcxEdx };
-    return wholeForMenu(app, ts, args, site, options::onAdvancedFrame, args.eax);
-}
-
-nfs::u32 frontend::advancedIntensityMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_448570", 0, 0, nullptr, 0, kEcxEdx };
-    return wholeForItem(app, ts, args, site, options::onEffectsIntensityMoved, args.eax);
+    Arena arena(app);
+    return onVolumeMoved(arena, item, &gameSettings(arena).speechVolume, nullptr);
 }
 
 /* funkeys and hardkeys as they open: one body (onKeysEnter), instruction for instruction. */
-nfs::u32 frontend::options::funkeysEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::funkeysEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    return onKeysEnter(guest, menu);
+    Arena arena(app);
+    return onKeysEnter(arena, menu);
 }
 
-nfs::u32 frontend::options::hardkeysEnter(App* app, ThreadState& ts, u32 menu)
+nfs::u32 frontend::options::hardkeysEnter(App* app, u32 menu)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    return onKeysEnter(guest, menu);
+    Arena arena(app);
+    return onKeysEnter(arena, menu);
 }
 
 /* The Cancel buttons' keys of control1, deadzone and force: one body (onCancelKey) with what Enter
  * marks. */
-nfs::u32 frontend::options::controlsCancelKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::controlsCancelKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 4);
-    return onCancelKey(guest, item, menu, key, kControlsCancelled, 1);
+    Arena arena(app);
+    return onCancelKey(arena, item, menu, key, kControlsCancelled, 1);
 }
 
-nfs::u32 frontend::options::deadZoneCancelKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::deadZoneCancelKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    return onCancelKey(guest, item, menu, key, kDeadZoneKept, 0);
+    Arena arena(app);
+    return onCancelKey(arena, item, menu, key, kDeadZoneKept, 0);
 }
 
-nfs::u32 frontend::options::forceCancelKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::forceCancelKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 4);
-    return onCancelKey(guest, item, menu, key, kForceCancelled, 1);
+    Arena arena(app);
+    return onCancelKey(arena, item, menu, key, kForceCancelled, 1);
 }
 
 /* DZ_JOYSEL's keys: one body (onChooseControllerKey) with the widget's own handler, the list's in
  * the menus, the button's in a race. */
-nfs::u32 frontend::options::deadZoneChooseKey(App* app, ThreadState& ts, u32 item, u32 menu, std::uint16_t key)
+nfs::u32 frontend::options::deadZoneChooseKey(App* app, u32 item, u32 menu, std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    return onChooseControllerKey(app, ts, guest, kListKey, item, menu, key);
+    Arena arena(app);
+    return onChooseControllerKey(app, arena, menu::id::dropListKey, item, menu, key);
 }
 
-nfs::u32 frontend::options::deadZoneChooseKeyInRace(App* app, ThreadState& ts, u32 item, u32 menu,
+nfs::u32 frontend::options::deadZoneChooseKeyInRace(App* app, u32 item, u32 menu,
                                                       std::uint16_t key)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 8);
-    return onChooseControllerKey(app, ts, guest, kButtonKey, item, menu, key);
+    Arena arena(app);
+    return onChooseControllerKey(app, arena, menu::id::buttonKey, item, menu, key);
 }
 
 /* The force effects' sliders moved: one body (onForceMoved) with the setting each moves, and for
  * body roll and road grip one (onExclusiveForceMoved) with the other's too. */
-nfs::u32 frontend::options::forceRoadEffectsMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::forceRoadEffectsMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    return onForceMoved(guest, ts, item, gameSettings(guest).forceRoad);
+    Arena arena(app);
+    return onForceMoved(arena, item, gameSettings(arena).forceRoad);
 }
 
-nfs::u32 frontend::options::forceCollisionMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::forceCollisionMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    return onForceMoved(guest, ts, item, gameSettings(guest).forceCollision);
+    Arena arena(app);
+    return onForceMoved(arena, item, gameSettings(arena).forceCollision);
 }
 
-nfs::u32 frontend::options::forceEngineMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::forceEngineMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 12);
-    return onForceMoved(guest, ts, item, gameSettings(guest).forceEngine);
+    Arena arena(app);
+    return onForceMoved(arena, item, gameSettings(arena).forceEngine);
 }
 
-nfs::u32 frontend::options::forceBodyRollMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::forceBodyRollMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16);
-    return onExclusiveForceMoved(guest, ts, item, gameSettings(guest).forceBodyRoll, gameSettings(guest).forceRoadGrip,
+    Arena arena(app);
+    return onExclusiveForceMoved(arena, item, gameSettings(arena).forceBodyRoll, gameSettings(arena).forceRoadGrip,
                                  kRoadGripSlider);
 }
 
-nfs::u32 frontend::options::forceRoadGripMoved(App* app, ThreadState& ts, u32 item)
+nfs::u32 frontend::options::forceRoadGripMoved(App* app, u32 item)
 {
-    Guest guest(app, ts);
-    const fe::Frame frame(guest, ts, 16);
-    return onExclusiveForceMoved(guest, ts, item, gameSettings(guest).forceRoadGrip, gameSettings(guest).forceBodyRoll,
+    Arena arena(app);
+    return onExclusiveForceMoved(arena, item, gameSettings(arena).forceRoadGrip, gameSettings(arena).forceBodyRoll,
                                  kBodyRollSlider);
 }
-
-/* The controls' screens, native whole, no the game's code behind them
- * (MENU_NATIVES): the function keys' and the
- * hardware keys', the controllers' (control1), their dead zones and their
- * force feedback. */
-namespace frontend
-{
-
-nfs::u32 funkeysOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_437600", 0, 0, kKeysStrings, std::size(kKeysStrings), kEcxEdx };
-    return wholeForMenu(app, ts, args, site, options::funkeysEnter, args.eax);
-}
-
-nfs::u32 funkeysOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    // sub_4377c0: nothing to undo.
-    static fe::Site site{ "sub_4377c0", 0, 4, nullptr, 0, kRestoreNone };
-    return fe::runThunk(app, ts, args, site, [](Guest&) { return nfs::u32(0); });
-}
-
-nfs::u32 hardkeysOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    // sub_4377d0: funkeys', instruction for instruction.
-    static fe::Site site{ "sub_4377d0", 0, 0, kKeysStrings, std::size(kKeysStrings), kEcxEdx };
-    return wholeForMenu(app, ts, args, site, options::hardkeysEnter, args.eax);
-}
-
-nfs::u32 controlsOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_43d4d0", 0, 0, kControlsStrings, std::size(kControlsStrings),
-                          fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEdx | fe::kRestoreEsi };
-    return wholeForMenu(app, ts, args, site, options::onControlsEnter, args.eax);
-}
-
-nfs::u32 controlsOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_43d5f0", 0, 0, nullptr, 0,
-                          fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEdx };
-    return wholeForNone(app, ts, args, site, options::onControlsExit);
-}
-
-nfs::u32 controlsCancelKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_43d3f0", 0, 0, nullptr, 0, kRestoreNone };
-    return wholeForKey(app, ts, args, site, options::controlsCancelKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 controlsResetClicked(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_43d460", 0, 0, nullptr, 0,
-                          fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEdx };
-    return wholeForNone(app, ts, args, site, options::onResetClicked);
-}
-
-nfs::u32 controlsResetAnswered(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_43d410", 0, 0, nullptr, 0, fe::kRestoreEbx | fe::kRestoreEcx };
-    const nfs::u32 answer = args.eax;
-    const nfs::u32 close = args.edx;
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return options::onResetAnswered(app, ts, answer, close); });
-}
-
-nfs::u32 deadZoneFillList(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_43d9a0", 0, 0, nullptr, 0,
-                          fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEdx };
-    return wholeForNone(app, ts, args, site, options::fillControllerList);
-}
-
-nfs::u32 deadZoneOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4432c0", 0, 0, kDeadZoneStrings, std::size(kDeadZoneStrings),
-                          fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEdx | fe::kRestoreEsi };
-    return wholeForMenu(app, ts, args, site, options::onDeadZoneEnter, args.eax);
-}
-
-nfs::u32 deadZoneOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_443430", 0, 0, nullptr, 0 };
-    return wholeForNone(app, ts, args, site, options::onDeadZoneExit);
-}
-
-nfs::u32 deadZoneCancelKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_442db0", 0, 0, nullptr, 0, fe::kRestoreEcx };
-    return wholeForKey(app, ts, args, site, options::deadZoneCancelKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 deadZoneChooseKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_443260", 0, 0, nullptr, 0, fe::kRestoreEcx };
-    return wholeForKey(app, ts, args, site, options::deadZoneChooseKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 deadZoneChooseKeyInRace(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_443290", 0, 0, nullptr, 0, fe::kRestoreEcx };
-    return wholeForKey(app, ts, args, site, options::deadZoneChooseKeyInRace, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 deadZoneShowController(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_443070", 0, 0, kShowControllerStrings, std::size(kShowControllerStrings),
-                          kAllButEdx };
-    const nfs::u32 menu = args.eax;
-    const nfs::u32 controller = args.edx;
-    return fe::runThunk(app, ts, args, site, [&](Guest&) { return options::showController(app, ts, menu, controller); });
-}
-
-nfs::u32 deadZoneAxisIndex(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_442e60", 0, 0, nullptr, 0, fe::kRestoreEdx };
-    return wholeForItem(app, ts, args, site, options::axisIndex, args.eax);
-}
-
-nfs::u32 deadZoneApplyAxis(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_442dd0", 16, 0, nullptr, 0 };
-    Guest arguments(app, ts);
-    const float first = arguments.floatAt(ts.sp + 4);
-    const float second = arguments.floatAt(ts.sp + 8);
-    const nfs::u32 controller = arguments.dword(ts.sp + 12);
-    const nfs::u32 axis = arguments.dword(ts.sp + 16);
-    return fe::runThunk(app, ts, args, site,
-                 [&](Guest&) { return options::applyAxis(app, ts, first, second, controller, axis); });
-}
-
-nfs::u32 deadZoneAxisMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_442ef0", 0, 0, nullptr, 0,
-                          fe::kRestoreEbx | fe::kRestoreEcx | fe::kRestoreEdx | fe::kRestoreEsi };
-    return wholeForItem(app, ts, args, site, options::onAxisMoved, args.eax);
-}
-
-nfs::u32 deadZoneAxisDraw(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_442ff0", 0, 0, nullptr, 0, kAllButEdx };
-    return wholeForDraw(app, ts, args, site, options::onAxisDraw, args.eax, args.edx);
-}
-
-nfs::u32 forceOnEnter(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_447dd0", 0, 0, kForceStrings, std::size(kForceStrings) };
-    return wholeForMenu(app, ts, args, site, options::onForceEnter, args.eax);
-}
-
-nfs::u32 forceOnExit(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_4481c0", 0, 0, nullptr, 0, fe::kRestoreEbx | fe::kRestoreEdx };
-    return wholeForNone(app, ts, args, site, options::onForceExit);
-}
-
-nfs::u32 forceCancelKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_447b40", 0, 0, nullptr, 0, kRestoreNone };
-    return wholeForKey(app, ts, args, site, options::forceCancelKey, args.eax, args.edx, args.ebx);
-}
-
-nfs::u32 forceStrengthMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_447b60", 0, 0, nullptr, 0 };
-    return wholeForItem(app, ts, args, site, options::onStrengthMoved, args.eax);
-}
-
-nfs::u32 forceRoadEffectsMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_447c40", 0, 0, nullptr, 0, fe::kRestoreEdx };
-    return wholeForItem(app, ts, args, site, options::forceRoadEffectsMoved, args.eax);
-}
-
-nfs::u32 forceCollisionMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_447c70", 0, 0, nullptr, 0, fe::kRestoreEdx };
-    return wholeForItem(app, ts, args, site, options::forceCollisionMoved, args.eax);
-}
-
-nfs::u32 forceEngineMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_447ca0", 0, 0, nullptr, 0, fe::kRestoreEdx };
-    return wholeForItem(app, ts, args, site, options::forceEngineMoved, args.eax);
-}
-
-nfs::u32 forceBodyRollMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_447cd0", 0, 0, nullptr, 0, kEcxEdx };
-    return wholeForItem(app, ts, args, site, options::forceBodyRollMoved, args.eax);
-}
-
-nfs::u32 forceRoadGripMoved(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    static fe::Site site{ "sub_447d50", 0, 0, nullptr, 0, kEcxEdx };
-    return wholeForItem(app, ts, args, site, options::forceRoadGripMoved, args.eax);
-}
-
-}  // namespace frontend
 
 }

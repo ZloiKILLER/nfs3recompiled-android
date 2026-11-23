@@ -10,9 +10,9 @@
  * port_sound_announcer.cpp, port_sound_copradio.cpp, port_sound_racebanks.cpp):
  * the speech's lines and the helpers the four files use.
  *
- * Their data stays at the game's addresses (port.h says why); the lines and
- * names the code builds on its stack lie on the game's stack where its frames
- * have them, so that what the callees read is the same. */
+ * Their data stays at the game's addresses (port.h says why); the names the
+ * code builds on its stack for callees that take them by address lie in the
+ * arena where its frames have them. */
 namespace nfs3hp
 {
 namespace port
@@ -21,8 +21,8 @@ namespace port
 #pragma pack(push, 1)
 
 /* A line of the speech (9 words, 0x24 bytes), as the code queues it and the
- * speech says it.  The ninth is a local the code never writes: whatever lay
- * on the stack, copied along with the rest. */
+ * speech says it.  The ninth is a local the code never writes, copied along
+ * with the rest and read by nothing. */
 struct SpeechLine
 {
     int32_t effect;
@@ -55,29 +55,6 @@ enum SpeechBank : int32_t
     kSpeechBankSpeech = 9,      // 0x571190
     kSpeechBankLines = 10,      // 0x57119c
 };
-
-/* A call of the game's code that has no typed function yet, by its address:
- * esp as the code has it at the call, the register arguments as the code
- * loads them (eax, edx, ebx and ecx in turn), the others as they are.  Its eax
- * (empty when the game stopped). */
-inline Result callAt(App* app, ThreadState& ts, u32 esp, u32 target, std::initializer_list<u32> registers)
-{
-    ts.sp = esp;
-    const std::optional<u32> eax = guest::pointerCall(app, ts, target, registers);
-    if (!eax)
-        return {};
-    return int32_t(*eax);
-}
-
-/* The same with words pushed: the register arguments `a` (0 for those not
- * given), `stack` pushed. */
-inline Result callPushing(App* app, ThreadState& ts, u32 esp, u32 target, Args a, std::initializer_list<u32> stack)
-{
-    u32 r;
-    if (!pointerGame(app, ts, esp, target, a, stack, r))
-        return {};
-    return int32_t(r);
-}
 
 /* fistp as the x87 does it in round-to-nearest-even: `value` to the nearest
  * integer, "integer indefinite" past the integer's range. */
@@ -137,27 +114,26 @@ inline u32 appendText(App* app, u32 to, u32 from)
 /* The units' folders (a name each), by the units. */
 constexpr u32 kSpeechUnitFolders[6] = {0x7a2b34, 0x7a2bb4, 0x7a2c34, 0x7a2cb4, 0x7a2d34, 0x7a2b34};
 
-/* The speech's functions other files call (port_sound_speech.cpp).  Each takes
- * esp as the game's code has it at the call's return address. */
+/* The speech's functions other files call (port_sound_speech.cpp). */
 
-// 0x4c85a0: line `line` said, or queued while the player's plays.
-Result speechLineSaid(App* app, ThreadState& ts, u32 esp, u32 line);
+// 0x4c85a0: line `l` said, or queued while the player's plays.
+int32_t lineSaid(App* app, const SpeechLine& l);
 // 0x4c8b30: player `player`'s cop radio of `kind` at `distance`.
-Result copRadioStarted(App* app, ThreadState& ts, u32 esp, int32_t player, int32_t kind, int32_t distance);
+int32_t copRadioStarted(App* app, int32_t player, int32_t kind, int32_t distance);
 // 0x4c89b0: the radio of `player`, if it is off, on.
-Result radioStarted(App* app, ThreadState& ts, u32 esp, u32 speaker, int32_t distance, int32_t pitch, u32 pan,
+int32_t radioStarted(App* app, u32 speaker, int32_t distance, int32_t pitch, u32 pan,
                     int32_t player);
-// 0x4c8f90: a line of the race voice queued, once the race is under way (else eax as it was).
-Result raceLineQueued(App* app, ThreadState& ts, u32 esp, u32 effect, u32 kind, u32 player);
+// 0x4c8f90: a line of the race voice queued, once the race is under way.
+void raceLineQueued(App* app, u32 effect, u32 kind, u32 player);
 // 0x4c9010, 0x4c9090, 0x4c91a0: the race voice's lines for an event, the gap and a lap time.
-Result raceEventLineQueued(App* app, ThreadState& ts, u32 esp, u32 player, u32 event);
-Result gapLineQueued(App* app, ThreadState& ts, u32 esp, u32 car, u32 player, u32 toSay, u32 ecx);
-Result lapTimeLineQueued(App* app, ThreadState& ts, u32 esp, u32 player, int32_t seconds);
+void raceEventLineQueued(App* app, u32 player, u32 event);
+void gapLineQueued(App* app, u32 car, u32 player, u32 toSay);
+void lapTimeLineQueued(App* app, u32 player, int32_t seconds);
 // 0x4c86d0: player `player`'s speech tick.
-Result playerSpeechTicked(App* app, ThreadState& ts, u32 esp, int32_t player);
+void playerSpeechTicked(App* app, int32_t player);
 
 // 0x412be0: the radio's line for `event`, at random among the event's own.
-Result copLineChosen(App* app, ThreadState& ts, u32 esp, int32_t event);
+int32_t copLineChosen(App* app, int32_t event);
 
 }  // namespace port
 }  // namespace nfs3hp

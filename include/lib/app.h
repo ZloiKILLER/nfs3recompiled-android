@@ -19,38 +19,10 @@ namespace nfs
 class App;
 class Mutex;
 class MemMap;
-class SettingValue;
-enum class SettingsRoot : nfs::u32;
 
-/* A function the game calls through a pointer (its tables, callbacks, threads, imports): its
- * arguments in `args` by Watcom's convention, its stack words where ts.sp points; its eax
- * returned, what else it leaves for the caller in `args`. */
-typedef nfs::u32 (*ThunkPtr)(App* application, nfs::ThreadState& ts, nfs::Args& args);
-
-struct Method
-{
-    std::string name;
-    ThunkPtr thunk = nullptr;
-
-    Method() = default;
-    Method(std::string n, ThunkPtr t) : name(std::move(n)), thunk(t) {}
-};
-
-class GenericResource
-{
-    friend class App;
-public:
-    virtual ~GenericResource();
-    nfs::u32 getResourceIndex() const;
-
-protected:
-    GenericResource();
-
-    void setResourceIndex(nfs::u32 resourceIndex);
-
-protected:
-    nfs::u32  m_resourceIndex;
-};
+/* A function of the game's the port runs on a host thread of its own (the multimedia timer's
+ * callback): handed its parameter, its result returned. */
+typedef nfs::u32 (*EntryFunction)(App* application, nfs::u32 parameter);
 
 template< typename T >
 struct MemoryAccessor
@@ -135,49 +107,51 @@ public:
 class App
 {
 public:
-    GenericResource* getResource(nfs::u32 resource);
-    void freeResource(nfs::u32 resource);
-    nfs::u32 allocateResource(GenericResource* resource);
-    nfs::u32 getAppName() const { return m_appName->getBlockStart(); }
-    nfs::u32 getAppNameW() const { return m_appNameW->getBlockStart(); }
-    nfs::u32 getEnv() const { return m_env->getBlockStart(); }
-    char* getAppNameRaw() { return &getMemory<char>(m_appName->getBlockStart()); }
-
-    /* The setting `name` under `key` of `root` (its parts split by \), with `value`: the port's
-     * table of what the game looks up (lib/settings.h). */
-    void addSetting(SettingsRoot root, const char* key, const char* name, SettingValue* value);
-
     template< typename T >
-    inline MemoryAccessor<T> getMemory(nfs::u32 address) { return MemoryAccessor<T>{m_memory + address}; }
+    inline MemoryAccessor<T> getMemory(nfs::u32 address)
+    {
+#ifdef NFS_MEMORY_CHECK
+        if (address - 0x6fbb40u < 0x20f0u)
+            settingsTouched(address);
+#endif
+        return MemoryAccessor<T>{m_memory + address};
+    }
 
-    /* Reverse of getMemory(): turn a host pointer that lives inside the guest
-     * address space back into the guest address the game itself sees.  Only
-     * used by NFS_TRACE_API logging, where knowing *which* guest buffer a
+    /* The arena's first byte, for a block reached by its own pointer (gameSettings), not by an address. */
+    inline nfs::u8* memoryBase() const { return m_memory; }
+
+#ifdef NFS_MEMORY_CHECK
+    /* A diagnostic build's: an access by address to the settings block (0x6fbb40, 0x20f0 bytes), which
+     * goes through gameSettings() or placeOf() only; each place that does it logged once. */
+    [[gnu::noinline]] static void settingsTouched(nfs::u32 address);
+#endif
+
+    /* Reverse of getMemory(): turn a host pointer that lives inside the arena
+     * address space back into the arena address the game itself sees.  Only
+     * used by NFS_TRACE_API logging, where knowing *which* arena buffer a
      * string came from is what separates "the game handed us an empty name"
      * from "our layer read the wrong place". */
-    inline nfs::u32 guestAddress(const void* pointer) const
+    inline nfs::u32 arenaAddress(const void* pointer) const
     {
         return pointer ? nfs::u32(static_cast<const nfs::u8*>(pointer) - m_memory) : 0;
     }
 
-    void registerMethod(nfs::u32 pointer, Method method);
-    /* A method registered already, put another in its place. */
-    void replaceMethod(nfs::u32 pointer, Method method);
+    /* The program's start, `function`, run on the main thread's game thread state (m_ts, thisThread):
+     * 1 MB of room in the arena for its records (arena::Locals), the context taken. */
+    typedef void (*ThreadFunction)(App* application);
+    void runThreadFunction(ThreadFunction function);
+    /* `callback` run with `parameter` on a game thread state of this host thread's own, for callbacks a
+     * host thread makes over and over (the timer's): its room for records stays mapped between calls. */
+    int runCallback(EntryFunction callback, nfs::u32 parameter);
 
-    int runThread(nfs::ThreadState& ts, nfs::u32 entryPoint, nfs::u32 parameter = 0, bool threadLock = true);
-    /* runThread for callbacks a host thread makes over and over (the timer):
-     * the guest stack and thread block stay mapped between calls. */
-    int runCallback(nfs::ThreadState& ts, nfs::u32 entryPoint, nfs::u32 parameter);
+    void lockContext();
+    void unlockContext();
 
-    void lockContext(const nfs::ThreadState& ts);
-    void unlockContext(const nfs::ThreadState& ts);
-    void unmarkContext(const nfs::ThreadState& ts);
-
-    /* Safepoints.  One guest thread runs at a time, holding the execution
+    /* Safepoints.  One arena thread runs at a time, holding the execution
      * context, and it only let go of it inside some API calls; a loop that
-     * waits for another guest thread without calling one of those -- the
+     * waits for another arena thread without calling one of those -- the
      * showcase's exit waiting for the sound thread to stop the narration
-     * (sub_4e7b28) -- could keep that thread out for good, where Windows 98
+     * (0x4e7b28) -- could keep that thread out for good, where Windows 98
      * would have taken the processor away from it at the end of its time slice.
      * Such a loop has a safepoint at its head: whether a thread is
      * waiting for the context, a load and a branch; and when one is, and has
@@ -186,7 +160,15 @@ public:
     {
         return m_contextWaiters.load(std::memory_order_relaxed) != 0;
     }
-    void yieldContext(const nfs::ThreadState& ts);
+    void yieldContext();
+    /* A loop's safepoint: the context handed over when a thread waits for it, and the thread's stop
+     * seen there (nfs::Stopped) -- a loop that waits for another thread ends when the game does. */
+    inline void safepoint()
+    {
+        if (contextWanted())
+            yieldContext();
+        nfs::stopIfAsked();
+    }
     /* While one is alive, this thread keeps the context, at its safepoints and
      * in the API calls that would let it go while they wait. */
     struct KeepContext
@@ -197,93 +179,29 @@ public:
         KeepContext& operator=(const KeepContext&) = delete;
     };
 
-    void terminate();
-
 public:
-    // Set NFS_TRACE_API=1 in the environment to log every call through a pointer by name.
-    // Compiled in unconditionally so it can be toggled without a full rebuild of
-    // the ~60 MB of the game's code that includes this header.  Read once, on
-    // first use; after that a load and a compare, since app->callAddress asks it on
-    // every call through a pointer.
+    // Set NFS_TRACE_API=1 in the environment to log the game's calls into the port's Windows layer.
+    // Read once, on first use; after that a load and a compare.
     static bool traceApi()
     {
         return (s_traceApi < 0 ? readTraceApi() : s_traceApi) != 0;
     }
 
-    /* From now on each indirect call's target into the log once per thread
-     * ([CALL]), instead of nothing or (NFS_TRACE_API) every call: what a
-     * network race runs, to compare two machines.  Starts the list over. */
-    static void traceNewCalls();
-    void traceCall(nfs::u32 address);
-
-    /* Reports an indirect call whose target is in no table.  Out of line and
-     * cold on purpose: the miss path adds no code to the callers. */
-    void reportMissingMethod(nfs::u32 address);
-
-    /* The function registered at `address`, or null.  It is on the hot path --
-     * every triangle takes at least two pointer calls, the game's pointer to the
-     * driver and the driver's import of Glide -- so it comes out of a table of
-     * pages, two loads, rather than the hash map. */
-    inline ThunkPtr thunkAt(uint32_t address) const
-    {
-        const nfs::u32 offset = address - kMethodBase;
-        if (offset < kMethodSpan)
-        {
-            const std::uint16_t* page = m_methodPages[offset >> kMethodPageBits];
-            const std::uint16_t index = page ? page[offset & kMethodPageMask] : 0;
-            if (index)
-                return m_methodList[index].thunk;
-        }
-        return thunkElsewhere(address);
-    }
-
-    /* A call through a pointer (a function pointer, a vtable, an import): the
-     * function at `address` run on `args`; its eax.  An address with nothing
-     * registered is reported once and skipped, `args` left as they were. */
-    inline nfs::u32 callAddress(uint32_t address, nfs::ThreadState& ts, nfs::Args& args)
-    {
-        const ThunkPtr thunk = thunkAt(address);
-        if (!thunk)
-        {
-            reportMissingMethod(address);
-            return args.eax;
-        }
-        if (traceApi())
-            traceCall(address);
-        return thunk(this, ts, args);
-    }
+    /* From now on the game's calls into the Windows layer logged ([API]), as NFS_TRACE_API asks:
+     * what a network race does, to compare two machines. */
+    static void traceApiOn();
 
 protected:
-    App(const char* appName, nfs::u32 baseAddress, const std::vector<Section>& sections);
+    App(nfs::u32 baseAddress, const std::vector<Section>& sections);
     ~App();
-
-    nfs::u32 allocateResourceFixed(GenericResource *resource, nfs::u32 fixedHandle);
 
 private:
     static bool readTraceApi();
-    int runOn(nfs::ThreadState& ts, const MemMap& threadStorage, const MemMap& threadStack,
-              nfs::u32 entryPoint, nfs::u32 parameter, bool threadLock);
-    /* A target outside the page table, or not in it: the map's, or null. */
-    ThunkPtr thunkElsewhere(nfs::u32 address) const;
-
-    /* Guest code, and the addresses the port gives the methods of its own
-     * libraries, lie between 0x400000 and 0xc00000: the exe from its base and
-     * the recompiled DLLs rebased after it. */
-    static constexpr nfs::u32 kMethodBase = 0x400000;
-    static constexpr nfs::u32 kMethodSpan = 0x800000;
-    static constexpr nfs::u32 kMethodPageBits = 12;
-    static constexpr nfs::u32 kMethodPageMask = (1u << kMethodPageBits) - 1;
-
     static int                              s_traceApi;
 
 private:
     nfs::u8*                              m_memory;
-    MemMap*                                 m_appName;
-    MemMap*                                 m_appNameW;
-    MemMap*                                 m_env;
-    std::map<nfs::u32, GenericResource*>  m_resources;
     Mutex*                                  m_executionContext;
-    Mutex*                                  m_resourceContext;
     /* Safepoints (contextWanted): threads blocked taking the context, since
      * when the first of them waits, and how many times it changed hands after a
      * wait -- which is how a yield knows the waiter got in. */
@@ -294,34 +212,25 @@ private:
     void acquireContext(Mutex* executionContext, nfs::u32 depth);
 
 protected:
-    std::unordered_map<nfs::u32, Method>  m_methods;
+    /* The main thread's game thread state; its stop asked is the game's end, which the timer's callbacks
+     * and a thread about to start look at. */
     nfs::ThreadState                                m_ts;
-
-private:
-    /* Every registered method once more, for app->callAddress: a page of 4096
-     * guest addresses holds, for each, the method's place in m_methodList, 0
-     * for none; a page with no method is not allocated.  Filled as methods are
-     * registered, which is all done while the application is built. */
-    std::vector<Method>                     m_methodList;
-    std::uint16_t*                          m_methodPages[kMethodSpan >> kMethodPageBits] = {};
 };
 
 class LockContext
 {
 public:
-    LockContext(App& app, const nfs::ThreadState& ts)
+    explicit LockContext(App& app)
         :   m_application(app)
-        ,   m_ts(ts)
     {
-        m_application.lockContext(ts);
+        m_application.lockContext();
     }
     ~LockContext()
     {
-        m_application.unlockContext(m_ts);
+        m_application.unlockContext();
     }
 private:
     App& m_application;
-    const nfs::ThreadState& m_ts;
 };
 
 }

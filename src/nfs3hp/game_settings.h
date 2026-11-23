@@ -6,20 +6,20 @@
 #include <cstdint>
 
 /* The game's settings, config.dat as it is in memory: 0x20f0 bytes at 0x6fbb40
- * that the game saves whole (sub_472820), loads whole (sub_472980), and copies
+ * that the game saves whole (0x472820), loads whole (0x472980), and copies
  * whole or in stretches into saves, replays and ghosts.  The block also holds
  * the race's setup and the race's cast, so not all of it is a preference.
  *
  * This is a view of the data where the game has it: code that reads it by address still
- * shares it (the network's and the replays' functions above all, sub_477fd0,
- * sub_4dece0), the game's functions get addresses in it, cars keep theirs of
+ * shares it (the network's and the replays' functions above all, 0x477fd0,
+ * 0x4dece0), the game's functions get addresses in it, cars keep theirs of
  * a RaceEntry, and the menu lists' table (0x5563e8) points at 66 fields.
  * Every read and write by native code goes through gameSettings(app), and
  * SETTINGS_ADDRESS marks the places that hand an address on or copy a stretch:
- * stage 2 (the block out of guest memory) starts from gameSettings() and those
+ * stage 2 (the block out of arena memory) starts from gameSettings() and those
  * places.
  *
- * Dwords are unsigned as the guest's memory reads are; a native that compares
+ * Dwords are unsigned as the arena's memory reads are; a native that compares
  * one as signed says so at the place.  Names are from how the natives use the
  * fields; what is not known is an unknownXXX array. */
 namespace nfs3hp
@@ -91,12 +91,12 @@ struct PlayerSettings
     nfs::u32 carClass;  // the class of the car (0x4396b0)
     nfs::u32 transmission;  // 1 automatic, 0 manual
     nfs::u32 unknown1c;  // written by the defaults only
-    nfs::u32 digital[3];  // whether steering, throttle and brake are bound to keys (sub_43c040)
+    nfs::u32 digital[3];  // whether steering, throttle and brake are bound to keys (0x43c040)
     std::uint8_t unknown2c[0x14];
     char name[0xb];
     std::uint8_t colour[4];  // the car's colour bytes
     std::uint8_t unknown4f[1];
-    float tuning[7];  // the car's tuning (sub_4dcbc0), else the defaults at 0x55d024
+    float tuning[7];  // the car's tuning (0x4dcbc0), else the defaults at 0x55d024
 };
 
 /* An entry of the race's cast, 0x6c bytes; cars keep its address at +0x220. */
@@ -139,9 +139,9 @@ struct GameSettings
 {
     nfs::u32 fileSize;  // config.dat's own size, 0x20f0: a file that does not start so is not taken
     nfs::u32 defaultsStamp[2];  // two dwords the defaults copy from 0x55e8b8
-    nfs::u32 language;  // by the language's name (sub_472250): 0 English, 1 to 5 German, French, Spanish, Italian, Swedish
+    nfs::u32 language;  // by the language's name (0x472250): 0 English, 1 to 5 German, French, Spanish, Italian, Swedish
     nfs::u32 recordsHolderKept;  // recordsHolder as the last cast or ghost set it
-    nfs::u32 installIsRemote;  // sub_4b62a0: the install is "remote": no sound, movies, modem or game of its own
+    nfs::u32 installIsRemote;  // 0x4b62a0: the install is "remote": no sound, movies, modem or game of its own
     nfs::u32 comPort;  // from 0, of four
     nfs::u32 chosenModem;
     char phoneNumber[0x1e];
@@ -149,7 +149,7 @@ struct GameSettings
     char ipxGameName[0xb];
     nfs::u32 cameraViewsChosen[4];  // the camera's four views as the menu chose them
     nfs::u32 cameraMode[2];  // the camera mode each player last had
-    nfs::u32 cameraViews[4];  // cameraViewsChosen made the race's view numbers (sub_472300)
+    nfs::u32 cameraViews[4];  // cameraViewsChosen made the race's view numbers (0x472300)
     std::uint8_t unknown090[8];  // first of the sound's sixteen dwords the options screen keeps whole
     nfs::u32 soundFlag98;  // set when musicMode is not (fitRaceSettings); default 1
     nfs::u32 soundSurround;  // the speakers
@@ -171,8 +171,8 @@ struct GameSettings
     nfs::u32 useLights;
     nfs::u32 viewDistance;  // 0 Full .. 3 Close
     nfs::u32 skyDetail;  // 1 no sky dome pieces, 2 no sky's rest
-    nfs::u32 effectsLevel;  // 0 all, 1 the major ones, 2 none; sub_4dece0 reads it
-    nfs::u32 projectedText;  // sub_4483a0/sub_448330's choice; the projected text item
+    nfs::u32 effectsLevel;  // 0 all, 1 the major ones, 2 none; 0x4dece0 reads it
+    nfs::u32 projectedText;  // 0x4483a0/0x448330's choice; the projected text item
     union
     {
         float alphaIntensity;  // the effects' intensity and the sun's glare
@@ -180,7 +180,7 @@ struct GameSettings
     };
     nfs::u32 detailFlagFc;  // one of the machine-speed tables; polygons with a texture's bit 2 are drawn when 1
     nfs::u32 viewAngle;  // 0 Normal; the port's 2 is Wide
-    nfs::u32 detailFlag104;  // set with useSpecular by sub_472d10; read in the race frame
+    nfs::u32 detailFlag104;  // set with useSpecular by 0x472d10; read in the race frame
     nfs::u32 nearPolygons;  // polygons near the eye get a kind bit, on a driver with [0x7a3a58] & 6
     nfs::u32 wideScreen;  // Wide Screen in the Graphics menu: the view between bars
     HudRecord hud[7];  // [seat * 2 + form]: three seats, racer and cop; [6] a kept copy of [0] while another car is watched
@@ -207,10 +207,10 @@ struct GameSettings
     PlayerSettings players[2];
     std::uint8_t playersDone[8];  // cleared as a series starts
     std::uint8_t unknown185c[4];
-    nfs::u32 replayMode;  // 0 a race, 1 split screen, 2 a replay (sub_4bcb00 sets it while one plays back): no ghost, no forces, no driving
+    nfs::u32 replayMode;  // 0 a race, 1 split screen, 2 a replay (0x4bcb00 sets it while one plays back): no ghost, no forces, no driving
     std::uint8_t unknown1864[4];
-    nfs::u32 unknown1868;  // written 2 by the defaults and sub_472d10; no native reads it
-    nfs::u32 lastTickRaced;  // the race tick last run past the start (sub_4c48d0), so 0: nothing to replay; cleared as the cast is built
+    nfs::u32 unknown1868;  // written 2 by the defaults and 0x472d10; no native reads it
+    nfs::u32 lastTickRaced;  // the race tick last run past the start (0x4c48d0), so 0: nothing to replay; cleared as the cast is built
     nfs::u32 playMode;  // 0 one player, 1 split screen, 2 modem, 3 serial, 4 network
     nfs::u32 raceSeed;
     nfs::u32 raceType;  // 0 a single race, 1 a tournament, 2 a knockout, 3 Hot Pursuit
@@ -449,18 +449,60 @@ static_assert(offsetof(GameSettings, trafficCount) == 0x19e8);
 static_assert(offsetof(GameSettings, entries) == 0x19ec);
 static_assert(offsetof(GameSettings, gridSlots) == 0x20ac);
 
-/* Where the block is in the guest's memory, and the one place that says so. */
+/* Where the block was in the arena's memory: its fields' old addresses are their names now (placeOf). */
 constexpr nfs::u32 kGameSettingsAddress = 0x6fbb40;
 
-inline GameSettings& gameSettings(nfs::App* app)
+/* The block, a C++ object of its own (game_settings.cpp): zero at the start, as the arena's BSS was. */
+extern GameSettings g_gameSettings;
+
+inline GameSettings& gameSettings(nfs::App*)
 {
-    return *reinterpret_cast<GameSettings*>(&app->getMemory<nfs::u8>(kGameSettingsAddress));
+    return g_gameSettings;
 }
 
-/* A field's guest address, for what cannot go through a field's value: an address
+/* Once the arena is made: its bytes where the block was filled with a pattern, so that what still reads
+ * them there shows (and, in a build with NFS_MEMORY_CHECK, watched for writes). */
+void settingsMoved(nfs::App* app);
+
+/* A field's arena address, for what cannot go through a field's value: an address
  * handed on to a game function, or a stretch of the block copied.  `field` as
  * offsetof takes it: players[1].name, hud, devices[0].gain.  A constant expression. */
 #define SETTINGS_ADDRESS(field) (::nfs3hp::kGameSettingsAddress + nfs::u32(offsetof(::nfs3hp::GameSettings, field)))
+
+/* Whether arena address `address` names a byte of the block. */
+constexpr bool inGameSettings(nfs::u32 address)
+{
+    return address - kGameSettingsAddress < nfs::u32(sizeof(GameSettings));
+}
+
+/* The byte that arena address `address` of the block names, wherever the block is kept.  The block's
+ * old addresses stay the names of its fields where the game's data holds one (the menu lists' table,
+ * a car's RaceEntry, a dialog's text) or compares one; what reads through such a name comes here. */
+inline nfs::u8* settingsByte(nfs::App* app, nfs::u32 address)
+{
+    return reinterpret_cast<nfs::u8*>(&gameSettings(app)) + (address - kGameSettingsAddress);
+}
+
+template <typename T>
+inline T& settingsAt(nfs::App* app, nfs::u32 address)
+{
+    return *reinterpret_cast<T*>(settingsByte(app, address));
+}
+
+/* The memory an arena address names: a byte of the block by its name, else the arena's.  For what
+ * holds addresses that may name the block's fields, and the helpers that copy or compare stretches
+ * (memmove, the strings): one test a call.  A single word of the block is read by its field. */
+inline char* placeOf(nfs::App* app, nfs::u32 address)
+{
+    return inGameSettings(address) ? reinterpret_cast<char*>(settingsByte(app, address))
+                                   : &app->getMemory<char>(address);
+}
+
+template <typename T>
+inline T& placeAt(nfs::App* app, nfs::u32 address)
+{
+    return *reinterpret_cast<T*>(placeOf(app, address));
+}
 
 /* A seat's HUD record by address, for what copies rectangles or hands them on. */
 constexpr nfs::u32 hudRecordAddress(nfs::u32 seat, nfs::u32 form)

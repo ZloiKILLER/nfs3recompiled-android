@@ -25,7 +25,7 @@ public:
     nfs::u32 getBlockStart() const  { return s_addressOffset + m_block * granularity(); }
     nfs::u32 getBlockSize() const   { return m_blockCount * granularity(); }
 
-    /* Allocation granularity of one guest block.  It must be at least the host
+    /* Allocation granularity of one arena block.  It must be at least the host
      * page size: mprotect() rounds to whole pages, so a smaller block would let
      * freeing one block revoke access to its live neighbours.  Android 15+ can
      * run a 16 KB page kernel, where the historical hardcoded 4096 also made
@@ -37,12 +37,16 @@ public:
     static void fini();
     static MemMap* findBlock(nfs::u32 memIndex);
 
-    /* Every range of guest addresses the game can write, as (start, size):
+    /* Every range of arena addresses the game can write, as (start, size):
      * the image's sections, then each run of allocated blocks. */
     static void usedRanges(std::vector<std::pair<nfs::u32, nfs::u32>>& ranges);
     /* The allocated block an address lies in, as (start, size); (0, 0) when
      * none does, a section's address included. */
     static std::pair<nfs::u32, nfs::u32> blockOf(nfs::u32 address);
+
+    /* Told of every block taken (taken) and given back, while set (the arena map's diagnostics,
+     * NFS_ARENA_MAP): its start and size. */
+    static inline void (*s_noted)(nfs::u32 start, nfs::u32 size, bool taken) = nullptr;
 
     static void fillDebugGraph(nfs::u16* graph);
     static void fillDebugGraph(nfs::u32* graph);

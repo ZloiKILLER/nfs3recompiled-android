@@ -20,8 +20,8 @@
  *
  * The game's state: each player's last lap (a byte), the lap's start and its
  * time, the best lap, the laps for the music (two), its intensity, its event
- * and the long wait's mark.  eax is what the code leaves in it, which the
- * rewrite follows (the tick has several ways out, and its callers see eax). */
+ * and the long wait's mark.  The tick has several ways out; its callers read
+ * no result. */
 namespace nfs3hp
 {
 namespace port
@@ -43,18 +43,10 @@ constexpr Var<uint8_t> kMusicMuted{0x552590};
 constexpr Var<int32_t> kLineStart{0x571238}, kLineEnd{0x571240};
 constexpr Var<float> kMetricScale{0x536a18}, kImperialScale{0x536a1c};
 
-// What it calls: what has no typed function yet (by address), the trace (compiled out), its fellow rewrites.
-constexpr u32 kTrace = 0x42d510, kSectionKind = 0x4211c0;
-constexpr u32 kPathControl = 0x4e705c, kPathInterrupt = 0x4e7208, kPathEvent = 0x4e70fc;
-constexpr u32 kPrepare = 0x40a330, kSettle = 0x4129b0, kPursuitSounds = 0x4188a0;
-constexpr u32 kTraceLaps = 0x5369e8, kTraceWait = 0x5369d8;
-
 /* The tick of one car: the announcer for its player, then the music. */
 struct Tick
 {
     App* app;
-    ThreadState& ts;
-    u32 sp;       // esp where the code calls from
     u32 car;
     uint8_t own;    // the car's player
     u32 side;     // the player's side in the split screen, else 0
@@ -62,11 +54,11 @@ struct Tick
     u32 pan() const { return gameSettings(app).playMode == 1 ? (side != 0 ? kSideRight : kSideLeft) : 0; }
 
     /* The race voice's line `effect` queued at full volume (kind 0), the
-     * player's side. */
-    Result say(u32 effect) const
+     * player's side.  Its delay and ninth word, which the code never writes and
+     * nothing reads (the delay only for kind 2), 0. */
+    int32_t say(u32 effect) const
     {
-        const u32 line = sp;
-        SpeechLine& l = record<SpeechLine>(app, line);
+        SpeechLine l{};
         l.volume = 0x7f;
         l.pitch = 0x40;
         l.pan = pan();
@@ -74,7 +66,7 @@ struct Tick
         l.effect = int32_t(effect);
         l.player = int32_t(side);
         l.kind = 0;
-        return speechLineSaid(app, ts, sp - 4, line);
+        return lineSaid(app, l);
     }
 };
 
@@ -89,75 +81,50 @@ int32_t scaledRevs(App* app, u32 car, float scale)
 
 }  // namespace
 
-/* 0x412d60's: car `car`'s announcer and music tick.  eax as the code leaves
- * it. */
-Result raceAnnouncerTicked(App* app, ThreadState& ts, u32 esp, u32 car)
+/* 0x412d60's: car `car`'s announcer and music tick. */
+void raceAnnouncerTicked(App* app, u32 car)
 {
-    const u32 frame = esp - 6 * 4;
-    const u32 sp = frame - 0x3c;
     const int32_t split = gameSettings(app).playMode;
     const uint8_t own = load<uint8_t>(app, car + 0x1f0);
-    const Tick t{app, ts, sp, car, own, split == 1 ? own : 0u};
+    const Tick t{app, car, own, split == 1 ? own : 0u};
     const u32 place = load<u32>(app, kRaceOrder(app, own) + 0x2bc);
     // The car's kind of driver, kept by its player.
     const u32 driver = load<u32>(app, car + 0x2c);
     kEventKind.set(app, int32_t(load<u32>(app, car + 0x1f0)), driver != 0 ? load<uint8_t>(app, driver + 3) : uint8_t(0));
-    // What has no typed function yet, by its address with the registers it takes.
-    const auto call = [&](u32 target, std::initializer_list<u32> registers) {
-        return callAt(app, ts, sp, target, registers);
-    };
-    const auto keyPressed = [&](u32 key) -> Result {
-        ts.sp = sp;
-        const u32 held = guest::direct<0x48f7b0, controls::functionKeyHeld>(app, ts, key, 1);
-        if (ts.terminate)
-            return {};
+    const auto keyPressed = [&](u32 key) -> int32_t {
+        const u32 held = controls::functionKeyHeld(app, key, 1);
         return int32_t(held);
     };
-    ts.sp = sp;
-    guest::direct<kPrepare, pursuit::tickRadioFrames>(app, ts);
-    if (ts.terminate)
-        return {};
-    ts.sp = sp;
-    guest::direct<kSettle, eaxKept>(app, ts, 0u);
-    if (ts.terminate)
-        return {};
+    pursuit::tickRadioFrames(app);
     // The keys: 0x13 the music on and off.
-    Result key = keyPressed(0x13);
-    if (!key)
-        return {};
-    if (*key != 0 && t.side == 0)
+    int32_t key = keyPressed(0x13);
+    if (key != 0 && t.side == 0)
         kMusicOn.set(app, kMusicOn(app) == 0 ? 1 : 0);
     if (gameSettings(app).raceType == 3)
     {
-        ts.sp = sp;
-        if (!guest::direct<kPursuitSounds, copBeepsTicked>(app, ts, sp - 4, t.side))
-            return {};
+        copBeepsTicked(app, t.side);
     }
     const uint8_t flags = load<uint8_t>(app, car + 0x200);
     if (split != 1 && !((flags & 1) != 0 && load<int32_t>(app, car + 0x2c4) == 3) && gameSettings(app).opponentCount != 0)
     {
         if ((flags & 0x20) == 0)
         {
-            if (!(key = keyPressed(2)))
-                return {};
-            // The gap to the leader, to be said (the code has the car in ecx).
-            if (*key != 0 && !gapLineQueued(app, ts, sp - 4, car, 0, 1, car))
-                return {};
-            if (!(key = keyPressed(3)))
-                return {};
-            if (*key != 0 && !raceEventLineQueued(app, ts, sp - 4, 0, place))
-                return {};
+            key = keyPressed(2);
+            // The gap to the leader, to be said.
+            if (key != 0)
+                gapLineQueued(app, car, 0, 1);
+            key = keyPressed(3);
+            if (key != 0)
+                raceEventLineQueued(app, 0, place);
         }
-        if (!(key = keyPressed(4)))
-            return {};
-        if (*key != 0)
+        key = keyPressed(4);
+        if (key != 0)
         {
             // The lap time: the revs' counter, unsigned, scaled for the voice's units.
             const int32_t language = gameSettings(app).hud[0].speedometerForm;
             const bool metric = language == 1 || language == 2 || (language == 0 && gameSettings(app).language == 0);
             const int32_t seconds = scaledRevs(app, car, metric ? kMetricScale(app) : kImperialScale(app));
-            if (!lapTimeLineQueued(app, ts, sp - 4, 0, seconds))
-                return {};
+            lapTimeLineQueued(app, 0, seconds);
         }
     }
     const int32_t lap = load<int32_t>(app, car + 0x204);
@@ -172,8 +139,7 @@ Result raceAnnouncerTicked(App* app, ThreadState& ts, u32 esp, u32 car)
             const int32_t time = int32_t(u32(kRaceTime(app)) - u32(kLapStart(app, own)));
             if (time < kBestLap(app) || kBestLap(app) == 0)
             {
-                if (!t.say((nextRandom(app) & 1) + 3))
-                    return {};
+                t.say((nextRandom(app) & 1) + 3);
                 const int32_t best = int32_t(u32(kRaceTime(app)) - u32(kLapStart(app, own)));
                 kBestLap.set(app, best);
                 kLapTime.set(app, own, best);
@@ -186,8 +152,7 @@ Result raceAnnouncerTicked(App* app, ThreadState& ts, u32 esp, u32 car)
             if (time < kLapTime(app, own))
             {
                 // Faster than the last lap.
-                if (!t.say(nextRandom(app) % 3))
-                    return {};
+                t.say(nextRandom(app) % 3);
                 kLapTime.set(app, own, int32_t(u32(kRaceTime(app)) - u32(kLapStart(app, own))));
             }
         }
@@ -195,9 +160,8 @@ Result raceAnnouncerTicked(App* app, ThreadState& ts, u32 esp, u32 car)
         if (lastLap != u32(lap) && lap == laps && !(gameSettings(app).networkGame != 0 && split > 1)
             && !(gameSettings(app).opponentCount == 0 && split == 0))
         {
-            const Result radioLine = copLineChosen(app, ts, sp - 4, int32_t(place));
-            if (!radioLine || !t.say(u32(*radioLine) + (t.side << 4)))
-                return {};
+            const int32_t radioLine = copLineChosen(app, int32_t(place));
+            t.say(u32(radioLine) + (t.side << 4));
         }
     }
     if (gameSettings(app).raceType != 3)
@@ -206,14 +170,12 @@ Result raceAnnouncerTicked(App* app, ThreadState& ts, u32 esp, u32 car)
         bool queued = false;
         if (laps - 1 == lap && lastLap != u32(lap))
         {
-            if (!t.say((nextRandom(app) & 1) + 5))
-                return {};
+            t.say((nextRandom(app) & 1) + 5);
             queued = true;
         }
         if (!queued && lastLap != u32(lap) && lap != 0 && laps - 1 > lap)
         {
-            if (!t.say(u32(lap) + 6))
-                return {};
+            t.say(u32(lap) + 6);
         }
     }
     // The lap kept.
@@ -226,24 +188,19 @@ Result raceAnnouncerTicked(App* app, ThreadState& ts, u32 esp, u32 car)
         kMusicLap.set(app, lap);
         kMusicLapNow.set(app, lap);
     }
-    Result ticked = playerSpeechTicked(app, ts, sp - 4, int32_t(t.side));
-    if (!ticked)
-        return {};
+    playerSpeechTicked(app, int32_t(t.side));
     // The music: player one's (in the split screen, the one ahead's).
     bool ahead = false;
-    u32 eax = u32(*ticked);
     if (split == 1)
     {
         const u32 first = kRaceOrder(app, 0), second = kRaceOrder(app, 1);
-        eax = load<u32>(app, first + 0x2bc);
         ahead = load<int32_t>(app, first + 0x2bc) >= load<int32_t>(app, second + 0x2bc);
     }
-    eax = (eax & 0xffffff00u) | (ahead ? 1u : 0u);
     if (kMusicEnabled(app) == 0 || gameSettings(app).installIsRemote != 0 || gameSettings(app).raceMusicVolume == 0 || kMusicMuted(app) != 0
         || kMusicReady(app) == 0)
-        return int32_t(eax);
-    if (split == 1 && uint8_t(eax) != uint8_t(t.side))
-        return int32_t(eax);
+        return;
+    if (split == 1 && uint8_t(ahead ? 1u : 0u) != uint8_t(t.side))
+        return;
     const u32 rival = load<u32>(app, car + 0x628);
     kMusicAhead.set(app, rival != 0 && load<int32_t>(app, rival + 0x2c) > 0 ? 1 : 0);
     // The intensity: by the laps left and the race's laps.
@@ -295,37 +252,27 @@ Result raceAnnouncerTicked(App* app, ThreadState& ts, u32 esp, u32 car)
         level = 0;
     if (level != kMusicLevel(app) && kMusicBusy(app) == -1)
     {
-        ts.sp = sp;
-        if (!guest::direct<kPathControl, stream::pathControl>(app, ts, sp - 4, int32_t(level)))
-            return {};
+        stream::pathControl(app, int32_t(level));
         kMusicLevel.set(app, level);
     }
     // The long wait (over 600): the music's event resumed once.
     // The game's trace, compiled out (its words, 0x64, 2, kTraceWait and the wait at +0x8a0, the caller's to
     // push): nothing.
-    ts.sp = sp;
-    guest::direct<kTrace, ea::traceOff>(app, ts);
-    if (ts.terminate)
-        return {};
+    ea::traceOff(app);
     if (load<int32_t>(app, car + 0x8a0) > 0x258 && kWaitMark(app) == 0)
     {
         kWaitMark.set(app, 1);
-        ts.sp = sp;
-        if (!guest::direct<kPathInterrupt, stream::pathEventInterrupt>(app, ts, sp - 4, 0))
-            return {};
+        stream::pathEventInterrupt(app, 0);
         const u32 event = kMusicBusy(app) != -1 ? 1u : u32(kMusicEvent(app));
-        ts.sp = sp;
-        if (!guest::direct<kPathEvent, stream::pathEvent>(app, ts, sp - 4, int32_t(event), 0))
-            return {};
+        stream::pathEvent(app, int32_t(event), 0);
     }
     else if (load<int32_t>(app, car + 0x8a0) == 0 && kWaitMark(app) != 0)
         kWaitMark.set(app, 0);
     // The section's event.
-    ts.sp = sp;
-    eax = guest::direct<kSectionKind, trackdata::trackKindUnderCar>(app, ts, car);
-    const uint8_t event = uint8_t(eax), was = kMusicEvent(app);
+    const u32 sectionKind = trackdata::trackKindUnderCar(app, car);
+    const uint8_t event = uint8_t(sectionKind), was = kMusicEvent(app);
     if (event == was)
-        return int32_t(eax);
+        return;
     if (kRaceClock(app) > 0x258)
     {
         const u32 backwards = load<u32>(app, car + 0x998);
@@ -333,19 +280,12 @@ Result raceAnnouncerTicked(App* app, ThreadState& ts, u32 esp, u32 car)
         if (backwards == 0)
         {
             if (u32(was) == kLineStart(app))
-            {
-                eax &= 0xff;
-                over = eax == u32(kLineEnd(app));
-            }
+                over = u32(event) == u32(kLineEnd(app));
         }
         if (!over && backwards != 0)
         {
-            eax = u32(kMusicEvent(app));
-            if (eax == u32(kLineEnd(app)))
-            {
-                eax = event;
-                over = eax == u32(kLineStart(app));
-            }
+            if (u32(kMusicEvent(app)) == u32(kLineEnd(app)))
+                over = u32(event) == u32(kLineStart(app));
         }
         if (over)
         {
@@ -358,27 +298,15 @@ Result raceAnnouncerTicked(App* app, ThreadState& ts, u32 esp, u32 car)
                 kMusicLap.set(app, 0);
             if (laps == kMusicLap(app))
                 kMusicLap.set(app, laps - 1);
-            eax = u32(kMusicLapNow(app));
             // The trace, compiled out (its words 0x64, 1, kTraceLaps and the laps): nothing.
-            ts.sp = sp;
-            guest::direct<kTrace, ea::traceOff>(app, ts);
-            if (ts.terminate)
-                return {};
+            ea::traceOff(app);
         }
     }
     const int32_t busy = kMusicBusy(app);
     kMusicEvent.set(app, event);
     if (busy != -1)
-        return int32_t(eax);
-    ts.sp = sp;
-    return guest::direct<kPathEvent, stream::pathEvent>(app, ts, sp - 4, int32_t(event), 0);
-}
-
-/* 0x412d60: car eax's announcer and music tick. */
-nfs::u32 raceAnnouncer(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, raceAnnouncerTicked(app, ts, e.esp, e.eax));
+        return;
+    stream::pathEvent(app, int32_t(event), 0);
 }
 
 }  // namespace port

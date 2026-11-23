@@ -62,10 +62,8 @@
  <string name="orientation_auto">Αυτόματη περιστροφή — και οι δύο φορές</string>
  <string name="orientation_landscape">Σταθερά — οριζόντια</string>
  <string name="orientation_landscape_reverse">Σταθερά — οριζόντια, ανάποδα</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Ρυθμός καρέ</string>
- <string name="fps_error">Δώσε ακέραιο από 1 έως 240</string>
+ <string name="fps_normal">Κανονική</string>
  <string name="save">Αποθήκευση</string>
  <string name="settings_saved">Οι ρυθμίσεις αποθηκεύτηκαν</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Δοκίμασε τον χειρισμό</string>
  <string name="touch_dim_label">Απόκρυψη κουμπιών</string>
  <string name="touch_edge_label">Απόσταση από τα άκρα</string>
+ <string name="touch_notch_safe">Ζώνη ασφαλείας εγκοπής</string>
+ <string name="touch_notch_safe_note">Κρατά τα κουμπιά μακριά από την εγκοπή της κάμερας. Ανενεργό: μπορούν να φτάσουν ως την άκρη της οθόνης. Ισχύει από την επόμενη εκκίνηση του παιχνιδιού.</string>
  <string name="touch_dim_note">Ξεκινά όταν σηκωθούν όλα τα δάχτυλα. Τα κρυμμένα κουμπιά αποκρίνονται αμέσως.</string>
  <string name="editor_drag_title">Σύρε τα κουμπιά</string>
  <string name="editor_resize_hint">Διάλεξε για αλλαγή μεγέθους</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">Το χειριστήριο 1 αποδίδει τα εφέ του παιχνιδιού όπως είναι. Η έντασή τους ρυθμίζεται στο παιχνίδι: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Ευθυγράμμιση στο πλέγμα</string>
  <string name="fps_unlimited">Χωρίς όριο</string>
+ <string name="game_running_title">Το παιχνίδι τρέχει</string>
+ <string name="game_running_text">Κρατά τον αγώνα ενεργό όσο το παιχνίδι είναι στο παρασκήνιο.</string>
 </resources>

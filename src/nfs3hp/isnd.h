@@ -10,7 +10,7 @@
  * port_snd_isnd.cpp (the rest).
  *
  * eacsnd's start
- * (sub_a33150) tries 22050 first, then 16000, 32000, 44100 and 11025, and so
+ * (0xa33150) tries 22050 first, then 16000, 32000, 44100 and 11025, and so
  * does the port.
  *
  * The exports, their address in eacsnd and the argument bytes:
@@ -32,7 +32,7 @@
  *   iSNDdirectplay3d        @28 0xa34014  slot, buffer, looping, rate, volume, two position words
  *   iSNDdirectstopbuf       @4  0xa341b0  buffer
  *
- * The 3D buffers are never made: in eacsnd only its start (sub_a33150) sets
+ * The 3D buffers are never made: in eacsnd only its start (0xa33150) sets
  * kDirectSoundMade and kIs3d, and the port's start is native_sound.cpp's,
  * which sets neither.  So the 3D functions always
  * take eacsnd's way without DirectSound: they keep what they are given, and
@@ -41,7 +41,7 @@
  *
  * The game keeps a pointer to each export but the first two at 0x9ef61c on
  * (kDirect*, kExports below); native code calls them through it,
- * guest::sound (isnd_calls.h). */
+ * arena::sound (isnd_calls.h). */
 
 #include <game_types.h>
 

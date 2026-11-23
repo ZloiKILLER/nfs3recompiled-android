@@ -6,23 +6,25 @@
 #include "native_controls_race.h"
 #include "native_ea_files.h"
 #include "native_ea_memory.h"
-#include "native_frontend_loopb.h"
-#include "native_frontend_menue.h"
-#include "native_frontend_sima.h"
-#include "native_frontend_simb.h"
-#include "native_frontend_simd.h"
+#include "native_frontend_raceloop.h"
+#include "native_frontend_menuwidgets.h"
+#include "native_frontend_simopponents.h"
+#include "native_frontend_simroad.h"
+#include "native_frontend_simcameras.h"
 #include "native_game.h"
 #include "native_graphics.h"
 #include "native_handling.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "native_raceload.h"
 #include "native_racestart.h"
 #include "native_track.h"
 #include "native_trackdata.h"
 #include "native_vertices.h"
-#include "native_watcom.h"
-#include "thrash_calls.h"
+#include "crt.h"
+#include "port_thrash.h"
 #include "native_render.h"
+
+#include <SDL3/SDL.h>
 
 #include <cstdint>
 #include <cstring>
@@ -51,25 +53,17 @@
  * corner's offsets at 0x5eff04, 0x5efeb4 and 0x5efeb8, and contactNormal the
  * normal at 0x5efe78.
  *
- * Each is a typed core -- named parameters, a result, C++ locals -- with a
- * thunk under the game's name for the dispatch and the callers still on
- * registers, which leaves eax and the x87's stack as the game's code does (a
- * fcomp's status word in ax where it shows), the registers it was handed no
- * argument in as the caller had them.  A callee is handed its argument
- * registers, every other register kept across the call.  The x87's
- * arithmetic goes through fp::add, sub, mul and div in the code's order, with
- * its operands in the order the code has them, each float the code stores
- * rounded there.  Other typed files' functions are called as C++
- * (guest::direct, their headers) but where what a callee leaves in the
- * registers, which its core does not give back, is what a function here
- * leaves or hands on; every other function of the game's, and the
- * renderer's through the pointers the game keeps, is called by address, its
- * arguments in the registers and on the guest's stack.  What a callee is
- * handed the address of stays in the guest's memory, on the guest's stack as deep as
- * the code has it (GuestFrame), so that the callees see the same addresses;
- * a core calling a core makes room for the return address's slot as the
- * call does.  The game's code runs with the direction flag clear: its movsd
- * are plain copies here. */
+ * Each is a typed core -- named parameters, a result, C++ locals -- giving
+ * back what the game's code leaves in eax and on the x87's stack (a fcomp's
+ * status word in ax where it shows).  The x87's arithmetic goes through
+ * fp::add, sub, mul and div in the code's order, with its operands in the
+ * order the code has them, each float the code stores rounded there.  Other
+ * typed files' functions are called as C++ (their headers);
+ * the drawers of the driver's lists without a typed core (native_vertices'
+ * triangleList and quadList) directly.  What a callee of another file is
+ * handed the address of lies in a frame in the arena
+ * (arena::Locals).  The game's code runs with the direction flag clear: its
+ * movsd are plain copies here. */
 namespace nfs3hp
 {
 namespace decompiled
@@ -83,17 +77,16 @@ namespace collide
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::Float;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 using i32 = std::int32_t;
 
 // The two cars' frames, as findContact and its tests share them.
@@ -116,74 +109,38 @@ constexpr u32 kCarHalfWidth = 0x11c, kCarRadius = 0x120, kCarFlags = 0x200;
 constexpr u32 kCarPlace = 0xc, kCarSpeedSize = 0xb8, kCarObjectReach = 0x15c;
 constexpr u32 kCarSoundLoudness = 0x168, kCarSoundExtra = 0x16c, kCarSoundKind = 0x170, kCarSoundAt = 0x178;
 // The x87's constants.
-constexpr u32 kFifteen = 0x5373fc, kQuarter = 0x537404, kFixedScale = 0x53740c;
-constexpr u32 kWallScale = 0x537414, kWallMarginRace = 0x53741c, kWallMarginOther = 0x537424;  // -2, -0.6
-constexpr u32 kSpeedStep = 0x53742c, kToFixed = 0x537434, kPolygonScale = 0x53743c;
-constexpr u32 kObjectScale = 0x537444, kObjectQuarter = 0x53744c, kObjectTwo = 0x537450;
-constexpr u32 kObjectToFixed = 0x537454, kObjectHalf = 0x53745c, kObjectSpeed = 0x537464;
-constexpr u32 kPointerSize = 0x53748c;
-// The wall test's tables in nfs3.exe's code: three zero floats twice, the
-// four edges' bits.
-constexpr u32 kZeroVector = 0x42dd30, kZeroVector2 = 0x42dd3c, kEdgeBits = 0x42dd48;
+constexpr double kFifteen = 15.0;  // [0x5373fc]
+constexpr double kQuarter = 0.25;  // [0x537404]
+constexpr double kFixedScale = 1.52587890625e-05;  // [0x53740c]
+constexpr u32 kWallMarginRace = 0x53741c, kWallMarginOther = 0x537424;  // -2, -0.6
+constexpr double kWallScale = 1.52587890625e-05;  // [0x537414]
+constexpr float kSpeedStep = 0.03125f;  // [0x53742c]
+constexpr double kToFixed = 65536.0;  // [0x537434]
+constexpr double kPolygonScale = 1.52587890625e-05;  // [0x53743c]
+constexpr double kObjectScale = 1.52587890625e-05;  // [0x537444]
+constexpr float kObjectQuarter = 0.25f;  // [0x53744c]
+constexpr float kObjectTwo = 2.0f;  // [0x537450]
+constexpr double kObjectToFixed = 65536.0;  // [0x537454]
+constexpr float kObjectHalf = 0.5f;  // [0x53745c]
+constexpr double kObjectSpeed = 2.0;  // [0x537464]
+constexpr float kPointerSize = 32.0f;  // [0x53748c]
+// The wall test's table in nfs3.exe's code: the four edges' bits.
+constexpr u32 kEdgeBits[4] = {4, 8, 1, 2};
 
-// What is called by address though another typed file's, for what it leaves
-// in the registers beyond what its core gives back: the boxes' tests, the
-// cars' response (its eax is collideCars'), a vector normalized where its eax
-// is againstWalls', the line between the cars (vectors less another: its ebx
-// and ecx are pushed into the tests' frames).
-constexpr u32 kFaceInFirst = 0x42dd60, kFaceInSecond = 0x42e010;
-constexpr u32 kEdgeInFirst = 0x42e2c0, kEdgeInSecond = 0x42e4f0;
-constexpr u32 kCarsRespond = 0x42f280;
-constexpr u32 kSubtractVectors = 0x4e0000;
+// The boxes' tests (raceload's): the kind of contact each finds.
+enum class Contact : u32
+{
+    FaceInFirst = 1,
+    FaceInSecond,
+    EdgeInFirst,
+    EdgeInSecond,
+};
 
-/* A loop's safepoint, where the game's code has one: the guest's context
+/* A loop's safepoint, where the game's code has one: the arena's context
  * handed over when another thread waits for it. */
-void safepoint(App* app, nfs::ThreadState& ts)
+void safepoint(App* app)
 {
-    if (app->contextWanted())
-        app->yieldContext(ts);
-}
-
-/* A native_frontend_* file's typed core called as C++ (guest::direct): nothing (false) when the
- * game stopped in it (its calls into the game throw fe::Terminated), every register but eax kept.
- * A u32 result is the eax the function leaves, set to it; after any other, eax is left alone. */
-template <u32 Address, auto Core, typename... Args>
-auto feCore(App* app, ThreadState& ts, Args... args)
-{
-    const auto run = [&] {
-        return guest::direct<Address, Core>(app, ts, args...);
-    };
-    using Result = decltype(run());
-    const auto spoil = [&] {};
-    if constexpr (std::is_void_v<Result>)
-    {
-        try
-        {
-            run();
-        }
-        catch (const fe::Terminated&)
-        {
-            return false;
-        }
-        spoil();
-        return !ts.terminate;
-    }
-    else
-    {
-        try
-        {
-            const Result result = run();
-            if constexpr (std::is_same_v<Result, nfs::u32>)
-                (void)result;  // a menu core's result: the eax it leaves is no longer set (no caller reads it)
-            else
-                spoil();
-            return ts.terminate ? std::optional<Result>() : std::optional<Result>(result);
-        }
-        catch (const fe::Terminated&)
-        {
-            return std::optional<Result>();
-        }
-    }
+    app->safepoint();
 }
 
 u16 half(App* app, u32 address)
@@ -252,226 +209,100 @@ u32 bitsOf(float value)
 
 /* The dot product (vertices', 0x4e01f0) of the vectors at a and b, as the
  * x87 holds it. */
-std::optional<Float> dot(App* app, ThreadState& ts, u32 a, u32 b)
+Float dot(App* app, u32 a, u32 b)
 {
-    const double product = guest::direct<0x4e01f0, vertices::dotProduct>(app, ts, a, b);
-    if (ts.terminate)
-        return std::nullopt;
+    const double product = vertices::dotProduct(app, a, b);
     return Float(product);
 }
 
-/* The registers a function of the game's pushes on entry, written where it
- * pushes them -- below esp, where only what runs later reads them.  For the
- * car-to-car functions: raceload::carsCollide, which collideCars calls after
- * them, reads its cross product's vector before the cross product
- * (0x4e0160, which writes nothing) sets it, so it reads the words pushCarsApart
- * and findContact pushed there. */
-struct Pushed
-{
-    Pushed(std::initializer_list<u32> values) : values(values) {}
-    std::initializer_list<u32> values;
-    void write(App* app, const ThreadState& ts) const
-    {
-        u32 to = ts.sp;
-        for (const u32 value : values)
-            put(app, to -= 4, value);
-    }
-};
-
-/* Room on the guest's stack for what a callee is handed the address of: the
- * game's frame (`pushed` bytes of registers under esp on entry, then
- * `bytes`), esp under it while the core runs and back after. */
-class GuestFrame
-{
-public:
-    GuestFrame(ThreadState& ts, u32 pushed, u32 bytes) : ts(ts), esp(ts.sp), base(ts.sp - pushed)
-    {
-        ts.sp = base - bytes;
-    }
-    ~GuestFrame() { ts.sp = esp; }
-    u32 operator-(u32 offset) const { return base - offset; }
-
-private:
-    ThreadState& ts;
-    const u32 esp;
-    const u32 base;
-};
-
-/* The corner test at `test` (0x42dd60, 0x42e010, 0x42e2c0 or 0x42e4f0) of the box a against b, the three signs
+/* The corner test of a kind (raceload's cornerIn, cornerInBack, cornerIn2 or cornerInBack2) of the box a against b, the three signs
  * the registers and the stack's word hand it: 1 inside, else 0. */
-std::optional<u32> cornerTested(App* app, ThreadState& ts, u32 test, u32 a, u32 b, u32 first, u32 second,
+u32 cornerTested(App* app, Contact test, u32 a, u32 b, u32 first, u32 second,
                                   u32 third)
 {
     switch (test)
     {
-    case kFaceInFirst:
-        return guest::direct<0x42dd60, raceload::cornerIn>(app, ts, a, b, std::int32_t(first), std::int32_t(second),
+    case Contact::FaceInFirst:
+        return raceload::cornerIn(app, a, b, std::int32_t(first), std::int32_t(second),
                                                          std::int32_t(third))
                    ? 1u
                    : 0u;
-    case kFaceInSecond:
-        return guest::direct<0x42e010, raceload::cornerInBack>(app, ts, a, b, std::int32_t(first),
+    case Contact::FaceInSecond:
+        return raceload::cornerInBack(app, a, b, std::int32_t(first),
                                                              std::int32_t(second), std::int32_t(third))
                    ? 1u
                    : 0u;
-    case kEdgeInFirst:
-        return guest::direct<0x42e2c0, raceload::cornerIn2>(app, ts, a, b, std::int32_t(first), std::int32_t(second),
+    case Contact::EdgeInFirst:
+        return raceload::cornerIn2(app, a, b, std::int32_t(first), std::int32_t(second),
                                                           std::int32_t(third))
                    ? 1u
                    : 0u;
     default:
-        return guest::direct<0x42e4f0, raceload::cornerInBack2>(app, ts, a, b, std::int32_t(first),
+        return raceload::cornerInBack2(app, a, b, std::int32_t(first),
                                                               std::int32_t(second), std::int32_t(third))
                    ? 1u
                    : 0u;
     }
 }
 
-/* A call by address (a callee with no typed core) as the code makes it: `registers` into eax, edx,
- * ebx and ecx in turn, `words` pushed (the first lowest) and taken off after it; every register but
- * eax as it was before after it.  eax as the callee leaves it; nullopt when the game stopped. */
-std::optional<u32> callWith(App* app, ThreadState& ts, u32 target, std::initializer_list<u32> registers,
-                              std::initializer_list<u32> words = {})
-{
-    return guest::pointerCall(app, ts, target, registers, words);
-}
-
 }  // namespace
-
-nfs::u32 findContact(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 contactNormal(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 pushCarsApart(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 separateCars(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 polygonEdgeNormal(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 clearOfWall(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 carAgainstWalls(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 collideCars(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 clearCarList(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 objectInReach(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 carAgainstObjects(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 addCarToList(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 carCollisions(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 distanceSquared(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 nearestPoint(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 openCollFile(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 closeCollFile(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 collFileSize(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 readCollFile(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 collFileCount(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 collChunk(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 playerControls(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 forgetRenderStates(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 statesForText(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 statesForPictures(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 statesForHud(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 statesForScreens(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 passLayerNothing(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 passSecondLayer(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 passFirstLayer(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 drawTrianglesByZ(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 drawQuadsByZ(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 drawFlatTrianglesAgain(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 drawColouredTriangles(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 stateRecord(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 drawRecords(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 raceTextFrame(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 setMirrored(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 drawMirroredRecords(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 countFrame(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 raceViewDistance(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 raceFrameEnd(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 raceFrameNothing(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 raceEndNothing(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 raceStartDrawing(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 raceStartNothing(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 drawPointer(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 openMessages(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 closeMessages(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 clearAllMessages(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 clearMessages(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 clearMessageLine(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 addMessageText(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 addMessageCharacter(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 copyMessageLines(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 messagesScrolled(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 messagesNothing(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 seedHash(App* app, nfs::ThreadState& ts, nfs::Args& args);
 
 /* Whether, and how, the boxes of cars a and b touch -- the first's six
  * faces' centres and then its eight corners are tried, each point's signs in
  * ebx, ecx and on the stack (the tests are stdcall, ret 4): 1 a face's
  * centre in the first car's box, 2 in the second's, 3 a corner in the
- * first's, 4 in the second's; 0 none.  The registers the code pushes (ebx,
- * ecx, esi, edi, ebp, `pushed`) written where it pushes them: see Pushed. */
-std::optional<u32> contactKind(App* app, ThreadState& ts, u32 a, u32 b, const Pushed& pushed)
+ * first's, 4 in the second's; 0 none. */
+u32 contactKind(App* app, u32 a, u32 b)
 {
     struct Probe
     {
-        u32 test, pushed, ebx, ecx, kind;
+        Contact test;
+        u32 pushed, first, second, kind;
     };
     static const Probe probes[] = {
-        {kFaceInFirst, 0, 1, 0, 1}, {kFaceInFirst, 0, 0, 1, 1}, {kFaceInFirst, 1, 0, 0, 1},
-        {kFaceInFirst, 0, u32(-1), 0, 1}, {kFaceInFirst, 0, 0, u32(-1), 1}, {kFaceInFirst, u32(-1), 0, 0, 1},
-        {kFaceInSecond, 0, 1, 0, 2}, {kFaceInSecond, 0, 0, 1, 2}, {kFaceInSecond, 1, 0, 0, 2},
-        {kFaceInSecond, 0, u32(-1), 0, 2}, {kFaceInSecond, 0, 0, u32(-1), 2}, {kFaceInSecond, u32(-1), 0, 0, 2},
-        {kEdgeInFirst, 1, 1, 1, 3}, {kEdgeInFirst, u32(-1), 1, 1, 3},
-        {kEdgeInFirst, 1, 1, u32(-1), 3}, {kEdgeInFirst, u32(-1), 1, u32(-1), 3},
-        {kEdgeInFirst, 1, u32(-1), 1, 3}, {kEdgeInFirst, u32(-1), u32(-1), 1, 3},
-        {kEdgeInFirst, 1, u32(-1), u32(-1), 3}, {kEdgeInFirst, u32(-1), u32(-1), u32(-1), 3},
-        {kEdgeInSecond, 1, 1, 1, 4}, {kEdgeInSecond, u32(-1), 1, 1, 4},
-        {kEdgeInSecond, 1, 1, u32(-1), 4}, {kEdgeInSecond, u32(-1), 1, u32(-1), 4},
-        {kEdgeInSecond, 1, u32(-1), 1, 4}, {kEdgeInSecond, u32(-1), u32(-1), 1, 4},
-        {kEdgeInSecond, 1, u32(-1), u32(-1), 4}, {kEdgeInSecond, u32(-1), u32(-1), u32(-1), 4},
+        {Contact::FaceInFirst, 0, 1, 0, 1}, {Contact::FaceInFirst, 0, 0, 1, 1}, {Contact::FaceInFirst, 1, 0, 0, 1},
+        {Contact::FaceInFirst, 0, u32(-1), 0, 1}, {Contact::FaceInFirst, 0, 0, u32(-1), 1}, {Contact::FaceInFirst, u32(-1), 0, 0, 1},
+        {Contact::FaceInSecond, 0, 1, 0, 2}, {Contact::FaceInSecond, 0, 0, 1, 2}, {Contact::FaceInSecond, 1, 0, 0, 2},
+        {Contact::FaceInSecond, 0, u32(-1), 0, 2}, {Contact::FaceInSecond, 0, 0, u32(-1), 2}, {Contact::FaceInSecond, u32(-1), 0, 0, 2},
+        {Contact::EdgeInFirst, 1, 1, 1, 3}, {Contact::EdgeInFirst, u32(-1), 1, 1, 3},
+        {Contact::EdgeInFirst, 1, 1, u32(-1), 3}, {Contact::EdgeInFirst, u32(-1), 1, u32(-1), 3},
+        {Contact::EdgeInFirst, 1, u32(-1), 1, 3}, {Contact::EdgeInFirst, u32(-1), u32(-1), 1, 3},
+        {Contact::EdgeInFirst, 1, u32(-1), u32(-1), 3}, {Contact::EdgeInFirst, u32(-1), u32(-1), u32(-1), 3},
+        {Contact::EdgeInSecond, 1, 1, 1, 4}, {Contact::EdgeInSecond, u32(-1), 1, 1, 4},
+        {Contact::EdgeInSecond, 1, 1, u32(-1), 4}, {Contact::EdgeInSecond, u32(-1), 1, u32(-1), 4},
+        {Contact::EdgeInSecond, 1, u32(-1), 1, 4}, {Contact::EdgeInSecond, u32(-1), u32(-1), 1, 4},
+        {Contact::EdgeInSecond, 1, u32(-1), u32(-1), 4}, {Contact::EdgeInSecond, u32(-1), u32(-1), u32(-1), 4},
     };
-    pushed.write(app, ts);
-    const GuestFrame frame(ts, 0x14, 0);  // as deep as the code's
     for (const Probe& probe : probes)
     {
-        const std::optional<u32> hit = cornerTested(app, ts, probe.test, a, b, probe.ebx, probe.ecx, probe.pushed);
-        if (!hit)
-            return std::nullopt;
-        if (*hit != 0)
+        const u32 hit = cornerTested(app, probe.test, a, b, probe.first, probe.second, probe.pushed);
+        if (hit != 0)
             return probe.kind;
     }
     return 0;
 }
 
-/* 0x42f550: contactKind of car eax and car edx. */
-nfs::u32 findContact(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> kind =
-        contactKind(app, ts, args.eax, args.edx, {args.ebx, args.ecx, args.esi, args.edi, args.ebp});
-    if (!kind)
-        return args.eax;
-    args.eax = *kind;
-    ts.sp += 4;
-    return args.eax;
-}
-
 namespace
 {
 
-/* |a . b|, as contactNormal works it out: the dot product once to see its
- * sign, again for the value, turned round if 0 is not below the first, as a
- * float. */
-std::optional<float> absoluteDot(App* app, ThreadState& ts, u32 a, u32 b)
+/* |a . b|, as contactNormal works it out: the dot product (vertices', 0x4e01f0) once to see its
+ * sign, again for the value, turned round if 0 is not below the first, as a float. */
+float absoluteDot(const float* a, const float* b)
 {
-    const std::optional<Float> first = dot(app, ts, a, b);
-    if (!first)
-        return std::nullopt;
-    const bool zeroBelow = fBelow(0.0, *first);
-    const std::optional<Float> again = dot(app, ts, a, b);
-    if (!again)
-        return std::nullopt;
-    return float(zeroBelow ? *again : -*again);
+    const Float first = Float(vertices::vec::dot(a, b));
+    const bool zeroBelow = fBelow(0.0, first);
+    const Float again = Float(vertices::vec::dot(a, b));
+    return float(zeroBelow ? again : -again);
 }
 
-/* A vector of three floats in the guest's memory turned round: each word's
- * sign flipped, its top byte at a time, in the order the code writes them. */
-void turnRound(App* app, u32 vector, std::initializer_list<u32> order)
+/* A vector of three floats turned round: each word's sign flipped, its top byte at a time, in the
+ * order the code writes them; the vector where the caller holds it (the arena's through
+ * vertices::vec::floats). */
+void turnRound(float* vector, std::initializer_list<u32> order)
 {
+    nfs::u8* const bytes = reinterpret_cast<nfs::u8*>(vector);
     for (const u32 word : order)
-        putByte(app, vector + 4 * word + 3, byte(app, vector + 4 * word + 3) ^ 0x80);
+        bytes[4 * word + 3] ^= 0x80;
 }
 
 // A car's speed (three floats), as contactNormal reads it; its axes.
@@ -482,13 +313,12 @@ constexpr u32 kCarSpeed = 0xa4, kCarUp = 0xcc;
  * the speeds of `mover` (the other): when they move fast apart (the largest
  * of their speeds' differences, each a float, above 15), the axis of `car`
  * along which the mover's speed goes most (each axis turned round first by
- * its corner offset's sign, in the frame, where the dot products are handed
- * it); else the axis of `car` whose box the contact point is least inside,
+ * its corner offset's sign, in locals); else the axis of `car` whose box the contact point is least inside,
  * turned round by its offset's sign.  An axis is turned for `second` where 0
  * is below the offset (a NaN too), else where 0 is above it.  What the code
  * leaves in eax: the normal's third word, or what the sign bytes went
  * through. */
-std::optional<u32> normalOfContact(App* app, ThreadState& ts, u32 a, u32 b, u32 second)
+u32 normalOfContact(App* app, u32 a, u32 b, u32 second)
 {
     const bool flag = second != 0;
     const u32 mover = flag ? a : b, car = flag ? b : a;
@@ -505,39 +335,29 @@ std::optional<u32> normalOfContact(App* app, ThreadState& ts, u32 a, u32 b, u32 
         const Float o = loadFloat(app, offset);
         return flag ? fBelow(0.0, o) : fAbove(0.0, o);
     };
-    const auto copy = [&](u32 to, u32 from) {
-        for (u32 i = 0; i < 12; i += 4)
-            put(app, to + i, at(app, from + i));
-    };
-    if (fAbove(largest, loadDouble(app, kFifteen)))
+    const auto copy = [&](float* to, u32 from) { std::memcpy(to, vertices::vec::floats(app, from), 12); };
+    if (fAbove(largest, Float(kFifteen)))
     {
-        const GuestFrame frame(ts, 0x10, 0x7c);
-        const u32 speed = frame - 0x7c, forward = frame - 0x64, up = frame - 0x58, right = frame - 0x70;
+        float speed[3], forward[3], up[3], right[3];
         copy(speed, mover + kCarSpeed);
         copy(forward, car + kCarForward);
         copy(up, car + kCarUp);
         copy(right, car + kCarRight);
         if (turn(kCornerX))
-            turnRound(app, forward, {1, 0, 2});
+            turnRound(forward, {1, 0, 2});
         if (turn(kCornerY))
-            turnRound(app, up, {0, 2, 1});
+            turnRound(up, {0, 2, 1});
         if (turn(kCornerZ))
-            turnRound(app, right, {1, 0, 2});
-        const std::optional<float> alongForward = absoluteDot(app, ts, forward, speed);
-        if (!alongForward)
-            return std::nullopt;
-        const std::optional<float> alongUp = absoluteDot(app, ts, up, speed);
-        if (!alongUp)
-            return std::nullopt;
-        const std::optional<float> alongRight = absoluteDot(app, ts, right, speed);
-        if (!alongRight)
-            return std::nullopt;
-        u32 chosen = right;
-        if (fAbove(*alongForward, *alongUp) && fAbove(*alongForward, *alongRight))
+            turnRound(right, {1, 0, 2});
+        const float alongForward = absoluteDot(forward, speed);
+        const float alongUp = absoluteDot(up, speed);
+        const float alongRight = absoluteDot(right, speed);
+        const float* chosen = right;
+        if (fAbove(alongForward, alongUp) && fAbove(alongForward, alongRight))
             chosen = forward;
-        else if (fAbove(*alongUp, *alongRight))
+        else if (fAbove(alongUp, alongRight))
             chosen = up;
-        copy(kContactNormal, chosen);
+        std::memcpy(vertices::vec::floats(app, kContactNormal), chosen, 12);
         return at(app, kContactNormal + 8);
     }
     // How far inside each of car's half sizes the corner is.
@@ -554,7 +374,8 @@ std::optional<u32> normalOfContact(App* app, ThreadState& ts, u32 a, u32 b, u32 
         axis = 0;
     else if (fBelow(inside[1], inside[2]))
         axis = 1;
-    copy(kContactNormal, car + kCarForward + 0xc * axis);
+    float* const normal = vertices::vec::floats(app, kContactNormal);
+    copy(normal, car + kCarForward + 0xc * axis);
     if (!turn(offsets[axis]))
         return 0;
     // The sign bytes of axis 1 go through al and ah.
@@ -562,81 +383,43 @@ std::optional<u32> normalOfContact(App* app, ThreadState& ts, u32 a, u32 b, u32 
     if (axis == 1)
     {
         const u32 low = flipped(1), high = flipped(2);
-        turnRound(app, kContactNormal, {1, 0, 2});
+        turnRound(normal, {1, 0, 2});
         return high << 8 | low;
     }
-    turnRound(app, kContactNormal, {0, 2, 1});
+    turnRound(normal, {0, 2, 1});
     return 1;
 }
 
 }  // namespace
 
-/* 0x42f8c0: normalOfContact for car eax and car edx, by ebx. */
-nfs::u32 contactNormal(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> left = normalOfContact(app, ts, args.eax, args.edx, args.ebx);
-    if (!left)
-        return args.eax;
-    args.eax = *left;
-    ts.sp += 4;
-    return args.eax;
-}
-
-
 // A car's share of the masses, as the collisions weigh it.
 constexpr u32 kCarMassShare = 0xb0;
 
 /* Cars a and b pushed apart along the direction `direction` (three floats'
- * bits, normalized first in the frame, 0x4972f0), each by a quarter of the
- * direction times the other's share of their masses -- the first back, the
- * second on (0x4e0050, 0x4dffb0).  The vectors are the frame's, as the code
- * hands them over; the registers it pushes (ebx, ecx, esi, ebp, `pushed`)
- * are written where it pushes them, and the length of `on` where it keeps
- * it: what the caller calls next (0x42f280) reads one of those words as a
- * local of its own it never sets.  False when the game stopped. */
-bool pushApart(App* app, ThreadState& ts, u32 a, u32 b, const u32 (&direction)[3], const Pushed& pushed)
+ * bits, normalized first, 0x4972f0), each by a quarter of the direction
+ * times the other's share of their masses -- the first back, the second on
+ * (0x4e0050, 0x4dffb0).  The vectors are the code's locals, as it hands them
+ * over (vertices::vec, the same arithmetic). */
+void pushApart(App* app, u32 a, u32 b, const u32 (&direction)[3])
 {
-    pushed.write(app, ts);
-    const GuestFrame frame(ts, 0x10, 0x30);
-    const u32 along = frame - 0x24, back = frame - 0x18, on = frame - 0x30;
-    for (u32 i = 0; i < 3; ++i)
-        put(app, along + 4 * i, direction[i]);
+    float along[3], back[3], on[3];
+    std::memcpy(along, direction, sizeof along);
     // Its length the code keeps on the x87's stack until an fstp st(0): never used.
-    guest::direct<0x4972f0, vertices::normaliseVector>(app, ts, along);
-    if (ts.terminate)
-        return false;
+    vertices::vec::normalise(along);
     const Float sum = fp::add(loadFloat(app, a + kCarMassShare), loadFloat(app, b + kCarMassShare));
     const Float second = loadFloat(app, b + kCarMassShare);
     const Float reciprocal = fp::div(1.0, sum);
     const Float secondShare = fp::mul(second, reciprocal);
     const Float firstShare = fp::mul(reciprocal, loadFloat(app, a + kCarMassShare));
-    const Float quarter = loadDouble(app, kQuarter);
+    const Float quarter = Float(kQuarter);
     const Float backBy = fp::mul(secondShare, quarter);
     const float onBy = float(fp::mul(quarter, firstShare));
-    put(app, frame - 0xc, bitsOf(onBy));
-    guest::direct<0x4e0050, vertices::scaleVectorsBy>(app, ts, 1, along, float(-backBy), back);
-    if (ts.terminate)
-        return false;
-    guest::direct<0x4e0050, vertices::scaleVectorsBy>(app, ts, 1, along, onBy, on);
-    if (ts.terminate)
-        return false;
-    guest::direct<0x4dffb0, vertices::offsetVectorList<true>>(app, ts, 1, a + kCarPosition, back, a + kCarPosition);
-    if (ts.terminate)
-        return false;
-    guest::direct<0x4dffb0, vertices::offsetVectorList<true>>(app, ts, 1, b + kCarPosition, on, b + kCarPosition);
-    return !ts.terminate;
-}
-
-/* 0x42fe10: pushApart for car eax and car edx along the direction on the
- * stack; 1; ret 0xc. */
-nfs::u32 pushCarsApart(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 direction[3] = {at(app, ts.sp + 4), at(app, ts.sp + 8), at(app, ts.sp + 0xc)};
-    if (!pushApart(app, ts, args.eax, args.edx, direction, {args.ebx, args.ecx, args.esi, args.ebp}))
-        return args.eax;
-    args.eax = 1;
-    ts.sp += 4 + 0xc;
-    return args.eax;
+    vertices::vec::scaleBy(1, along, float(-backBy), back);
+    vertices::vec::scaleBy(1, along, onBy, on);
+    float* const first = vertices::vec::floats(app, a + kCarPosition);
+    vertices::vec::offset<true>(1, first, back, first);
+    float* const next = vertices::vec::floats(app, b + kCarPosition);
+    vertices::vec::offset<true>(1, next, on, next);
 }
 
 namespace
@@ -645,22 +428,19 @@ namespace
 /* Two cars, a and b, whose boxes may overlap, taken apart: the frames
  * findContact's tests share worked out (kAxisDots, kSecondExtents,
  * kFirstExtents), then up to four times the line between the cars (in the
- * frame, where the calls are handed it) into either car's frame (kBetween),
+ * frame) into either car's frame (kBetween),
  * contactKind, and for a contact the normal (for a corner) and the cars
  * pushed apart along the line.  pushApart's last result, or 0 for no
  * contact the first time. */
-std::optional<u32> separateTwo(App* app, ThreadState& ts, u32 a, u32 b)
+u32 separateTwo(App* app, u32 a, u32 b)
 {
-    const GuestFrame frame(ts, 0x14, 0x1c);
-    const u32 line = frame - 0x1c;
+    float line[3];
     // The nine dot products of the first car's axes with the second's.
     for (u32 row = 0; row < 3; ++row)
         for (u32 column = 0; column < 3; ++column)
         {
-            const std::optional<Float> d = dot(app, ts, a + kCarForward + 0xc * row, b + kCarForward + 0xc * column);
-            if (!d)
-                return std::nullopt;
-            storeFloat(app, kAxisDots + 0xc * row + 4 * column, *d);
+            const Float d = dot(app, a + kCarForward + 0xc * row, b + kCarForward + 0xc * column);
+            storeFloat(app, kAxisDots + 0xc * row + 4 * column, d);
         }
     // Those times the second car's half sizes (p) and the first's (q), in
     // the code's order, stored as the code's fxch and fstp leave them.
@@ -689,46 +469,23 @@ std::optional<u32> separateTwo(App* app, ThreadState& ts, u32 a, u32 b)
     u32 result = 0;
     for (u32 pushes = 0;;)
     {
-        // The line from the first car to the second, into either frame; what
-        // the call leaves in ebx and ecx the code pushes in contactKind's.
-        // (the subtraction leaves ebx and ecx as handed)
-        const u32 leftEbx = a + kCarPosition, leftEcx = line;
-        guest::direct<0x4e0000, vertices::offsetVectorList<false>>(app, ts, 1, b + kCarPosition, a + kCarPosition, line);
-        if (ts.terminate)
-            return std::nullopt;
+        // The line from the first car to the second, into either frame.
+        vertices::vec::offset<false>(1, vertices::vec::floats(app, b + kCarPosition),
+                                     vertices::vec::floats(app, a + kCarPosition), line);
         static const u32 axes[] = {0xc0, 0xcc, 0xd8};
         for (u32 i = 0; i < 6; ++i)
-        {
-            const std::optional<Float> d = dot(app, ts, (i < 3 ? a : b) + axes[i % 3], line);
-            if (!d)
-                return std::nullopt;
-            storeFloat(app, kBetween + 4 * i, *d);
-        }
-        std::optional<u32> kind;
-        {
-            const GuestFrame slot(ts, 0, 4);  // the call's return address, as the code has it
-            kind = contactKind(app, ts, a, b, {leftEbx, leftEcx, a, b, frame - 0});
-        }
-        if (!kind)
-            return std::nullopt;
-        if (*kind == 0)
+            storeFloat(app, kBetween + 4 * i,
+                       Float(vertices::vec::dot(vertices::vec::floats(app, (i < 3 ? a : b) + axes[i % 3]), line)));
+        const u32 kind = contactKind(app, a, b);
+        if (kind == 0)
             return result;
-        safepoint(app, ts);
-        if (*kind == 3 || *kind == 4)
-        {
-            const GuestFrame slot(ts, 0, 4);
-            if (!normalOfContact(app, ts, a, b, *kind == 4 ? 1 : 0))
-                return std::nullopt;
-        }
+        safepoint(app);
+        if (kind == 3 || kind == 4)
+            normalOfContact(app, a, b, kind == 4 ? 1 : 0);
         ++pushes;
-        const u32 direction[3] = {at(app, line), at(app, line + 4), at(app, line + 8)};
-        {
-            // Its three words as the code pushes them, and the return address's slot.
-            Pushed{direction[2], direction[1], direction[0]}.write(app, ts);
-            const GuestFrame slot(ts, 0, 4 + 0xc);
-            if (!pushApart(app, ts, a, b, direction, {pushes, direction[0], a, frame - 0}))
-                return std::nullopt;
-        }
+        u32 direction[3];
+        std::memcpy(direction, line, sizeof direction);
+        pushApart(app, a, b, direction);
         result = 1;
         if (s32(pushes) >= 4)
             return result;
@@ -736,17 +493,6 @@ std::optional<u32> separateTwo(App* app, ThreadState& ts, u32 a, u32 b)
 }
 
 }  // namespace
-
-/* 0x42fee0: separateTwo for car eax and car edx. */
-nfs::u32 separateCars(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> r = separateTwo(app, ts, args.eax, args.edx);
-    if (!r)
-        return args.eax;
-    args.eax = *r;
-    ts.sp += 4;
-    return args.eax;
-}
 
 /* The fixed point's multiply, as the code makes it -- imul; shl edx, 16;
  * shr eax, 16; adc eax, edx -- of a by b, rounded by the bit shr shifts
@@ -762,70 +508,53 @@ u32 fixedTimes(u32 a, u32 b)
 // The corners of a track position's polygon, 16.16 (x, y, z each).
 constexpr u32 kPlaceCorners = 0x24;
 
-/* The wall along edge `edge` (1, 2, 4 or 8) of the track position at
- * `place`, as the code works it out in 16.16: the edge's run and rise (from
- * the polygon's corners) and 0 between them, normalized in the frame
- * (0x4970c0), its cross product with up (0, 1, 0) -- each term a 16.16
- * multiply, the first by edx as the normalizing leaves it -- into floats at
- * `out` (the third term first).  Another edge: the frame's run and rise as
- * they were on the guest's stack.  The second term in 16.16, as the code
- * leaves it in eax. */
-std::optional<u32> edgeNormal(App* app, ThreadState& ts, u32 edge, u32 place, u32 out)
+/* The wall along edge `edge` (1, 2, 4 or 8, the code's table at 0x42dd48) of the track position
+ * `place` (its words where the caller holds them), as the code works it out in 16.16: the edge's
+ * run and rise (from the polygon's corners) and 0 between them, normalized (0x4970c0), its cross
+ * product with up (0, 1, 0) -- each term a 16.16 multiply, the first by edx as the normalizing
+ * leaves it -- into the three floats at `out` (the third term first). */
+void edgeNormal(App* app, u32 edge, const u32* place, float* out)
 {
-    const GuestFrame frame(ts, 0x10, 0x28);
-    const u32 vector = frame - 0x10;
-    put(app, vector + 4, 0);
-    const auto corner = [&](u32 offset) { return at(app, place + offset); };
+    // The edge's run and rise; another edge than the four the table holds never comes.
+    u32 vector[3] = {0, 0, 0};
+    const auto corner = [&](u32 offset) { return place[offset / 4]; };
     switch (edge)
     {
     case 1:
-        put(app, vector + 8, corner(0x44) - corner(0x38));
-        put(app, vector, corner(0x3c) - corner(0x30));
+        vector[2] = corner(0x44) - corner(0x38);
+        vector[0] = corner(0x3c) - corner(0x30);
         break;
     case 2:
-        put(app, vector + 8, corner(0x2c) - corner(0x50));
-        put(app, vector, corner(0x24) - corner(0x48));
+        vector[2] = corner(0x2c) - corner(0x50);
+        vector[0] = corner(0x24) - corner(0x48);
         break;
     case 4:
-        put(app, vector + 8, corner(0x38) - corner(0x2c));
-        put(app, vector, corner(0x30) - corner(0x24));
+        vector[2] = corner(0x38) - corner(0x2c);
+        vector[0] = corner(0x30) - corner(0x24);
         break;
     case 8:
-        put(app, vector + 8, corner(0x50) - corner(0x44));
-        put(app, vector, corner(0x48) - corner(0x3c));
+        vector[2] = corner(0x50) - corner(0x44);
+        vector[0] = corner(0x48) - corner(0x3c);
         break;
     default:
         break;
     }
     // The first multiply is by the edx the call leaves, which is the 0 handed over (the core never
     // touches edx).
-    if (!feCore<0x4970c0, frontend::simd::fixedNormalise>(app, ts, vector))
-        return std::nullopt;
+    frontend::simcameras::host::fixedNormalise(app, vector);
     const u32 leftEdx = 0;
     constexpr u32 kOne = 0x10000;  // up's y; its x and z 0
-    const u32 x = at(app, vector), y = at(app, vector + 4), z = at(app, vector + 8);
+    const u32 x = vector[0], y = vector[1], z = vector[2];
     const u32 first = fixedTimes(y, leftEdx) - fixedTimes(z, kOne);
     const u32 second = fixedTimes(z, 0) - fixedTimes(x, 0);
     const u32 third = fixedTimes(x, kOne) - fixedTimes(y, 0);
-    const Float scale = loadDouble(app, kFixedScale);
+    const Float scale = Float(kFixedScale);
     const Float thirdScaled = fp::mul(Float(s32(third)), scale);
     const Float firstScaled = fp::mul(Float(s32(first)), scale);
     const Float secondScaled = fp::mul(scale, Float(s32(second)));
-    storeFloat(app, out + 8, thirdScaled);
-    storeFloat(app, out, firstScaled);
-    storeFloat(app, out + 4, secondScaled);
-    return second;
-}
-
-/* 0x430210: edgeNormal of edge eax of the track position at ebx into edx. */
-nfs::u32 polygonEdgeNormal(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> second = edgeNormal(app, ts, args.eax, args.ebx, args.edx);
-    if (!second)
-        return args.eax;
-    args.eax = *second;
-    ts.sp += 4;
-    return args.eax;
+    out[2] = float(thirdScaled);
+    out[0] = float(firstScaled);
+    out[1] = float(secondScaled);
 }
 
 // A track position's record, as clearOfWall reads it: its polygon's index
@@ -841,32 +570,31 @@ constexpr u32 kCarY = 0x9c, kCarStage = 0x164;
  * or the polygon record's first four times when the corners are not its
  * own) plus the margin -- -0.6, -2 for a car with a stage (+0x164).  The lowest is kept
  * as a float, as the code stores it, each against the next as doubles. */
-std::optional<u32> clear(App* app, ThreadState& ts, u32 car, u32 place)
+u32 clear(App* app, u32 car, u32* place)
 {
-    const GuestFrame frame(ts, 0x14, 0x30);  // as deep as the code's
-    const u32 kind = guest::direct<0x4207e0, trackdata::placeSurface>(app, ts, place, 1) & 0x3f;
-    if (ts.terminate)
-        return std::nullopt;
-    const u32 polygon = at(app, place + kPlaceHasPolygon);
+    const u32 kind = trackdata::host::placeSurface(app, place, 1) & 0x3f;
+    const auto field = [&](u32 offset) { return place[offset / 4]; };
+    const u32 polygon = field(kPlaceHasPolygon);
     if (polygon == 0)
         return 1;
-    const u32 corners = place + 0x54;
-    if (corners == 0 || at(app, place + kPlaceThing) != 0 || kind == 0 || kind == 0xe)
+    // (The code also tests its corners' address, the place's +0x54, against 0: never 0.)
+    if (field(kPlaceThing) != 0 || kind == 0 || kind == 0xe)
         return 1;
     const u32 carY = at(app, car + kCarY);
     float lowest = 0;
     for (u32 i = 0; i < 4; ++i)
     {
-        u32 from;
-        if (at(app, place + kPlaceOwnCorners) == 0)
+        // The corner: the polygon record's first, or the place's own; its y read after the safepoint.
+        const bool own = field(kPlaceOwnCorners) != 0;
+        u32 record = 0;
+        if (!own)
         {
-            safepoint(app, ts);
-            from = at(app, place + kPlacePolygon) * kPolygonRecordBytes + at(app, kPolygonRecords);
+            safepoint(app);
+            record = field(kPlacePolygon) * kPolygonRecordBytes + at(app, kPolygonRecords);
         }
-        else
-            from = i * 0xc + place + kPlaceCorners;
-        safepoint(app, ts);
-        const Float height = fp::mul(Float(s32(at(app, from + 4))), loadDouble(app, kWallScale));
+        safepoint(app);
+        const u32 y = own ? field(i * 0xc + kPlaceCorners + 4) : at(app, record + 4);
+        const Float height = fp::mul(Float(s32(y)), Float(kWallScale));
         if (i == 0 || fAbove(Float(lowest), height))
             lowest = float(height);
     }
@@ -875,34 +603,25 @@ std::optional<u32> clear(App* app, ThreadState& ts, u32 car, u32 place)
     return fBelow(floatAt(carY), top) ? 1u : 0u;
 }
 
-/* 0x430350: clear of car eax against the track position edx. */
-nfs::u32 clearOfWall(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> c = clear(app, ts, args.eax, args.edx);
-    if (!c)
-        return args.eax;
-    args.eax = *c;
-    ts.sp += 4;
-    return args.eax;
-}
-
 // What carAgainstWalls calls: the car's turn applied to its axes (0x4a2cc0,
-// eax the turn's out, the turn's three floats and a word's address on the
-// stack; then 0x4e0280, the axes times it), the corners into the world
-// (0x4e0430: eax of them at edx, by the axes at ebx, from ecx; the corners'
-// address on the stack), a place on the track followed (0x41f6e0: from eax
-// with the record at edx, ebx 1), the edges a place is past (0x41fd60), the
-// quad an edge leads to (0x41f870), the wall's surface (0x42ee10: the car,
-// its corner, the normal, the surface's corner), the scrape's sound
-// (0x406160) and a jolt (0x4aa4f4).
-// All as C++ (guest::direct; the turn simb's, feCore) but the jolt, whose eax
-// againstWalls leaves.
-constexpr u32 kWallJolt = 0x4aa4f4;
+// the turn's out, the turn's three floats and a word's address; then
+// 0x4e0280, the axes times it), the corners into the world (0x4e0430), a
+// place on the track followed (0x41f6e0, followed), the edges a place is past
+// (0x41fd60), the quad an edge leads to (0x41f870), the wall's surface
+// (0x42ee10: the car, its corner, the normal, the surface's corner), the
+// scrape's sound (0x406160) and the revs matched (0x4aa4f4).  All as C++, on
+// the locals where the code hands its frame's addresses.
 constexpr u32 kCarSlice = 0x1c, kCarTurn = 0xe4, kCarHalfHeight = 0x118;
 constexpr u32 kPlaceWords = 0x1e;  // a track position's record, copied whole
 
 namespace
 {
+
+/* A float's word set to `bits` (mov dword). */
+void setBits(float& to, u32 bits)
+{
+    std::memcpy(&to, &bits, sizeof bits);
+}
 
 /* Car `car` against the track's walls: its box's corners -- four at its
  * middle's height without a stage, eight else -- into the world, each moved
@@ -911,144 +630,118 @@ namespace
  * polygon or of the neighbours the edges it crossed lead to gives the walls'
  * normals' mean (flat), or the line back to the car, normalized; then the
  * wall's surface, the sound's kind (the polygon's byte 0xe, a half by the
- * side of the wall the car is on), the scrape's sound and a jolt by the
- * car's flags.  Everything the calls are handed is the frame's.  What the
- * code leaves in eax. */
-std::optional<u32> againstWalls(App* app, ThreadState& ts, u32 car)
+ * side of the wall the car is on), the scrape's sound and the revs matched
+ * by the car's flags.  Everything the calls are handed is the code's frame,
+ * locals here.  (The code leaves eax as the
+ * last call does -- a frame's address with a compare's word where the normal
+ * has no length -- which no caller reads.) */
+void againstWalls(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 0x18, 0x23c);
-    const u32 f = frame - 0x82;
-    const u32 normal = f + 0x12, step = f - 0x12, axes = f - 0x6a, turned = f - 0x46, turnWord = f + 0x5a;
-    const u32 edgesOut = f + 0x5e, corners = f - 0xca, moved = f + 0x42, fixed = f + 0x1e;
-    const u32 place = f - 0x1ba, neighbour = f - 0x142, edgeOut = f + 0x4e, surface = f - 6;
-    const u32 polygonNormal = f + 6, toCar = f + 0x36;
-    const auto copyWords = [&](u32 to, u32 from, u32 words) {
-        for (u32 w = 0; w < words; ++w)
-            put(app, to + 4 * w, at(app, from + 4 * w));
-    };
-    copyWords(normal, kZeroVector, 3);
-    copyWords(step, kZeroVector2, 3);
-    put(app, edgesOut, 0);
-    copyWords(axes, car + kCarForward, 9);
-    put(app, turnWord, 0);
-    // A thirty-second of the speed, and of the turn onto the stack.
-    std::optional<u32> turnedAny;
+    using vertices::vec::floats;
+    float normal[3], step[3], axes[9], turned[9], turnTotal, corners[0x60 / 4], moved[3], edgeOut[3];
+    float surface[3], polygonNormal[3], toCar[3];
+    u32 fixed[3], place[kPlaceWords], neighbour[kPlaceWords], edgesOut;
+    u32* const carPlace = &app->getMemory<u32>(car + kCarPlace);
+    std::memset(normal, 0, sizeof normal);
+    std::memset(step, 0, sizeof step);
+    edgesOut = 0;
+    std::memcpy(axes, floats(app, car + kCarForward), sizeof axes);
+    setBits(turnTotal, 0);
+    // A thirty-second of the speed, and of the turn.
+    u32 turnedAny;
     {
-        const Float by = loadFloat(app, kSpeedStep);
-        storeFloat(app, step, fp::mul(loadFloat(app, car + kCarSpeed), by));
-        storeFloat(app, step + 4, fp::mul(loadFloat(app, car + kCarSpeed + 4), by));
-        storeFloat(app, step + 8, fp::mul(loadFloat(app, car + kCarSpeed + 8), by));
+        const Float by = Float(kSpeedStep);
+        step[0] = float(fp::mul(loadFloat(app, car + kCarSpeed), by));
+        step[1] = float(fp::mul(loadFloat(app, car + kCarSpeed + 4), by));
+        step[2] = float(fp::mul(loadFloat(app, car + kCarSpeed + 8), by));
         const float turnZ = float(fp::mul(loadFloat(app, car + kCarTurn + 8), by));
         const float turnY = float(fp::mul(loadFloat(app, car + kCarTurn + 4), by));
         const float turnX = float(fp::mul(by, loadFloat(app, car + kCarTurn)));
-        turnedAny = feCore<0x4a2cc0, frontend::simb::turnMatrix>(app, ts, turned, bitsOf(turnX), bitsOf(turnY),
-                                                                bitsOf(turnZ), turnWord);
-        if (!turnedAny)
-            return std::nullopt;
+        turnedAny = frontend::simroad::host::turnMatrix(app, turned, bitsOf(turnX), bitsOf(turnY), bitsOf(turnZ),
+                                                     &turnTotal);
     }
-    if (*turnedAny != 0)
-    {
-        guest::direct<0x4e0280, vertices::multiplyMatrix>(app, ts, axes, turned, axes);
-        if (ts.terminate)
-            return std::nullopt;
-    }
+    if (turnedAny != 0)
+        vertices::vec::multiply(axes, turned, axes);
     // The box's corners in the car's frame, in the code's order.
-    const auto copy = [&](u32 to, u32 from) { put(app, to, at(app, car + from)); };
-    const auto negated = [&](u32 to, u32 from) { storeFloat(app, to, -loadFloat(app, car + from)); };
-    const u32 c = corners;
+    const auto copy = [&](u32 to, u32 from) { std::memcpy(&corners[to / 4], &app->getMemory<u32>(car + from), 4); };
+    const auto negated = [&](u32 to, u32 from) { corners[to / 4] = float(-loadFloat(app, car + from)); };
+    const auto zero = [&](u32 to) { setBits(corners[to / 4], 0); };
     u32 count;
     if (half(app, car + kCarStage) == 0)
     {
-        put(app, c + 4, 0);
-        negated(c, kCarHalfLength);
-        copy(c + 8, kCarHalfWidth);
-        copy(c + 0xc, kCarHalfLength);
-        put(app, c + 0x10, 0);
-        copy(c + 0x14, kCarHalfWidth);
-        copy(c + 0x18, kCarHalfLength);
-        put(app, c + 0x1c, 0);
+        zero(4);
+        negated(0, kCarHalfLength);
+        copy(8, kCarHalfWidth);
+        copy(0xc, kCarHalfLength);
+        zero(0x10);
+        copy(0x14, kCarHalfWidth);
+        copy(0x18, kCarHalfLength);
+        zero(0x1c);
         count = 4;
-        negated(c + 0x20, kCarHalfWidth);
-        put(app, c + 0x28, 0);
-        negated(c + 0x24, kCarHalfLength);
-        negated(c + 0x2c, kCarHalfWidth);
+        negated(0x20, kCarHalfWidth);
+        zero(0x28);
+        negated(0x24, kCarHalfLength);
+        negated(0x2c, kCarHalfWidth);
     }
     else
     {
-        negated(c, kCarHalfLength);
-        copy(c + 4, kCarHalfHeight);
-        copy(c + 8, kCarHalfWidth);
-        copy(c + 0xc, kCarHalfLength);
-        copy(c + 0x10, kCarHalfHeight);
-        copy(c + 0x14, kCarHalfWidth);
-        copy(c + 0x18, kCarHalfLength);
-        copy(c + 0x1c, kCarHalfHeight);
-        negated(c + 0x20, kCarHalfWidth);
-        negated(c + 0x24, kCarHalfLength);
-        copy(c + 0x28, kCarHalfHeight);
-        negated(c + 0x2c, kCarHalfWidth);
-        negated(c + 0x30, kCarHalfLength);
-        negated(c + 0x34, kCarHalfHeight);
-        copy(c + 0x38, kCarHalfWidth);
-        copy(c + 0x3c, kCarHalfLength);
-        negated(c + 0x40, kCarHalfHeight);
-        copy(c + 0x44, kCarHalfWidth);
-        copy(c + 0x48, kCarHalfLength);
+        negated(0, kCarHalfLength);
+        copy(4, kCarHalfHeight);
+        copy(8, kCarHalfWidth);
+        copy(0xc, kCarHalfLength);
+        copy(0x10, kCarHalfHeight);
+        copy(0x14, kCarHalfWidth);
+        copy(0x18, kCarHalfLength);
+        copy(0x1c, kCarHalfHeight);
+        negated(0x20, kCarHalfWidth);
+        negated(0x24, kCarHalfLength);
+        copy(0x28, kCarHalfHeight);
+        negated(0x2c, kCarHalfWidth);
+        negated(0x30, kCarHalfLength);
+        negated(0x34, kCarHalfHeight);
+        copy(0x38, kCarHalfWidth);
+        copy(0x3c, kCarHalfLength);
+        negated(0x40, kCarHalfHeight);
+        copy(0x44, kCarHalfWidth);
+        copy(0x48, kCarHalfLength);
         count = 8;
-        negated(c + 0x4c, kCarHalfHeight);
-        negated(c + 0x50, kCarHalfWidth);
-        negated(c + 0x54, kCarHalfLength);
-        negated(c + 0x58, kCarHalfHeight);
-        negated(c + 0x5c, kCarHalfWidth);
+        negated(0x4c, kCarHalfHeight);
+        negated(0x50, kCarHalfWidth);
+        negated(0x54, kCarHalfLength);
+        negated(0x58, kCarHalfHeight);
+        negated(0x5c, kCarHalfWidth);
     }
     // Into the world, by the car's axes and from its position.
-    guest::direct<0x4e0430, vertices::transformPointList>(app, ts, i32(count), corners, axes, car + kCarPosition,
-                                                          corners);
-    if (ts.terminate)
-        return std::nullopt;
+    vertices::vec::transform(i32(count), corners, axes, floats(app, car + kCarPosition), corners);
     for (u32 i = 0;; ++i)
     {
-        safepoint(app, ts);
+        safepoint(app);
         if (s32(i) >= s32(count))
-            return i;
+            return;
         // The corner moved on by the speed's step, in 16.16, followed from
         // the car's track position (copied).
-        const u32 corner = corners + i * 0xc;
-        copyWords(place, car + kCarPlace, kPlaceWords);
-        copyWords(moved, corner, 3);
-        guest::direct<0x4dffb0, vertices::offsetVectorList<true>>(app, ts, 1, moved, step, moved);
-        if (ts.terminate)
-            return std::nullopt;
-        const Float toFixed = loadDouble(app, kToFixed);
-        put(app, fixed, u32(fp::toInteger<s32>(fp::mul(loadFloat(app, moved), toFixed))));
-        const Float y = fp::mul(loadFloat(app, moved + 4), toFixed);
+        const float* const corner = corners + i * 3;
+        std::memcpy(place, carPlace, sizeof place);
+        std::memcpy(moved, corner, sizeof moved);
+        vertices::vec::offset<true>(1, moved, step, moved);
+        const Float toFixed = Float(kToFixed);
+        fixed[0] = u32(fp::toInteger<s32>(fp::mul(Float(moved[0]), toFixed)));
+        const Float y = fp::mul(Float(moved[1]), toFixed);
         u32 crossedWalls = 0;
-        put(app, fixed + 4, u32(fp::toInteger<s32>(y)));
-        put(app, fixed + 8, u32(fp::toInteger<s32>(fp::mul(loadFloat(app, moved + 8), toFixed))));
-        copyWords(place + 4, fixed, 3);
-        if (!guest::direct<0x41f6e0, trackdata::bringPlace>(app, ts, fixed, place, 1))
-            return std::nullopt;
-        const auto clearAt = [&](u32 at) -> std::optional<u32> {
-            const GuestFrame slot(ts, 0, 4);  // the call's return address, as the code has it
-            return clear(app, ts, car, at);
-        };
-        const std::optional<u32> clearHere = clearAt(place);
-        if (!clearHere)
-            return std::nullopt;
-        if (*clearHere != 0)
+        fixed[1] = u32(fp::toInteger<s32>(y));
+        fixed[2] = u32(fp::toInteger<s32>(fp::mul(Float(moved[2]), toFixed)));
+        std::memcpy(place + 1, fixed, sizeof fixed);
+        trackdata::host::bringPlace(app, fixed, place, 1);
+        if (clear(app, car, place) != 0)
         {
             // Clear of its own polygon's walls: the edges it crossed lead to
             // neighbours, looked up and tested in turn.
-            copyWords(neighbour, place, kPlaceWords);
-            const u32 crossed =
-                guest::direct<0x41fd60, trackdata::edgesPast>(app, ts, fixed, car + kCarPlace, place, edgesOut).flags;
-            if (ts.terminate)
-                return std::nullopt;
-            const u32 edges[4] = {at(app, kEdgeBits), at(app, kEdgeBits + 4), at(app, kEdgeBits + 8),
-                                    at(app, kEdgeBits + 0xc)};
-            put(app, normal + 8, 0);
-            put(app, normal + 4, 0);
-            put(app, normal, 0);
+            std::memcpy(neighbour, place, sizeof neighbour);
+            const u32 crossed = trackdata::host::edgesPast(fixed, carPlace, place, &edgesOut).flags;
+            const u32* const edges = kEdgeBits;
+            setBits(normal[2], 0);
+            setBits(normal[1], 0);
+            setBits(normal[0], 0);
             if (crossed != 0)
             {
                 float walls = 0;
@@ -1056,245 +749,158 @@ std::optional<u32> againstWalls(App* app, ThreadState& ts, u32 car)
                 {
                     if (e != 0)
                     {
-                        safepoint(app, ts);
+                        safepoint(app);
                         if (e >= 4)
                             break;
                     }
                     if ((crossed & edges[e]) == 0)
                         continue;
-                    const u32 leads =
-                        guest::direct<0x41f870, trackdata::matchQuad>(app, ts, edges[e], car + kCarPlace, neighbour).found;
-                    if (ts.terminate)
-                        return std::nullopt;
-                    if (leads != 0)
-                    {
-                        const std::optional<u32> clearThere = clearAt(neighbour);
-                        if (!clearThere)
-                            return std::nullopt;
-                        if (*clearThere == 0)
-                            continue;
-                    }
-                    {
-                        const GuestFrame slot(ts, 0, 4);
-                        if (!edgeNormal(app, ts, edges[e], car + kCarPlace, edgeOut))
-                            return std::nullopt;
-                    }
+                    if (trackdata::host::matchQuad(app, edges[e], carPlace, neighbour) != 0
+                        && clear(app, car, neighbour) == 0)
+                        continue;
+                    edgeNormal(app, edges[e], carPlace, edgeOut);
                     // The count and the sum of the normals.
-                    const Float x = loadFloat(app, normal), y2 = loadFloat(app, normal + 4);
-                    const Float z = loadFloat(app, normal + 8);
+                    const Float x = Float(normal[0]), y2 = Float(normal[1]);
+                    const Float z = Float(normal[2]);
                     const Float counted = fp::add(1.0, Float(walls));
-                    const Float sumX = fp::add(x, loadFloat(app, edgeOut));
-                    const Float sumY = fp::add(y2, loadFloat(app, edgeOut + 4));
-                    const Float sumZ = fp::add(z, loadFloat(app, edgeOut + 8));
+                    const Float sumX = fp::add(x, Float(edgeOut[0]));
+                    const Float sumY = fp::add(y2, Float(edgeOut[1]));
+                    const Float sumZ = fp::add(z, Float(edgeOut[2]));
                     crossedWalls |= edges[e];
                     walls = float(counted);
-                    storeFloat(app, normal, sumX);
-                    storeFloat(app, normal + 4, sumY);
-                    storeFloat(app, normal + 8, sumZ);
+                    normal[0] = float(sumX);
+                    normal[1] = float(sumY);
+                    normal[2] = float(sumZ);
                 }
                 if ((bitsOf(walls) & 0x7fffffff) != 0)
                 {
                     // Their mean, flat (y 0).
-                    const Float x = loadFloat(app, normal);
+                    const Float x = Float(normal[0]);
                     const Float reciprocal = fp::div(1.0, Float(walls));
                     const Float meanX = fp::mul(x, reciprocal);
-                    const Float meanY = fp::mul(loadFloat(app, normal + 4), reciprocal);
-                    const Float meanZ = fp::mul(reciprocal, loadFloat(app, normal + 8));
-                    storeFloat(app, normal, meanX);
-                    storeFloat(app, normal + 4, meanY);
-                    storeFloat(app, normal + 8, meanZ);
-                    put(app, normal + 4, 0);
+                    const Float meanY = fp::mul(Float(normal[1]), reciprocal);
+                    const Float meanZ = fp::mul(reciprocal, Float(normal[2]));
+                    normal[0] = float(meanX);
+                    normal[1] = float(meanY);
+                    normal[2] = float(meanZ);
+                    setBits(normal[1], 0);
                 }
                 else
                 {
                     // No wall's normal: back towards the car.
-                    storeFloat(app, normal, fp::sub(loadFloat(app, car + kCarPosition), loadFloat(app, moved)));
-                    storeFloat(app, normal + 4, fp::sub(loadFloat(app, car + kCarY), loadFloat(app, moved + 4)));
-                    storeFloat(app, normal + 8, fp::sub(loadFloat(app, car + kCarPosition + 8), loadFloat(app, moved + 8)));
+                    normal[0] = float(fp::sub(loadFloat(app, car + kCarPosition), Float(moved[0])));
+                    normal[1] = float(fp::sub(loadFloat(app, car + kCarY), Float(moved[1])));
+                    normal[2] = float(fp::sub(loadFloat(app, car + kCarPosition + 8), Float(moved[2])));
                     crossedWalls = crossed;
                 }
             }
         }
         if (crossedWalls == 0)
             continue;
-        // By address: the eax it leaves is againstWalls' where the length is 0.
-        const float normalLength = guest::direct<0x4972f0, vertices::normaliseVector>(app, ts, normal);
-        if (ts.terminate)
-            return std::nullopt;
-        const std::optional<u32> normalized = normal;  // eax as it was handed
-        const Float length = Float(normalLength);
+        const Float length = Float(vertices::vec::normalise(normal));
         const u16 word = fcom(0.0, length);
         if (word & kC3)
-            return (*normalized & 0xffff0000) | word;
+            return;
         // The wall's corner by the edges' bits: its polygon's, scaled, for
         // the surface.
-        copyWords(surface, corner, 3);
+        std::memcpy(surface, corner, sizeof surface);
         const u8 bits = u8(crossedWalls);
         const u32 wallCorner = (bits & 4)   ? ((bits & 1) ? 0x3c : 0x30)
                                  : (bits & 8) ? ((bits & 1) ? 0x48 : 0x54)
                                               : ((bits & 1) ? 0x3c : 0x30);
         {
-            const Float scale = loadDouble(app, kPolygonScale);
-            storeFloat(app, surface, fp::mul(Float(s32(at(app, car + wallCorner))), scale));
-            storeFloat(app, surface + 4, fp::mul(Float(s32(at(app, car + wallCorner + 4))), scale));
-            storeFloat(app, surface + 8, fp::mul(scale, Float(s32(at(app, car + wallCorner + 8)))));
+            const Float scale = Float(kPolygonScale);
+            surface[0] = float(fp::mul(Float(s32(at(app, car + wallCorner))), scale));
+            surface[1] = float(fp::mul(Float(s32(at(app, car + wallCorner + 4))), scale));
+            surface[2] = float(fp::mul(scale, Float(s32(at(app, car + wallCorner + 8)))));
         }
-        const std::optional<bool> hitIt = guest::direct<0x42ee10, raceload::hit>(app, ts, car, corner, normal, surface);
+        const bool hitIt = raceload::host::hit(app, car, corner, normal, surface);
         if (!hitIt)
-            return std::nullopt;
-        if (!*hitIt)
             continue;
         // The car's polygon's centre and normal (its record's bytes 0x18 to
         // 0x1a, signed, times 0x200), against the line to the car.
         const u32 records = at(app, kPolygonRecords);
         const auto record = [&] { return records + at(app, car + kCarSlice) * kPolygonRecordBytes; };
         {
-            const Float scale = loadDouble(app, kPolygonScale);
+            const Float scale = Float(kPolygonScale);
             const Float x = fp::mul(Float(s32(at(app, record()))), scale);
             const Float y3 = fp::mul(Float(s32(at(app, record() + 4))), scale);
             const Float z = fp::mul(Float(s32(at(app, record() + 8))), scale);
             const float centreX = float(x), centreY = float(y3), centreZ = float(z);
-            storeFloat(app, toCar, fp::sub(loadFloat(app, car + kCarPosition), Float(centreX)));
-            storeFloat(app, toCar + 4, fp::sub(loadFloat(app, car + kCarY), Float(centreY)));
-            storeFloat(app, toCar + 8, fp::sub(loadFloat(app, car + kCarPosition + 8), Float(centreZ)));
+            toCar[0] = float(fp::sub(loadFloat(app, car + kCarPosition), Float(centreX)));
+            toCar[1] = float(fp::sub(loadFloat(app, car + kCarY), Float(centreY)));
+            toCar[2] = float(fp::sub(loadFloat(app, car + kCarPosition + 8), Float(centreZ)));
             for (u32 k = 0; k < 3; ++k)
             {
                 const s32 n = s32(u32(s32(at(app, record() + 0x15 + k)) >> 24) << 9);
-                storeFloat(app, polygonNormal + 4 * k, k < 2 ? fp::mul(Float(n), scale) : fp::mul(scale, Float(n)));
+                polygonNormal[k] = float(k < 2 ? fp::mul(Float(n), scale) : fp::mul(scale, Float(n)));
             }
         }
-        const std::optional<Float> side = dot(app, ts, polygonNormal, toCar);
-        if (!side)
-            return std::nullopt;
-        const float sideKept = float(*side);
+        const float sideKept = float(Float(vertices::vec::dot(polygonNormal, toCar)));
         const u8 kinds = byte(app, at(app, kPolygonRecords) + at(app, car + kCarSlice) * kPolygonRecordBytes + 0xe);
         const u32 kind = fAbove(0.0, Float(sideKept)) ? (kinds >> 4) & 0xf : kinds & 0xf;
         put(app, car + kCarSoundKind, kind | 0x40000);
-        if ((byte(app, car + kCarFlags) & 2) && !guest::direct<0x406160, aidrive::reverseIfTipped>(app, ts, car, normal))
-            return std::nullopt;
+        if ((byte(app, car + kCarFlags) & 2))
+            aidrive::host::reverseIfTipped(app, car, normal);
         if (!(byte(app, car + kCarFlags) & 4))
-            return car;
+            return;
         // (the code's matching of the revs to the speed leaves the car in eax)
-        if (!guest::direct<0x4aa4f4, handling::matchToSpeed>(app, ts, car))
-            return std::nullopt;
-        return car;
+        handling::matchToSpeed(app, car);
     }
 }
 
 }  // namespace
-
-/* 0x4304b0: againstWalls for car eax. */
-nfs::u32 carAgainstWalls(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> r = againstWalls(app, ts, args.eax);
-    if (!r)
-        return args.eax;
-    args.eax = *r;
-    ts.sp += 4;
-    return args.eax;
-}
 
 namespace
 {
 
-/* Cars a and b collided: taken apart (separateCars) up to 33 times while
+/* Cars a and b collided: taken apart (separateTwo) up to 33 times while
  * they still touch, and if they touched at all their response worked out
- * at the contact's point (0x42f280, the cars in eax and edx, the point in
- * ebx).  What the code leaves in eax: the response's, or separateCars' last
- * result where they never touched. */
-std::optional<u32> collide(App* app, ThreadState& ts, u32 a, u32 b)
+ * at the contact's point (0x42f280). */
+void collide(App* app, u32 a, u32 b)
 {
-    const GuestFrame frame(ts, 0x14, 0);  // separateCars' frame is handed to its callees
     bool touched = false;
-    u32 last = 0;
     for (int tries = 0; tries < 33; ++tries)
     {
-        safepoint(app, ts);
-        std::optional<u32> r;
-        {
-            const GuestFrame slot(ts, 0, 4);  // the call's return address, as the code has it
-            r = separateTwo(app, ts, a, b);
-        }
-        if (!r)
-            return std::nullopt;
-        last = *r;
-        if (last == 0)
+        safepoint(app);
+        const u32 r = separateTwo(app, a, b);
+        if (r == 0)
             break;
         touched = true;
     }
     if (touched)
-        return guest::direct<0x42f280, raceload::respond>(app, ts, a, b, kContactPoint);
-    return last;
+        raceload::respond(app, a, b, kContactPoint);
 }
 
 }  // namespace
 
-/* 0x430c80: collide for car eax and car edx. */
-nfs::u32 collideCars(App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* Whether the point (x and z; y taken as the car's) is within `reach` of car `car`'s box along its
+ * forward and right axes: the point less the car's position into `offset` (y 0), then 1, or 0.  The
+ * point and the offset where the caller holds them. */
+u32 inReach(App* app, u32 car, const float* point, u32 reachBits, float* offset)
 {
-    const std::optional<u32> left = collide(app, ts, args.eax, args.edx);
-    if (!left)
-        return args.eax;
-    args.eax = *left;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x430cd0: no car tested yet this frame. */
-nfs::u32 clearCarList(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    put(app, kCarCount, 0);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* Whether the point at `point` (x and z; y taken as the car's) is within
- * `reach` of car `car`'s box along its forward and right axes: the point less
- * the car's position into the vector at `offset` (y 0), then 1, or 0. */
-std::optional<u32> inReach(App* app, ThreadState& ts, u32 car, u32 point, u32 reachBits, u32 offset)
-{
-    const GuestFrame frame(ts, 0xc, 0x10);  // as deep as the code's
-    storeFloat(app, offset, fp::sub(loadFloat(app, point), loadFloat(app, car + kCarPosition)));
-    storeFloat(app, offset + 8, fp::sub(loadFloat(app, point + 8), loadFloat(app, car + kCarPosition + 8)));
-    put(app, offset + 4, 0);
+    offset[0] = float(fp::sub(Float(point[0]), loadFloat(app, car + kCarPosition)));
+    offset[2] = float(fp::sub(Float(point[2]), loadFloat(app, car + kCarPosition + 8)));
+    setBits(offset[1], 0);
     for (const auto& axis : {std::pair<u32, u32>{kCarForward, kCarHalfLength}, {kCarRight, kCarHalfWidth}})
     {
-        const std::optional<Float> along = dot(app, ts, car + axis.first, offset);
-        if (!along)
-            return std::nullopt;
-        const float size = positive(float(*along));
+        const Float along = Float(vertices::vec::dot(vertices::vec::floats(app, car + axis.first), offset));
+        const float size = positive(float(along));
         if (fBelow(fp::add(loadFloat(app, car + axis.second), floatAt(reachBits)), Float(size)))
             return 0;
     }
     return 1;
 }
 
-/* 0x430ce0: inReach for car eax, the point at edx, the reach and the
- * offset's vector on the stack; ret 8. */
-nfs::u32 objectInReach(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> r =
-        inReach(app, ts, args.eax, args.edx, at(app, ts.sp + 4), at(app, ts.sp + 8));
-    if (!r)
-        return args.eax;
-    args.eax = *r;
-    ts.sp += 4 + 8;
-    return args.eax;
-}
-
 /* Car `car` added to this frame's list, and tested against those before it:
  * by their radii along y, x and z (each difference and the radii's sum
- * floats, as the code stores them), collideCars for those near.  What the
- * code leaves in eax: the count at first, then a difference's bits kept as
- * it was, or collideCars' result. */
-std::optional<u32> addToList(App* app, ThreadState& ts, u32 car)
+ * floats, as the code stores them), collideCars for those near. */
+void addToList(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 0x10, 0x1c);  // as deep as the code's, for collide's callees
-    u32 eax = at(app, kCarCount);
-    put(app, eax * 4 + kCarList, car);
+    put(app, at(app, kCarCount) * 4 + kCarList, car);
     for (u32 i = 0;; ++i)
     {
-        safepoint(app, ts);
+        safepoint(app);
         if (s32(i) >= s32(at(app, kCarCount)))
             break;
         const u32 other = at(app, i * 4 + kCarList);
@@ -1303,14 +909,9 @@ std::optional<u32> addToList(App* app, ThreadState& ts, u32 car)
         for (const u32 along : {0xa0u, 0x98u, 0x9cu})
         {
             const float d = float(fp::sub(loadFloat(app, car + along), loadFloat(app, other + along)));
-            // Each fcomp's status word into ax, as fnstsw leaves it.
             const bool zeroBelow = (fcom(0.0, Float(d)) & kC0) != 0;
-            if (zeroBelow)
-                eax = bitsOf(d);
             const float size = zeroBelow ? d : float(-Float(d));
-            const u16 word = fcom(Float(size), Float(radii));
-            eax = (eax & 0xffff0000) | word;
-            if (!(word & kC0))
+            if (!(fcom(Float(size), Float(radii)) & kC0))
             {
                 near = false;
                 break;
@@ -1318,14 +919,9 @@ std::optional<u32> addToList(App* app, ThreadState& ts, u32 car)
         }
         if (!near)
             continue;
-        const GuestFrame slot(ts, 0, 4);  // the call's return address, as the code has it
-        const std::optional<u32> collided = collide(app, ts, car, other);
-        if (!collided)
-            return std::nullopt;
-        eax = *collided;
+        collide(app, car, other);
     }
     put(app, kCarCount, at(app, kCarCount) + 1);
-    return eax;
 }
 
 // The track's objects near a car: their count (eax the car's track
@@ -1334,9 +930,9 @@ std::optional<u32> addToList(App* app, ThreadState& ts, u32 car)
 // index: 1 pushed back, 2 a small one knocked, below 0 something else), the
 // jolt (eax the car, edx how, ecx and ebx the offset's z and x in 16.16).
 // (0x41ff10, 0x41ff20, 0x41d350; the bump's sound, eax the car, 0x406120 --
-// called as C++, guest::direct.)  The jolt by address: its core pushes the
+// called as C++.)  The jolt, directly: its core pushes the
 // registers its caller holds into its frame -- ecx, the offset's z, no
-// argument of its.  The response by address too: the car eax pushed by the
+// argument of its.  The response directly too: the car eax pushed by the
 // vector edx at ebx, stdcall, a 0 pushed -- its frame, whose addresses it
 // hands on, lies under that word, where a call as C++ would not put it.
 constexpr u32 kSoundBumped = 0x6000a, kSoundKnocked = 0x6000b, kSoundLoud = 0x41700000;  // 15.0
@@ -1349,91 +945,70 @@ constexpr u32 kSoundBumped = 0x6000a, kSoundKnocked = 0x6000b, kSoundLoud = 0x41
  * the bump's sound for the car's flag 2; for 2 above a speed of 2, and below
  * 0, the sound's.  The vectors the calls are handed are the frame's.  What
  * the code leaves in eax: the objects' count, at least 0. */
-std::optional<u32> againstObjects(App* app, ThreadState& ts, u32 car)
+u32 againstObjects(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 0x18, 0x6c);
-    const u32 size = frame - 4, position = frame - 0x48, point = frame - 0x3c, offset = frame - 0x54;
-    const u32 away = frame - 0x6c, scaled = frame - 0x60;
-    const u32 count = guest::direct<0x41ff10, trackdata::itemCount>(app, ts, car + kCarPlace);
-    if (ts.terminate)
-        return std::nullopt;
+    // The item's size's word and position (16.16), as floats its point; the offset to it, the way
+    // away from it and that scaled.
+    nfs::u16 size;
+    u32 position[3];
+    float point[3], offset[3], away[3], scaled[3];
+    const u32 count = trackdata::itemCount(app, car + kCarPlace);
     for (u32 i = 0;; ++i)
     {
-        safepoint(app, ts);
+        safepoint(app);
         if (s32(i) >= s32(count))
             return i;
-        guest::direct<0x41ff20, trackdata::takeItem>(app, ts, car + kCarPlace, i, position, size);
-        if (ts.terminate)
-            return std::nullopt;
+        trackdata::host::takeItem(app, &app->getMemory<u32>(car + kCarPlace), i, position, &size);
         // Its size (its word, times 0x100) and position, as floats.
-        const s32 sizeFixed = s32(u32(s32(at(app, size - 2)) >> 16) << 8);
-        const Float scale = loadDouble(app, kObjectScale);
+        const s32 sizeFixed = s32(u32(s32(nfs::s16(size))) << 8);
+        const Float scale = Float(kObjectScale);
         const Float sizeScaled = fp::mul(Float(sizeFixed), scale);
-        const Float x = fp::mul(Float(s32(at(app, position))), scale);
-        const Float y = fp::mul(Float(s32(at(app, position + 4))), scale);
-        const Float z = fp::mul(scale, Float(s32(at(app, position + 8))));
-        storeFloat(app, point, x);
-        storeFloat(app, point + 4, y);
-        storeFloat(app, point + 8, z);
+        const Float x = fp::mul(Float(s32(position[0])), scale);
+        const Float y = fp::mul(Float(s32(position[1])), scale);
+        const Float z = fp::mul(scale, Float(s32(position[2])));
+        point[0] = float(x);
+        point[1] = float(y);
+        point[2] = float(z);
         const float objectSize = float(sizeScaled);
         const float dx = positive(float(fp::sub(x, loadFloat(app, car + kCarPosition))));
-        const float dz = positive(float(fp::sub(loadFloat(app, point + 8), loadFloat(app, car + kCarPosition + 8))));
+        const float dz = positive(float(fp::sub(Float(point[2]), loadFloat(app, car + kCarPosition + 8))));
         // The rough distance: the larger and a quarter of the smaller.
         const bool xLarger = fAbove(dx, dz);
         const float rough =
-            float(fp::add(fp::mul(xLarger ? dz : dx, loadFloat(app, kObjectQuarter)), xLarger ? dx : dz));
+            float(fp::add(fp::mul(xLarger ? dz : dx, Float(kObjectQuarter)), xLarger ? dx : dz));
         if (!fAbove(fp::add(objectSize, loadFloat(app, car + kCarRadius)), rough))
             continue;
-        if (!fAbove(fp::mul(objectSize, loadFloat(app, kObjectTwo)), loadFloat(app, car + kCarObjectReach)))
+        if (!fAbove(fp::mul(objectSize, Float(kObjectTwo)), loadFloat(app, car + kCarObjectReach)))
             continue;
-        std::optional<u32> within;
-        {
-            const GuestFrame slot(ts, 0, 4 + 8);  // its two words and the return address
-            within = inReach(app, ts, car, point, bitsOf(objectSize), offset);
-        }
-        if (!within)
-            return std::nullopt;
-        if (*within == 0)
+        if (inReach(app, car, point, bitsOf(objectSize), offset) == 0)
             continue;
-        const std::optional<u32> moving = guest::direct<0x41d350, track::objectMoving>(app, ts, car, i);
-        if (!moving)
-            return std::nullopt;
-        const u32 how = *moving;
+        const u32 how = track::objectMoving(app, car, i);
         // The jolt, by the offset's z and x in 16.16.
-        const Float toFixed = loadDouble(app, kObjectToFixed);
-        const u32 joltZ = u32(fp::toInteger<s32>(fp::mul(loadFloat(app, offset + 8), toFixed)));
-        const u32 joltX = u32(fp::toInteger<s32>(fp::mul(loadFloat(app, offset), toFixed)));
-        if (!guest::direct<0x471440, controls::bump>(app, ts, car, joltX, how))
-            return std::nullopt;
+        const Float toFixed = Float(kObjectToFixed);
+        const u32 joltZ = u32(fp::toInteger<s32>(fp::mul(Float(offset[2]), toFixed)));
+        const u32 joltX = u32(fp::toInteger<s32>(fp::mul(Float(offset[0]), toFixed)));
+        controls::bump(app, car, joltX, how);
         if (how == 1)
         {
             // Pushed out of it, by its size, along the line from it.
-            put(app, away + 4, 0);
-            storeFloat(app, away, fp::sub(loadFloat(app, car + kCarPosition), loadFloat(app, point)));
-            storeFloat(app, away + 8, fp::sub(loadFloat(app, car + kCarPosition + 8), loadFloat(app, point + 8)));
+            setBits(away[1], 0);
+            away[0] = float(fp::sub(loadFloat(app, car + kCarPosition), Float(point[0])));
+            away[2] = float(fp::sub(loadFloat(app, car + kCarPosition + 8), Float(point[2])));
             // Its length the code drops (fstp st(0)).
-            guest::direct<0x4972f0, vertices::normaliseVector>(app, ts, away);
-            if (ts.terminate)
-                return std::nullopt;
-            guest::direct<0x4e0050, vertices::scaleVectorsBy>(app, ts, i32(how), away, objectSize, scaled);
-            if (ts.terminate)
-                return std::nullopt;
-            guest::direct<0x4dffb0, vertices::offsetVectorList<true>>(app, ts, i32(how), point, scaled, scaled);
-            if (ts.terminate)
-                return std::nullopt;
+            vertices::vec::normalise(away);
+            vertices::vec::scaleBy(i32(how), away, objectSize, scaled);
+            vertices::vec::offset<true>(i32(how), point, scaled, scaled);
             {
-                // The word the game's code pushes for it (0), above the callee's frame.
-                const GuestFrame word(ts, 0, 4);
-                const u32 reach = word - 4;
-                put(app, reach, 0);
-                if (!guest::direct<0x42efe0, raceload::boxHits>(app, ts, car, away, scaled, reach))
-                    return std::nullopt;
+                // The word the game's code pushes for it: 0.
+                const float reach = 0.0f;
+                raceload::host::boxHits(app, car, static_cast<const float*>(away),
+                                                                      static_cast<const float*>(scaled), &reach);
             }
             if ((at(app, car + kCarSoundLoudness) & 0x7fffffff) != 0)
             {
                 const Float loudness = loadFloat(app, car + kCarSoundLoudness);
                 put(app, car + kCarSoundKind, kSoundBumped);
-                const Float halved = fp::mul(loudness, loadFloat(app, kObjectHalf));
+                const Float halved = fp::mul(loudness, Float(kObjectHalf));
                 const Float px = loadFloat(app, car + kCarPosition);
                 const Float py = loadFloat(app, car + kCarPosition + 4);
                 const Float pz = loadFloat(app, car + kCarPosition + 8);
@@ -1444,14 +1019,12 @@ std::optional<u32> againstObjects(App* app, ThreadState& ts, u32 car)
             }
             if (byte(app, car + kCarFlags) & 2)
             {
-                guest::direct<0x406120, aidrive::reverseWhenSlowDone>(app, ts, car);
-                if (ts.terminate)
-                    return std::nullopt;
+                aidrive::reverseWhenSlowDone(app, car);
             }
         }
         else if (how == 2)
         {
-            if (!fAbove(loadFloat(app, car + kCarSpeedSize), loadDouble(app, kObjectSpeed)))
+            if (!fAbove(loadFloat(app, car + kCarSpeedSize), Float(kObjectSpeed)))
                 continue;
             put(app, car + kCarSoundKind, kSoundKnocked);
             put(app, car + kCarSoundExtra, 0);
@@ -1474,28 +1047,6 @@ std::optional<u32> againstObjects(App* app, ThreadState& ts, u32 car)
     }
 }
 
-/* 0x430da0: againstObjects for car eax. */
-nfs::u32 carAgainstObjects(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> r = againstObjects(app, ts, args.eax);
-    if (!r)
-        return args.eax;
-    args.eax = *r;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4310c0: addToList for car eax. */
-nfs::u32 addCarToList(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> r = addToList(app, ts, args.eax);
-    if (!r)
-        return args.eax;
-    args.eax = *r;
-    ts.sp += 4;
-    return args.eax;
-}
-
 // A car's collisions' fields: whether it is out of the race (+0x88) and in
 // it (+0x89), its countdown before it collides again (+0x174), what it
 // collides with (+0x188: 0x40 the track's objects, 0x80 its walls).
@@ -1503,12 +1054,11 @@ constexpr u32 kCarOut = 0x88, kCarIn = 0x89, kCarCountdown = 0x174, kCarCollides
 
 /* A car's collisions for the frame: its countdown on; for a car in the race
  * the other cars (once the countdown is out), the track's objects (by the
- * flag 0x40, likewise) and walls (0x80), then 0x4a0140 (sima's).  What the
- * code leaves in eax: that one's, or the car for a car out of the race;
- * nullopt when the game stopped. */
-std::optional<u32> frameCollisions(App* app, ThreadState& ts, u32 car)
+ * flag 0x40, likewise) and walls (0x80), then 0x4a0140 (simopponents's).  The car
+ * (the code leaves it in eax for a car out of the race; after 0x4a0140, an
+ * address in that one's frame, which no caller reads). */
+u32 frameCollisions(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 0x14, 0);  // as deep as the code's, for its callees' frames
     const u32 countdown = at(app, car + kCarCountdown);
     if (s32(countdown) > 0)
         put(app, car + kCarCountdown, countdown - 1);
@@ -1516,35 +1066,13 @@ std::optional<u32> frameCollisions(App* app, ThreadState& ts, u32 car)
         return car;
     const bool settled = at(app, car + kCarCountdown) == 0;
     if (settled)
-    {
-        const GuestFrame slot(ts, 0, 4);  // the call's return address, as the code has it
-        if (!addToList(app, ts, car))
-            return std::nullopt;
-    }
+        addToList(app, car);
     if ((byte(app, car + kCarCollides) & 0x40) && settled)
-    {
-        const GuestFrame slot(ts, 0, 4);  // the call's return address, as the code has it
-        if (!againstObjects(app, ts, car))
-            return std::nullopt;
-    }
+        againstObjects(app, car);
     if (byte(app, car + kCarCollides) & 0x80)
-    {
-        const GuestFrame slot(ts, 0, 4);
-        if (!againstWalls(app, ts, car))
-            return std::nullopt;
-    }
-    return feCore<0x4a0140, frontend::sima::carOntoRoad>(app, ts, car);
-}
-
-/* 0x4311d0 (a car's +0x618): frameCollisions for car eax. */
-nfs::u32 carCollisions(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> left = frameCollisions(app, ts, args.eax);
-    if (!left)
-        return args.eax;
-    args.eax = *left;
-    ts.sp += 4;
-    return args.eax;
+        againstWalls(app, car);
+    frontend::simopponents::carOntoRoad(app, car);
+    return car;
 }
 
 /* The square of the distance between the points (ax, ay, az) and (bx, by,
@@ -1553,15 +1081,6 @@ u32 squaredDistance(u32 ax, u32 ay, u32 az, u32 bx, u32 by, u32 bz)
 {
     const u32 dx = ax - bx, dy = ay - by, dz = az - bz;
     return dz * dz + (dy * dy + dx * dx);
-}
-
-/* 0x431250: squaredDistance of (eax, edx, ebx) and (ecx, and the two on the
- * stack); ret 8. */
-nfs::u32 distanceSquared(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = squaredDistance(args.eax, args.edx, args.ebx, args.ecx, at(app, ts.sp + 4), at(app, ts.sp + 8));
-    ts.sp += 4 + 8;
-    return args.eax;
 }
 
 // The points nearestPoint searches: x, y, z and the value, 0x10 bytes each.
@@ -1592,14 +1111,6 @@ u32 nearest(App* app, u32 x, u32 y, u32 z)
     return at(app, kPoints + best * kPointBytes + 0xc);
 }
 
-/* 0x431280: nearest to (eax, edx, ebx). */
-nfs::u32 nearestPoint(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = nearest(app, args.eax, args.edx, args.ebx);
-    ts.sp += 4;
-    return args.eax;
-}
-
 // The track's COLL file, its objects: its handle, its 16 bytes' header
 // ('COLL', its version 11, its size, its chunks' count).
 constexpr u32 kCollHandle = 0x5eff18, kCollHeader = 0x5eff08;
@@ -1609,75 +1120,44 @@ constexpr u32 kCollHeaderBytes = 0x10, kCollVersionWanted = 0xb;
 // EA's files (native_ea_files.h) are called as C++.
 
 /* The COLL file `handle` closed, its handle 0.  What the close gives back,
- * as the code leaves it in eax; nullopt when the game stopped. */
-std::optional<u32> closeColl(App* app, ThreadState& ts, u32 handle)
+ * as the code leaves it in eax. */
+u32 closeColl(App* app, u32 handle)
 {
-    const std::optional<u32> closed = guest::direct<0x4e2da0, ea::closeChecked>(app, ts, handle);
-    if (closed)
-        put(app, kCollHandle, 0);
+    const u32 closed = ea::closeChecked(app, handle);
+    put(app, kCollHandle, 0);
     return closed;
 }
 
 /* The COLL file named `name` opened (one open before closed first): its
  * header read and checked -- 'COLL', version 11.  The handle, or 0 with the
  * file closed (its handle 0). */
-std::optional<u32> openColl(App* app, ThreadState& ts, u32 name)
+u32 openColl(App* app, u32 name)
 {
-    const GuestFrame frame(ts, 0x14, 8);  // the open's two words
-    if (at(app, kCollHandle) != 0 && !closeColl(app, ts, at(app, kCollHandle)))
-        return std::nullopt;
-    if (!guest::direct<0x4e28d0, ea::openToRead>(app, ts, name, kCollHandle, frame - 8, frame - 4))
-        return std::nullopt;
-    const std::optional<u32> read =
-        guest::direct<0x4e2de0, ea::readChecked>(app, ts, at(app, kCollHandle), kCollHeader, kCollHeaderBytes);
-    if (!read)
-        return std::nullopt;
+    if (at(app, kCollHandle) != 0)
+        closeColl(app, at(app, kCollHandle));
+    u32 start = 0, length = 0;  // the open's two words
+    ea::openedToRead(app, name, &app->getMemory<u32>(kCollHandle), &start,
+                                                     &length);
+    const u32 read = ea::readChecked(app, at(app, kCollHandle), kCollHeader, kCollHeaderBytes);
     bool good = false;
-    if (*read != 0)
+    if (read != 0)
     {
-        const u32 differs = guest::direct<0x4eb390, watcom::clib::strncmp>(app, ts, kCollHeader, kCollMagic, 4u);
-        if (ts.terminate)
-            return std::nullopt;
+        const u32 differs = crt::strncmp(app, kCollHeader, kCollMagic, 4u);
         good = differs == 0 && at(app, kCollVersion) == kCollVersionWanted;
     }
     if (good)
         return at(app, kCollHandle);
-    if (!guest::direct<0x4e2da0, ea::closeChecked>(app, ts, at(app, kCollHandle)))
-        return std::nullopt;
+    ea::closeChecked(app, at(app, kCollHandle));
     put(app, kCollHandle, 0);
     return 0;
 }
 
 /* The COLL file `handle` past its header read into `to`, its size less the
- * header's.  False when the game stopped. */
-bool readColl(App* app, ThreadState& ts, u32 handle, u32 to)
+ * header's. */
+void readColl(App* app, u32 handle, u32 to)
 {
-    if (!guest::direct<0x4e2e60, ea::seekChecked>(app, ts, handle, kCollHeaderBytes))
-        return false;
-    return guest::direct<0x4e2de0, ea::readChecked>(app, ts, handle, to, at(app, kCollSize) - kCollHeaderBytes)
-        .has_value();
-}
-
-/* 0x431320: openColl for the name at eax. */
-nfs::u32 openCollFile(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> handle = openColl(app, ts, args.eax);
-    if (!handle)
-        return args.eax;
-    args.eax = *handle;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4313b0: closeColl for eax. */
-nfs::u32 closeCollFile(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> closed = closeColl(app, ts, args.eax);
-    if (!closed)
-        return args.eax;
-    args.eax = *closed;
-    ts.sp += 4;
-    return args.eax;
+    ea::seekChecked(app, handle, kCollHeaderBytes);
+    ea::readChecked(app, handle, to, at(app, kCollSize) - kCollHeaderBytes);
 }
 
 /* The COLL file's size, its header's. */
@@ -1686,36 +1166,10 @@ u32 collSize(App* app)
     return at(app, kCollSize);
 }
 
-/* 0x4313d0: collSize. */
-nfs::u32 collFileSize(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = collSize(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4313e0: readColl of the COLL file eax into edx; 1. */
-nfs::u32 readCollFile(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    if (!readColl(app, ts, args.eax, args.edx))
-        return args.eax;
-    args.eax = 1;
-    ts.sp += 4;
-    return args.eax;
-}
-
 /* The COLL file's chunks' count, its header's. */
 u32 collCount(App* app)
 {
     return at(app, kCollCount);
-}
-
-/* 0x431410: collCount. */
-nfs::u32 collFileCount(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = collCount(app);
-    ts.sp += 4;
-    return args.eax;
 }
 
 /* Chunk `chunk` of the COLL file's data at `data`: data plus its offset in
@@ -1725,17 +1179,9 @@ u32 collChunkAt(App* app, u32 data, u32 chunk)
     return data + at(app, data + chunk * 4);
 }
 
-/* 0x431420: collChunkAt for eax and edx. */
-nfs::u32 collChunk(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = collChunkAt(app, args.eax, args.edx);
-    ts.sp += 4;
-    return args.eax;
-}
-
 // The controls' state for the frame: its word at 0x79c4a4 (the steering in
 // its top byte), the pedals' bytes (+4, +5), the buttons (+6: 2 the reset or
-// the pause, 4 and 8 the clutch's and the like, 0x40 the view, 0x80 the
+// the pause, 4 and 8 the clutch's and the like, 0x40 the lights, 0x80 the
 // horn).
 constexpr u32 kControls = 0x79c4a5;
 constexpr u32 kRaceEntryBytes = 0x6c;
@@ -1743,71 +1189,52 @@ constexpr u32 kRaceEntryBytes = 0x6c;
 constexpr u32 kCarThrottleAsked = 0x504, kCarBrakeAsked = 0x505, kCarGearAsked = 0x506, kCarGear = 0x50b;
 constexpr u32 kCarButton4 = 0x50d, kCarButton8 = 0x50e, kCarButton80 = 0x512, kCarSteeringAsked = 0x518;
 constexpr u32 kCarPlayer = 0x1f0, kCarHandlingRecord = 0x528, kCarOwnControls = 0x5fc;
-constexpr u32 kCarView = 0x660;
+constexpr u32 kCarLights = 0x660;  // 0 off, 1 low, 2 high
 
 /* The player's car `car`'s controls for the frame -- 0x405740 first while a
  * replay, a demo or the lane votes say so, the car's own (+0x5fc), then the
  * controls' state into the car: the steering and pedals' bytes, the gear
  * asked for (stepped through 0x48f710 or 0x48f6e0 as the car's gearbox is
- * automatic or not), the buttons as 0 or 1, the view stepped (of three), and
- * the reset (0x405220, edx 1, for the car's flag 0x20) or the pause
- * (0x429100).  What the code leaves in eax, or nullopt when the game
- * stopped. */
-std::optional<u32> controls(App* app, ThreadState& ts, u32 car)
+ * automatic or not), the buttons as 0 or 1, the lights stepped (off, low, high), and
+ * the reset (0x405220, with 1, for the car's flag 0x20) or the pause
+ * (0x429100). */
+void controls(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 0x10, 0);  // as deep as the code's
     if (s32(at(app, 0x5efd98)) > 0 || s32(at(app, 0x5efd88)) > 0 || gameSettings(app).raceOptionLaneVotes != 0)
     {
-        if (!guest::direct<0x405740, aidrive::driveCop>(app, ts, car))
-            return std::nullopt;
+        aidrive::driveCop(app, car);
     }
-    if (!callWith(app, ts, at(app, car + kCarOwnControls), {car}))
-        return std::nullopt;
+    // The car's own (+0x5fc): a flag only the car's handlers' setting sets -- on for a player's car, the only kind
+    // these controls run for (+0x600), whose own task is the replay's; off for the computer's.
+    if (at(app, car + kCarOwnControls) != 0)
+        frontend::raceloop::replayCarTask(app, car);
     putByte(app, car + kCarThrottleAsked, byte(app, kControls + 4));
     putByte(app, car + kCarBrakeAsked, byte(app, kControls + 5));
     put(app, car + kCarSteeringAsked, u32(s32(at(app, kControls)) >> 24));
     const u32 player = at(app, car + kCarPlayer);
     u8 gear;
     if (gameSettings(app).entryAt(player * kRaceEntryBytes).transmission == 1)
-        gear = guest::direct<0x48f710, controls::stepChoiceOfThree>(app, ts, byte(app, car + kCarGear));
+        gear = controls::stepChoiceOfThree(app, byte(app, car + kCarGear));
     else
-        gear = guest::direct<0x48f6e0, controls::stepChoice>(app, ts, byte(app, car + kCarGear),
+        gear = controls::stepChoice(app, byte(app, car + kCarGear),
                                                              at(app, at(app, car + kCarHandlingRecord) + 8));
-    if (ts.terminate)
-        return std::nullopt;
     putByte(app, car + kCarGearAsked, gear);
     putByte(app, car + kCarButton4, (byte(app, kControls + 6) & 4) ? 1 : 0);
     putByte(app, car + kCarButton8, (byte(app, kControls + 6) & 8) ? 1 : 0);
-    u32 eax = (byte(app, kControls + 6) & 0x80) ? 1 : 0;
-    putByte(app, car + kCarButton80, u8(eax));
+    putByte(app, car + kCarButton80, (byte(app, kControls + 6) & 0x80) ? 1 : 0);
     if (byte(app, kControls + 6) & 0x40)
     {
-        const u32 view = at(app, car + kCarView) + 1;
-        put(app, car + kCarView, view);
-        eax = u32(s32(view) / 3);
-        put(app, car + kCarView, u32(s32(view) % 3));
+        const u32 lights = at(app, car + kCarLights) + 1;
+        put(app, car + kCarLights, lights);
+        put(app, car + kCarLights, u32(s32(lights) % 3));
     }
     if (byte(app, kControls + 6) & 2)
     {
-        const std::optional<u32> left = (byte(app, car + kCarFlags) & 0x20)
-                                              ? guest::direct<0x405220, aidrive::jumpBehind>(app, ts, car, true)
-                                              : guest::direct<0x429100, racestart::resetCarOf>(app, ts, car);
-        if (!left)
-            return std::nullopt;
-        eax = *left;
+        if (byte(app, car + kCarFlags) & 0x20)
+            aidrive::jumpBehind(app, car, true);
+        else
+            racestart::resetCarOf(app, car);
     }
-    return eax;
-}
-
-/* 0x431430 (a car's +0x600): controls for car eax. */
-nfs::u32 playerControls(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> eax = controls(app, ts, args.eax);
-    if (!eax)
-        return args.eax;
-    args.eax = *eax;
-    ts.sp += 4;
-    return args.eax;
 }
 
 // The render states the game keeps (setRenderState's cache), -1 for none.
@@ -1824,61 +1251,41 @@ void forgetStates(App* app)
         put(app, state, 0xffffffff);
 }
 
-/* 0x4318c0: forgetStates; every register as it was. */
-nfs::u32 forgetRenderStates(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    forgetStates(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
 namespace
 {
 
 /* graphics::setRenderState (state, value), as C++: its core leaves eax its
- * answer, as the code does.  False when the game stopped. */
-bool setRenderState(App* app, ThreadState& ts, u32 state, u32 value)
+ * answer, as the code does. */
+void setRenderState(App* app, u32 state, u32 value)
 {
-    return guest::direct<0x431900, graphics::sendState>(app, ts, state, value);
+    graphics::sendState(app, state, value);
 }
 
-/* The render states set in turn.  False when the game stopped. */
-bool setStates(App* app, ThreadState& ts, std::initializer_list<std::pair<u32, u32>> states)
+/* The render states set in turn. */
+void setStates(App* app, std::initializer_list<std::pair<u32, u32>> states)
 {
     for (const auto& s : states)
-        if (!setRenderState(app, ts, s.first, s.second))
-            return false;
-    return true;
-}
-
-/* The render-state functions' thunk: the core, eax as the last call
- * leaves it. */
-nfs::u32 statesThunk(App* app, ThreadState& ts, nfs::Args& args, bool (*core)(App*, ThreadState&))
-{
-    if (!core(app, ts))
-        return args.eax;
-    ts.sp += 4;
-    return args.eax;
+        setRenderState(app, s.first, s.second);
 }
 
 }  // namespace
 
 /* The render states for 2D text: states forgotten, then 0xd, 0x15, 0x68, 2
  * and 4 all 0. */
-bool textStates(App* app, ThreadState& ts)
+void textStates(App* app)
 {
     forgetStates(app);
-    return setStates(app, ts, {{0xd, 0}, {0x15, 0}, {0x68, 0}, {2, 0}, {4, 0}});
+    setStates(app, {{0xd, 0}, {0x15, 0}, {0x68, 0}, {2, 0}, {4, 0}});
 }
 
 namespace
 {
 
 /* The same states, 4 first. */
-bool pictureStates(App* app, ThreadState& ts)
+void pictureStates(App* app)
 {
     forgetStates(app);
-    return setStates(app, ts, {{4, 0}, {0xd, 0}, {0x15, 0}, {0x68, 0}, {2, 0}});
+    setStates(app, {{4, 0}, {0xd, 0}, {0x15, 0}, {0x68, 0}, {2, 0}});
 }
 
 }  // namespace
@@ -1887,61 +1294,29 @@ bool pictureStates(App* app, ThreadState& ts)
  * the text is projected, else 0), the depth offsets, states forgotten, then 4
  * that depth, 0xd 1, 0x15 the depth bias, 0x68 and 2 0 -- each value read
  * after the call before it, as the code reads it. */
-bool hudStates(App* app, ThreadState& ts)
+void hudStates(App* app)
 {
     put(app, kHudDepth, gameSettings(app).projectedText != 0 ? at(app, kCardDepth) : 0);
-    guest::direct<0x4c7a60, decompiled::depthOffsetsSet>(app, ts);
-    if (ts.terminate)
-        return false;
+    decompiled::depthOffsetsSet(app);
     forgetStates(app);
-    return setRenderState(app, ts, 4, at(app, kHudDepth)) && setRenderState(app, ts, 0xd, 1)
-           && setRenderState(app, ts, 0x15, at(app, kRaceDepthBias)) && setStates(app, ts, {{0x68, 0}, {2, 0}});
+    setRenderState(app, 4, at(app, kHudDepth));
+    setRenderState(app, 0xd, 1);
+    setRenderState(app, 0x15, at(app, kRaceDepthBias));
+    setStates(app, {{0x68, 0}, {2, 0}});
 }
 
 /* The render states for the 2D screens: states forgotten, then 0xd, 0x15,
  * 0x68 0, 2 1, 4 0, 0x2c2 1. */
-bool screenStates(App* app, ThreadState& ts)
+void screenStates(App* app)
 {
     forgetStates(app);
-    return setStates(app, ts, {{0xd, 0}, {0x15, 0}, {0x68, 0}, {2, 1}, {4, 0}, {0x2c2, 1}});
-}
-
-/* 0x431aa0: textStates. */
-nfs::u32 statesForText(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return statesThunk(app, ts, args, textStates);
-}
-
-/* 0x431af0: pictureStates. */
-nfs::u32 statesForPictures(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return statesThunk(app, ts, args, pictureStates);
-}
-
-/* 0x431b40: hudStates. */
-nfs::u32 statesForHud(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return statesThunk(app, ts, args, hudStates);
-}
-
-/* 0x431bc0: screenStates. */
-nfs::u32 statesForScreens(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return statesThunk(app, ts, args, screenStates);
+    setStates(app, {{0xd, 0}, {0x15, 0}, {0x68, 0}, {2, 1}, {4, 0}, {0x2c2, 1}});
 }
 
 /* A view pass's layer that draws nothing: what its callers hand it (eax how many quads, edx the
  * layer) goes unread. */
 void layerNothing(App*, u32, u32)
 {
-}
-
-/* 0x431c20: layerNothing (an empty function). */
-nfs::u32 passLayerNothing(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    layerNothing(app, args.eax, args.edx);
-    ts.sp += 4;
-    return args.eax;
 }
 
 /* The main pass's second and first layers: nothing; the layer its callers hand it (eax) goes
@@ -1954,22 +1329,6 @@ void firstLayerNothing(App*, u32)
 {
 }
 
-/* 0x431c30: secondLayerNothing (an empty function). */
-nfs::u32 passSecondLayer(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    secondLayerNothing(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x431c40: firstLayerNothing (an empty function). */
-nfs::u32 passFirstLayer(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    firstLayerNothing(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
 // A polygon list's record, as the drawers read it: the next (+0), its kind
 // (+4, a word: 0 a quad, 1 a triangle), its flags (+6: 1 the alpha test, 2
 // its corners' texture coordinates kept, 4 no depth bias, 0x10 drawn by z),
@@ -1979,84 +1338,80 @@ constexpr u32 kRecordKind = 4, kRecordFlags = 6, kRecordCorners = 8, kRecordText
 constexpr u32 kTextureHandle = 4;
 constexpr u32 kCornerU = 0x18, kCornerV = 0x1c;  // a corner's texture coordinates
 constexpr u32 kKindQuad = 0, kKindTriangle = 1;
-constexpr u32 kDrawQuadZ = 0x4c20e0;       // the quad eax, edx, ebx, ecx drawn by z (render::quadByZDrawn)
 
 namespace
 {
 
-/* THRASH_setstate (state, value) through its pointer (thrash_calls.h), the
- * value kept at `kept` first.  False when the game stopped. */
-bool setThrashState(App* app, ThreadState& ts, u32 state, u32 value, u32 kept)
+/* THRASH_setstate (state, value) (port::driver::setState), the
+ * value kept at `kept` first. */
+void setThrashState(App* app, u32 state, u32 value, u32 kept)
 {
     put(app, kept, value);
-    return guest::driver<thrash::kThrashSetState, &port::driver::setState>(app, ts, state, value).has_value();
+    port::driver::setState(app, state, value);
 }
 
 /* The drawers' alpha test, on for `on`, set only where it changes. */
-bool alphaState(App* app, ThreadState& ts, bool on)
+void alphaState(App* app, bool on)
 {
     const u32 value = on ? 1 : 0;
     if (at(app, kStateAlpha) == value)
-        return true;
-    return setThrashState(app, ts, kAlphaTestState, value, kStateAlpha);
+        return;
+    setThrashState(app, kAlphaTestState, value, kStateAlpha);
 }
 
 /* The drawers' texture: the record's texture's handle, or none, set only
  * where it changes.  `texture` as the code read it before the coordinates'
  * copy; the handle from the record's texture read again. */
-bool textureState(App* app, ThreadState& ts, u32 record, u32 texture)
+void textureState(App* app, u32 record, u32 texture)
 {
     if (texture != 0)
     {
         const u32 handle = at(app, at(app, record + kRecordTexture) + kTextureHandle);
         if (at(app, kStateTexture) != handle)
-            return setThrashState(app, ts, kTextureState, handle, kStateTexture);
-        return true;
+            setThrashState(app, kTextureState, handle, kStateTexture);
+        return;
     }
     if (at(app, kStateTexture) == 0)
-        return true;
-    return setThrashState(app, ts, kTextureState, 0, kStateTexture);
+        return;
+    setThrashState(app, kTextureState, 0, kStateTexture);
 }
 
 /* The drawers' depth bias: none for the record's flag 4, else the race's;
  * set only where it changes. */
-bool depthBiasState(App* app, ThreadState& ts, u8 flags)
+void depthBiasState(App* app, u8 flags)
 {
     const u32 bias = (flags & 4) ? 0 : at(app, kRaceDepthBias);
     if (at(app, kStateDepthBias) == bias)
-        return true;
-    return setThrashState(app, ts, kDepthBiasState, bias, kStateDepthBias);
+        return;
+    setThrashState(app, kDepthBiasState, bias, kStateDepthBias);
 }
 
 /* A drawer's draw call, as C++: the triangle (0x4c11b0), the triangle by z (0x4c1aa0), the quad
- * (0x4c12e0), the flat triangle (0x4c0b20); false when the game stopped. */
-bool drawTriangle(App* app, ThreadState& ts, u32 a, u32 b, u32 c)
+ * (0x4c12e0), the flat triangle (0x4c0b20). */
+void drawTriangle(App* app, u32 a, u32 b, u32 c)
 {
-    guest::direct<0x4c11b0, vertices::clipTriangleCore>(app, ts, a, b, c);
-    return !ts.terminate;
+    vertices::clipTriangleCore(app, a, b, c);
 }
 
-bool drawTriangleByZ(App* app, ThreadState& ts, u32 a, u32 b, u32 c)
+void drawTriangleByZ(App* app, u32 a, u32 b, u32 c)
 {
-    guest::direct<0x4c1aa0, vertices::clipTriangleByZCore>(app, ts, a, b, c);
-    return !ts.terminate;
+    vertices::clipTriangleByZCore(app, a, b, c);
 }
 
-bool drawQuad(App* app, ThreadState& ts, u32 a, u32 b, u32 c, u32 d)
+void drawQuad(App* app, u32 a, u32 b, u32 c, u32 d)
 {
-    guest::direct<0x4c12e0, vertices::clipQuadCore>(app, ts, a, b, c, d);
-    return !ts.terminate;
+    vertices::clipQuadCore(app, a, b, c, d);
 }
 
-/* The quad by z (0x4c20e0, render::quadByZ: by address, it has no typed core). */
-bool drawQuadByZ(App* app, ThreadState& ts, u32 a, u32 b, u32 c, u32 d)
+/* The quad by z (0x4c20e0, render::quadByZ: called directly, it has no typed core). */
+void drawQuadByZ(App* app, u32 a, u32 b, u32 c, u32 d)
 {
-    return guest::direct<kDrawQuadZ, render::quadByZDrawn>(app, ts, a, b, c, d).has_value();
+    render::quadByZDrawn(app, a, b, c, d);
 }
 
-bool drawFlat(App* app, ThreadState& ts, u32 a, u32 b)
+void drawFlat(App* app, u32 a, u32 b)
 {
-    return guest::direct<0x4c0b20, render::lineDrawn>(app, ts, a, b).has_value();
+    render::lineDrawn(app, a, b);
 }
 
 /* The next record of a drawer's run: 0 at the list's end, the record itself
@@ -2068,31 +1423,17 @@ std::optional<u32> runEnds(App* app, u32 next, u32 kind)
     return std::nullopt;
 }
 
-/* A drawer's thunk: the record at eax, the next in eax; ebx, ecx and edx
- * as the caller had them (the drawers push and pop them). */
-nfs::u32 drawer(App* app, ThreadState& ts, nfs::Args& args, std::optional<u32> (*core)(App*, ThreadState&, u32))
-{
-    const std::optional<u32> next = core(app, ts, args.eax);
-    if (!next)
-        return args.eax;
-    args.eax = *next;
-    ts.sp += 4;
-    return args.eax;
-}
-
 }  // namespace
 
 /* The flat triangle at `record`: no texture, the alpha test by its flags,
  * drawn (its corners +8 and +0xc).  The next record. */
-std::optional<u32> flatTriangle(App* app, ThreadState& ts, u32 record)
+u32 flatTriangle(App* app, u32 record)
 {
     const u32 first = at(app, record + kRecordCorners), second = at(app, record + kRecordCorners + 4);
-    if (at(app, kStateTexture) != 0 && !setThrashState(app, ts, kTextureState, 0, kStateTexture))
-        return std::nullopt;
-    if (!alphaState(app, ts, (byte(app, record + kRecordFlags) & 1) != 0))
-        return std::nullopt;
-    if (!drawFlat(app, ts, first, second))
-        return std::nullopt;
+    if (at(app, kStateTexture) != 0)
+        setThrashState(app, kTextureState, 0, kStateTexture);
+    alphaState(app, (byte(app, record + kRecordFlags) & 1) != 0);
+    drawFlat(app, first, second);
     return at(app, record);
 }
 
@@ -2100,18 +1441,16 @@ std::optional<u32> flatTriangle(App* app, ThreadState& ts, u32 record)
  * by the flags, the texture's coordinates into the three corners unless flag
  * 2 (the first's as floats, the others' as words, each from the record's
  * texture read again), the texture, the depth bias by flag 4, the triangle
- * drawn -- by z for flag 0x10.  The next record, or nullopt when the game
- * stopped. */
-std::optional<u32> trianglesByZ(App* app, ThreadState& ts, u32 record)
+ * drawn -- by z for flag 0x10.  The next record, or. */
+u32 trianglesByZ(App* app, u32 record)
 {
     for (;;)
     {
-        safepoint(app, ts);
+        safepoint(app);
         const u32 first = at(app, record + kRecordCorners), second = at(app, record + kRecordCorners + 4);
         const u32 third = at(app, record + kRecordCorners + 8);
         const u8 flags = byte(app, record + kRecordFlags);
-        if (!alphaState(app, ts, (flags & 1) != 0))
-            return std::nullopt;
+        alphaState(app, (flags & 1) != 0);
         const u32 texture = at(app, record + kRecordTexture);
         const auto from = [&](u32 offset) { return at(app, record + kRecordTexture) + offset; };
         if (texture != 0 && !(flags & 2))
@@ -2123,29 +1462,29 @@ std::optional<u32> trianglesByZ(App* app, ThreadState& ts, u32 record)
             put(app, third + kCornerU, at(app, from(0x18)));
             put(app, third + kCornerV, at(app, from(0x1c)));
         }
-        if (!textureState(app, ts, record, texture) || !depthBiasState(app, ts, flags))
-            return std::nullopt;
-        if (!((flags & 0x10) ? drawTriangleByZ(app, ts, first, second, third)
-                             : drawTriangle(app, ts, first, second, third)))
-            return std::nullopt;
+        textureState(app, record, texture);
+        depthBiasState(app, flags);
+        if (flags & 0x10)
+            drawTriangleByZ(app, first, second, third);
+        else
+            drawTriangle(app, first, second, third);
         if (const auto next = runEnds(app, at(app, record), kKindTriangle))
-            return next;
+            return *next;
         record = at(app, record);
     }
 }
 
 /* The quads from `record` on, while they are quads: as trianglesByZ, four
  * corners, the first's and third's coordinates as floats. */
-std::optional<u32> quadsByZ(App* app, ThreadState& ts, u32 record)
+u32 quadsByZ(App* app, u32 record)
 {
     for (;;)
     {
-        safepoint(app, ts);
+        safepoint(app);
         const u32 first = at(app, record + kRecordCorners), third = at(app, record + kRecordCorners + 8);
         const u32 second = at(app, record + kRecordCorners + 4), fourth = at(app, record + kRecordCorners + 0xc);
         const u8 flags = byte(app, record + kRecordFlags);
-        if (!alphaState(app, ts, (flags & 1) != 0))
-            return std::nullopt;
+        alphaState(app, (flags & 1) != 0);
         const u32 texture = at(app, record + kRecordTexture);
         const auto from = [&](u32 offset) { return at(app, record + kRecordTexture) + offset; };
         if (texture != 0 && !(flags & 2))
@@ -2159,125 +1498,126 @@ std::optional<u32> quadsByZ(App* app, ThreadState& ts, u32 record)
             put(app, fourth + kCornerU, at(app, from(0x20)));
             put(app, fourth + kCornerV, at(app, from(0x24)));
         }
-        if (!textureState(app, ts, record, texture) || !depthBiasState(app, ts, flags))
-            return std::nullopt;
-        if (!((flags & 0x10) ? drawQuadByZ(app, ts, first, second, third, fourth)
-                             : drawQuad(app, ts, first, second, third, fourth)))
-            return std::nullopt;
+        textureState(app, record, texture);
+        depthBiasState(app, flags);
+        if (flags & 0x10)
+            drawQuadByZ(app, first, second, third, fourth);
+        else
+            drawQuad(app, first, second, third, fourth);
         if (const auto next = runEnds(app, at(app, record), kKindQuad))
-            return next;
+            return *next;
         record = at(app, record);
     }
 }
 
-/* 0x4336e0 (a polygon list's drawer, the driver's): trianglesByZ. */
-nfs::u32 drawTrianglesByZ(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return drawer(app, ts, args, trianglesByZ);
-}
-
-/* 0x433840 (a polygon list's drawer, the driver's): quadsByZ. */
-nfs::u32 drawQuadsByZ(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return drawer(app, ts, args, quadsByZ);
-}
-
-/* 0x4339d0 (a polygon list's drawer, the driver's): flatTriangle. */
-nfs::u32 drawFlatTrianglesAgain(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return drawer(app, ts, args, flatTriangle);
-}
-
 /* The triangles with colours of their own from `record` on -- the driver's
  * on the card (0x434380) or the other (0x433e30), tail-called with the
- * record in eax.  What it leaves in eax, the next record; nullopt when the
- * game stopped. */
-std::optional<u32> ownColourTriangles(App* app, ThreadState& ts, u32 record)
+ * record in eax.  What it leaves in eax, the next record. */
+u32 ownColourTriangles(App* app, u32 record)
 {
     if (at(app, kHudDepth) != 0)
     {
-        const u32 next = guest::direct<0x434380, vertices::submitPolygonsCore>(app, ts, record);
-        if (ts.terminate)
-            return std::nullopt;
+        const u32 next = vertices::submitPolygonsCore(app, record);
         return next;
     }
-    return guest::pointerCall(app, ts, 0x433e30, {record});  // render::colouredTriangles: no typed core
-}
-
-/* 0x4347b0 (a polygon list's drawer): ownColourTriangles for the record in
- * eax. */
-nfs::u32 drawColouredTriangles(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> next = ownColourTriangles(app, ts, args.eax);
-    if (!next)
-        return args.eax;
-    args.eax = *next;
-    ts.sp += 4;
-    return args.eax;
+    const u32 next = render::colouredTrianglesOf(app, record);
+    return next;
 }
 
 /* A render state's record: state +8, value +0xc set.  The next record. */
-std::optional<u32> stateFromRecord(App* app, ThreadState& ts, u32 record)
+u32 stateFromRecord(App* app, u32 record)
 {
-    if (!setRenderState(app, ts, at(app, record + 8), at(app, record + 0xc)))
-        return std::nullopt;
+    setRenderState(app, at(app, record + 8), at(app, record + 0xc));
     return at(app, record);
 }
 
-/* 0x434850 (a polygon list's drawer): stateFromRecord. */
-nfs::u32 stateRecord(App* app, nfs::ThreadState& ts, nfs::Args& args)
+// The polygon lists' drawers by a record's kind (0 to 5), for each of the two sets the driver's abilities give.
+enum class Drawer
 {
-    const std::optional<u32> next = stateFromRecord(app, ts, args.eax);
-    if (!next)
-        return args.eax;
-    args.eax = *next;
-    ts.sp += 4;
-    return args.eax;
-}
-
-// The polygon lists' drawers, by a record's kind.
-constexpr u32 kDrawers = 0x5f0780;
+    None,
+    TrianglesByZ,
+    QuadsByZ,
+    FlatTriangle,
+    OwnColourTriangles,
+    StateFromRecord,
+    ColouredQuadRecord,
+    LineRecord,
+    TriangleList,
+    QuadList,
+};
+constexpr unsigned kDrawerKinds = 6;
+constexpr Drawer kDrawersByZ[kDrawerKinds] = {
+    Drawer::QuadsByZ, Drawer::TrianglesByZ, Drawer::ColouredQuadRecord,
+    Drawer::OwnColourTriangles, Drawer::FlatTriangle, Drawer::StateFromRecord,
+};
+constexpr Drawer kDrawersLists[kDrawerKinds] = {
+    Drawer::QuadList, Drawer::TriangleList, Drawer::ColouredQuadRecord,
+    Drawer::OwnColourTriangles, Drawer::LineRecord, Drawer::StateFromRecord,
+};
+// The set chosen (render::choosePolygonDrawers); none until the drivers' abilities are known.
+static PolygonDrawers gPolygonDrawers = PolygonDrawers::None;
 
 /* The polygon list from `record`: state 0xd 1, then each record handed to
- * the drawer of its kind (called by address: the table's), which gives back
- * the next.  eax as the last call leaves it (0 after a drawer, the state's
- * answer for an empty list).  False when the game stopped. */
-bool drawList(App* app, ThreadState& ts, u32 record)
+ * the drawer of its kind, which gives back the next.  eax as the last call
+ * leaves it (0 after a drawer, the state's answer for an empty list). */
+void drawList(App* app, u32 record)
 {
-    if (!setRenderState(app, ts, 0xd, 1))
-        return false;
+    setRenderState(app, 0xd, 1);
     while (record != 0)
     {
-        safepoint(app, ts);
+        safepoint(app);
         const u32 kind = u32(s32(at(app, record + 2)) >> 16);
-        const std::optional<u32> next = callWith(app, ts, at(app, kind * 4 + kDrawers), {record});
-        if (!next)
-            return false;
-        record = *next;
+        // The graphics' two drawers read the next record after the record is drawn.
+        Drawer drawer = Drawer::None;
+        if (kind < kDrawerKinds && gPolygonDrawers != PolygonDrawers::None)
+            drawer = (gPolygonDrawers == PolygonDrawers::ByZ ? kDrawersByZ : kDrawersLists)[kind];
+        u32 next;
+        switch (drawer)
+        {
+        case Drawer::TrianglesByZ:
+            next = trianglesByZ(app, record);
+            break;
+        case Drawer::QuadsByZ:
+            next = quadsByZ(app, record);
+            break;
+        case Drawer::FlatTriangle:
+            next = flatTriangle(app, record);
+            break;
+        case Drawer::OwnColourTriangles:
+            next = ownColourTriangles(app, record);
+            break;
+        case Drawer::StateFromRecord:
+            next = stateFromRecord(app, record);
+            break;
+        case Drawer::ColouredQuadRecord:
+            graphics::colouredQuadRecord(app, record);
+            next = at(app, record);
+            break;
+        case Drawer::LineRecord:
+            graphics::lineRecord(app, record);
+            next = at(app, record);
+            break;
+        case Drawer::TriangleList:
+            // native_vertices' triangle and quad lists (the drivers without the abilities) give back the
+            // record they stopped at.
+            next = vertices::triangleListOf(app, record);
+            break;
+        case Drawer::QuadList:
+            next = vertices::quadListOf(app, record);
+            break;
+        case Drawer::None:
+            // Not drawn: on to the next record, as a drawer gives it back.
+            next = at(app, record);
+            break;
+        }
+        record = next;
     }
-    safepoint(app, ts);
-    return true;
+    safepoint(app);
 }
 
-/* 0x434950: drawList from eax. */
-nfs::u32 drawRecords(App* app, nfs::ThreadState& ts, nfs::Args& args)
+void polygonDrawersChosen(PolygonDrawers drawers)
 {
-    if (!drawList(app, ts, args.eax))
-        return args.eax;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x434990: the race's text for the frame (0x4bed70, loopb's, with 0x7cdac0); eax as it leaves
- * it. */
-nfs::u32 raceTextFrame(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const std::optional<u32> clipped = feCore<0x4bed70, frontend::loopb::useClip>(app, ts, 0x7cdac0u);
-    if (!clipped)
-        return args.eax;
-    args.eax = *clipped;
-    ts.sp += 4;
-    return args.eax;
+    gPolygonDrawers = drawers;
 }
 
 // Whether the view is drawn mirrored.
@@ -2292,98 +1632,24 @@ u32 setViewMirrored(App* app, u32 view)
     return mirrored;
 }
 
-/* 0x4349a0: setViewMirrored for the view at eax. */
-nfs::u32 setMirrored(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = setViewMirrored(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4349d0: setViewMirrored for the view at eax, then the polygon list on
- * the stack's first word drawn (drawList); ret 8. */
-nfs::u32 drawMirroredRecords(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 list = at(app, ts.sp + 4);
-    setViewMirrored(app, args.eax);
-    if (!drawList(app, ts, list))
-        return args.eax;
-    ts.sp += 4 + 8;
-    return args.eax;
-}
-
 // The frames drawn.
 constexpr u32 kFramesDrawn = 0x5f1fa8;
 
-/* 0x434a70: the frames drawn counted. */
-nfs::u32 countFrame(App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x434a80's, as C++ (native_collide.h): 0x41d610 with the settings' view distance. */
+void raceViewDistanceChosen(App* app)
 {
-    put(app, kFramesDrawn, at(app, kFramesDrawn) + 1);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x434a80: the race's view distance (0x41d610 with the settings'; by
- * address: the eax it leaves is this one's, and track's core gives nothing
- * back). */
-nfs::u32 raceViewDistance(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 distance = gameSettings(app).viewDistance;
-    guest::direct<0x41d610, track::chooseViewDistance>(app, ts, distance);
-    if (ts.terminate)
-        return args.eax;
-    args.eax = distance;  // it leaves eax as handed
-    ts.sp += 4;
-    return args.eax;
+    track::chooseViewDistance(app, gameSettings(app).viewDistance);
 }
 
 // The race's fog colour: blue, green, red bytes.
 constexpr u32 kFogColour = 0x6ff9f8;
 
 /* The race's fog colour set: its bytes as blue, green and red, alpha 0xff. */
-bool fogColour(App* app, ThreadState& ts)
+void fogColour(App* app)
 {
     const u32 colour = 0xff000000 | u32(byte(app, kFogColour + 2)) << 16 | u32(byte(app, kFogColour + 1)) << 8
                          | byte(app, kFogColour);
-    return setRenderState(app, ts, kFogColourState, colour);
-}
-
-/* 0x434a90: fogColour. */
-nfs::u32 raceFrameEnd(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return statesThunk(app, ts, args, fogColour);
-}
-
-/* 0x434ae0: nothing at the race's frame (an empty function). */
-nfs::u32 raceFrameNothing(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x434af0: nothing at the race's end (an empty function). */
-nfs::u32 raceEndNothing(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x434b00: the drawing made ready at the race's start: the polygon lists'
- * drawers (0x434870, by address: the eax it leaves is this one's, and
- * render's core gives nothing back). */
-nfs::u32 raceStartDrawing(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    if (!guest::direct<0x434870, render::polygonDrawersSet>(app, ts))
-        return args.eax;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x434b10: nothing at the race's start (an empty function). */
-nfs::u32 raceStartNothing(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    return args.eax;
+    setRenderState(app, kFogColourState, colour);
 }
 
 // The screen's clip edges, as a float's bits: the far depth, left, right,
@@ -2396,7 +1662,7 @@ constexpr u32 kVertexX = 0, kVertexY = 4, kVertexZ = 8, kVertexW = 0xc, kVertexC
 constexpr u32 kVertexClip = 0x14, kVertexU = 0x18, kVertexV = 0x1c;
 constexpr u32 kJustUnderOne = 0x3f7fff00, kWhite = 0xffffffff;
 // The mouse's position (its four words to eax, edx, ebx and ecx), the view's
-// corner (0x4dab10, menue's: to eax and edx), a quad drawn (its corners eax,
+// corner (0x4dab10, menuwidgets's: to eax and edx), a quad drawn (its corners eax,
 // edx, ebx, ecx).
 // The pointers' records (0x2c bytes: the texture, then the corners' u and
 // v), which is shown.
@@ -2409,18 +1675,18 @@ namespace
  * for its w at or past the far edge, else 8 above or 4 below, 1 left of or 2
  * right of the screen's rectangle; each a float's bits compared as integers,
  * a negative one as short. */
-u8 clipCodeOf(App* app, u32 corner)
+u8 clipCodeOf(App* app, const u32* corner)
 {
-    const u32 w = at(app, corner + kVertexW);
+    const u32 w = corner[kVertexW / 4];
     if ((w & 0x80000000) || s32(w) >= s32(at(app, kClipFar)))
         return 0x10;
     u8 code = 0;
-    const u32 y = at(app, corner + kVertexY);
+    const u32 y = corner[kVertexY / 4];
     if ((y & 0x80000000) || s32(y) < s32(at(app, kClipTop)))
         code |= 8;
     else if (s32(y) > s32(at(app, kClipBottom)))
         code |= 4;
-    const u32 x = at(app, corner + kVertexX);
+    const u32 x = corner[kVertexX / 4];
     if ((x & 0x80000000) || s32(x) < s32(at(app, kClipLeft)))
         code |= 1;
     else if (s32(x) > s32(at(app, kClipRight)))
@@ -2428,72 +1694,67 @@ u8 clipCodeOf(App* app, u32 corner)
     return code;
 }
 
-/* The mouse's pointer drawn in the race: where the mouse is, less the view's
- * corner, as a 32 by 32 quad of four corners in the frame (where the calls
- * are handed them) -- at depth 0, w just under 1, white -- its texture's
- * coordinates and the texture from the pointer's record, each corner's clip
- * code, the texture set (state 1) and the quad drawn.  False when the game
- * stopped. */
-bool pointer(App* app, ThreadState& ts)
-{
-    const GuestFrame frame(ts, 0x18, 0x9c);
-    const u32 f = frame - 0x82;
-    const u32 mouse = f + 0x6e, view = f + 0x66;
-    const u32 corners[4] = {f - 0x1a, f + 6, f + 0x26, f + 0x46};
-    if (!guest::direct<0x435310, controls::mouseRead>(app, ts, mouse, mouse + 4, mouse + 8, mouse + 0xc))
-        return false;
-    if (!feCore<0x4dab10, frontend::menue::pointerHotSpot>(app, ts, view, view + 4))
-        return false;
-    // The corners' x and y: the mouse's, and 32 on, each a float as stored.
-    const float left = float(Float(s32(at(app, mouse + 4) - at(app, view))));
-    storeFloat(app, corners[3] + kVertexX, left);
-    for (const u32 c : {3, 2, 1, 0})
-        put(app, corners[c] + kVertexW, kJustUnderOne);
-    for (const u32 c : {2, 1, 0})
-        put(app, corners[c] + kVertexX, at(app, corners[3] + kVertexX));
-    const Float size = loadFloat(app, kPointerSize);
-    storeFloat(app, corners[1] + kVertexX, fp::add(loadFloat(app, corners[3] + kVertexX), size));
-    const float top = float(Float(s32(at(app, mouse + 8) - at(app, view + 4))));
-    storeFloat(app, corners[3] + kVertexY, top);
-    for (const u32 c : {2, 1, 0})
-        put(app, corners[c] + kVertexY, at(app, corners[3] + kVertexY));
-    storeFloat(app, corners[2] + kVertexY, fp::add(size, loadFloat(app, corners[3] + kVertexY)));
-    put(app, corners[2] + kVertexX, at(app, corners[1] + kVertexX));
-    put(app, corners[3] + kVertexY, at(app, corners[2] + kVertexY));
-    // The pointer's record: its texture, then each corner's u and v.
-    const u32 record = kPointers + at(app, kPointer) * kPointerRecordBytes;
-    put(app, corners[3] + kVertexZ, 0);
-    put(app, corners[0] + kVertexU, at(app, record + 4));
-    put(app, corners[2] + kVertexZ, 0);
-    put(app, corners[0] + kVertexV, at(app, record + 8));
-    put(app, corners[1] + kVertexZ, 0);
-    put(app, corners[1] + kVertexU, at(app, record + 0xc));
-    put(app, corners[0] + kVertexZ, 0);
-    put(app, corners[1] + kVertexV, at(app, record + 0x10));
-    put(app, corners[3] + kVertexColour, kWhite);
-    put(app, corners[2] + kVertexU, at(app, record + 0x14));
-    put(app, corners[2] + kVertexColour, kWhite);
-    put(app, corners[2] + kVertexV, at(app, record + 0x18));
-    put(app, corners[1] + kVertexColour, kWhite);
-    put(app, corners[3] + kVertexU, at(app, record + 0x1c));
-    put(app, corners[0] + kVertexColour, kWhite);
-    put(app, corners[3] + kVertexV, at(app, record + 0x20));
-    for (const u32 corner : corners)
-        putByte(app, corner + kVertexClip, clipCodeOf(app, corner));
-    if (!setRenderState(app, ts, kTextureState, at(app, kPointers + at(app, kPointer) * kPointerRecordBytes)))
-        return false;
-    return drawQuad(app, ts, corners[0], corners[1], corners[2], corners[3]);
-}
-
 }  // namespace
 
-/* 0x434b60: pointer. */
-nfs::u32 drawPointer(App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* The mouse's pointer drawn in the race: where the mouse is, less the view's
+ * corner, as a 32 by 32 quad of four corners (eight words each) -- at depth 0, w just under 1, white -- its
+ * texture's coordinates and the texture from the pointer's record, each corner's clip
+ * code, the texture set (state 1) and the quad drawn. */
+void pointerDrawn(App* app)
 {
-    if (!pointer(app, ts))
-        return args.eax;
-    ts.sp += 4;
-    return args.eax;
+    u32 view[2] = {};  // the view's corner (zero where menuwidgets's pointerHotSpot leaves it)
+    u32 corners[4][8] = {};
+    u32 mouse[4] = {};  // the buttons, x, y and the wheel
+    controls::host::mouseRead(app, &mouse[0], &mouse[1], &mouse[2], &mouse[3]);
+    frontend::menuwidgets::pointerHotSpot(app, &view[0], &view[1]);
+    const auto word = [&](u32 corner, u32 field) -> u32& { return corners[corner][field / 4]; };
+    const auto storeCorner = [&](u32 corner, u32 field, const Float& value) {
+        const float single = float(value);
+        std::memcpy(&word(corner, field), &single, sizeof single);
+    };
+    const auto loadCorner = [&](u32 corner, u32 field) {
+        float single;
+        std::memcpy(&single, &word(corner, field), sizeof single);
+        return Float(single);
+    };
+    // The corners' x and y: the mouse's, and 32 on, each a float as stored.
+    const float left = float(Float(s32(mouse[1] - view[0])));
+    storeCorner(3, kVertexX, left);
+    for (const u32 c : {3, 2, 1, 0})
+        word(c, kVertexW) = kJustUnderOne;
+    for (const u32 c : {2, 1, 0})
+        word(c, kVertexX) = word(3, kVertexX);
+    const Float size = Float(kPointerSize);
+    storeCorner(1, kVertexX, fp::add(loadCorner(3, kVertexX), size));
+    const float top = float(Float(s32(mouse[2] - view[1])));
+    storeCorner(3, kVertexY, top);
+    for (const u32 c : {2, 1, 0})
+        word(c, kVertexY) = word(3, kVertexY);
+    storeCorner(2, kVertexY, fp::add(size, loadCorner(3, kVertexY)));
+    word(2, kVertexX) = word(1, kVertexX);
+    word(3, kVertexY) = word(2, kVertexY);
+    // The pointer's record: its texture, then each corner's u and v.
+    const u32 record = kPointers + at(app, kPointer) * kPointerRecordBytes;
+    word(3, kVertexZ) = 0;
+    word(0, kVertexU) = at(app, record + 4);
+    word(2, kVertexZ) = 0;
+    word(0, kVertexV) = at(app, record + 8);
+    word(1, kVertexZ) = 0;
+    word(1, kVertexU) = at(app, record + 0xc);
+    word(0, kVertexZ) = 0;
+    word(1, kVertexV) = at(app, record + 0x10);
+    word(3, kVertexColour) = kWhite;
+    word(2, kVertexU) = at(app, record + 0x14);
+    word(2, kVertexColour) = kWhite;
+    word(2, kVertexV) = at(app, record + 0x18);
+    word(1, kVertexColour) = kWhite;
+    word(3, kVertexU) = at(app, record + 0x1c);
+    word(0, kVertexColour) = kWhite;
+    word(3, kVertexV) = at(app, record + 0x20);
+    for (u32 c = 0; c < 4; ++c)
+        word(c, kVertexClip) = clipCodeOf(app, corners[c]);
+    setRenderState(app, kTextureState, at(app, kPointers + at(app, kPointer) * kPointerRecordBytes));
+    vertices::quadClippedOn(app, corners[0], corners[1], corners[2], corners[3]);
 }
 
 // The race's messages (chat): their channels and lines in a block of
@@ -2517,45 +1778,34 @@ namespace
 {
 
 /* The game's allocate (0x4e1620, ea::reservememadr): `bytes`, of no name, aligned to 0x10. */
-std::optional<u32> allocate(App* app, ThreadState& ts, u32 bytes)
+u32 allocate(App* app, u32 bytes)
 {
     constexpr u32 kNoName = 0x537490, kAlignment = 0x10;
-    return guest::direct<0x4e1620, ea::reserved>(app, ts, kNoName, bytes, kAlignment);
+    return ea::reserved(app, kNoName, bytes, kAlignment);
 }
 
 /* The game's fill with zeros (0x4e070c): `bytes` at `block`. */
-bool fillZero(App* app, ThreadState& ts, u32 block, u32 bytes)
+void fillZero(App* app, u32 block, u32 bytes)
 {
-    guest::direct<0x4e070c, ea::clearBytes>(app, ts, block, bytes);
-    return !ts.terminate;
+    ea::clearBytes(app, block, bytes);
 }
 
 /* The game's memmove (0x4ea4f0, ea::memmove): `bytes` from `from` to `to`. */
-bool moveMemory(App* app, ThreadState& ts, u32 from, u32 to, u32 bytes)
+void moveMemory(App* app, u32 from, u32 to, u32 bytes)
 {
-    return guest::direct<0x4ea4f0, ea::moveMemory>(app, ts, to, from, bytes);
+    ea::moveMemory(app, to, from, bytes);
 }
 
 /* The game's free (0x4e1890, ea::purgememadr): what it gives back. */
-std::optional<u32> freeBlock(App* app, ThreadState& ts, u32 block)
+u32 freeBlock(App* app, u32 block)
 {
-    return guest::direct<0x4e1890, ea::purgeBlock>(app, ts, block);
+    return ea::purgeBlock(app, block);
 }
 
 /* idiv: `value` (its sign extended) divided by `by`, the remainder. */
 u32 remainder(u32 value, u32 by)
 {
     return u32(std::int64_t(s32(value)) % s32(by));
-}
-
-/* The thunk of a messages' function: the result in eax. */
-nfs::u32 returns(ThreadState& ts, nfs::Args& args, const std::optional<u32>& result)
-{
-    if (!result)
-        return args.eax;
-    args.eax = *result;
-    ts.sp += 4;
-    return args.eax;
 }
 
 }  // namespace
@@ -2565,10 +1815,10 @@ nfs::u32 returns(ThreadState& ts, nfs::Args& args, const std::optional<u32>& res
  * its +0xc, the second if the lines kept are more than 1), the copy's count
  * the lines kept as given; in use.  The copy's block, as the code leaves it
  * in eax. */
-std::optional<u32> openChannels(App* app, ThreadState& ts, u32 settings)
+u32 openChannels(App* app, const u32* settings)
 {
-    u32 length = at(app, settings + 8), lines = at(app, settings + 4);
-    const u32 more = at(app, settings + 0xc);
+    u32 length = settings[2], lines = settings[1];
+    const u32 more = settings[3];
     if (more != 0)
     {
         if (s32(lines) > 1)
@@ -2576,44 +1826,35 @@ std::optional<u32> openChannels(App* app, ThreadState& ts, u32 settings)
         else
             length += more;
     }
-    const std::optional<u32> messages = allocate(app, ts, kMessagesBytes);
-    if (!messages)
-        return std::nullopt;
-    put(app, kMessages, *messages);
-    if (!fillZero(app, ts, *messages, kMessagesBytes)
-        || !moveMemory(app, ts, settings, at(app, kMessages) + kChannelCount, 0x20))
-        return std::nullopt;
+    const u32 messages = allocate(app, kMessagesBytes);
+    put(app, kMessages, messages);
+    fillZero(app, messages, kMessagesBytes);
+    // memmove (0x4ea4f0) of the eight words, which nothing overlaps.
+    std::memcpy(&app->getMemory<u32>(at(app, kMessages) + kChannelCount), settings, 0x20);
     const u32 block = at(app, kMessages);
     put(app, block + kLinesKept, lines);
     put(app, block + kLineLength, length);
-    const std::optional<u32> copy = allocate(app, ts, kCopyBytes);
-    if (!copy)
-        return std::nullopt;
-    put(app, kMessageCopy, *copy);
-    if (!fillZero(app, ts, *copy, kCopyBytes))
-        return std::nullopt;
+    const u32 copy = allocate(app, kCopyBytes);
+    put(app, kMessageCopy, copy);
+    fillZero(app, copy, kCopyBytes);
     const u32 copyAt = at(app, kMessageCopy);
-    put(app, copyAt, at(app, settings + 4));
+    put(app, copyAt, settings[1]);
     put(app, kMessagesOn, 1);
     return copyAt;
 }
 
-/* The messages out of use, their blocks freed.  What the code leaves in eax:
- * what the last free gives back, or `eax` as the caller had it where there
- * is nothing to free; nullopt when the game stopped. */
-std::optional<u32> closeChannels(App* app, ThreadState& ts, u32 eax)
+/* The messages out of use, their blocks freed. */
+void closeChannels(App* app)
 {
     const u32 messages = at(app, kMessages);
     put(app, kMessagesOn, 0);
-    std::optional<u32> left = eax;
-    if (messages != 0 && !(left = freeBlock(app, ts, messages)))
-        return std::nullopt;
+    if (messages != 0)
+        freeBlock(app, messages);
     const u32 copy = at(app, kMessageCopy);
-    if (copy != 0 && !(left = freeBlock(app, ts, copy)))
-        return std::nullopt;
+    if (copy != 0)
+        freeBlock(app, copy);
     put(app, kMessages, 0);
     put(app, kMessageCopy, 0);
-    return left;
 }
 
 namespace
@@ -2738,12 +1979,18 @@ u32 addCharacter(App* app, u32 channel, u8 character)
  * counted.  1, or 0 out of use or when a character could not be added. */
 u32 addText(App* app, u32 channel, u32 text)
 {
+    return host::addText(app, channel, arena::text(app, text));
+}
+
+/* addText of the text where the caller holds it (the arena's through arena::text). */
+u32 host::addText(App* app, u32 channel, const char* text)
+{
     if (at(app, kMessagesOn) == 0)
         return 0;
     put(app, kMessagesAdded, at(app, kMessagesAdded) + 1);
     u32 added = 0;
-    for (; byte(app, text) != 0 && s32(added) < s32(at(app, at(app, kMessages) + kLineLength)); ++added, ++text)
-        if (addCharacter(app, channel, byte(app, text)) == 0)
+    for (; *text != 0 && s32(added) < s32(at(app, at(app, kMessages) + kLineLength)); ++added, ++text)
+        if (addCharacter(app, channel, nfs::u8(*text)) == 0)
             return 0;
     for (; s32(added) < s32(at(app, at(app, kMessages) + kLineLength)); ++added)
         if (addCharacter(app, channel, 0) == 0)
@@ -2758,7 +2005,7 @@ namespace
  * the channel's text bytes from the copy's start as fit, in one or two
  * pieces; else each of its lines from the kept one on (of the lines kept,
  * round), 0x65 bytes apart, by the code's inlined strcpy.  The copy's block. */
-std::optional<u32> copyChannel(App* app, ThreadState& ts, u32 channel)
+u32 copyChannel(App* app, u32 channel)
 {
     const u32 offset = channel * kChannelBytes;
     const u32 count = at(app, at(app, kMessageCopy));
@@ -2771,12 +2018,10 @@ std::optional<u32> copyChannel(App* app, ThreadState& ts, u32 channel)
         if (s32(wanted) < s32(start + wanted))
             piece = at(app, messages + kLineLength) - start + 1;
         const u32 text = at(app, kMessages) + kChannels + offset + kChannelLines + kLineText;
-        if (!moveMemory(app, ts, text + start, at(app, kMessageCopy) + 4, piece))
-            return std::nullopt;
-        if (s32(piece) < s32(wanted)
-            && !moveMemory(app, ts, at(app, kMessages) + kChannels + offset + kChannelLines + kLineText,
-                           at(app, kMessageCopy) + 4 + piece, wanted - piece))
-            return std::nullopt;
+        moveMemory(app, text + start, at(app, kMessageCopy) + 4, piece);
+        if (s32(piece) < s32(wanted))
+            moveMemory(app, at(app, kMessages) + kChannels + offset + kChannelLines + kLineText,
+                           at(app, kMessageCopy) + 4 + piece, wanted - piece);
     }
     else
     {
@@ -2800,84 +2045,6 @@ std::optional<u32> copyChannel(App* app, ThreadState& ts, u32 channel)
 }
 
 }  // namespace
-
-/* 0x436c40: openChannels from the settings at eax. */
-nfs::u32 openMessages(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return returns(ts, args, openChannels(app, ts, args.eax));
-}
-
-/* 0x436cf0: closeChannels, eax as the caller had it. */
-nfs::u32 closeMessages(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return returns(ts, args, closeChannels(app, ts, args.eax));
-}
-
-/* 0x436d40: clearAllChannels. */
-nfs::u32 clearAllMessages(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = clearAllChannels(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x436d60: clearChannel for channel eax. */
-nfs::u32 clearMessages(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = clearChannel(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x436dc0: clearLine for line edx of channel eax; eax the channel's lines,
- * as the code leaves it. */
-nfs::u32 clearMessageLine(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 channel = args.eax, line = args.edx;
-    const u32 lines = at(app, kMessages) + kChannels + channel * kChannelBytes + kChannelLines;
-    clearLine(app, channel, line);
-    args.eax = lines;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x436e10: addText of the text at edx to channel eax. */
-nfs::u32 addMessageText(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = addText(app, args.eax, args.edx);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x436e90: addCharacter of dl to channel eax. */
-nfs::u32 addMessageCharacter(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = addCharacter(app, args.eax, u8(args.edx));
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x437080: copyChannel of channel eax. */
-nfs::u32 copyMessageLines(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return returns(ts, args, copyChannel(app, ts, args.eax));
-}
-
-/* 0x4371a0: channelScrolled (the code compares the block's kind with 1, for
- * flags no caller reads). */
-nfs::u32 messagesScrolled(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = channelScrolled(app);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4371c0: nothing (an empty function). */
-nfs::u32 messagesNothing(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    return args.eax;
-}
 
 // The hash's seed: the whole product, its low 16 bits, the odd seed.
 constexpr u32 kHashProduct = 0x554f14, kHashSeed16 = 0x554f10, kHashOdd = 0x554f18;
@@ -2904,28 +2071,20 @@ u32 seedTheHash(App* app, u32 seed)
     return triple;
 }
 
-/* 0x4371d0: seedTheHash of eax. */
-nfs::u32 seedHash(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = seedTheHash(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
 /* The typed cores the game's other code calls (native_collide.h), under the game's addresses. */
-bool picturesStated(App* app, ThreadState& ts)
+void picturesStated(App* app)
 {
-    return pictureStates(app, ts);
+    pictureStates(app);
 }
 
-std::optional<u32> messageLinesCopied(App* app, ThreadState& ts, u32 channel)
+u32 messageLinesCopied(App* app, u32 channel)
 {
-    return copyChannel(app, ts, channel);
+    return copyChannel(app, channel);
 }
 
-std::optional<u32> raceTextOfFrame(App* app, ThreadState& ts)
+u32 raceTextOfFrame(App* app)
 {
-    return feCore<0x4bed70, frontend::loopb::useClip>(app, ts, 0x7cdac0u);
+    return frontend::raceloop::useClip(app, 0x7cdac0u);
 }
 
 void frameCounted(App* app)
@@ -2933,9 +2092,9 @@ void frameCounted(App* app)
     put(app, kFramesDrawn, at(app, kFramesDrawn) + 1);
 }
 
-bool raceStartPrepared(App* app, ThreadState& ts)
+void raceStartPrepared(App* app)
 {
-    return guest::direct<0x434870, render::polygonDrawersSet>(app, ts);
+    render::polygonDrawersSet(app);
 }
 
 void carListCleared(App* app)
@@ -2943,10 +2102,10 @@ void carListCleared(App* app)
     put(app, kCarCount, 0);
 }
 
-bool listDrawnMirrored(App* app, ThreadState& ts, u32 view, u32 list)
+void listDrawnMirrored(App* app, u32 view, u32 list)
 {
     setViewMirrored(app, view);
-    return drawList(app, ts, list);
+    drawList(app, list);
 }
 
 }  // namespace collide

@@ -51,9 +51,8 @@
  * Seven of them the game does not call: drawlinestrip, the three drawpoint
  * ones, drawtristrip, is and writerect.
  *
- * The game keeps a pointer to each in its data, 0x9ef900 on (kThrash*,
- * kExports below); native code calls them through it, guest::driver
- * (thrash_calls.h). */
+ * The game kept a pointer to each in its data, 0x9ef900 on; the port keeps a flag there (kLoaded, below) and its native
+ * code calls the port's functions directly. */
 
 #include <game_types.h>
 
@@ -62,73 +61,10 @@ namespace nfs3hp
 namespace thrash
 {
 
-/* The game's pointers to the exports, THRASH_opendll's (native_game.cpp). */
-constexpr nfs::u32 kThrashDrawPointMesh = 0x9ef900;
-constexpr nfs::u32 kThrashDrawPointStrip = 0x9ef904;
-constexpr nfs::u32 kThrashDrawLineStrip = 0x9ef908;
-constexpr nfs::u32 kThrashDrawLineMesh = 0x9ef90c;
-constexpr nfs::u32 kThrashDrawPoint = 0x9ef910;
-constexpr nfs::u32 kThrashWriteRect = 0x9ef914;
-constexpr nfs::u32 kThrashTReset = 0x9ef918;
-constexpr nfs::u32 kThrashDrawTriStrip = 0x9ef91c;
-constexpr nfs::u32 kThrashReadRect = 0x9ef920;
-constexpr nfs::u32 kThrashDrawTriMesh = 0x9ef924;
-constexpr nfs::u32 kThrashDrawLine = 0x9ef928;
-constexpr nfs::u32 kThrashClip = 0x9ef92c;
-constexpr nfs::u32 kThrashDrawQuadMesh = 0x9ef930;
-constexpr nfs::u32 kThrashSetTexture = 0x9ef934;
-constexpr nfs::u32 kThrashWindow = 0x9ef938;
-constexpr nfs::u32 kThrashIdle = 0x9ef93c;
-constexpr nfs::u32 kThrashPageFlip = 0x9ef940;
-constexpr nfs::u32 kThrashSelectDisplay = 0x9ef944;
-constexpr nfs::u32 kThrashSync = 0x9ef948;
-constexpr nfs::u32 kThrashDrawQuad = 0x9ef94c;
-constexpr nfs::u32 kThrashFlushWindow = 0x9ef950;
-constexpr nfs::u32 kThrashLockWindow = 0x9ef954;
-constexpr nfs::u32 kThrashSetVideoMode = 0x9ef958;
-constexpr nfs::u32 kThrashUnlockWindow = 0x9ef95c;
-constexpr nfs::u32 kThrashDrawTriFan = 0x9ef960;
-constexpr nfs::u32 kThrashTUpdate = 0x9ef964;
-constexpr nfs::u32 kThrashTAlloc = 0x9ef968;
-constexpr nfs::u32 kThrashSetState = 0x9ef96c;
-constexpr nfs::u32 kThrashClearWindow = 0x9ef970;
-constexpr nfs::u32 kThrashDrawTri = 0x9ef974;
-constexpr nfs::u32 kThrashInit = 0x9ef978;
-constexpr nfs::u32 kThrashRestore = 0x9ef97c;
-constexpr nfs::u32 kThrashAbout = 0x9ef980;
-constexpr nfs::u32 kThrashIs = 0x9ef984;
-
-/* Each pointer with its export: voodoo2a's address of it (the list above)
- * and the bytes of its words. */
-struct Export
-{
-    nfs::u32 slot, voodoo2a, bytes;
-};
-
-constexpr Export kExports[] = {
-    {kThrashDrawPointMesh, 0xa866e0, 12}, {kThrashDrawPointStrip, 0xa86790, 8}, {kThrashDrawLineStrip, 0xa86490, 8},
-    {kThrashDrawLineMesh, 0xa86350, 12},  {kThrashDrawPoint, 0xa86650, 4},       {kThrashWriteRect, 0xa85290, 20},
-    {kThrashTReset, 0xa84690, 0},         {kThrashDrawTriStrip, 0xa85ac0, 8},    {kThrashReadRect, 0xa85220, 20},
-    {kThrashDrawTriMesh, 0xa85900, 12},   {kThrashDrawLine, 0xa86240, 8},        {kThrashClip, 0xa848b0, 16},
-    {kThrashDrawQuadMesh, 0xa85520, 12},  {kThrashSetTexture, 0xa846d0, 4},      {kThrashWindow, 0xa84780, 4},
-    {kThrashIdle, 0xa84810, 0},           {kThrashPageFlip, 0xa847e0, 0},        {kThrashSelectDisplay, 0xa83f10, 4},
-    {kThrashSync, 0xa84830, 4},           {kThrashDrawQuad, 0xa85300, 16},       {kThrashFlushWindow, 0xa847d0, 0},
-    {kThrashLockWindow, 0xa850f0, 0},     {kThrashSetVideoMode, 0xa843d0, 12},   {kThrashUnlockWindow, 0xa851d0, 4},
-    {kThrashDrawTriFan, 0xa86000, 8},     {kThrashTUpdate, 0xa84630, 12},        {kThrashTAlloc, 0xa844b0, 20},
-    {kThrashSetState, 0xa84990, 8},       {kThrashClearWindow, 0xa847b0, 0},     {kThrashDrawTri, 0xa85770, 12},
-    {kThrashInit, 0xa83f50, 0},           {kThrashRestore, 0xa84100, 0},         {kThrashAbout, 0xa83c60, 0},
-    {kThrashIs, 0xa83df0, 0},
-};
-
-/* The export whose pointer is at `slot`; one of no address for another
- * slot. */
-constexpr Export exportAt(nfs::u32 slot)
-{
-    for (const Export& e : kExports)
-        if (e.slot == slot)
-            return e;
-    return {slot, 0, 0};
-}
+/* The game's word at 0x9ef900: 1 once THRASH_opendll has loaded the renderer (native_game.cpp), 0 before. The
+ * game kept a pointer to each export in the words from there on; the port's native code calls its driver directly, so a
+ * flag is all that is left of them. */
+constexpr nfs::u32 kLoaded = 0x9ef900;
 
 /* THRASH_setstate(state, value): 1 done, 0 a state or value the driver does
  * not take.  The state's name, then what voodoo2a does with it. */

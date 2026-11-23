@@ -424,7 +424,7 @@ void Renderer::clearCurrent()
 
 void Renderer::setVideoMode(nfs::u32 w, nfs::u32 h, nfs::u32 bpp)
 {
-    // Guest LFB remains two-byte RGB565 for Glide; allocate for the actual mode.
+    // Arena LFB remains two-byte RGB565 for Glide; allocate for the actual mode.
     // This also covers the existing 1024x768 mode, beyond the old 800x600 buffer.
     const size_t bytes = size_t(w) * h * 2 * 2;
     if (!w || !h || bytes > 128u * 1024u * 1024u) throw std::bad_alloc();
@@ -447,7 +447,7 @@ void Renderer::setVideoMode(nfs::u32 w, nfs::u32 h, nfs::u32 bpp)
         glBindTexture(GL_TEXTURE_2D, m_texture);
         glDisable(GL_DITHER);
         /* Sized internal format, deliberately, and eight bits per channel for
-         * both guest depths.  This used to ask for the unsized GL_RGB, which
+         * both arena depths.  This used to ask for the unsized GL_RGB, which
          * each implementation is free to resolve as it likes: desktop GL picked
          * 8 bits per channel while GLES on Mali picked a genuine RGB565 -- 32
          * colour levels per channel instead of 256.  Everything the Glide
@@ -462,13 +462,13 @@ void Renderer::setVideoMode(nfs::u32 w, nfs::u32 h, nfs::u32 bpp)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
         /* Scratch for the pixel conversion, sized once per mode change.
-         * Needed for both guest depths now: the target is RGBA8, and neither
-         * the 16-bit nor the palettised guest buffer can be handed to GL
+         * Needed for both arena depths now: the target is RGBA8, and neither
+         * the 16-bit nor the palettised arena buffer can be handed to GL
          * directly. */
         free(m_convertBuffer);
         m_convertBuffer = reinterpret_cast<nfs::u8*>(malloc(size_t(width) * height * 4));
 
-        /* The 16-bit guest frame goes to the GPU as it is, into a texture of
+        /* The 16-bit arena frame goes to the GPU as it is, into a texture of
          * its own format, and the GPU copies it into the target, widening it
          * to eight bits a channel on the way (update()). */
         if (!m_frame565)
@@ -659,7 +659,7 @@ void Renderer::update()
 {
     tick("update");
     activeSlot()->store(this);
-    /* The guest's frame as it is now: the game writes the next one into the
+    /* The arena's frame as it is now: the game writes the next one into the
      * same memory while the GL thread is still converting this one. */
     const nfs::u32 width = m_width, height = m_height;
     const bool deep = m_depth == 16;
@@ -673,7 +673,7 @@ void Renderer::update()
             return;
         if (deep && m_frame565)
         {
-            /* The guest's 5:6:5 frame uploaded as it is, and copied into the
+            /* The arena's 5:6:5 frame uploaded as it is, and copied into the
              * RGBA8 target by the GPU -- which widens five bits to eight as the
              * conversion loop below did, to within a level, white staying
              * white.  Menus
@@ -702,7 +702,7 @@ void Renderer::update()
         nfs::u8* screenData = m_convertBuffer;
         if (deep)
         {
-            /* Expand the guest 5:6:5 buffer to the RGBA8 the target now uses.
+            /* Expand the arena 5:6:5 buffer to the RGBA8 the target now uses.
              * The low bits are replicated rather than zero-filled so white
              * stays white instead of drifting to 248,252,248.  Only the
              * DirectDraw path comes through here -- menus and the intro movie
@@ -765,20 +765,16 @@ void Renderer::unlock(nfs::u32 index)
     }
 }
 
-/* The frame rate the player chose, 30 or 60 (NFS_FPS_CAP), kept by the clock.
+/* The frame rate mode the player chose (NFS_FPS_CAP): Normal, 64 -- a frame
+ * for each of the race's 64 ticks a second, as the game drew, kept by the
+ * clock (paceFrame) -- or Unlimited, 0: a frame for every refresh of the
+ * display, vsync the only pace (the race draws the ones between two ticks in
+ * between, port::frames).  On Android 11 and later the activity asks the
+ * display for 64 or for its fastest refresh (NFS3Activity).
  *
- * This used to ask the driver to hold each present for refresh/cap refreshes.
- * Android takes the request, reports success, and holds each present for one
- * refresh all the same -- its Surface allows no swap interval above one -- so
- * nothing capped anything: a phone with a 120 Hz panel drew the game as fast
- * as it could, 30 or 60 alike, and ran hot doing it.  Now vsync stays at one
- * refresh and each frame waits for its time before it goes out (paceFrame);
- * on Android 11 and later the activity asks the display for the same rate
- * (NFS3Activity), so a 60 on a 120 Hz panel lands on every refresh of a 60 Hz
- * one instead of every other of a 120 Hz one.
- *
- * Only once: the interval belongs to the surface, and a new surface after the
- * app returns starts at one, which is what is wanted anyway. */
+ * vsync stays at one refresh: Android's Surface allows no swap interval above
+ * one.  Only once: the interval belongs to the surface, and a new surface after
+ * the app returns starts at one, which is what is wanted anyway. */
 void Renderer::ensureFramePacing()
 {
     if (m_swapInterval != 0)
@@ -786,7 +782,7 @@ void Renderer::ensureFramePacing()
     glthread::post(this, []() { SDL_GL_SetSwapInterval(1); });
     m_swapInterval = 1;
     const char* capEnv = SDL_getenv("NFS_FPS_CAP");
-    const int cap = capEnv ? SDL_atoi(capEnv) : 30;
+    const int cap = capEnv ? SDL_atoi(capEnv) : 64;
     /* 0: no cap, the display's own refresh the only pace. */
     m_frameNs = cap > 0 ? SDL_NS_PER_SECOND / Uint64(cap) : 0;
     if (cap > 0)
@@ -888,6 +884,21 @@ void Renderer::paceFrame()
         m_nextFrameNs += m_frameNs;
     }
     m_frameStartNs = SDL_GetTicksNS();
+
+    // Now and then, for the logcat: the frames a second (every frame, the menus' and the THRASH driver's).
+    static Uint64 s_countedFrom = 0;
+    static unsigned s_frames = 0;
+    const Uint64 ticks = SDL_GetTicks();
+    ++s_frames;
+    if (s_countedFrom == 0)
+        s_countedFrom = ticks;
+    else if (ticks - s_countedFrom >= 3000)
+    {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[FRAMES] %.1f a second",
+                    double(s_frames) * 1000.0 / double(ticks - s_countedFrom));
+        s_countedFrom = ticks;
+        s_frames = 0;
+    }
 }
 
 void Renderer::swap()

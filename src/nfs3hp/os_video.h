@@ -14,8 +14,8 @@
 /* The port's display, as the game's drawing code needs it (EA's display library, the menus and the
  * movies): a display shown in the game's window, the modes it tells of and the one it is in, its
  * screen and the buffer behind it to lock and draw into, and a palette.  Each is a port object the
- * game holds by its handle (os::Handle) where it held DirectDraw's objects; os::video::release lets
- * one go.  Plain C++ on src/lib's Renderer, Surface and Palette. */
+ * game holds by its handle (os::Handle) where it held DirectDraw's objects; closeDisplay and
+ * closeSurface let them go.  Plain C++ on src/lib's Renderer, Surface and Palette. */
 namespace nfs3hp
 {
 namespace os
@@ -73,9 +73,9 @@ struct Locked
  * nullopt is only for a handle that is no surface of the display's. */
 std::optional<Locked> lock(App* app, Handle surface);
 
-/* The surface `surface` unlocked: what was drawn is the port's to show.  The guest context is let
+/* The surface `surface` unlocked: what was drawn is the port's to show.  The arena context is let
  * go meanwhile. */
-void unlock(App* app, nfs::ThreadState& ts, Handle surface);
+void unlock(App* app, Handle surface);
 
 /* A palette's colour, as the game keeps it: src/lib's. */
 using Colour = nfs::Colour;
@@ -86,8 +86,16 @@ Handle makePalette(App* app, Handle display, const Colour* colours);
 /* `count` of the palette's colours from `first` on set from `colours`. */
 void setPalette(App* app, Handle palette, nfs::u32 first, nfs::u32 count, const Colour* colours);
 
-/* A display, a surface or a palette let go; 0, or one let go already, is none. */
-void release(App* app, Handle handle);
+/* A display let go (its renderer stays, for the surfaces made on it); 0, or one let go already,
+ * is none. */
+void closeDisplay(Handle display);
+
+/* A surface let go; 0, or one let go already, is none. */
+void closeSurface(Handle surface);
+
+/* Everything still held let go, when the game ends: the surfaces and palettes, then the displays,
+ * then the renderers they showed in. */
+void shutdown();
 
 }  // namespace video
 }  // namespace os

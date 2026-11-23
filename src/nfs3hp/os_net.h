@@ -9,18 +9,22 @@
 #include <optional>
 #include <string>
 
-/* The port's network, as the game's code needs it, on src/lib's Socket: TCP connections, and IPX
- * carried on UDP inside the local network.  A socket is held by a handle (os_system.h) the game
- * keeps in its memory.  A call that can wait on the network lets the other threads run while it
- * waits.
+/* The port's network, as the game's code needs it, on src/lib's Socket (the host's BSD sockets):
+ * TCP connections, and IPX carried on UDP inside the local network.  A socket is held by a number
+ * of the port's own (os::Handle), from a range of its own beside the threads' (os_threads.h) and
+ * the files' (os_files.h): the number the game keeps in its memory in place of Winsock's SOCKET.
+ * close lets one go.  The host's sockets need no starting or stopping:
+ * where the game's code starts Winsock or lets it go, nothing is done.  Why a call failed is kept
+ * for the calling thread, as Winsock's last error is.  A call that can wait on the network lets
+ * the other threads run while it waits.
  *
  * TCP/IP races are the game's own protocol on a real TCP connection, so a phone plays with the
  * original game and the Modern Patch on a PC alike.
  *
  * IPX, which nothing carries any more, is carried on UDP inside the local network, the way the
- * game finds races there: a host advertises its race with SAP on IPX socket 0x452 (sub_512ad0)
- * and a player looking for races asks every machine on the network (sub_5127d0), then the race
- * runs on datagrams between the machines' own sockets (sub_4f5c10).  An IPX socket is a UDP
+ * game finds races there: a host advertises its race with SAP on IPX socket 0x452 (0x512ad0)
+ * and a player looking for races asks every machine on the network (0x5127d0), then the race
+ * runs on datagrams between the machines' own sockets (0x4f5c10).  An IPX socket is a UDP
  * socket whose port is its IPX socket number (0x452 is UDP 1106; a socket the game leaves to the
  * system gets the port the system gives), an IPX node is the machine's IPv4 address followed by
  * two zero bytes, the network number is 0, and the broadcast node goes to every network's
@@ -87,13 +91,17 @@ constexpr nfs::u32 kInetBytes = 16;
 constexpr nfs::u32 kIpxBytes = 14;
 
 /* The address at `at` read as the internet's, or IPX's; its family says what its first word
- * was. */
+ * was.  `data` the address's bytes where the caller has them itself. */
 Endpoint inetAt(App* app, nfs::u32 at);
 Endpoint ipxAt(App* app, nfs::u32 at);
+Endpoint inetAt(const nfs::u8* data);
+Endpoint ipxAt(const nfs::u8* data);
 
-/* `endpoint` written at `at`, the whole of the address's bytes. */
+/* `endpoint` written at `at`, the whole of the address's bytes; or into `data`, the caller's own. */
 void putInet(App* app, nfs::u32 at, const Endpoint& endpoint);
 void putIpx(App* app, nfs::u32 at, const Endpoint& endpoint);
+void putInet(nfs::u8* data, const Endpoint& endpoint);
+void putIpx(nfs::u8* data, const Endpoint& endpoint);
 
 /* The address other machines on the local network reach this one at. */
 std::uint32_t localAddress();
@@ -103,17 +111,10 @@ constexpr const char* kHostName = "nfs3hp";
 
 /* A dotted address or a machine's name as an address, waited for on the network; nullopt for
  * none found. */
-std::optional<std::uint32_t> resolve(App* app, nfs::ThreadState& ts, const char* name);
+std::optional<std::uint32_t> resolve(App* app, const char* name);
 
 /* An address as its dotted text. */
 std::string addressText(std::uint32_t ip);
-
-/* ---- The network ---- */
-
-/* The network made ready: false when the host has none.  Each start needs no stop; stop() is
- * there for the game's count of its users and has nothing to let go. */
-bool start();
-void stop();
 
 /* ---- Sockets ---- */
 
@@ -128,7 +129,7 @@ enum class Kind
 std::optional<Handle> open(App* app, Kind kind);
 
 /* `socket` closed, once the calls still waiting on it (the IPX receive thread's) have ended. */
-Error close(App* app, nfs::ThreadState& ts, Handle socket);
+Error close(App* app, Handle socket);
 
 /* `socket` given its own address: an IPX socket only its socket number (0 for one the system
  * picks), a TCP one its address and port. */
@@ -147,29 +148,29 @@ struct Accepted
     Handle socket;
     Endpoint peer;
 };
-std::optional<Accepted> accept(App* app, nfs::ThreadState& ts, Handle socket);
+std::optional<Accepted> accept(App* app, Handle socket);
 
 /* A TCP connection to `to` started.  On a socket that does not wait it is under way when this
  * gives wouldBlock (it never says it is made at once); select() then sees it made (writing) or
  * refused (failing).  On one that waits, none once made, the reason once refused. */
-Error connect(App* app, nfs::ThreadState& ts, Handle socket, const Endpoint& to);
+Error connect(App* app, Handle socket, const Endpoint& to);
 
 /* Both ways of a connection shut. */
 Error shutdown(App* app, Handle socket);
 
 /* `size` bytes of `data` sent on a connection: how many went. */
-Result send(App* app, nfs::ThreadState& ts, Handle socket, const void* data, nfs::u32 size);
+Result send(App* app, Handle socket, const void* data, nfs::u32 size);
 
 /* Up to `size` bytes received from a connection into `data`: how many came, 0 when the other
  * side closed it; `peek` leaves them on the socket. */
-Result receive(App* app, nfs::ThreadState& ts, Handle socket, void* data, nfs::u32 size, bool peek);
+Result receive(App* app, Handle socket, void* data, nfs::u32 size, bool peek);
 
 /* A datagram of `size` bytes sent to `to`; to everyone, it goes to each network this machine is
  * on.  How many went. */
-Result sendTo(App* app, nfs::ThreadState& ts, Handle socket, const void* data, nfs::u32 size, const Endpoint& to);
+Result sendTo(App* app, Handle socket, const void* data, nfs::u32 size, const Endpoint& to);
 
 /* A datagram received into `data`, `size` bytes at most, its sender to `from`: how many came. */
-Result receiveFrom(App* app, nfs::ThreadState& ts, Handle socket, void* data, nfs::u32 size, Endpoint& from);
+Result receiveFrom(App* app, Handle socket, void* data, nfs::u32 size, Endpoint& from);
 
 /* Whether `socket`'s calls wait until done (false: they fail with wouldBlock instead). */
 Error setWaits(App* app, Handle socket, bool waits);
@@ -200,7 +201,7 @@ bool contains(const SocketSet& set, Handle socket);
  * connection under way to be made), of `failing` to have failed (or a connection under way to be
  * refused); any set may be null.  Each set is left with the sockets that have its event; the
  * value counts a socket once for every set it stays in. */
-Result select(App* app, nfs::ThreadState& ts, SocketSet* reading, SocketSet* writing, SocketSet* failing,
+Result select(App* app, SocketSet* reading, SocketSet* writing, SocketSet* failing,
               std::optional<nfs::u32> milliseconds);
 
 }  // namespace net

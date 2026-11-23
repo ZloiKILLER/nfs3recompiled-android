@@ -3,6 +3,8 @@
 
 #include <lib/app.h>
 #include <array>
+#include <condition_variable>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -36,6 +38,7 @@ struct DrawCounters
     unsigned fogTables = 0;   // a table that differs from the one before
     unsigned drawCalls = 0;   // batches with triangles in them
     unsigned emptyCalls = 0;  // state changes with no triangle since the last
+    unsigned merged = 0;      // batches joined to the one before, the same state
     unsigned cut = 0;         // clamped far out, cut along the texture's edges
     unsigned frames = 0;
     unsigned depth16Frames = 0;  // drawn with the depth in the Voodoo's 16-bit steps
@@ -65,7 +68,7 @@ struct ThrashDraw;
  * (lib/glthread.h), with the Voodoo's fog table, its 16-bit depth steps where
  * the GPU's depth is finer, its clip window, and far texture coordinates
  * brought back. */
-class ThrashRenderer: public GenericResource
+class ThrashRenderer
 {
 public:
     explicit ThrashRenderer(Renderer* renderer);
@@ -100,6 +103,12 @@ public:
     void setTexture(nfs::u32 tmu, nfs::u32 address);
     void setTextureData(nfs::u32 tmu, nfs::u32 address, const void* data,
                         nfs::u32 largeMipmap, nfs::u32 smallMimmap, TextureFormat format);
+    /* A picture of the port's, `width` by `height` texels at `address`: one
+     * level, any size, the texels in the format's own layout row after row (a
+     * shape's, as an FSH file holds it).  Drawn as the game's textures are,
+     * selected by the address, and given up with them (resetTextures). */
+    void setPictureData(nfs::u32 address, const void* data, nfs::u32 width, nfs::u32 height,
+                        TextureFormat format);
     /* THRASH_treset: every texture given up. */
     void resetTextures();
 
@@ -137,6 +146,17 @@ public:
         float gamma;
         int fogTable;
     };
+
+    /* A triangle's work left to the finisher's thread (finishDraw): from its first corner, the far wrapped
+     * texture coordinates brought back (kWrapS, kWrapT) and the fog from the frame's table `fogTable`
+     * (kFogged). */
+    struct Finish
+    {
+        nfs::u32 first;
+        nfs::u16 fogTable;
+        nfs::u8 flags;
+    };
+    static constexpr nfs::u8 kWrapS = 1, kWrapT = 2, kFogged = 4;
 
     /* What a watcher of the renderer sees: all it hands the GL thread, as it hands it.  None
      * in the game. */
@@ -180,7 +200,7 @@ private:
     void flush();
     void renderPending();
     void drawPending(const ThrashDraw& draw);
-    void upload(nfs::u32 index, nfs::u32 size, nfs::u32 levels, TextureFormat format,
+    void upload(nfs::u32 index, nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format,
                 std::vector<nfs::u8>& texels);
 
     static DrawCounters s_counters;
@@ -199,10 +219,12 @@ private:
     struct
     {
         int position, color, texCoord, combine;
-        int transform, fogW, fogTable, fogColor, alphaRef, chromaKey, chromaKeyColor, gamma, wrap, levels, texture,
+        int transform, fogColor, alphaRef, chromaKey, chromaKeyColor, gamma, wrap, levels, texture,
             format;
     } m_locations;
     bool                    m_depth16;
+    // GL thread: the frame began by clearing all of the depth, so it need not be kept past the frame.
+    bool                    m_depthClearedWhole = false;
 
     // The game thread's.
     ThrashVertex*           m_vertices;
@@ -215,6 +237,7 @@ private:
     int                     m_textureFormat;
     nfs::u32              m_renderStamp;
     std::vector<std::array<float, 64>> m_fogTables;
+    std::vector<Finish>     m_finishes;
     int                     m_fogTableIndex;
     nfs::u8               m_fogTableRaw[64];
     bool                    m_fogTableValid;
@@ -253,6 +276,11 @@ struct ThrashDraw
     nfs::u32                          chromaKeyColor;
     nfs::u32                          width;
     nfs::u32                          height;
+    std::vector<ThrashRenderer::Finish> finishes;
+    // Set by the finisher's thread once the triangles are done; the GL thread waits for it.
+    std::mutex                          finishing;
+    std::condition_variable             finished;
+    bool                                ready = false;
 };
 
 }

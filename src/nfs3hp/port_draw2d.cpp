@@ -3,22 +3,21 @@
 #include "port_draw2d.h"
 #include "port_text.h"
 #include "port_shapes.h"
-#include "thrash_calls.h"
+#include "port_thrash.h"
 #include "native_graphics.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "native_collide.h"
 #include "native_ea_formats.h"
 #include "native_ea_memory.h"
 #include "native_ea_support.h"
-#include "native_frontend_eaa.h"
-#include "native_frontend_eab.h"
-#include "native_frontend_wata.h"
+#include "native_frontend_eadisplay.h"
+#include "native_frontend_ealibrary.h"
+#include "native_frontend_appfiles.h"
 #include "native_render.h"
 #include "native_vertices.h"
 
 #include <cstring>
 #include <optional>
-#include <type_traits>
 
 /* Each sum and product rounds as the x87 code rounds it: none fused. */
 #if defined(__clang__)
@@ -48,6 +47,9 @@
  * it is (a float's bits, NaN or not). */
 namespace nfs3hp
 {
+// nfs3hp_main.cpp: whether a finger is what moves the game's pointer.
+bool fingerDrivesPointer();
+
 namespace port
 {
 namespace draw2d
@@ -152,98 +154,19 @@ constexpr Var<int32_t> kPointersLoaded{0x8b7630};
 constexpr Var<int32_t> kClock{0x79c1a4};
 constexpr u32 kPointerTextures = 0x563b34, kPointerSpots = 0x563d4c;
 
-/* What is not rewritten: the render state (eax to edx), a 640 by 480 place
- * on the screen, the clipped quad (its corners in eax, edx, ebx, ecx) and
- * line (eax, edx), a line of the log and a key, toupper. */
-constexpr u32 kSetRenderState = 0x431900;
-constexpr u32 kToScreenX = 0x451400, kToScreenY = 0x451440;  // 0x451400, 0x451440
-constexpr u32 kClipQuad = 0x4c12e0, kClipLine = 0x4c0b20;
-constexpr u32 kInkey = 0x4f0120, kToupper = 0x4eede0;
+/* What is not this file's: the render state, the clipped quad and line, a key. */
 
-/* The typed cores called as C++ where the game's code calls their addresses, from `esp` (the call's frame
- * base esp - 4 - 4 * Words): their answer in `*result` when given; false when the game stopped in one. */
-template <class T>
-struct is_optional : std::false_type
-{
-};
-template <class T>
-struct is_optional<std::optional<T>> : std::true_type
-{
-};
-
-template <class F>
-bool runCore(ThreadState& ts, u32 esp, u32* result, F f)
-{
-    ts.sp = esp;
-    if constexpr (std::is_void_v<decltype(f())>)
-    {
-        f();
-        return !ts.terminate;
-    }
-    else
-    {
-        const auto v = f();
-        if (ts.terminate)
-            return false;
-        if constexpr (is_optional<std::decay_t<decltype(v)>>::value)
-        {
-            if (!v)
-                return false;
-            if (result != nullptr)
-                *result = u32(*v);
-        }
-        else if (result != nullptr)
-            *result = u32(v);
-        return true;
-    }
-}
-
-template <u32 Address, auto Core, unsigned Words, typename... A>
-bool coreAt(App* app, ThreadState& ts, u32 esp, u32* result, A... args)
-{
-    return runCore(ts, esp, result,
-                   [&] { return guest::direct<Address, Core>(app, ts, u32(esp - 4 - 4 * Words), args...); });
-}
-
-template <u32 Address, auto Core, typename... A>
-bool plainAt(App* app, ThreadState& ts, u32 esp, u32* result, A... args)
-{
-    return runCore(ts, esp, result, [&] { return guest::direct<Address, Core>(app, ts, args...); });
-}
-
-/* A core that leaves eax as it came: `*result` is `eax` after it. */
-template <u32 Address, auto Core, typename... A>
-bool keepAt(App* app, ThreadState& ts, u32 esp, u32* result, u32 eax, A... args)
-{
-    if (result != nullptr)
-        *result = eax;
-    return runCore(ts, esp, nullptr, [&] { return guest::direct<Address, Core>(app, ts, args...); });
-}
-
-/* A box core whose four colours the game's code pushes. */
-template <u32 Address, auto Core>
-bool boxedAt(App* app, ThreadState& ts, u32 esp, u32* result, u32 x, u32 y, u32 width, u32 height, u32 c0,
-             u32 c1, u32 c2, u32 c3)
-{
-    const uint32_t colours[4] = {c0, c1, c2, c3};
-    return coreAt<Address, Core, 4>(app, ts, esp, result, x, y, width, height, static_cast<const uint32_t*>(colours));
-}
 /* The render states these set: a texture, alpha's, a quad drawn by softtria. */
 constexpr u32 kStateTexture = 1, kStateAlpha = 6, kStateShape = 0x2bf, kStateBlend = 2;
 /* EA's bitmaps and fonts: a bitmap made, drawn into and let go; a font of a
  * file chosen, its colours, a character's width, its height (by pointers),
  * the character drawn; the file loaded and freed; sprintf. */
-constexpr u32 kNewBitmap = 0x4ef190, kDrawInto = 0x4eada0, kDrawIntoScreen = 0x4ead90, kTransparent = 0x4ef1b0;
-constexpr u32 kFreeBitmap = 0x4eff00, kUseFont = 0x4ef520, kColour = 0x4ef760, kFontColours = 0x4ef830;
-constexpr u32 kCharacterWidth = 0x4efe50, kCharacterExtent = 0x4f0b60, kDrawCharacter = 0x4efe30;
-constexpr u32 kLoadFile = 0x4e0ec0, kFreeFile = 0x4e1890, kSprintf = 0x4df690;
 constexpr Var<uint8_t> kScreenDepthBits{0x565010};
 /* The .ffn files' names: the accented font, the screens' font; the path. */
 constexpr u32 kAccentedFontName = 0x5496b0, kScreenFontName = 0x5496bc, kFontPath = 0x7a2e34;
 constexpr u32 kNoShape = 0x549630;  // "ERROR: shape %d"
 /* The shapes' and the screens' functions: a shape made a texture, the
  * textures let go, the screens' states. */
-constexpr u32 kShapeTexture = 0x4d6070, kResetTextures = 0x4d5c40, kScreenStates = 0x431bc0;
 
 uint32_t bitsOf(float f)
 {
@@ -296,9 +219,8 @@ int32_t cosine(App* app, int32_t angle)
 
 /* The clip code of the vertex at `at`: 0x10 behind the eye or past the far
  * clip, else 8 above the clip, 4 below, 1 left of it, 2 right of it. */
-uint8_t clipCode(App* app, u32 at)
+uint8_t clipCode(App* app, const Vertex& v)
 {
-    const Vertex v = load<Vertex>(app, at);
     const int32_t w = int32_t(bitsOf(v.w));
     if (w < 0 || w >= kClipFar(app))
         return 0x10;
@@ -316,6 +238,11 @@ uint8_t clipCode(App* app, u32 at)
     return code;
 }
 
+uint8_t clipCode(App* app, u32 at)
+{
+    return clipCode(app, load<Vertex>(app, at));
+}
+
 /* The clip codes of the four corners of the quad at `at`. */
 void markCorners(App* app, u32 at)
 {
@@ -323,15 +250,32 @@ void markCorners(App* app, u32 at)
         record<Vertex>(app, at + 0x20 * corner).code = clipCode(app, at + 0x20 * corner);
 }
 
-/* The quad at `at` clipped and drawn. */
-bool drawQuad(App* app, ThreadState& ts, u32 esp, u32 at, u32& r)
+/* The clip codes of the four corners of a quad the function holds. */
+void markCorners(App* app, Vertex (&quad)[4])
 {
-    return coreAt<kClipQuad, vertices::quadClippedAt, 0>(app, ts, esp, &r, at, at + 0x20, at + 0x40, at + 0x60);
+    for (Vertex& corner : quad)
+        corner.code = clipCode(app, corner);
 }
 
-bool renderState(App* app, ThreadState& ts, u32 esp, u32 state, u32 value, u32& r)
+/* A quad the function holds clipped and drawn. */
+void drawQuad(App* app, Vertex (&quad)[4])
 {
-    return plainAt<kSetRenderState, graphics::stateAnswer>(app, ts, esp, &r, state, value);
+    static_assert(sizeof(Vertex) == 0x20, "a vertex is eight words");
+    u32* const words = reinterpret_cast<u32*>(&quad[0]);
+    vertices::quadClippedOn(app, words, words + 8, words + 16, words + 24);
+}
+
+/* The quad at `at` clipped and drawn (the clipper lays its frame at esp, under the return address's slot). */
+void drawQuad(App* app, u32 at, u32& r)
+{
+    r = vertices::quadClipped(app, at, at + 0x20, at + 0x40, at + 0x60);
+}
+
+/* The render state `state` set to `value`: the answer in `r`. */
+void renderState(App* app, u32 state, u32 value, u32& r)
+{
+    const u32 answer = graphics::stateAnswer(app, state, value);
+    r = answer;
 }
 
 /* The screen quad's depth and w as the 2D screens have them: the first
@@ -366,20 +310,11 @@ int32_t clipCodes(App* app, int32_t count, u32 vertices, u32 quads)
     return i;
 }
 
-/* 0x4d5840: the clip codes of the four corners of each of eax quads -- four
- * vertex numbers each, 0x10 bytes, from ebx -- among the vertices at edx. */
-nfs::u32 quadOutcodes(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, u32(clipCodes(app, int32_t(e.eax), e.edx, e.ebx)));
-}
-
 /* ---- 0x4d81b0 ---- */
 
-Result shadedRectangle(App* app, ThreadState& ts, u32 esp, int32_t left, int32_t top, int32_t right, int32_t bottom,
+int32_t shadedRectangle(App* app, int32_t left, int32_t top, int32_t right, int32_t bottom,
                        const uint32_t colours[4])
 {
-    const u32 at = esp - 0x1c;  // esi, edi, ebp and 0x10 bytes
     u32 r;
     if (kOverRace(app) != 0)
     {
@@ -388,18 +323,10 @@ Result shadedRectangle(App* app, ThreadState& ts, u32 esp, int32_t left, int32_t
             kQuad(app, corner).z = fromBits(kNearDepth);
             kQuad(app, corner).w = fromBits(kNearW);
         }
-        if (!plainAt<0x451400, text::screenX>(app, ts, at, &r, u32(left)))
-            return {};
-        left = int32_t(r);
-        if (!plainAt<0x451400, text::screenX>(app, ts, at, &r, u32(right)))
-            return {};
-        right = int32_t(r);
-        if (!plainAt<0x451440, text::screenY>(app, ts, at, &r, u32(top)))
-            return {};
-        top = int32_t(r);
-        if (!plainAt<0x451440, text::screenY>(app, ts, at, &r, u32(bottom)))
-            return {};
-        bottom = int32_t(r);
+        left = text::screenX(app, left);
+        right = text::screenX(app, right);
+        top = text::screenY(app, top);
+        bottom = text::screenY(app, bottom);
     }
     else
     {
@@ -417,201 +344,115 @@ Result shadedRectangle(App* app, ThreadState& ts, u32 esp, int32_t left, int32_t
     kQuad(app, 1).colour = colours[1];
     kQuad(app, 2).colour = colours[2];
     kQuad(app, 3).colour = colours[3];
-    if (!renderState(app, ts, at, kStateTexture, 0, r))
-        return {};
+    renderState(app, kStateTexture, 0, r);
     markCorners(app, kQuadAt);
     if ((kDriverFlags(app) & kSofttria) != 0)
     {
-        if (!renderState(app, ts, at, kStateShape, 2, r)
-            || !guest::driverFrom<thrash::kThrashDrawQuad, &driver::drawQuad>(app, ts, at, kQuadAt, kQuadAt + 0x20,
-                                                                              kQuadAt + 0x40, kQuadAt + 0x60)
-            || !renderState(app, ts, at, kStateShape, 0, r))
-            return {};
+        renderState(app, kStateShape, 2, r);
+        driver::drawQuad(app, kQuadAt, kQuadAt + 0x20, kQuadAt + 0x40, kQuadAt + 0x60);
+        renderState(app, kStateShape, 0, r);
     }
-    else if (!drawQuad(app, ts, at, kQuadAt, r))
-        return {};
+    else
+        drawQuad(app, kQuadAt, r);
     return int32_t(r);
-}
-
-/* 0x4d81b0 (stdcall 0x10): the rectangle from eax, edx to ebx, ecx, the
- * stack's four colours at its corners. */
-nfs::u32 drawShadedRectangle(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const uint32_t colours[4] = {e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)};
-    return e.finish(ts, args,
-             shadedRectangle(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx), colours),
-             0x10);
 }
 
 /* ---- 0x4d8550 ---- */
 
-Result gradient(App* app, ThreadState& ts, u32 esp, int32_t left, int32_t top, int32_t right, int32_t bottom,
+int32_t gradient(App* app, int32_t left, int32_t top, int32_t right, int32_t bottom,
                 uint32_t from, uint32_t to)
 {
     const uint32_t colours[4] = {from, to, to, from};
-    return shadedRectangle(app, ts, esp - 0xc - 0x10 - 4, left, top, right, bottom, colours);
-}
-
-/* 0x4d8550 (stdcall 8): the rectangle from eax, edx to ebx, ecx shaded from
- * [esp+4] at its left to [esp+8] at its right. */
-nfs::u32 gradientRectangle(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             gradient(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx), e.arg(app, 0),
-                      e.arg(app, 1)),
-             8);
+    return shadedRectangle(app, left, top, right, bottom, colours);
 }
 
 /* ---- 0x4d8860 ---- */
 
-Result shadedBox(App* app, ThreadState& ts, u32 esp, int32_t x, int32_t y, int32_t width, int32_t height,
+int32_t shadedBox(App* app, int32_t x, int32_t y, int32_t width, int32_t height,
                  const uint32_t colours[4])
 {
-    const u32 at = esp - 0xc;
     u32 r;
-    if ((kDriverFlags(app) & kSofttria) != 0
-        && !renderState(app, ts, at, kStateAlpha, 1, r))
-        return {};
-    const Result drawn = shadedRectangle(app, ts, at - 0x10 - 4, x, y, x + width, y + height, colours);
-    if (!drawn)
-        return {};
     if ((kDriverFlags(app) & kSofttria) != 0)
-        return renderState(app, ts, at, kStateAlpha, 0, r) ? Result(int32_t(r)) : Result();
+        renderState(app, kStateAlpha, 1, r);
+    const int32_t drawn = shadedRectangle(app, x, y, x + width, y + height, colours);
+    if ((kDriverFlags(app) & kSofttria) != 0)
+    {
+        renderState(app, kStateAlpha, 0, r);
+        return int32_t(r);
+    }
     return drawn;
-}
-
-/* 0x4d8860 (stdcall 0x10): the rectangle at eax, edx, ebx wide and ecx high,
- * the stack's four colours at its corners -- alpha on for it with softtria. */
-nfs::u32 drawShadedBox(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const uint32_t colours[4] = {e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)};
-    return e.finish(ts, args, shadedBox(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx), colours),
-             0x10);
 }
 
 /* ---- 0x4d8910 ---- */
 
-Result filled(App* app, ThreadState& ts, u32 esp, int32_t x, int32_t y, int32_t width, int32_t height, uint32_t colour)
+int32_t filled(App* app, int32_t x, int32_t y, int32_t width, int32_t height, uint32_t colour)
 {
-    return gradient(app, ts, esp - 8 - 8 - 4, x, y, x + width, y + height, colour, colour);
-}
-
-/* 0x4d8910 (stdcall 4): the rectangle at eax, edx, ebx wide and ecx high, in
- * the colour [esp+4]. */
-nfs::u32 filledRectangle(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, filled(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx), e.arg(app, 0)),
-             4);
+    return gradient(app, x, y, x + width, y + height, colour, colour);
 }
 
 /* ---- 0x4d8930 ---- */
 
-Result outline(App* app, ThreadState& ts, u32 esp, int32_t x, int32_t y, int32_t width, int32_t height, uint32_t colour)
+int32_t outline(App* app, int32_t x, int32_t y, int32_t width, int32_t height, uint32_t colour)
 {
-    const u32 at = esp - 0x24;  // esi, edi, ebp and 0x18 bytes
-    const u32 callee = at - 8 - 4;
     u32 r;
-    if ((kDriverFlags(app) & kSofttria) != 0
-        && !renderState(app, ts, at, kStateAlpha, 1, r))
-        return {};
-    const int32_t right = x + width, bottom = y + height;
-    Result drawn;
-    if (!(drawn = gradient(app, ts, callee, x - 1, y - 1, x, bottom + 1, colour, colour))
-        || !(drawn = gradient(app, ts, callee, right, y - 1, right + 1, bottom + 1, colour, colour))
-        || !(drawn = gradient(app, ts, callee, x - 1, y - 1, right + 1, y, colour, colour))
-        || !(drawn = gradient(app, ts, callee, x - 1, bottom, right + 1, bottom + 1, colour, colour)))
-        return {};
     if ((kDriverFlags(app) & kSofttria) != 0)
-        return renderState(app, ts, at, kStateAlpha, 0, r) ? Result(int32_t(r)) : Result();
+        renderState(app, kStateAlpha, 1, r);
+    const int32_t right = x + width, bottom = y + height;
+    gradient(app, x - 1, y - 1, x, bottom + 1, colour, colour);
+    gradient(app, right, y - 1, right + 1, bottom + 1, colour, colour);
+    gradient(app, x - 1, y - 1, right + 1, y, colour, colour);
+    const int32_t drawn = gradient(app, x - 1, bottom, right + 1, bottom + 1, colour, colour);
+    if ((kDriverFlags(app) & kSofttria) != 0)
+    {
+        renderState(app, kStateAlpha, 0, r);
+        return int32_t(r);
+    }
     return drawn;
-}
-
-/* 0x4d8930 (stdcall 4): a frame a pixel wide around the rectangle at eax,
- * edx, ebx wide and ecx high, in the colour [esp+4] -- alpha on for it with
- * softtria. */
-nfs::u32 frame(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, outline(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx), e.arg(app, 0)),
-             4);
 }
 
 /* ---- 0x4d89f0 ---- */
 
-Result panel(App* app, ThreadState& ts, u32 esp, int32_t x, int32_t y, int32_t width, int32_t height)
+int32_t panel(App* app, int32_t x, int32_t y, int32_t width, int32_t height)
 {
     constexpr uint32_t kDark = 0xff282828, kLight = 0xff727eb3, kBlack = 0xff000000;
-    const u32 callee = esp - 0x20 - 8 - 4;  // esi, edi, ebp and 0x14 bytes
     const int32_t right = x + width, bottom = y + height;
-    Result drawn;
-    if (!(drawn = gradient(app, ts, callee, x, y, right, bottom, kDark, kDark))
-        || !(drawn = gradient(app, ts, callee, x - 1, y - 1, x, bottom + 1, kLight, kLight))
-        || !(drawn = gradient(app, ts, callee, right, y - 1, right + 1, bottom + 1, kBlack, kBlack))
-        || !(drawn = gradient(app, ts, callee, x - 1, y - 1, right + 1, y, kLight, kLight))
-        || !(drawn = gradient(app, ts, callee, x - 1, bottom, right + 1, bottom + 1, kBlack, kBlack)))
-        return {};
-    return drawn;
-}
-
-/* 0x4d89f0: the menus' raised panel at eax, edx, ebx wide and ecx high. */
-nfs::u32 drawPanel(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, panel(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx)));
+    gradient(app, x, y, right, bottom, kDark, kDark);
+    gradient(app, x - 1, y - 1, x, bottom + 1, kLight, kLight);
+    gradient(app, right, y - 1, right + 1, bottom + 1, kBlack, kBlack);
+    gradient(app, x - 1, y - 1, right + 1, y, kLight, kLight);
+    return gradient(app, x - 1, bottom, right + 1, bottom + 1, kBlack, kBlack);
 }
 
 /* ---- 0x4d8ac0 ---- */
 
-Result fieldBox(App* app, ThreadState& ts, u32 esp, int32_t x, int32_t y, int32_t width, int32_t height,
+int32_t fieldBox(App* app, int32_t x, int32_t y, int32_t width, int32_t height,
                 const uint32_t colours[4])
 {
     constexpr uint32_t kLight = 0xff727eb3, kBlack = 0xff000000;
-    const u32 at = esp - 0x18;  // esi, edi, ebp and 0xc bytes
     const int32_t right = x + width, bottom = y + height;
-    Result drawn;
-    if (!(drawn = shadedRectangle(app, ts, at - 0x10 - 4, x, y, right, bottom, colours))
-        || !(drawn = line(app, ts, at - 8 - 4, x, y - 1, x, bottom, kLight, kBlack))
-        || !(drawn = line(app, ts, at - 8 - 4, right, y - 1, right, bottom, kLight, kBlack))
-        || !(drawn = line(app, ts, at - 8 - 4, x, y - 1, right, y - 1, kLight, kLight))
-        || !(drawn = line(app, ts, at - 8 - 4, x, bottom, right, bottom, kBlack, kBlack)))
-        return {};
-    return drawn;
+    shadedRectangle(app, x, y, right, bottom, colours);
+    line(app, x, y - 1, x, bottom, kLight, kBlack);
+    line(app, right, y - 1, right, bottom, kLight, kBlack);
+    line(app, x, y - 1, right, y - 1, kLight, kLight);
+    return line(app, x, bottom, right, bottom, kBlack, kBlack);
 }
 
 /* 0x4d8ac0's: the field, but nothing (x back) on a race's pause screens. */
-Result drawFieldBoxOf(App* app, ThreadState& ts, u32 esp, int32_t x, int32_t y, int32_t width, int32_t height,
+int32_t drawFieldBoxOf(App* app, int32_t x, int32_t y, int32_t width, int32_t height,
                       const uint32_t colours[4])
 {
     if (kOverRace(app) != 0)
         return x;
-    return fieldBox(app, ts, esp, x, y, width, height, colours);
-}
-
-/* 0x4d8ac0 (stdcall 0x10): a field to type in at eax, edx, ebx wide and ecx
- * high, the stack's four colours at its corners -- nothing on a race's pause
- * screens. */
-nfs::u32 drawFieldBox(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const uint32_t colours[4] = {e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)};
-    return e.finish(ts, args,
-             drawFieldBoxOf(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx), colours),
-             0x10);
+    return fieldBox(app, x, y, width, height, colours);
 }
 
 /* ---- 0x4d8ed0 ---- */
 
-Result line(App* app, ThreadState& ts, u32 esp, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t from,
-            uint32_t to)
+int32_t line(App* app, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t from, uint32_t to)
 {
-    const u32 at = esp - 0x1c;  // esi, edi, ebp and 0x10 bytes
     u32 r;
-    if ((kDriverFlags(app) & kSofttria) != 0 && !renderState(app, ts, at, kStateAlpha, 1, r))
-        return {};
+    if ((kDriverFlags(app) & kSofttria) != 0)
+        renderState(app, kStateAlpha, 1, r);
     Vertex& q0 = kQuad(app, 0);
     Vertex& q1 = kQuad(app, 1);
     Vertex& q2 = kQuad(app, 2);
@@ -637,54 +478,39 @@ Result line(App* app, ThreadState& ts, u32 esp, int32_t x0, int32_t y0, int32_t 
     q2.colour = to;
     q1.colour = to;
     q0.w = viaX87(q1.w);
-    if (!renderState(app, ts, at, kStateTexture, 0, r))
-        return {};
+    renderState(app, kStateTexture, 0, r);
     // Its two ends.
     for (int32_t corner = 0; corner < 2; ++corner)
         kQuad(app, corner).code = clipCode(app, kQuad.address(corner));
-    if (!plainAt<kClipLine, render::lineDrawn>(app, ts, at, &r, kQuadAt, kQuadAt + 0x20))
-        return {};
-    if ((kDriverFlags(app) & kSofttria) != 0 && !renderState(app, ts, at, kStateAlpha, 0, r))
-        return {};
+    const u32 lineDone = render::lineDrawn(app, kQuadAt, kQuadAt + 0x20);
+    r = lineDone;
+    if ((kDriverFlags(app) & kSofttria) != 0)
+        renderState(app, kStateAlpha, 0, r);
     return int32_t(r);
 }
 
 /* 0x4d8ed0's: the line, but nothing (x0 back) on a race's pause screens. */
-Result drawLineOf(App* app, ThreadState& ts, u32 esp, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t from,
+int32_t drawLineOf(App* app, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t from,
                   uint32_t to)
 {
     if (kOverRace(app) != 0)
         return x0;
-    return line(app, ts, esp, x0, y0, x1, y1, from, to);
-}
-
-/* 0x4d8ed0 (stdcall 8): a line from eax, edx to ebx, ecx shaded from the
- * colour [esp+4] to [esp+8] -- nothing on a race's pause screens; alpha on
- * for it with softtria. */
-nfs::u32 drawLine(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             drawLineOf(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx), e.arg(app, 0),
-                        e.arg(app, 1)),
-             8);
+    return line(app, x0, y0, x1, y1, from, to);
 }
 
 /* ---- 0x4d8b80 ---- */
 
-Result tileRectangle(App* app, ThreadState& ts, u32 esp, int32_t shape, int32_t left, int32_t right, int32_t top,
+int32_t tileRectangle(App* app, int32_t shape, int32_t left, int32_t right, int32_t top,
                      int32_t bottom, uint32_t from, uint32_t to)
 {
-    const u32 at = esp - 0x18;  // esi, edi, ebp and 0xc bytes
     u32 r;
     const int32_t tile = kShapes(app, shape).firstTile;
     if (tile == -1)
     {
         // A shape not loaded: said in the log, and a key waited for.
-        if (!keepAt<0x42d500, raceload::noHook>(app, ts, at, &r, 0xffffffffu)
-            || !plainAt<kInkey, ea::waitKey>(app, ts, at, &r))
-            return {};
-        return int32_t(r);
+        raceload::noHook(app);
+        const u32 key = ea::waitKey(app);
+        return int32_t(key);
     }
     Vertex& q0 = kQuad(app, 0);
     Vertex& q1 = kQuad(app, 1);
@@ -711,96 +537,63 @@ Result tileRectangle(App* app, ThreadState& ts, u32 esp, int32_t shape, int32_t 
     q0.w = viaX87(q1.w);
     q3.y = ofInt(bottom);
     q2.y = viaX87(q3.y);
-    if (!renderState(app, ts, at, kStateTexture, kTileTextures(app, tile), r))
-        return {};
+    renderState(app, kStateTexture, kTileTextures(app, tile), r);
     markCorners(app, kQuadAt);
-    if (!drawQuad(app, ts, at, kQuadAt, r))
-        return {};
+    drawQuad(app, kQuadAt, r);
     return int32_t(r);
 }
 
-/* 0x4d8b80 (stdcall 0xc): shape eax's first tile's texture over the
- * rectangle from edx, ebx to ecx, [esp+4], shaded from the colour [esp+8] at
- * its left to [esp+0xc] at its right -- nothing on a race's pause screens. */
-Result drawTileRectangleOf(App* app, ThreadState& ts, u32 esp, int32_t shape, int32_t left, int32_t right, int32_t top,
+/* 0x4d8b80's: tileRectangle -- nothing on a race's pause screens. */
+int32_t drawTileRectangleOf(App* app, int32_t shape, int32_t left, int32_t right, int32_t top,
                            int32_t bottom, uint32_t from, uint32_t to)
 {
     if (kOverRace(app) != 0)
         return shape;
-    return tileRectangle(app, ts, esp, shape, left, right, top, bottom, from, to);
-}
-
-nfs::u32 drawTileRectangle(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             drawTileRectangleOf(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ecx), int32_t(e.ebx),
-                                 int32_t(e.arg(app, 0)), e.arg(app, 1), e.arg(app, 2)),
-             0xc);
+    return tileRectangle(app, shape, left, right, top, bottom, from, to);
 }
 
 /* ---- 0x4d9320 ---- */
 
-Result accented(App* app, ThreadState& ts, u32 esp, u32 c)
+int32_t accented(App* app, u32 c)
 {
-    const u32 at = esp - 0x10;  // ebx, ecx, edx, ebp
     const u32 language = u32(gameSettings(app).language);
     u32 accents = kAccents(app);
-    uint8_t al = uint8_t(c);
-    if (gameSettings(app).language == kFrench && (al == 0xc9 || al == 0xe9))
+    uint8_t letter = uint8_t(c);
+    if (gameSettings(app).language == kFrench && (letter == 0xc9 || letter == 0xe9))
     {
         // In French an e acute is an E.
-        u32 r;
-        if (!plainAt<0x4eede0, watcom::clib::toupper>(app, ts, at, &r, 0x65))
-            return {};
-        al = uint8_t(r);
+        letter = uint8_t(crt::toupper(app, 0x65));
     }
-    else if (al >= 0xe0)
+    else if (letter >= 0xe0)
     {
-        al = uint8_t(al - 0x20);
+        letter = uint8_t(letter - 0x20);
     }
     else
     {
-        u32 r;
-        if (!plainAt<0x4eede0, watcom::clib::toupper>(app, ts, at, &r, c & 0xff))
-            return {};
-        al = uint8_t(r);
+        letter = uint8_t(crt::toupper(app, c & 0xff));
     }
     for (int32_t place = 0xe0;; ++place, ++accents)
     {
         const uint8_t a = app->getMemory<uint8_t>(accents);
         if (a == 0)
             return 0xe0;
-        if (a == al)
+        if (a == letter)
             return place;
     }
 }
 
-/* 0x4d9320: the place of character al among the 2D screens' accented ones
- * (the text at [0x564180]): 0xe0 and its place there, or 0xe0 where it is
- * not.  Upper case first -- the characters from 0xe0 by taking 0x20 off, the
- * others by toupper; in French an e acute is an E. */
-nfs::u32 accentedCharacter(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, accented(app, ts, e.esp, e.eax));
-}
-
 /* ---- 0x4d9240 ---- */
 
-Result glyph(App* app, ThreadState& ts, u32 esp, u32 text, int32_t index)
+int32_t glyph(App* app, u32 text, int32_t index)
 {
-    const u32 at = esp - 0x24;    // ebx, ecx, esi, edi, ebp and 0x10 bytes
-    const u32 frame = esp - 0x14;  // ebp
-    u32 r;
-    if (!plainAt<kCharacterWidth, frontend::eab::textMeasureUpTo>(app, ts, at, &r, text, 1u))
-        return {};
-    kGlyphWidth.set(app, index, uint8_t(r + 1));
-    // Its height, and a width it is not asked for, by pointers into the frame.
-    if (!plainAt<kCharacterExtent, frontend::wata::textMeasureBox>(app, ts, at, &r, text, nfs::s32(1), frame - 0x10,
-                                                                   frame - 0xc, frame - 8, frame - 4))
-        return {};
-    kGlyphHeight.set(app, index, app->getMemory<uint8_t>(frame - 4));
+    const u32 measured = frontend::ealibrary::textMeasureUpTo(app, text, 1u);
+    kGlyphWidth.set(app, index, uint8_t(measured + 1));
+    // Its height, and the box's other numbers it is not asked for.
+    u32 box[4] = {};
+    frontend::appfiles::host::textMeasureBox(app, arena::text(app, text), nfs::s32(1), &box[0], &box[1], &box[2],
+                                         &box[3]);
+    const uint8_t measuredHeight = uint8_t(box[3]);
+    kGlyphHeight.set(app, index, measuredHeight);
     const int32_t height = kGlyphHeight(app, index);
     if (height > kRowHeight(app))
         kRowHeight.set(app, height);
@@ -817,37 +610,24 @@ Result glyph(App* app, ThreadState& ts, u32 esp, u32 text, int32_t index)
     }
     kGlyphU.set(app, index, uint8_t(kFontX(app)));
     kGlyphV.set(app, index, uint8_t(kFontY(app)));
-    if (!plainAt<kDrawCharacter, frontend::eab::textDrawAt>(app, ts, at, &r, text, u32(kFontX(app)),
-                                                            u32(kFontY(app))))
-        return {};
+    frontend::ealibrary::textDrawAt(app, text, u32(kFontX(app)), u32(kFontY(app)));
     return int32_t(kGlyphWidth(app, index));
-}
-
-/* 0x4d9240: the character of the text at eax drawn into the 2D screens'
- * font's bitmap at its next place -- the next row's when the row is full --
- * and its square noted as character edx's: how wide it is, a pixel more than
- * EA's font has it. */
-nfs::u32 fontCharacter(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, glyph(app, ts, e.esp, e.eax, int32_t(e.edx)));
 }
 
 /* ---- 0x4d93a0 ---- */
 
-Result makeScreenFont(App* app, ThreadState& ts, u32 esp)
+int32_t makeScreenFont(App* app)
 {
-    const u32 at = esp - 0x118;  // ebx, ecx, edx, esi, edi, ebp and 0x100 bytes
-    const u32 name = at;         // the .ffn file's name, then a character to draw
-    const u32 callee = at - 4;
+    // The .ffn file's name, then a character to draw: 0x100 bytes in the arena, for sprintf, the file's
+    // load and EA's font take it by address.
+    const arena::Locals buffer(app, 0x100);
+    const u32 name = buffer.address();
     u32 r;
     // A bitmap of 256 by 256, 32 bits, drawn into.
-    if (!plainAt<kNewBitmap, frontend::eab::windowBitmapCreateDefault>(app, ts, at, &r, 0x100u, 0x100u, 0x20u, 0u))
-        return {};
+    r = frontend::ealibrary::windowBitmapCreateDefault(app, 0x100u, 0x100u, 0x20u, 0u);
     kFontBitmap.set(app, r);
-    if (!plainAt<kDrawInto, frontend::eaa::bitmapDrawInto>(app, ts, at, &r, r)
-        || !plainAt<kTransparent, frontend::eab::drawClearClip>(app, ts, at, &r, kScreenDepthBits(app) == 8 ? 0xffu : 0u))
-        return {};
+    frontend::eadisplay::bitmapDrawInto(app, r);
+    frontend::ealibrary::drawClearClip(app, kScreenDepthBits(app) == 8 ? 0xffu : 0u);
     kFontTextureIndex.set(app, 0);
     kFontY.set(app, 0);
     kFontX.set(app, 0);
@@ -855,16 +635,13 @@ Result makeScreenFont(App* app, ThreadState& ts, u32 esp)
         kAccents.set(app, kLanguageAccents(app, std::int32_t(gameSettings(app).language)));
     // The accented characters, from the accented font.
     u32 accents = kAccents(app);
-    if (!plainAt<kSprintf, watcom::clib::sprintf>(app, ts, at, &r, name, kAccentedFontName, guest::Words({kFontPath}))
-        || !plainAt<kLoadFile, ea::loadWhole>(app, ts, at, &r, name, 0x10u))
-        return {};
-    u32 file = r;
-    u32 first, second;
-    if (!plainAt<kUseFont, frontend::eab::fontUse>(app, ts, at, &r, file)
-        || !plainAt<kColour, frontend::eab::colourPack>(app, ts, at, &first, 0u)
-        || !plainAt<kColour, frontend::eab::colourPack>(app, ts, at, &second, 0xffffffu)
-        || !plainAt<kFontColours, frontend::eab::fontSetColours>(app, ts, at, &r, second, first))
-        return {};
+    crt::sprintf(app, name, kAccentedFontName, arena::Words({kFontPath}));
+    const u32 accentedFile = ea::loadWhole(app, name, 0x10u);
+    u32 file = accentedFile;
+    frontend::ealibrary::fontUse(app, file);
+    const u32 first = frontend::ealibrary::colourPack(app, 0u);
+    const u32 second = frontend::ealibrary::colourPack(app, 0xffffffu);
+    frontend::ealibrary::fontSetColours(app, second, first);
     app->getMemory<uint8_t>(name + 1) = 0;
     u32 index = 0xe0;
     for (;; ++accents, ++index)
@@ -875,95 +652,64 @@ Result makeScreenFont(App* app, ThreadState& ts, u32 esp)
         app->getMemory<uint8_t>(name) = c == 'R' ? 'r' : c;
         if (c == '-')
             app->getMemory<uint8_t>(name) = '_';
-        const Result width = glyph(app, ts, callee, name, int32_t(index));
-        if (!width)
-            return {};
-        kFontX.set(app, kFontX(app) + *width);
+        const int32_t width = glyph(app, name, int32_t(index));
+        kFontX.set(app, kFontX(app) + width);
     }
-    if (!plainAt<kFreeFile, ea::purgeBlock>(app, ts, at, &r, file))
-        return {};
+    ea::purgeBlock(app, file);
     // The rest, from the screens' font.
     kFontX.set(app, 0);
     kFontY.set(app, 0x80);
-    if (!plainAt<kSprintf, watcom::clib::sprintf>(app, ts, at, &r, name, kScreenFontName, guest::Words({kFontPath}))
-        || !plainAt<kLoadFile, ea::loadWhole>(app, ts, at, &r, name, 0x10u))
-        return {};
-    file = r;
-    if (!plainAt<kUseFont, frontend::eab::fontUse>(app, ts, at, &r, file)
-        || !plainAt<kColour, frontend::eab::colourPack>(app, ts, at, &first, 0u)
-        || !plainAt<kColour, frontend::eab::colourPack>(app, ts, at, &second, 0xffffffu)
-        || !plainAt<kFontColours, frontend::eab::fontSetColours>(app, ts, at, &r, second, first))
-        return {};
+    crt::sprintf(app, name, kScreenFontName, arena::Words({kFontPath}));
+    const u32 screenFile = ea::loadWhole(app, name, 0x10u);
+    file = screenFile;
+    frontend::ealibrary::fontUse(app, file);
+    const u32 screenFirst = frontend::ealibrary::colourPack(app, 0u);
+    const u32 screenSecond = frontend::ealibrary::colourPack(app, 0xffffffu);
+    frontend::ealibrary::fontSetColours(app, screenSecond, screenFirst);
     app->getMemory<uint8_t>(name + 1) = 0;
-    u32 ebx = 0;
-    Result width;
+    u32 fontX = 0;
     for (u32 c = 0x20; c < 0x100; ++c)
     {
         app->getMemory<uint8_t>(name) = uint8_t(c);
-        if (!(width = glyph(app, ts, callee, name, int32_t(c - 0x20))))
-            return {};
-        ebx = u32(kFontX(app)) + u32(*width);
-        kFontX.set(app, int32_t(ebx));
+        const int32_t width = glyph(app, name, int32_t(c - 0x20));
+        fontX = u32(kFontX(app)) + u32(width);
+        kFontX.set(app, int32_t(fontX));
     }
     // The bitmap the font's texture.
-    if (!plainAt<kDrawIntoScreen, frontend::eaa::bitmapDrawToScreen>(app, ts, at, &r))
-        return {};
+    frontend::eadisplay::bitmapDrawToScreen(app);
     const u32 slot = kFontTextures.address(kFontTextureIndex(app));
     const u32 shape = app->getMemory<u32>(kFontBitmap(app) + 0x20);
-    if (!coreAt<kShapeTexture, shapes::textureOf, 0>(app, ts, at, &r, slot, shape, 0x100,
-                                                     (kDriverFlags(app) & kSofttria) != 0 ? 3u : 0u)
-        || !plainAt<kFreeBitmap, frontend::eab::windowBitmapFree>(app, ts, at, &r, kFontBitmap(app))
-        || !plainAt<kFreeFile, ea::purgeBlock>(app, ts, at, &r, file))
-        return {};
+    const int32_t textured = shapes::textureOf(app, slot, shape, 0x100, (kDriverFlags(app) & kSofttria) != 0 ? 3u : 0u);
+    r = u32(textured);
+    r = frontend::ealibrary::windowBitmapFree(app, kFontBitmap(app));
+    const u32 purged = ea::purgeBlock(app, file);
+    r = purged;
     return int32_t(r);
-}
-
-/* 0x4d93a0: the 2D screens' font made: the language's accented characters
- * from sci20.ffn, from 0xe0 on, the others from arial10b.ffn from its second
- * half, each drawn into a bitmap of 256 by 256 and its square noted; the
- * bitmap the font's texture. */
-nfs::u32 buildScreenFont(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, makeScreenFont(app, ts, e.esp));
 }
 
 /* ---- 0x4daf80 ---- */
 
-Result resetScreens(App* app, ThreadState& ts, u32 esp, const Args&)
+int32_t resetScreens(App* app)
 {
-    const u32 at = esp - 0x10;  // ebx, ecx, edx, ebp
     u32 r;
-    if (!plainAt<kScreenStates, collide::screenStates>(app, ts, at, &r)
-        || !coreAt<kResetTextures, shapes::texturesLetGo, 0>(app, ts, at, &r)
-        || !makeScreenFont(app, ts, at - 4))
-        return {};
+    collide::screenStates(app);
+    shapes::texturesLetGo(app);
+    makeScreenFont(app);
     for (int32_t i = 0; i < kShapeSlots; ++i)
         kShapes(app, i).firstTile = -1;
     kShapeCount.set(app, 1);
     kTileCount.set(app, 0);
     for (int32_t i = 0; i < kShapeSlots; ++i)
         kShapes(app, i).name[0] = 0;
-    if (!renderState(app, ts, at, kStateBlend, 0, r))
-        return {};
+    renderState(app, kStateBlend, 0, r);
     return int32_t(r);
-}
-
-/* 0x4daf80: the 2D screens started afresh: the screens' states, the
- * textures let go, the font made again, the menu shapes known none but the
- * first, render state 2 off. */
-nfs::u32 startScreens(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resetScreens(app, ts, e.esp, {e.eax, e.edx, e.ebx, e.ecx}));
 }
 
 /* ---- 0x4d95c0 ---- */
 
-Result screenCharacter(App* app, ThreadState& ts, u32 esp, int32_t u, int32_t v, int32_t x, int32_t y, int32_t width,
+int32_t screenCharacter(App* app, int32_t u, int32_t v, int32_t x, int32_t y, int32_t width,
                        int32_t height, uint32_t colour, u32 measure)
 {
-    const u32 at = esp - 0x40;  // esi, edi, ebp and 0x34 bytes
     if (kOverRace(app) != 0)
         return width;
     const float kU = fromBits(kTexel), kV = fromBits(kTexel);
@@ -1063,16 +809,15 @@ Result screenCharacter(App* app, ThreadState& ts, u32 esp, int32_t u, int32_t v,
     q2.v = float(v1);
     u32 r;
     const bool shape = (kDriverFlags(app) & kSofttria) != 0 && kNudge(app) == 0;
-    if (shape && !renderState(app, ts, at, kStateShape, 1, r))
-        return {};
+    if (shape)
+        renderState(app, kStateShape, 1, r);
     markCorners(app, kQuadAt);
     // Drawn twice, to stand out, but with softtria or in the accented font.
-    if (!drawQuad(app, ts, at, kQuadAt, r))
-        return {};
-    if ((kDriverFlags(app) & kSofttria) == 0 && kFont(app) != kAccentedFont && !drawQuad(app, ts, at, kQuadAt, r))
-        return {};
-    if ((kDriverFlags(app) & kSofttria) != 0 && kNudge(app) == 0 && !renderState(app, ts, at, kStateShape, 0, r))
-        return {};
+    drawQuad(app, kQuadAt, r);
+    if ((kDriverFlags(app) & kSofttria) == 0 && kFont(app) != kAccentedFont)
+        drawQuad(app, kQuadAt, r);
+    if ((kDriverFlags(app) & kSofttria) != 0 && kNudge(app) == 0)
+        renderState(app, kStateShape, 0, r);
     // The quad's texture as it was.
     q1.v = 0.0f;
     q0.v = 0.0f;
@@ -1092,21 +837,11 @@ Result screenCharacter(App* app, ThreadState& ts, u32 esp, int32_t u, int32_t v,
  * How far on the next character goes in eax: its width, less in the fonts
  * that overlap their characters.  Nothing on a race's pause screens, where it
  * is as wide as it is. */
-nfs::u32 drawScreenCharacter(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             screenCharacter(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx),
-                             int32_t(e.arg(app, 0)), int32_t(e.arg(app, 1)), e.arg(app, 2), e.arg(app, 4)),
-             0x14);
-}
-
 /* ---- 0x4d9b90 ---- */
 
-Result turnedCharacter(App* app, ThreadState& ts, u32 esp, int32_t u, int32_t v, int32_t x, int32_t y, int32_t width,
+int32_t turnedCharacter(App* app, int32_t u, int32_t v, int32_t x, int32_t y, int32_t width,
                        int32_t height, uint32_t colour, u32 measure, int32_t turn, uint32_t scale)
 {
-    const u32 at = esp - 0x30;  // esi, edi, ebp and 0x24 bytes
     const float kU = fromBits(kTexel), kV = fromBits(kTexel);
     uint32_t topColour = colour, bottomColour = colour;
     int32_t scaledWidth, scaledHeight;
@@ -1122,8 +857,8 @@ Result turnedCharacter(App* app, ThreadState& ts, u32 esp, int32_t u, int32_t v,
         u += 1;
         v += 3;
         y += 4;
-        scaledWidth = chopped<int32_t>(ts, sw);
-        scaledHeight = chopped<int32_t>(ts, sh);
+        scaledWidth = chopped<int32_t>(sw);
+        scaledHeight = chopped<int32_t>(sh);
         if (colour == 0x1ffe43f)
         {
             bottomColour = 0xffd0ae28;
@@ -1134,8 +869,8 @@ Result turnedCharacter(App* app, ThreadState& ts, u32 esp, int32_t u, int32_t v,
     {
         const Float s = Float(fromBits(scale));
         const Float sw = fp::mul(Float(width), s), sh = fp::mul(s, Float(height));
-        scaledWidth = chopped<int32_t>(ts, sw);
-        scaledHeight = chopped<int32_t>(ts, sh);
+        scaledWidth = chopped<int32_t>(sw);
+        scaledHeight = chopped<int32_t>(sh);
     }
     if (kOverRace(app) != 0 || scaledHeight < 1)
         return scaledWidth;
@@ -1195,15 +930,14 @@ Result turnedCharacter(App* app, ThreadState& ts, u32 esp, int32_t u, int32_t v,
     q3.v = float(v1);
     q2.v = float(v1);
     u32 r;
-    if ((kDriverFlags(app) & kSofttria) != 0 && kNudge(app) == 0 && !renderState(app, ts, at, kStateShape, 1, r))
-        return {};
+    if ((kDriverFlags(app) & kSofttria) != 0 && kNudge(app) == 0)
+        renderState(app, kStateShape, 1, r);
     markCorners(app, kQuadAt);
-    if (!drawQuad(app, ts, at, kQuadAt, r))
-        return {};
-    if ((kDriverFlags(app) & kSofttria) == 0 && kFont(app) != kAccentedFont && !drawQuad(app, ts, at, kQuadAt, r))
-        return {};
-    if ((kDriverFlags(app) & kSofttria) != 0 && kNudge(app) == 0 && !renderState(app, ts, at, kStateShape, 0, r))
-        return {};
+    drawQuad(app, kQuadAt, r);
+    if ((kDriverFlags(app) & kSofttria) == 0 && kFont(app) != kAccentedFont)
+        drawQuad(app, kQuadAt, r);
+    if ((kDriverFlags(app) & kSofttria) != 0 && kNudge(app) == 0)
+        renderState(app, kStateShape, 0, r);
     q1.v = 0.0f;
     q0.v = 0.0f;
     q0.u = 0.0f;
@@ -1221,16 +955,6 @@ Result turnedCharacter(App* app, ThreadState& ts, u32 esp, int32_t u, int32_t v,
  * [esp+0x14]; its top edge turned by the angle [esp+0x18] (0x400 a turn)
  * against its bottom, all of it scaled by the float [esp+0x1c].  How wide it
  * comes out. */
-nfs::u32 drawTurnedCharacter(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             turnedCharacter(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx), int32_t(e.ebx), int32_t(e.ecx),
-                             int32_t(e.arg(app, 0)), int32_t(e.arg(app, 1)), e.arg(app, 2), e.arg(app, 4),
-                             int32_t(e.arg(app, 5)), e.arg(app, 6)),
-             0x1c);
-}
-
 /* ---- 0x4da4a0, 0x4da120 ---- */
 
 namespace
@@ -1238,107 +962,82 @@ namespace
 
 /* A character's number in the font's squares: the accented font's from
  * among the accented characters, the others' its code less 0x20. */
-Result glyphOf(App* app, ThreadState& ts, u32 esp, uint8_t c)
+int32_t glyphOf(App* app, uint8_t c)
 {
     if (kFont(app) == kAccentedFont)
-        return accented(app, ts, esp, c);
+        return accented(app, c);
     return int32_t(c) - 0x20;
 }
 
 }  // namespace
 
-Result screenText(App* app, ThreadState& ts, u32 esp, u32 text, int32_t x, int32_t y, u32 measure)
+/* 0x4da4a0's and 0x4da120's, on the text's bytes wherever they are (the game's memory or the host's). */
+static int32_t screenTextOf(App* app, const uint8_t* text, int32_t x, int32_t y, u32 measure)
 {
-    const u32 at = esp - 0x1c;  // esi, edi, ebp and 0x10 bytes
     if (kOverRace(app) != 0)
         return 0;
     const uint32_t colour = kTextColour(app) | kTextColourMore(app);
     u32 r;
-    if (!renderState(app, ts, at, kStateTexture, kFontTexture(app), r))
-        return {};
+    renderState(app, kStateTexture, kFontTexture(app), r);
     const int32_t start = x;
     for (;; ++text)
     {
-        const uint8_t c = app->getMemory<uint8_t>(text);
+        const uint8_t c = *text;
         if (c == 0)
             break;
-        const Result g = glyphOf(app, ts, at - 4, c);
-        if (!g)
-            return {};
-        const Result advance =
-            screenCharacter(app, ts, at - 0x14 - 4, kGlyphU(app, *g), kGlyphV(app, *g), x, y, kGlyphWidth(app, *g),
-                            kGlyphHeight(app, *g), colour, measure);
-        if (!advance)
-            return {};
-        x += *advance;
+        const int32_t g = glyphOf(app, c);
+        const int32_t advance =
+            screenCharacter(app, kGlyphU(app, g), kGlyphV(app, g), x, y, kGlyphWidth(app, g),
+                            kGlyphHeight(app, g), colour, measure);
+        x += advance;
     }
     return x - start;
 }
 
-/* 0x4da4a0: the text at eax drawn on a 2D screen at x edx, y ebx, each
- * character's square of the font, the next where that one's width leaves it
- * -- the text's width in eax, or 0 on a race's pause screens; ecx only
- * measures it.  The colour is [0x563aa4] | [0x559434]. */
-nfs::u32 drawScreenText(App* app, ThreadState& ts, nfs::Args& args)
+static int32_t turnedTextOf(App* app, const uint8_t* text, int32_t x, int32_t y, uint32_t scale,
+                           int32_t turn, uint32_t colour)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, screenText(app, ts, e.esp, e.eax, int32_t(e.edx), int32_t(e.ebx), e.ecx));
-}
-
-Result turnedText(App* app, ThreadState& ts, u32 esp, u32 text, int32_t x, int32_t y, uint32_t scale, int32_t turn,
-                  uint32_t colour)
-{
-    const u32 at = esp - 0x1c;  // ecx, esi, edi, ebp and 0xc bytes
     if (kOverRace(app) != 0)
         return 0;
     u32 r;
-    if (!renderState(app, ts, at, kStateTexture, kFontTexture(app), r))
-        return {};
+    renderState(app, kStateTexture, kFontTexture(app), r);
     const int32_t start = x;
     for (;; ++text)
     {
-        const uint8_t c = app->getMemory<uint8_t>(text);
+        const uint8_t c = *text;
         if (c == 0)
             break;
-        const Result g = glyphOf(app, ts, at - 4, c);
-        if (!g)
-            return {};
-        const Result advance =
-            turnedCharacter(app, ts, at - 0x1c - 4, kGlyphU(app, *g), kGlyphV(app, *g), x, y, kGlyphWidth(app, *g),
-                            kGlyphHeight(app, *g), colour, 0, turn, scale);
-        if (!advance)
-            return {};
-        x += *advance;
+        const int32_t g = glyphOf(app, c);
+        const int32_t advance =
+            turnedCharacter(app, kGlyphU(app, g), kGlyphV(app, g), x, y, kGlyphWidth(app, g),
+                            kGlyphHeight(app, g), colour, 0, turn, scale);
+        x += advance;
     }
     return x - start;
 }
 
-/* 0x4da120 (stdcall 0xc): the text at eax drawn on a 2D screen at x edx, y
- * ebx, scaled by the float [esp+4], each character's top turned by the angle
- * [esp+8], in the colour [esp+0xc]: its width, or 0 on a race's pause
- * screens. */
-nfs::u32 drawTurnedText(App* app, ThreadState& ts, nfs::Args& args)
+int32_t screenText(App* app, u32 text, int32_t x, int32_t y, u32 measure)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             turnedText(app, ts, e.esp, e.eax, int32_t(e.edx), int32_t(e.ebx), e.arg(app, 0), int32_t(e.arg(app, 1)),
-                        e.arg(app, 2)),
-             0xc);
+    return screenTextOf(app, &app->getMemory<uint8_t>(text), x, y, measure);
+}
+
+int32_t turnedText(App* app, u32 text, int32_t x, int32_t y, uint32_t scale, int32_t turn,
+                  uint32_t colour)
+{
+    return turnedTextOf(app, &app->getMemory<uint8_t>(text), x, y, scale, turn, colour);
 }
 
 /* ---- 0x4da1e0 ---- */
 
-Result titleText(App* app, ThreadState& ts, u32 esp, u32 text, int32_t x, int32_t y, u32 start)
+static int32_t titleTextOf(App* app, const uint8_t* text, int32_t x, int32_t y, u32 start)
 {
-    const u32 at = esp - 0x38;  // esi, edi, ebp and 0x2c bytes
     if ((kDriverFlags(app) & kSofttria) != 0)
         return 0;
     if (kOverRace(app) != 0)
         return 1;
     u32 r;
-    if (!renderState(app, ts, at, kStateTexture, kFontTexture(app), r))
-        return {};
-    const int32_t length = int32_t(std::strlen(&app->getMemory<char>(text)));
+    renderState(app, kStateTexture, kFontTexture(app), r);
+    const int32_t length = int32_t(std::strlen(reinterpret_cast<const char*>(text)));
     if (start != 0)
         kSweep.set(app, length * 3 + 0x20);
     const int32_t sweep = kSweep(app);
@@ -1348,16 +1047,13 @@ Result titleText(App* app, ThreadState& ts, u32 esp, u32 text, int32_t x, int32_
     // Each character three steps behind the one before it, coming in over
     // twelve, turned and enlarged the less the nearer it is to its place.
     int32_t behind = length - 1;
-    const u32 callee = at - 0x1c - 4;
     for (;; ++text, --behind)
     {
-        const uint8_t c = app->getMemory<uint8_t>(text);
+        const uint8_t c = *text;
         if (c == 0)
             return 1;
-        const Result g = glyphOf(app, ts, at - 4, c);
-        if (!g)
-            return {};
-        const int32_t width = kGlyphWidth(app, *g), height = kGlyphHeight(app, *g);
+        const int32_t g = glyphOf(app, c);
+        const int32_t width = kGlyphWidth(app, g), height = kGlyphHeight(app, g);
         const int32_t first = kSweep(app) - behind * 3;
         for (int32_t step = first; step <= first + 0xc; step += 3)
         {
@@ -1375,16 +1071,13 @@ Result titleText(App* app, ThreadState& ts, u32 esp, u32 text, int32_t x, int32_
             else
             {
                 // In its place: its shadow first, two of them.
-                const int32_t u = kGlyphU(app, *g), v = kGlyphV(app, *g);
-                if (!turnedCharacter(app, ts, callee, u, v, x + 4, y + 4, width, height, 0xff000040, 0, turn, scale)
-                    || !turnedCharacter(app, ts, callee, u, v, x + 2, y + 2, width, height, 0xff000008, 0, turn,
-                                        scale))
-                    return {};
+                const int32_t u = kGlyphU(app, g), v = kGlyphV(app, g);
+                turnedCharacter(app, u, v, x + 4, y + 4, width, height, 0xff000040, 0, turn, scale);
+                turnedCharacter(app, u, v, x + 2, y + 2, width, height, 0xff000008, 0, turn, scale);
                 alpha = 0xff000000;
             }
-            if (!turnedCharacter(app, ts, callee, kGlyphU(app, *g), kGlyphV(app, *g), x, y, width, height,
-                                 alpha + kHighlight, 0, turn, scale))
-                return {};
+            turnedCharacter(app, kGlyphU(app, g), kGlyphV(app, g), x, y, width, height, alpha + kHighlight, 0,
+                            turn, scale);
             if ((kDriverFlags(app) & kSoftware) != 0)
                 break;
         }
@@ -1392,24 +1085,18 @@ Result titleText(App* app, ThreadState& ts, u32 esp, u32 text, int32_t x, int32_
     }
 }
 
-/* 0x4da1e0: the title at eax swept in on a 2D screen at x edx, y ebx, its
- * characters turned in one after another, fading to the highlight's colour
- * with their shadows once in place -- the sweep three steps a character from
- * the start (ecx not 0), two more each time: 1 while it lasts, 0 once it is
- * over and with softtria. */
-nfs::u32 drawTitleText(App* app, ThreadState& ts, nfs::Args& args)
+int32_t titleText(App* app, u32 text, int32_t x, int32_t y, u32 start)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, titleText(app, ts, e.esp, e.eax, int32_t(e.edx), int32_t(e.ebx), e.ecx));
+    return titleTextOf(app, &app->getMemory<uint8_t>(text), x, y, start);
 }
 
 /* ---- 0x4dab90 ---- */
 
-Result pointer(App* app, ThreadState& ts, u32 esp)
+int32_t pointer(App* app)
 {
-    const u32 at = esp - 0x20;  // ebx, ecx, edx, esi, edi, ebp and 8 bytes
     const int32_t clock = kClock(app);
-    if (kOverRace(app) != 0 || kPointerKind(app) == -2 || kPointersLoaded(app) == 0)
+    // Not while a finger moves it: the finger is where the pointer is.
+    if (kOverRace(app) != 0 || kPointerKind(app) == -2 || kPointersLoaded(app) == 0 || fingerDrivesPointer())
         return clock;
     u32 picture = u32(kPointerPicture(app));
     const u32 kind = u32(kPointerKind(app));
@@ -1444,11 +1131,9 @@ Result pointer(App* app, ThreadState& ts, u32 esp)
     q2.y = float(lower);
     q3.y = float(lower);
     u32 r;
-    if (!renderState(app, ts, at, kStateTexture, texture, r))
-        return {};
+    renderState(app, kStateTexture, texture, r);
     markCorners(app, kQuadAt);
-    if (!drawQuad(app, ts, at, kQuadAt, r))
-        return {};
+    drawQuad(app, kQuadAt, r);
     // The quad's depth and w for the screens' quads again (as the pause
     // screens have them, the other way round).
     for (int32_t corner = 0; corner < 4; ++corner)
@@ -1465,29 +1150,19 @@ Result pointer(App* app, ThreadState& ts, u32 esp)
     return clock;
 }
 
-/* 0x4dab90: the menus' pointer of the kind [0x563d3c] (-2 none) drawn at the
- * pointer's place less its picture's hot spot, 32 pixels square, its picture
- * the next of ten every three ticks; not over a race, nor before the
- * pointers are loaded. */
-nfs::u32 drawPointer(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, pointer(app, ts, e.esp));
-}
-
-Result pointerDrawn(App* app, ThreadState& ts, u32 esp)
-{
-    return pointer(app, ts, esp);
-}
-
 /* ---- 0x4db000 ---- */
 
-Result texturedQuad(App* app, ThreadState& ts, u32 esp, const ArtQuad& quad)
+/* The four corners a quad starts as (nfs3.exe 0x4d5740, and the same at 0x4d57c0): eight words each, the depth
+ * 0x37800080 and 0x3f7fff00. */
+constexpr uint32_t kQuadTemplate[32] = {
+    0, 0, 0x37800080, 0x3f7fff00, 0, 0, 0, 0, 0, 0, 0x37800080, 0x3f7fff00, 0, 0, 0, 0,
+    0, 0, 0x37800080, 0x3f7fff00, 0, 0, 0, 0, 0, 0, 0x37800080, 0x3f7fff00, 0, 0, 0, 0 };
+
+int32_t texturedQuad(App* app, const ArtQuad& quad)
 {
-    const u32 at = esp - 0xbc;  // esi, edi, ebp and 0xb0 bytes
-    const u32 corners = at;     // the quad's, in the frame
     // Its corners start as the code's template has them.
-    std::memcpy(&app->getMemory<uint8_t>(corners), &app->getMemory<uint8_t>(0x4d5740), 0x80);
+    Vertex corners[4];
+    std::memcpy(corners, kQuadTemplate, sizeof corners);
     if (kOverRace(app) == 0)
         return quad.y[1];
     const Float sw = Float(kScreenWidth(app));
@@ -1504,7 +1179,7 @@ Result texturedQuad(App* app, ThreadState& ts, u32 esp, const ArtQuad& quad)
     const Float xs[4] = {x0, x1, x2, x3}, ys[4] = {y0, y1, y2, y3};
     for (int32_t i = 0; i < 4; ++i)
     {
-        Vertex& c = record<Vertex>(app, corners + 0x20 * i);
+        Vertex& c = corners[i];
         c.x = float(xs[i]);
         c.y = float(ys[i]);
         c.u = fromBits(quad.u[i]);
@@ -1512,53 +1187,21 @@ Result texturedQuad(App* app, ThreadState& ts, u32 esp, const ArtQuad& quad)
         c.colour = quad.colour;
     }
     u32 r;
-    if (!renderState(app, ts, at, kStateTexture, quad.texture, r))
-        return {};
+    renderState(app, kStateTexture, quad.texture, r);
     markCorners(app, corners);
-    if (!drawQuad(app, ts, at, corners, r))
-        return {};
+    drawQuad(app, corners);
     return int32_t(r);
-}
-
-/* 0x4db000 (stdcall 0x38): a quad of the menus' art in 640 by 480 measure,
- * scaled to the screen: its corners at eax, edx; ebx, ecx; [esp+4], [esp+8];
- * [esp+0xc], [esp+0x10] -- their texture's places, floats, [esp+0x14] to
- * [esp+0x30] -- of the texture [esp+0x34], in the colour [esp+0x38];
- * clipped and drawn, over a race only.  Its vertices start as 0x4d5740 has
- * them. */
-nfs::u32 drawTexturedQuad(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    ArtQuad quad;
-    quad.x[0] = int32_t(e.eax);
-    quad.y[0] = int32_t(e.edx);
-    quad.x[1] = int32_t(e.ebx);
-    quad.y[1] = int32_t(e.ecx);
-    for (int i = 0; i < 2; ++i)
-    {
-        quad.x[2 + i] = int32_t(e.arg(app, 2 * i));
-        quad.y[2 + i] = int32_t(e.arg(app, 2 * i + 1));
-    }
-    for (int i = 0; i < 4; ++i)
-    {
-        quad.u[i] = e.arg(app, 4 + 2 * i);
-        quad.v[i] = e.arg(app, 5 + 2 * i);
-    }
-    quad.texture = e.arg(app, 12);
-    quad.colour = e.arg(app, 13);
-    return e.finish(ts, args, texturedQuad(app, ts, e.esp, quad), 0x38);
 }
 
 /* ---- 0x4db380 ---- */
 
-Result shadedQuad(App* app, ThreadState& ts, u32 esp, const ShadedQuad& quad)
+int32_t shadedQuad(App* app, const ShadedQuad& quad)
 {
-    const u32 at = esp - 0xc0;  // esi, edi, ebp and 0xb4 bytes
-    const u32 corners = at;
-    std::memcpy(&app->getMemory<uint8_t>(corners), &app->getMemory<uint8_t>(0x4d57c0), 0x80);
+    Vertex corners[4];
+    std::memcpy(corners, kQuadTemplate, sizeof corners);
     for (int32_t i = 0; i < 4; ++i)
     {
-        Vertex& c = record<Vertex>(app, corners + 0x20 * i);
+        Vertex& c = corners[i];
         if (kOverRace(app) != 0)
         {
             c.z = fromBits(kNearDepth);
@@ -1571,8 +1214,8 @@ Result shadedQuad(App* app, ThreadState& ts, u32 esp, const ShadedQuad& quad)
         }
     }
     u32 r;
-    if ((kDriverFlags(app) & kSofttria) != 0 && !renderState(app, ts, at, kStateAlpha, 1, r))
-        return {};
+    if ((kDriverFlags(app) & kSofttria) != 0)
+        renderState(app, kStateAlpha, 1, r);
     const Float sh = Float(float(Float(kScreenHeight(app))));
     const Float sw = Float(kScreenWidth(app));
     const Float perWidth = Float(kShadePerWidth(app)), perHeight = Float(kShadePerHeight(app));
@@ -1587,18 +1230,16 @@ Result shadedQuad(App* app, ThreadState& ts, u32 esp, const ShadedQuad& quad)
     const Float xs[4] = {x0, x1, x2, x3}, ys[4] = {y0, y1, y2, y3};
     for (int32_t i = 0; i < 4; ++i)
     {
-        Vertex& c = record<Vertex>(app, corners + 0x20 * i);
+        Vertex& c = corners[i];
         c.x = float(xs[i]);
         c.y = float(ys[i]);
         c.colour = quad.colour[i];
     }
-    if (!renderState(app, ts, at, kStateTexture, 0, r))
-        return {};
+    renderState(app, kStateTexture, 0, r);
     markCorners(app, corners);
-    if (!drawQuad(app, ts, at, corners, r))
-        return {};
-    if ((kDriverFlags(app) & kSofttria) != 0 && !renderState(app, ts, at, kStateAlpha, 0, r))
-        return {};
+    drawQuad(app, corners);
+    if ((kDriverFlags(app) & kSofttria) != 0)
+        renderState(app, kStateAlpha, 0, r);
     return int32_t(r);
 }
 
@@ -1608,23 +1249,110 @@ Result shadedQuad(App* app, ThreadState& ts, u32 esp, const ShadedQuad& quad)
  * untextured, clipped and drawn; alpha on for it with softtria.  Its
  * vertices start as 0x4d57c0 has them, at a race's pause screens' depth over
  * one, else at the 2D screens'. */
-nfs::u32 drawShadedQuad(App* app, ThreadState& ts, nfs::Args& args)
+/* ---- The same as C++ for the menus' code (port_draw2d.h, host) ---- */
+
+namespace host
 {
-    const Entry e(ts, args);
-    ShadedQuad quad;
-    quad.x[0] = int32_t(e.eax);
-    quad.y[0] = int32_t(e.edx);
-    quad.x[1] = int32_t(e.ebx);
-    quad.y[1] = int32_t(e.ecx);
-    for (int i = 0; i < 2; ++i)
-    {
-        quad.x[2 + i] = int32_t(e.arg(app, 2 * i));
-        quad.y[2 + i] = int32_t(e.arg(app, 2 * i + 1));
-    }
-    for (int i = 0; i < 4; ++i)
-        quad.colour[i] = e.arg(app, 4 + i);
-    return e.finish(ts, args, shadedQuad(app, ts, e.esp, quad), 0x20);
+
+int32_t shadedRectangle(App* app, int32_t left, int32_t top, int32_t right, int32_t bottom,
+                       const uint32_t colours[4])
+{
+    return draw2d::shadedRectangle(app, left, top, right, bottom, colours);
 }
+
+int32_t gradient(App* app, int32_t left, int32_t top, int32_t right, int32_t bottom,
+                            uint32_t from, uint32_t to)
+{
+    return draw2d::gradient(app, left, top, right, bottom, from, to);
+}
+
+int32_t filled(App* app, int32_t x, int32_t y, int32_t width, int32_t height,
+                          uint32_t colour)
+{
+    return draw2d::filled(app, x, y, width, height, colour);
+}
+
+int32_t outline(App* app, int32_t x, int32_t y, int32_t width, int32_t height, uint32_t colour)
+{
+    return draw2d::outline(app, x, y, width, height, colour);
+}
+
+int32_t shadedBox(App* app, int32_t x, int32_t y, int32_t width, int32_t height,
+                 const uint32_t colours[4])
+{
+    return draw2d::shadedBox(app, x, y, width, height, colours);
+}
+
+int32_t panel(App* app, int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    return draw2d::panel(app, x, y, width, height);
+}
+
+int32_t drawFieldBox(App* app, int32_t x, int32_t y, int32_t width, int32_t height,
+                    const uint32_t colours[4])
+{
+    return draw2d::drawFieldBoxOf(app, x, y, width, height, colours);
+}
+
+int32_t drawLine(App* app, int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint32_t from, uint32_t to)
+{
+    return draw2d::drawLineOf(app, x0, y0, x1, y1, from, to);
+}
+
+int32_t drawTileRectangle(App* app, int32_t shape, int32_t left, int32_t right, int32_t top,
+                         int32_t bottom, uint32_t from, uint32_t to)
+{
+    return draw2d::drawTileRectangleOf(app, shape, left, right, top, bottom, from, to);
+}
+
+int32_t accented(App* app, u32 c)
+{
+    return draw2d::accented(app, c);
+}
+
+int32_t resetScreens(App* app)
+{
+    return draw2d::resetScreens(app);
+}
+
+int32_t screenCharacter(App* app, int32_t u, int32_t v, int32_t x, int32_t y, int32_t width,
+                       int32_t height, uint32_t colour, u32 measure)
+{
+    return draw2d::screenCharacter(app, u, v, x, y, width, height, colour, measure);
+}
+
+int32_t screenText(App* app, const char* text, int32_t x, int32_t y, u32 measure)
+{
+    return screenTextOf(app, reinterpret_cast<const uint8_t*>(text), x, y, measure);
+}
+
+int32_t turnedText(App* app, const char* text, int32_t x, int32_t y, uint32_t scale, int32_t turn,
+                  uint32_t colour)
+{
+    return turnedTextOf(app, reinterpret_cast<const uint8_t*>(text), x, y, scale, turn, colour);
+}
+
+int32_t titleText(App* app, const char* text, int32_t x, int32_t y, u32 start)
+{
+    return titleTextOf(app, reinterpret_cast<const uint8_t*>(text), x, y, start);
+}
+
+int32_t texturedQuad(App* app, const ArtQuad& quad)
+{
+    return draw2d::texturedQuad(app, quad);
+}
+
+int32_t shadedQuad(App* app, const ShadedQuad& quad)
+{
+    return draw2d::shadedQuad(app, quad);
+}
+
+int32_t pointerDrawn(App* app)
+{
+    return pointer(app);
+}
+
+}  // namespace host
 
 }  // namespace draw2d
 }  // namespace port

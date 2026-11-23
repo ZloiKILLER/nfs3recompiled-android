@@ -136,6 +136,34 @@ the first bit differs at the start, the cars are half a metre apart after 22 sec
 and up to 1.7 km apart after 219. A replay recorded under other arithmetic plays
 differently for the same reason.
 
+**The data map**, for moving the game's data out of the arena into C++ objects.
+`tools/arena_map.py static` groups every address of the data the sources name into
+variables (a `kName = 0x...` starts one) with the files that name each; `stores` lists
+the code that writes a data address into the data (a pointer made at run time);
+`tools/image_pointers.py` reads nfs3.exe's relocations, after checking its data
+against the port's image, and says which variable of the initialised data points at
+which. What the heaps hold needs the phone: `arena_map` (Advanced, Traces) notes every
+block the allocators hand out -- the arena's own, the C heap's, THRASH's, EA's
+classes' -- with who asked for it, and at 10, 100 and 200 seconds of a race writes
+the arena in use to `logs/arena-<clock>.bin`
+(`src/nfs3hp/arena_map.cpp`). Then
+
+```bash
+python tools/arena_map.py runtime arena-640.bin arena-6400.bin arena-12800.bin --lib libmain.so [--target 6fbb40:6fdc30]
+```
+
+says which record points at which, and with `--target` which words hold an
+address in that range (the settings block's holders). A build configured with
+`-DNFS_MEMORY_CHECK=ON` logs, once for each place, every access to the
+settings block by address rather than through `gameSettings()` or `placeOf()`
+(`[SETTINGS]` lines, with the place in `libmain.so` to give to llvm-symbolizer),
+and writes where the block was and in the pool of floating constants (`[CONSTANTS]`).
+`tools/data_leaves.py` finds the leaves: variables nothing points at, whose every use
+reads or writes them in place, never hands their address on. Its first use moved the
+doubles and floats of nfs3.exe's constant pool (0x536000 to 0x552000) that the code
+reads into `constexpr` values (`src/nfs3hp/image_constants.h`), each with the address it
+came from: `constexpr double kChaseReach = 300.0;  // [0x5361c4]`.
+
 **Logs** (Data -> Logs, in English in every language like Advanced) gathers what
 the diagnostics have written (`LogBundle.java`): the files in the game's `logs`
 folder -- `functions.bin` and what other traces put there -- plus `cars.bin` and
@@ -167,7 +195,7 @@ the race screen's Options button does, so the options are a tap away from the
 start. The game reads the port's version of `MENUS/SETUP.MNU` in place of the
 imported one (`src/nfs3hp/menu_data.cpp`, as for `MAINSPLT.MNU`): that button
 takes the race screen's text and `nextmenu=options`, and loses its codelink, by
-which the screen's code (`sub_452f80`) would otherwise make it open the web
+which the screen's code (`0x452f80`) would otherwise make it open the web
 site again. The imported data is left as it is.
 
 ### Controls
@@ -221,12 +249,33 @@ game's cursor to its own pointer and clicks with its buttons, races included.
 
 The game's own force-feedback effects are implemented
 (`src/lib/forcefeedback.cpp`) and translated to rumble. Only
-the first force-feedback device gets them — Gamepad 1 or the phone — so Gamepad
-2 never vibrates. Where they are felt is one choice under Controls → Force
+the first force-feedback device gets them — Gamepad 1 or the phone. Where they
+are felt is one choice under Controls → Force
 Feedback: *Off*, *Phone* or *Gamepad*, never the phone and a pad at once. A pad
-plays the game's jolts, road and engine; the phone plays jolts, the engine by
-its revs, and how hard the car corners. How strong a pad plays is set in the
-game's own Force Feedback menu. The choice takes over from the two switches
+is driven natively through SDL (`src/lib/sdl-backend/gamepad.cpp`), on its two
+motors, as the PS3/Vita port of the Modern Patch mixes them: the game's constant
+and ramp effects and its slow periodic ones on the large motor, the fast ones
+(period under 60 ms) on the small one. The game's engine effect stays off the
+pad: its strength hardly changes all race and only its rate follows the revs,
+which a rumble motor cannot play, so on a pad it was a steady hum from start to
+finish. The phone plays jolts, the engine by its
+revs, and how hard the car corners (`GameHaptics`, Java). How strong a pad
+plays is set in the game's own Force Feedback menu.
+
+A pad also vibrates from the race itself (`src/nfs3hp/port_rumble.cpp`), the
+way the PS3/Vita port of the Modern Patch
+([Buyukcaglar/NFS3](https://github.com/Buyukcaglar/NFS3), MIT) does it. The
+player's car is read on every tick of the race: a change of speed no brake can
+make (walls, cars, hard landings, above 30 m/s²) and an up-and-down jolt of the
+body (kerbs, rough ground) play as a hit that fades, on the large motor; a
+slide — the car going sideways to where its nose points, at speed — plays on the
+small motor, steady while it lasts, stronger the more sideways the car goes.
+Each motor plays the stronger of the race's effect and the game's. This catches
+the hits the game sends no effect for, and in split screen Gamepad 2 gets it
+for player two's car, which the game gives no force feedback at all. The hit
+follows the game's jolts slider, the slide its road slider, both its pad
+strength; nothing plays in the pause menu or a replay, and the phone keeps its
+own effects. The choice takes over from the two switches
 0.76 had, one under Controls → Touch and one under Controls → Gamepads: the pad
 if its switch was on, otherwise the phone if its switch was. Nothing vibrates on
 a button press.
@@ -421,12 +470,12 @@ what the game needs from the answer. Its parts:
   modes, its screen and back buffer to lock and draw into, and a palette.
 
 Under them is `src/lib` (namespace `nfs`): the application (`lib/app.h`: the
-game's memory, its resources by handle, the shared context, calls through a
-pointer), files, memory maps, threads, locks and events, timers, the window,
-the renderer and its surfaces and palette, sockets, pads and force feedback.
-The settings the game looks up under its old registry paths are a table of the
-port's (`lib/settings.h`), filled at start-up in `nfs3hp_main.cpp` with the
-keys and names the game asks for.
+game's memory, its threads' states, the context they share and its
+safepoints), files, memory maps, locks, timers, the window, the renderer and
+its surfaces and palette, sockets, pads and force feedback. What the game
+looked up under its registry paths is answered where it asks: the THRASH
+driver and its description, the desktop folder
+(`native_frontend_appwindow.cpp`).
 
 ## How the port is made
 
@@ -442,43 +491,59 @@ way its functions call each other.
 original's addresses: its variables, tables and records where nfs3.exe kept
 them, so the files it saves and the network packets are the original's to the
 byte.
-`src/nfs3hp/disassembly` holds that image -- the executable's and the DLLs'
-sections (`*.DGROUP.cpp`, `*.AUTO.cpp`, `*._idata.cpp`, `*._rsrc.cpp`) -- and
-the tables that put each of the port's functions at the address the game's own
-had (`nfs3hp.cpp`, `eacsnd.cpp`, `voodoo2a.cpp`, declared in `nfs3hp.h`). The
-generator made them once from the original files; they are ordinary sources
-now.
+`src/nfs3hp/disassembly` holds that image: the data sections of nfs3.exe and
+its two DLLs (`*.DGROUP.cpp`), and `nfs3hp.cpp`, which lays them out at their
+addresses with room for their BSS. The generator made them once from the
+original files; they are ordinary sources now. None of the original's code is
+in memory: an address outside those sections is closed, so a read of one stops
+the game with its address. What the port once read out of nfs3.exe's code --
+strings, tables and constants inside the original's functions -- is C++ data
+beside the function that reads it, each with a comment naming its address in
+nfs3.exe.
+The data is moving out of that block into C++ objects, with real pointers on
+armv7 and armv8 alike, the files kept in the original's formats (the data map
+below). Out already: the settings block, config.dat's layout (`g_gameSettings`,
+`src/nfs3hp/game_settings.h`; its fields' old addresses stay as names where the
+game's data holds them, resolved by `placeOf`), and the floating constants the
+code reads (`constexpr`, `src/nfs3hp/image_constants.h`).
 
-**Calls.** A function calls another as C++, by name (`guest::direct`,
-`fe::direct`, `src/nfs3hp/native_guest.h`). Where the game hands a record's
-address on -- a buffer, a string, a frame `strtok` keeps a pointer into -- the
-function keeps that frame on the game's stack in the game's memory
-(`fe::Frame`, `GuestFrame`, below `ts.sp`), at the depth the original had it,
-so every address the game sees is the one it saw on a PC. A call through a
-pointer the game's data holds -- a table of handlers, a callback, a COM
-object's method, a thread's start -- goes to the function registered at that
-address (`app->callAddress`, `guest::pointerCall`): a thunk
-`nfs::u32 f(App*, ThreadState&, nfs::Args&)`. `nfs::Args` (`include/game_thread.h`) is the
-calling convention the game's Watcom code was compiled with, as a record: the
-arguments in eax, edx, ebx and ecx, more on the stack, a float argument and
-result where the math library passes one, and what a callee hands back besides
-eax. Some of EA's code reads ebp it never set (an uninitialised variable the
-compiler kept there); `port::HeldEbp` and `guest::heldEbp` keep the value it
-found on a PC and hand it on.
+**Calls.** A function calls another as C++, by name, with C++ parameters:
+host pointers and references for what the caller owns, its buffers, strings
+and vectors as C++ locals. A record stays in the game's memory only where its
+address goes into the game's data and outlives the call -- a pointer in a game
+record, a callback's context, a list linked into the game's lists -- and then
+only the record itself (`arena::Locals`, `src/nfs3hp/native_arena.h`), taken
+from the thread's room for such records; each says why it has to be there.
+The game's data
+still holds function addresses -- a table of handlers, a callback, a task, a
+thread's start -- and they stay as the identifiers the data keeps: where the
+original calls through one, the port reads the address and a `switch` over the
+addresses that can be there calls each function as C++ with its arguments; an
+address no case knows is logged as critical (`[CALL] ... not known`) and not
+called. Nothing is called by its address any more: there is no table of
+functions by address, and the register calling convention the game's Watcom
+code was compiled with (arguments in eax, edx, ebx and ecx) is gone -- every
+function takes its arguments as C++ parameters. The DLLs the game loads
+(voodoo2a, eacsnd) are names with addresses for `GetProcAddress`; the port calls
+their functions as C++ (`port_thrash.h`, `isnd_calls.h`). A timer's callback
+is a C++ function (`nfs::EntryFunction`, `os::timers::start`), and a thread
+the game makes runs the C++ function its start address names
+(`native_ea_threads.cpp`, `runThread`).
 
-**A thread.** `nfs::ThreadState` (`ts` in the code) is all a thread has: the top of the thread's
-stack in the game's memory (`sp`), its thread block (the exception chain and
-the context lock), its floating-point environment (`FloatEnv`, the control and
-status words the game's runtime sets and reads) and whether the game is
-stopping. The game's threads -- its own, the timer, the sound's -- take one
+**A thread.** `nfs::ThreadState` is all a game thread has: the top of its
+room for records in the game's memory (`locals`), its floating-point
+environment (`FloatEnv`, the control and status words the game's runtime sets
+and reads) and whether it has been asked to stop. It is no function's
+parameter: a host thread is bound to its state where it starts running the
+game's code (`App::runThreadFunction`, `App::runCallback`, `os::threads`'
+`runThread`) and reads it as `nfs::thisThread()` (`include/game_thread.h`).
+The game's threads -- its own, the timer, the sound's -- take one
 lock between them, as on Windows 98, and hand it over at the safepoints of
 their waiting loops (`lib/app.h`).
 
-**Unreachable code.** What nothing can call -- the modem and serial links,
-the software renderers and Direct3D, the library functions the linker brought
-in unused -- is a stub that stops the game with its address
-(`native_dead.inc`, `native_graphics_dead.inc`, `native_snd_dead.inc`); one
-that ever fires names the function still to write.
+**Unreachable code.** What nothing could call is gone. The DirectDraw mode
+setting, which only a branch the port's driver never takes reached, went with
+that branch: the screen's function sets every mode.
 
 **Checking a change.** A replay of a race (see Comparing builds by a replay)
 is the check: the same build gives the same race to the bit, so a rewrite that
@@ -518,7 +583,7 @@ pictures are checked by eye on a phone.
   `port_snd_isnd.cpp`); EA's SND library -- voices, banks, patches, the 100 Hz
   tick, streams (`port_snd*.cpp`) -- its mixer (`port_snd_mixer.cpp`) and the
   channels' set-ups, resamplers and decoders (PCM, XA ADPCM, EA's frame-coded
-  speech; `port_snd_mixsetup.cpp`, `native_snd_mixfuncs.cpp`), the mixing,
+  speech; `port_snd_mixsetup.cpp`, `port_snd_mixfuncs.cpp`), the mixing,
   written for MMX, as plain loops that give the same samples
   (`native_mix.cpp`), and the game's own use of it: music, effects, engines,
   sirens, cops, the announcer, the co-driver and the radio, 3D positions
@@ -526,11 +591,14 @@ pictures are checked by eye on a phone.
 - The game's side of the two drivers and the logger they report through
   (`native_game.cpp`): the renderer loaded and its functions looked up, eacsnd
   loaded and driven, `Error` and `Message`, the game's fill.
-- The C runtime the game was linked with, Watcom's (`native_watcom.cpp`,
-  `native_watcom_heap.cpp`; `src/nfs3hp/watcom.md` maps its 275 functions by
-  Open Watcom's names): strings, `qsort`, files and streams, `sprintf` and
-  `sscanf`, time, the environment, the math library's `floor`, `exp`, `acos`
-  and `atan2`, structured exceptions, the start-up, the heap.
+- The port's own C runtime for the game's code (`crt.h`, `crt_*.cpp`) on the
+  host's libc: strings, files and streams (a FILE the game keeps is a number
+  over a host file), `sprintf` and `sscanf`, time, the environment, the heap
+  (an allocator of the port's in the game's memory), the start and the exit.
+  What decides the game's numbers is the original's own arithmetic, kept in
+  `game_numbers.cpp`: decimal text to binary and back, `qsort`'s order, `rand`,
+  `exp`, `acos`, `floor`, `ceil` and the chop. (`diagnostics/original-c-runtime-map.md`
+  maps the C runtime nfs3.exe was linked with, by Open Watcom's names.)
 - EA's platform libraries (`native_ea_threads.cpp`, `native_ea_memory.cpp`,
   `native_ea_files.cpp`, `native_ea_support.cpp`, `native_ea_formats.cpp`,
   `native_ea_net.cpp`): threads, events and locks, the memory classes, file
@@ -563,7 +631,8 @@ pictures are checked by eye on a phone.
   decompiled to C in `decomp/mad`; each frame goes to the screen in full
   colour, scaled on the GPU.
 - The menus: the 57 screens of the handler table at `0x555c48` and what they
-  call (`native_frontend_*.cpp`, each with its header), and under them the
+  call (`native_frontend_*.cpp`, each with its header and named for what it
+  holds: `menuscreens`, `rendersky`, `netsession`...), and under them the
   menu engine in layers -- the text and fonts (`port_text.cpp`), the 2D
   drawing (`port_draw2d.cpp`), the shapes and art (`port_shapes.cpp`), the
   widgets (`port_buttons.cpp`, `port_fields.cpp`, `port_obj3d.cpp`), the

@@ -3,17 +3,17 @@
 #include "native_aidrive.h"
 #include "native_aiplan.h"
 #include "native_carstate.h"
-#include "native_frontend_sima.h"
-#include "native_frontend_simc.h"
-#include "native_frontend_simd.h"
+#include "native_frontend_simopponents.h"
+#include "native_frontend_simviews.h"
+#include "native_frontend_simcameras.h"
 #include "native_game.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "native_handling.h"
 #include "native_pursuit.h"
 #include "native_racestart.h"
 #include "native_trackdata.h"
 #include "native_vertices.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "port_conv.h"
 #include "port_hud.h"
 #include "port_sound_calls.h"
@@ -65,24 +65,15 @@
  * (signed), +0x7c4 its size, +0x7c8 the offset it eases to, +0x7d0/+0x7d4 its
  * reverse's end and whether it reverses, +0x7d8 how long it has been stuck.
  *
- * Each is a typed function under a name of its own (the car, the cop, the slice as
- * parameters, C++ locals, a result), with a thunk under the game's name for
- * the callers still on registers and for the calls by address: it takes the registers,
- * calls the core and leaves eax, the x87's stack and the registers the code
- * pushed as the game's code does -- eax often what a core says the code leaves
- * there (a compare's status word in ax, a callee's eax), which no caller reads.
- * The x87's arithmetic is fp's, in the code's order of operands, a float kept
- * where the code stores one; a compare answers as sahf and the jump read the
- * status word (below, belowOrEqual, above: a NaN below and equal).  A frame
- * whose address a callee is handed stays on the guest's stack at the code's
- * depth (GuestFrame, atDepth), and so does a core whose own callee is.  The two
- * switches go by the targets nfs3.exe's tables hold (0x404d14, 0x405714).
- * The other typed files' functions are called as C++ through guest::direct,
- * but where what a thunk here leaves is what the callee leaves in a register
- * beyond what its header gives.  Every other function of the game's is called
- * by address, its arguments in registers and on the guest's stack as the code
- * hands them, the two of the AI that the port has as decompiled C++ (0x4064f0,
- * 0x4070c0) among them. */
+ * Each is a typed function (the car, the cop, the slice as parameters, C++
+ * locals, a result -- often what the code leaves in eax, a compare's status
+ * word in ax or a callee's eax).  The x87's arithmetic is fp's, in the code's
+ * order of operands, a float kept where the code stores one; a compare answers
+ * as sahf and the jump read the status word (below, belowOrEqual, above: a NaN
+ * below and equal).
+ * The two switches go by the targets nfs3.exe's tables hold (0x404d14,
+ * 0x405714).  The other typed files' functions are called as C++, the two of the AI that the port has as decompiled C++
+ * (0x4064f0, 0x4070c0) among them. */
 namespace nfs3hp
 {
 namespace aidrive
@@ -91,16 +82,15 @@ namespace aidrive
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 using Float = nfs::Float;
 using i32 = std::int32_t;
 
@@ -124,12 +114,9 @@ constexpr u32 kSeed = 0x554f10, kProduct = 0x554f14, kMultiplier = 0x554f18;
 // speed's damping, the force and turn handed to the step (three floats).
 constexpr u32 kStep = 0x56ec58, kSubsteps = 0x56ec78, kHeadingError = 0x56ec60, kDamping = 0x56ec68;
 constexpr u32 kPush = 0x56ec6c, kPushY = 0x56ec70, kPushZ = 0x56ec74;
-// What is called by address: the cops' sounds, the lane votes (0x40de30); and of the typed files' those whose registers a thunk here leaves,
-// which their headers do not give: the car at rest settled, the dot product where its eax is read
-// after it.  The menu files' -- the opponents' pull and heading, the distance of two cars, a matrix
-// transposed, the sirens, a turn skipped (native_frontend_sim*.cpp) -- are called as C++ (feCore),
-// the eax they leave put back; so are chop and the fill (guest::direct).
-constexpr u32 kChop = 0x4dfd56;
+// Called as C++: the cops' sounds, the lane votes (0x40de30), the car at rest settled, the dot product; the menu
+// files' -- the opponents' pull and heading, the distance of two cars, a matrix transposed, the sirens, a turn skipped
+// (native_frontend_sim*.cpp).
 
 // A car's fields, as the header has them.
 constexpr u32 kCarSlice = 0x1c, kCarNose = 0xd8, kCarMoving = 0x168, kCarKind = 0x200,
@@ -167,12 +154,14 @@ constexpr u32 kCopStateDropped = 2, kCopStateComputerEnd = 6, kCopStateHumanEnd 
 // A pursuit's record: its stage (+0x1c, 2 the bust) and its frames' end (+0x28).
 constexpr u32 kPursuitStage = 0x1c, kPursuitEnd = 0x28, kPursuitBusting = 2;
 // The pursuit's: joined (how 2: a chase); given up is airace::giveUpPursuitOf (0x401a80).
-constexpr u32 kJoinPursuit = 0x4018b0, kJoinChase = 2;
+constexpr u32 kJoinChase = 2;
 // 2.0 as a float's bits: how far over the limit a racer is chased.
 constexpr i32 kTwoOverBits = 0x40000000;
 // The bust's reach (a double, 7), how upright the cop stands (a double), the chase's reach (a
 // double, 300); the grace's and the bust's frames.
-constexpr u32 kBustReach = 0x5361b4, kUprightEnough = 0x5361bc, kChaseReach = 0x5361c4;
+constexpr double kBustReach = 7.0;  // [0x5361b4]
+constexpr double kUprightEnough = 0.5;  // [0x5361bc]
+constexpr double kChaseReach = 300.0;  // [0x5361c4]
 constexpr u32 kGraceFrames = 0x18, kBustFrames = 0x280;
 
 // A slice's record (36 bytes at [kSlices]): its point (16.16 integers, +0) and its right (signed
@@ -188,113 +177,33 @@ bool below(const Float& a, const Float& b) { return !(a >= b); }
 bool belowOrEqual(const Float& a, const Float& b) { return !(a > b); }
 bool above(const Float& a, const Float& b) { return a > b; }
 
-/* fnstsw ax after fcom: eax with its low word the compare's status word (c3, c2 and c0, as the
- * game's arithmetic has it, fp::compare). */
-u32 statusInto(u32 eax, const Float& a, const Float& b)
-{
-    return (eax & 0xffff0000) | fp::compare(a, b);
-}
-
 u16 half(App* app, u32 a) { return app->getMemory<u16>(a); }
-
-/* A native_frontend_* file's typed core called as C++ (guest::direct): nothing (false) when the
- * game stopped in it (its calls into the game throw fe::Terminated), every register but eax kept.  A u32 result is the eax the function leaves: eax set to it. */
-template <u32 Address, auto Core, typename... Args>
-auto feCore(App* app, ThreadState& ts, Args... args)
-{
-    const auto run = [&] {
-        return guest::direct<Address, Core>(app, ts, args...);
-    };
-    using Result = decltype(run());
-    const auto spoil = [&] {};
-    if constexpr (std::is_void_v<Result>)
-    {
-        try
-        {
-            run();
-        }
-        catch (const fe::Terminated&)
-        {
-            return false;
-        }
-        spoil();
-        return !ts.terminate;
-    }
-    else
-    {
-        try
-        {
-            const Result result = run();
-            if constexpr (std::is_same_v<Result, nfs::u32>)
-                (void)result;  // a menu core's result: the eax it leaves is no longer set (no caller reads it)
-            else
-                spoil();
-            return ts.terminate ? std::optional<Result>() : std::optional<Result>(result);
-        }
-        catch (const fe::Terminated&)
-        {
-            return std::optional<Result>();
-        }
-    }
-}
 
 // The game's floats and doubles, as the x87 loads them.
 Float f32(App* app, u32 a) { return Float(app->getMemory<float>(a)); }
 Float f64(App* app, u32 a) { return Float(app->getMemory<double>(a)); }
 
-/* 0x4e01f0 (vertices::dotProduct): the dot product of the vectors at a and b; nullopt when the
- * game stopped. */
-std::optional<Float> dot(App* app, ThreadState& ts, u32 a, u32 b)
+/* 0x4e01f0 (vertices::dotProduct): the dot product of the vectors at a and b. */
+Float dot(App* app, u32 a, u32 b)
 {
-    const double product = guest::direct<0x4e01f0, vertices::dotProduct>(app, ts, a, b);
-    if (ts.terminate)
-        return std::nullopt;
+    const double product = vertices::dotProduct(app, a, b);
     return Float(product);
 }
 
-/* 0x4e01f0, where the eax and edx it leaves are read after it (it leaves them as it was handed
- * them). */
-struct DotLeft
+/* 0x4965b0 (simopponents's): the distance from the place at a to the place at d. */
+Float distance(App* app, u32 a, u32 d)
 {
-    Float product;
-    u32 eax;  // the eax it leaves
-    u32 edx;  // and the edx
-};
-
-std::optional<DotLeft> dotLeavingEax(App* app, ThreadState& ts, u32 a, u32 b)
-{
-    const std::optional<Float> product = dot(app, ts, a, b);
-    if (!product)
-        return std::nullopt;
-    return DotLeft{*product, a, b};
-}
-
-/* 0x4965b0 (sima's): the distance from the place at a to the place at d; the eax it leaves to
- * `eax`, where asked. */
-std::optional<Float> distance(App* app, ThreadState& ts, u32 a, u32 d, u32* eax = nullptr)
-{
-    const std::optional<frontend::sima::FloatLeft> apart =
-        feCore<0x4965b0, frontend::sima::quickDistanceOf>(app, ts, a, d);
-    if (!apart)
-        return std::nullopt;
-    if (eax)
-        *eax = apart->eax;
-    return Float(apart->value);
+    return Float(frontend::simopponents::quickDistanceOf(app, a, d));
 }
 
 /* The distance's size the code's way: fldz; fcompp; jae -- the distance worked out again either
- * way, negated where the first was not over 0 (a NaN is); the eax the second leaves to `eax`,
- * where asked. */
-std::optional<Float> distanceApart(App* app, ThreadState& ts, u32 a, u32 d, u32* eax = nullptr)
+ * way, negated where the first was not over 0 (a NaN is). */
+Float distanceApart(App* app, u32 a, u32 d)
 {
-    const auto first = distance(app, ts, a, d);
-    if (!first)
-        return std::nullopt;
-    const bool over = below(Float(0.0), *first);
-    const auto again = distance(app, ts, a, d, eax);
-    if (!again)
-        return std::nullopt;
-    return over ? *again : -*again;
+    const auto first = distance(app, a, d);
+    const bool over = below(Float(0.0), first);
+    const auto again = distance(app, a, d);
+    return over ? again : -again;
 }
 
 /* A float's bits. */
@@ -312,124 +221,66 @@ void copy3(App* app, u32 from, u32 to)
         put(app, to + i, at(app, from + i));
 }
 
-/* Room on the guest's stack for what a callee is handed the address of: the game's frame
- * (`pushed` bytes of registers under esp on entry, then `bytes`), esp under it while the core
- * runs and back after (as native_collide.cpp's). */
-class GuestFrame
+/* The same into a vector of the caller's, the bits as they are. */
+void copy3(App* app, u32 from, float* to)
 {
-public:
-    GuestFrame(ThreadState& ts, u32 pushed, u32 bytes) : ts(ts), esp(ts.sp), base(ts.sp - pushed)
-    {
-        ts.sp = base - bytes;
-    }
-    ~GuestFrame() { ts.sp = esp; }
-    u32 operator-(u32 offset) const { return base - offset; }
-
-private:
-    ThreadState& ts;
-    const u32 esp;
-    const u32 base;
-};
-
-/* A thunk's run of its core: every register but eax as the caller had it after it (the game's
- * code pops what it pushed; its other registers are its arguments, which no caller reads), eax
- * what the core says the code leaves there -- a core that answers only whether the game went on
- * leaves eax as it is -- and the return address and `popped` bytes of the caller's words popped.
- * False when the game stopped. */
-template <typename Core>
-bool asThunk(ThreadState& ts, nfs::Args& args, Core&& core, u32 popped = 0)
-{
-    const u32 esp = ts.sp;
-    std::optional<u32> left;
-    {
-        const auto result = core();
-        if constexpr (std::is_same_v<std::decay_t<decltype(result)>, bool>)
-        {
-            if (!result)
-                return false;
-        }
-        else
-        {
-            if (!result)
-                return false;
-            left = u32(*result);
-        }
-    }
-    ts.sp = esp;
-    if (left)
-        args.eax = *left;
-    ts.sp += 4 + popped;
-    return true;
+    std::memcpy(to, &app->getMemory<float>(from), 3 * sizeof(float));
 }
 
-/* 0x4e0000 (vertices::offsetVectorList<false>) and 0x4dffb0 (<true>): the vector at a less (or
- * plus) the one at b, to `to` (one vector).  False when the game stopped. */
-bool subtractVectors(App* app, ThreadState& ts, u32 a, u32 b, u32 to)
+/* 0x4e0000 (vertices::offsetVectorList<false>) and 0x4dffb0 (<true>): the vector a less (or plus)
+ * b, to `to` (one vector), on vectors the caller holds (the game's through vertices::vec::floats). */
+void subtractVectors(const float* a, const float* b, float* to)
 {
-    guest::direct<0x4e0000, vertices::offsetVectorList<false>>(app, ts, 1, a, b, to);
-    return !ts.terminate;
+    vertices::vec::offset<false>(1, a, b, to);
 }
 
-bool addVectors(App* app, ThreadState& ts, u32 a, u32 b, u32 to)
+void addVectors(const float* a, const float* b, float* to)
 {
-    guest::direct<0x4dffb0, vertices::offsetVectorList<true>>(app, ts, 1, a, b, to);
-    return !ts.terminate;
+    vertices::vec::offset<true>(1, a, b, to);
 }
 
-/* 0x4e06a0 (vertices::vectorLength): the length of the vector at v; nullopt when the game
- * stopped. */
-std::optional<Float> length(App* app, ThreadState& ts, u32 v)
+/* The game's floats at `address`. */
+float* floatsAt(App* app, u32 address)
 {
-    const double size = guest::direct<0x4e06a0, vertices::vectorLength>(app, ts, v);
-    if (ts.terminate)
-        return std::nullopt;
-    return Float(size);
+    return vertices::vec::floats(app, address);
 }
 
-/* 0x40e160 (aiplan::nodeAhead): the slice `count` on from car's, nullopt when the game stopped. */
-std::optional<u32> sliceAhead(App* app, ThreadState& ts, u32 car, u32 count)
+/* 0x40e160 (aiplan::nodeAhead): the slice `count` on from car's. */
+u32 sliceAhead(App* app, u32 car, u32 count)
 {
-    const u32 slice = guest::direct<0x40e160, aiplan::nodeAhead>(app, ts, car, count);
-    if (ts.terminate)
-        return std::nullopt;
+    const u32 slice = aiplan::nodeAhead(app, car, count);
     return slice;
 }
 
 // The look ahead by the pace (stdcall: 1.7 as a float's bits, 4 to 20 slices), the slices where the
 // track's kind 0 takes it as it is, the curve past which the road no longer keeps straight (a
 // double, 0.7).
-constexpr u32 kPaceScaleBits = 0x3fd9999a, kPaceLeast = 4, kPaceMost = 0x14, kStraightCurve = 0x53628c;
+constexpr u32 kPaceScaleBits = 0x3fd9999a, kPaceLeast = 4, kPaceMost = 0x14;
+constexpr double kStraightCurve = 0.7;  // [0x53628c]
 constexpr i32 kPaceFirstSlice = 0x225, kPaceLastSlice = 0x235;
 
-/* 0x40e1b0 (aiplan::nodeAheadBySpeed): the slice car's pace gives, 1.7 by it, 4 to 20 on.
- * nullopt when the game stopped. */
-std::optional<u32> sliceByPace(App* app, ThreadState& ts, u32 car)
+/* 0x40e1b0 (aiplan::nodeAheadBySpeed): the slice car's pace gives, 1.7 by it, 4 to 20 on. */
+u32 sliceByPace(App* app, u32 car)
 {
     float scale;
     std::memcpy(&scale, &kPaceScaleBits, sizeof scale);
     const u32 slice =
-        guest::direct<0x40e1b0, aiplan::nodeAheadBySpeed>(app, ts, car, scale, i32(kPaceLeast), i32(kPaceMost));
-    if (ts.terminate)
-        return std::nullopt;
+        aiplan::nodeAheadBySpeed(app, car, scale, i32(kPaceLeast), i32(kPaceMost));
     return slice;
 }
 
-/* 0x40ef70 (aiplan::directionDot): the road's curve at slice `at` against slice `from`; nullopt
- * when the game stopped. */
-std::optional<Float> sliceCurve(App* app, ThreadState& ts, u32 from, u32 to)
+/* 0x40ef70 (aiplan::directionDot): the road's curve at slice `at` against slice `from`. */
+Float sliceCurve(App* app, u32 from, u32 to)
 {
-    const Float curve = guest::direct<0x40ef70, aiplan::directionDot>(app, ts, from, to);
-    if (ts.terminate)
-        return std::nullopt;
+    const Float curve = aiplan::directionDot(app, from, to);
     return curve;
 }
 
-/* 0x4e0050 (vertices::scaleVectorsBy): the vector at `from` scaled by `by` to `to` (one vector).
- * False when the game stopped. */
-bool scaleVector(App* app, ThreadState& ts, u32 from, float by, u32 to)
+/* 0x4e0050 (vertices::scaleVectorsBy): the vector `from` scaled by `by` to `to` (one vector, the
+ * caller's). */
+void scaleVector(const float* from, float by, float* to)
 {
-    guest::direct<0x4e0050, vertices::scaleVectorsBy>(app, ts, 1, from, by, to);
-    return !ts.terminate;
+    vertices::vec::scaleBy(1, from, by, to);
 }
 
 // A car's: its axes (+0xc0, nine floats), the road's axes under it (+0x124, across first).
@@ -443,114 +294,55 @@ bool racerIn(App* app, u32 car, u32 state)
     return (byte(app, car + kCarKind) & kKindRacer) != 0 && at(app, car + kCarState) == state;
 }
 
-/* 0x40e120 (aiplan::nodesBetween): the gap from slice `from` to slice `to`, nullopt when the game
- * stopped. */
-std::optional<i32> sliceGap(App* app, ThreadState& ts, u32 from, u32 to)
+/* 0x40e120 (aiplan::nodesBetween): the gap from slice `from` to slice `to`. */
+i32 sliceGap(App* app, u32 from, u32 to)
 {
-    const i32 gap = guest::direct<0x40e120, aiplan::nodesBetween>(app, ts, from, to);
-    if (ts.terminate)
-        return std::nullopt;
+    const i32 gap = aiplan::nodesBetween(app, from, to);
     return gap;
 }
 
 // The slices within which a car counts as near.
 constexpr i32 kNearSlices = 0x32;
 
-/* 0x4dfd56 (__CHP): `value` chopped to an integer, towards 0; never nullopt (the optional is the
- * callers' stop signal). */
-std::optional<Float> chop(App* app, ThreadState& ts, const Float& value)
+/* 0x4dfd56 (__CHP): `value` chopped to an integer, towards 0. */
+Float chop(App* app, const Float& value)
 {
-    return Float(guest::direct<kChop, watcom::clib::chop>(app, ts, double(value)));
+    return Float(crt::chop(app, double(value)));
 }
 
-/* 0x4064f0 (sima's): an opponent's pull for car; nullopt when the game stopped. */
-std::optional<Float> pullOf(App* app, ThreadState& ts, u32 car)
+/* 0x4064f0 (simopponents's): an opponent's pull for car. */
+Float pullOf(App* app, u32 car)
 {
-    const std::optional<frontend::sima::FloatLeft> pull = feCore<0x4064f0, frontend::sima::enginePullOf>(app, ts, car);
-    if (!pull)
-        return std::nullopt;
-    return Float(pull->value);
+    return Float(frontend::simopponents::enginePullOf(app, car));
 }
 
 }  // namespace
-
-nfs::u32 copStartPlace(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 callRoadblock(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 sirenSwitch(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 watchRacers(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 jumpBehindLeader(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 clockRacers(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 startPursuit(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 bustCheck(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 pursuitStep(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 dropPursuit(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 copDriver(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 nearCar(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 nearHuman(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 humanNearSlice(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 trafficUnwatched(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 trafficStart(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 trafficStop(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 extraCarStep(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 setDrivingConstants(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 drivingNothing(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 setReverse(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 reverseCheck(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 reverseWhenSlow(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 reverseWhenTipped(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 engineRevs(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 brakeForce(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 speedAlongRoad(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 laneError(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 glideAlongRoad(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 lookAheadSlice(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 sidewaysToRoad(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 towardTarget(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 towardTargetAhead(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 towardSlice(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 towardSliceSlowing(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 towardLane(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 wayToGo(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 integrate(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 coastAfterFinish(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 steerOnRoad(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 steerReversing(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 steerOffRoad(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 rideWithTarget(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 aiPhysics(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 easeLane(App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 aiStep(App* app, nfs::ThreadState& ts, nfs::Args& args);
 
 // The start's slices behind the start: two, three for the fifth cop on.  A slice's record's
 // lanes (+0x13, the low nibble) and its right width (+0x1b).  The place's across by the width
 // (<< 15).  Its up and ahead (floats, fistp'd: 0x8000, 98304).  The cops' places by i % 4 (the
 // code's table of targets).
 constexpr u32 kSliceLanes = 0x13, kSliceRightWidth = 0x1b;
-constexpr u32 kStartAhead = 0x5361ac, kStartUp = 0x5361b0, kStartTable = 0x404d14;
-constexpr u32 kStartAll = 0x404de6, kStartMirrored = 0x404dea, kStartHalf = 0x404df4;
-constexpr u32 kCopStartPushed = 0x10, kCopStartFrame = 0x14;
-
-/* 0x42bc70 (racestart::gridPlaceOf): the grid's place `index`, its slice to `slice` and its place
- * to `place`.  False when the game stopped. */
-bool gridPlace(App* app, ThreadState& ts, u32 index, u32 slice, u32 place)
-{
-    guest::direct<0x42bc70, racestart::gridPlaceOf>(app, ts, index, slice, place);
-    return !ts.terminate;
-}
+constexpr float kStartAhead = 98304.0f;  // [0x5361ac]
+constexpr float kStartUp = 32768.0f;  // [0x5361b0]
+// The code's targets that tell the places apart (nfs3.exe 0x404de6, 0x404dea, 0x404df4, 0x404dfa: the last the
+// fourth place's, any other) and their table by i % 4 (nfs3.exe 0x404d14).
+constexpr u32 kStartAll = 0x404de6, kStartMirrored = 0x404dea, kStartHalf = 0x404df4, kStartHalfMirrored = 0x404dfa;
+constexpr u32 kStartTable[4] = {kStartAll, kStartMirrored, kStartHalf, kStartHalfMirrored};
 
 /* The up's integer of a cop's start place, what placeCopAtStart's code leaves in eax. */
-u32 startUp(App* app) { return u32(fp::toInteger<i32>(f32(app, kStartUp))); }
+u32 startUp(App* app) { return u32(fp::toInteger<i32>(Float(kStartUp))); }
 
 /* 0x404d30: cop's start (Hot Pursuit): found among the cops ([kCops], [kCopCount]) at index i,
  * its slice ([+0x1c]) is the start's (0, or the grid's first place's run backwards, worked out in
  * the code's frame), and the slice two behind it (three for the fifth cop on) goes to `sliceOut`;
  * its place `placeOut`: across by the slice's right width times its lanes, all of it, mirrored,
  * half of it or half of it mirrored by i % 4 (the table at 0x404d14); up 0x8000 and ahead 98304
- * whether found or not.  False when the game stopped (the thunk leaves eax the up's integer). */
-bool placeCopAtStart(App* app, ThreadState& ts, u32 cop, u32 sliceOut, u32 placeOut)
+ * whether found or not.  The grid's place (racestart::gridPlaceOf) to
+ * locals. */
+void host::placeCopAtStart(App* app, u32 cop, u32* sliceOut, u32* placeOut)
 {
-    const GuestFrame frame(ts, kCopStartPushed, kCopStartFrame);
-    put(app, placeOut, 0);
+    placeOut[0] = 0;
     for (i32 i = 0; i < i32(at(app, kCopCount)); ++i)
     {
         if (at(app, kCops + u32(i) * 4) != cop)
@@ -558,50 +350,40 @@ bool placeCopAtStart(App* app, ThreadState& ts, u32 cop, u32 sliceOut, u32 place
         put(app, cop + kCarSlice, 0);
         if (gameSettings(app).backwards != 0)
         {
-            if (!gridPlace(app, ts, 0, frame - 8, frame - 0x14))
-                return false;
-            put(app, cop + kCarSlice, at(app, frame - 8));
+            u32 gridSlice, gridWhere[3];
+            racestart::host::gridPlaceOf(app, 0, &gridSlice, gridWhere);
+            put(app, cop + kCarSlice, gridSlice);
         }
         else
             put(app, cop + kCarSlice, 0);
-        const auto slice = sliceAhead(app, ts, cop, i >= 4 ? u32(-3) : u32(-2));
-        if (!slice)
-            return false;
-        put(app, sliceOut, *slice);
-        const u32 record = at(app, kSlices) + *slice * kSliceSize;
+        const auto slice = sliceAhead(app, cop, i >= 4 ? u32(-3) : u32(-2));
+        *sliceOut = slice;
+        const u32 record = at(app, kSlices) + slice * kSliceSize;
         const u32 across = u32(i32(u32(byte(app, record + kSliceRightWidth)) << 15)
                                    * i32(byte(app, record + kSliceLanes) & 0xf));
-        const u32 target = at(app, kStartTable + u32(i % 4) * 4);
+        const u32 target = kStartTable[i % 4];
         const auto half = [](u32 value) { return u32(i32(value - u32(i32(value) >> 31)) >> 1); };
         if (target == kStartAll)
-            put(app, placeOut, across);
+            placeOut[0] = across;
         else if (target == kStartMirrored)
         {
-            put(app, placeOut, across);
-            put(app, placeOut, u32(0) - across);
+            placeOut[0] = across;
+            placeOut[0] = u32(0) - across;
         }
         else if (target == kStartHalf)
-            put(app, placeOut, half(across));
+            placeOut[0] = half(across);
         else
-            put(app, placeOut, half(u32(0) - across));
+            placeOut[0] = half(u32(0) - across);
         break;
     }
-    const u32 ahead = u32(fp::toInteger<i32>(f32(app, kStartAhead)));
-    put(app, placeOut + 8, ahead);
-    put(app, placeOut + 4, startUp(app));
-    return true;
+    const u32 ahead = u32(fp::toInteger<i32>(Float(kStartAhead)));
+    placeOut[2] = ahead;
+    placeOut[1] = startUp(app);
 }
 
-/* Cop eax, the slice to [edx], the place to [ebx]. */
-nfs::u32 copStartPlace(App* app, nfs::ThreadState& ts, nfs::Args& args)
+void placeCopAtStart(App* app, u32 cop, u32 sliceOut, u32 placeOut)
 {
-    asThunk(ts, args, [&, cop = args.eax, slice = args.edx, place = args.ebx] {
-        if (!placeCopAtStart(app, ts, cop, slice, place))
-            return false;
-        args.eax = startUp(app);
-        return true;
-    });
-    return args.eax;
+    host::placeCopAtStart(app, cop, &app->getMemory<u32>(sliceOut), &app->getMemory<u32>(placeOut));
 }
 
 // A player's cop's roadblock button (+0x512) and its press held (+0x513), its player (+0x1f0),
@@ -611,7 +393,7 @@ constexpr u32 kCarRoadblockButton = 0x512, kCarRoadblockHeld = 0x513, kCarPlayer
                 kCarRoadblock = 0x714;
 constexpr u32 kRoadblockSize = 0x50, kRoadblockEnd = 0x4c, kRoadblockFrames = 0xc0;
 constexpr u32 kSoundRoadblockDown = 0x11, kSoundRoadblockUp = 0x12, kSoundRoadblockSet = 0x10;
-// The roadblock taken down and set up (a siren off and on, 0x4c9f50 and 0x4c9dd0, simc's); the
+// The roadblock taken down and set up (a siren off and on, 0x4c9f50 and 0x4c9dd0, simviews's); the
 // radio told its side (pursuit::radioStoppedOf, 0x40b9c0).
 
 /* 0x404e40: a player's cop calls a roadblock ([+0x512], its button, once a press: [+0x513]).  Its
@@ -619,29 +401,25 @@ constexpr u32 kSoundRoadblockDown = 0x11, kSoundRoadblockUp = 0x12, kSoundRoadbl
  * ([+0x4c], 0x4c9f50), and the cops' sound 0x11 or, still up, 0x12; else set up at its slice in
  * its lane for 0xc0 frames (0x4c9dd0), 0x40b9c0 told the side (0 to 2 by its lane, the other way
  * round in a race run backwards), and the sound 0x10 -- each sound only for this machine's
- * player, or when one player plays.  What the code leaves in eax; nullopt when the game stopped. */
-std::optional<u32> callRoadblockFor(App* app, ThreadState& ts, u32 cop)
+ * player, or when one player plays. */
+void callRoadblockFor(App* app, u32 cop)
 {
     const u8 button = byte(app, cop + kCarRoadblockButton);
     if (button == 0)
     {
         putByte(app, cop + kCarRoadblockHeld, 0);
-        return cop & 0xffff00ff;
+        return;
     }
     if (byte(app, cop + kCarRoadblockHeld) != 0)
-        return (cop & 0xffff00ff) | u32(button) << 8;
+        return;
     const u32 index = at(app, cop + kCarRoadblock);
     const u32 block = index * kRoadblockSize;
-    u32 left = block;
     u32 sound = kSoundRoadblockUp;
     if (at(app, kRoadblocks + block) != 0)
     {
         if (i32(at(app, kRaceFrame)) >= i32(at(app, kRoadblocks + block + kRoadblockEnd)))
         {
-            const auto down = feCore<0x4c9f50, frontend::simc::sirenOff>(app, ts, index);
-            if (!down)
-                return std::nullopt;
-            left = *down;
+            frontend::simviews::sirenOff(app, index);
             sound = kSoundRoadblockDown;
         }
     }
@@ -651,33 +429,15 @@ std::optional<u32> callRoadblockFor(App* app, ThreadState& ts, u32 cop)
         u32 side = i32(lane) < 6 ? 0 : i32(lane) > 7 ? 2 : 1;
         if (gameSettings(app).backwards != 0)
             side = 2 - side;
-        const auto up = feCore<0x4c9dd0, frontend::simc::sirenOn>(app, ts, at(app, cop + kCarRoadblock),
+        frontend::simviews::sirenOn(app, at(app, cop + kCarRoadblock),
                                                                    at(app, cop + kCarSlice), lane,
                                                                    at(app, kRaceFrame) + kRoadblockFrames);
-        if (!up)
-            return std::nullopt;
-        const auto told = guest::direct<0x40b9c0, pursuit::radioStoppedOf>(app, ts, cop, side);
-        if (!told)
-            return std::nullopt;
-        left = told->eax;
+        pursuit::radioStoppedOf(app, cop, side);
         sound = kSoundRoadblockSet;
     }
     if (gameSettings(app).localPlayer == at(app, cop + kCarPlayer) || i32(gameSettings(app).playMode) <= 1)
-    {
-        const port::Result played = guest::direct<0x418c30, port::copEffectPlayed>(app, ts, ts.sp - 4, i32(sound));
-        if (ts.terminate || !played)
-            return std::nullopt;
-        left = u32(*played);
-    }
+        port::copEffectPlayed(app, i32(sound));
     putByte(app, cop + kCarRoadblockHeld, 1);
-    return left;
-}
-
-/* Cop eax. */
-nfs::u32 callRoadblock(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, cop = args.eax] { return callRoadblockFor(app, ts, cop); });
-    return args.eax;
 }
 
 /* 0x404f80: a player's cop's siren switched by its button ([+0x50e]), once a press ([+0x620]
@@ -706,102 +466,69 @@ void switchSiren(App* app, u32 cop)
     putByte(app, cop + kCarAiFlags, byte(app, cop + kCarAiFlags) | kAiSirenHeld);
 }
 
-/* Cop eax; the registers its code changes are popped. */
-nfs::u32 sirenSwitch(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    switchSiren(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
 // The map's kinds of a racer: busted, finished, as it is, near, the nearest, the one chased.
 constexpr u32 kMapBusted = 1, kMapFinished = 2, kMapRacer = 3, kMapNear = 4, kMapNearest = 5, kMapChased = 7;
 // A gap no racer's is.  The map's label set (port::hud::labelTextSet).
 constexpr i32 kNoGap = 0x186a0;
 
-/* 0x485180: racer `index` (its record) on player's map as `kind`.  What it leaves in eax, nullopt
- * when the game stopped. */
-std::optional<u32> showOnMap(App* app, ThreadState& ts, u32 player, u32 index, u32 kind, u32 racer)
+/* 0x485180: racer `index` (its record) on player's map as `kind`. */
+void showOnMap(App* app, u32 player, u32 index, u32 kind, u32 racer)
 {
-    const std::optional<u32> shown =
-        guest::direct<0x485180, port::hud::labelTextSetOf>(app, ts, ts.sp - 4, player, index, kind, racer);
-    if (ts.terminate)
-        return std::nullopt;
-    return shown;
+    port::hud::labelTextSetOf(app, player, index, kind, racer);
 }
 
 /* 0x404ff0: cop watches the racers ([kRacers]): the nearest of them within 50 slices (the gap,
  * the distance of the places breaking a tie) to [+0x730]; where this machine's player drives it
  * (one player, or the camera's car, 0x422bd0) each racer goes on the map (finished, busted, near,
- * the one it chases, as it is) and, where it chases none, the nearest.  What the code leaves in
- * eax -- the last map's, gap's size, the tie's compare or the racer's kind in ah; nullopt when the
- * game stopped. */
-std::optional<u32> watchRacersFor(App* app, ThreadState& ts, u32 cop)
+ * the one it chases, as it is) and, where it chases none, the nearest. */
+void watchRacersFor(App* app, u32 cop)
 {
     const bool onePlayer = gameSettings(app).playMode == 1;
     const u32 player = onePlayer ? at(app, cop + kCarPlayer) : 0;
     bool shown = true;
     if (!onePlayer)
     {
-        const u32 camera = guest::direct<0x422bd0, carstate::targetOfCamera>(app, ts, 0);
-        if (ts.terminate)
-            return std::nullopt;
+        const u32 camera = carstate::targetOfCamera(app, 0);
         shown = camera == cop;
     }
     put(app, cop + kCarNearestRacer, 0);
     const u32 copSlice = at(app, cop + kCarSlice);
-    u32 left = copSlice;
     i32 nearestGap = kNoGap;
     u32 nearestIndex = 0;  // set where [+0x730] is, before it is read
     const auto show = [&](u32 index, u32 kind, u32 racer) {
         if (!shown)
-            return true;
-        const auto shownAs = showOnMap(app, ts, player, index, kind, racer);
-        if (shownAs)
-            left = *shownAs;
-        return shownAs.has_value();
+            return;
+        showOnMap(app, player, index, kind, racer);
     };
     for (i32 i = 0; i < i32(at(app, kRacerCount)); ++i)
     {
         const u32 racer = at(app, kRacers + u32(i) * 4);
-        left = (left & 0xffff00ff) | u32(byte(app, racer + kCarKind)) << 8;
         if (racerIn(app, racer, kStateFinished) || racerIn(app, racer, kStateBusted))
         {
-            if (!show(u32(i), racerIn(app, racer, kStateFinished) ? kMapFinished : kMapBusted, racer))
-                return std::nullopt;
+            show(u32(i), racerIn(app, racer, kStateFinished) ? kMapFinished : kMapBusted, racer);
             continue;
         }
-        const auto first = sliceGap(app, ts, at(app, racer + kCarSlice), copSlice);
-        if (!first)
-            return std::nullopt;
-        const auto gap = sliceGap(app, ts, at(app, racer + kCarSlice), copSlice);
-        if (!gap)
-            return std::nullopt;
-        left = *first > 0 ? u32(*gap) : u32(0) - u32(*gap);
+        const auto first = sliceGap(app, at(app, racer + kCarSlice), copSlice);
+        const auto gap = sliceGap(app, at(app, racer + kCarSlice), copSlice);
+        const u32 gapSlices = first > 0 ? u32(gap) : u32(0) - u32(gap);
         u32 kind = kMapRacer;
-        if (i32(left) <= kNearSlices)
+        if (i32(gapSlices) <= kNearSlices)
         {
             kind = kMapNear;
             bool nearest = false;
-            if (i32(left) < nearestGap)
+            if (i32(gapSlices) < nearestGap)
             {
-                nearestGap = i32(left);
+                nearestGap = i32(gapSlices);
                 nearest = true;
             }
-            else if (i32(left) == nearestGap)
+            else if (i32(gapSlices) == nearestGap)
             {
                 // As near as the nearest: the nearer of the two by distance.
-                const auto mine = distanceApart(app, ts, racer + kCarPlace, cop + kCarPlace);
-                if (!mine)
-                    return std::nullopt;
-                const float mineF = float(*mine);
-                u32 eax;
+                const auto mine = distanceApart(app, racer + kCarPlace, cop + kCarPlace);
+                const float mineF = float(mine);
                 const auto theirs =
-                    distanceApart(app, ts, at(app, cop + kCarNearestRacer) + kCarPlace, cop + kCarPlace, &eax);
-                if (!theirs)
-                    return std::nullopt;
-                const float theirsF = float(*theirs);
-                left = statusInto(eax, Float(mineF), Float(theirsF));
+                    distanceApart(app, at(app, cop + kCarNearestRacer) + kCarPlace, cop + kCarPlace);
+                const float theirsF = float(theirs);
                 nearest = below(Float(mineF), Float(theirsF));
             }
             if (nearest)
@@ -812,20 +539,11 @@ std::optional<u32> watchRacersFor(App* app, ThreadState& ts, u32 cop)
         }
         if (racer == at(app, cop + kCarChased))
             kind = kMapChased;
-        if (!show(u32(i), kind, racer))
-            return std::nullopt;
+        show(u32(i), kind, racer);
     }
     const u32 nearest = at(app, cop + kCarNearestRacer);
-    if (nearest != 0 && at(app, cop + kCarChased) == 0 && !show(nearestIndex, kMapNearest, nearest))
-        return std::nullopt;
-    return left;
-}
-
-/* Cop eax. */
-nfs::u32 watchRacers(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, cop = args.eax] { return watchRacersFor(app, ts, cop); });
-    return args.eax;
+    if (nearest != 0 && at(app, cop + kCarChased) == 0)
+        show(nearestIndex, kMapNearest, nearest);
 }
 
 // A racer's place in the race (+0x2bc); none better than this.  The frames after which the cop
@@ -842,16 +560,13 @@ bool racerOut(App* app, u32 racer)
 /* 0x405220: cop put back behind the race's leader: the racer of the best place ([+0x2bc]) not
  * finished or busted; in a one-player Hot Pursuit with the option on after the first 0x480
  * frames, the cop's slice the one before the leader's; then put back on the road (0x429100) where
- * `putBack` asks it or a leader was found.  What the code leaves in eax -- the putting back's, the
- * slice, the last racer looked at or the cop; nullopt when the game stopped. */
-std::optional<u32> jumpBehind(App* app, ThreadState& ts, u32 cop, bool putBack)
+ * `putBack` asks it or a leader was found. */
+void jumpBehind(App* app, u32 cop, bool putBack)
 {
-    u32 left = cop;
     i32 best = kNoPlace, leader = -1;
     for (i32 i = 0; i < i32(at(app, kRacerCount)); ++i)
     {
         const u32 racer = at(app, kRacers + u32(i) * 4);
-        left = racer;
         if (racerOut(app, racer))
             continue;
         const i32 place = i32(at(app, racer + kCarRacePlace));
@@ -868,26 +583,15 @@ std::optional<u32> jumpBehind(App* app, ThreadState& ts, u32 cop, bool putBack)
         if (i32(slice) < 0)
             slice += at(app, kSliceCount);
         put(app, cop + kCarSlice, slice);
-        left = slice;
     }
     if (putBack || leader > -1)
-        return guest::direct<0x429100, racestart::resetCarOf>(app, ts, cop);
-    return left;
+        racestart::resetCarOf(app, cop);
 }
 
-/* Cop eax, whether to put it back edx. */
-nfs::u32 jumpBehindLeader(App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x40ed40 (aiplan::trafficSpeed): slice's speed. */
+Float sliceSpeed(App* app, u32 slice)
 {
-    asThunk(ts, args, [&, cop = args.eax, putBack = args.edx != 0] { return jumpBehind(app, ts, cop, putBack); });
-    return args.eax;
-}
-
-/* 0x40ed40 (aiplan::trafficSpeed): slice's speed; nullopt when the game stopped. */
-std::optional<Float> sliceSpeed(App* app, ThreadState& ts, u32 slice)
-{
-    const float speed = guest::direct<0x40ed40, aiplan::trafficSpeed>(app, ts, slice);
-    if (ts.terminate)
-        return std::nullopt;
+    const float speed = aiplan::trafficSpeed(app, slice);
     return Float(speed);
 }
 
@@ -896,77 +600,46 @@ constexpr u32 kPursuitClocked = 0x14;
 
 /* 0x4052e0: cop clocks the racers within 50 slices of it: how far each goes over its slice's
  * speed (0x40ed40), the most of it kept in the racer's [+0x6f0]; past 2 (its bits compared as an
- * integer, as the code does), its pursuit's record ([+0x628]) marked ([+0x14] 1).  What the code
- * leaves in eax -- the last gap's size, clocking or record, or the cop; nullopt when the game
- * stopped. */
-std::optional<u32> clockRacersFor(App* app, ThreadState& ts, u32 cop)
+ * integer, as the code does), its pursuit's record ([+0x628]) marked ([+0x14] 1). */
+void clockRacersFor(App* app, u32 cop)
 {
     const u32 copSlice = at(app, cop + kCarSlice);
-    u32 left = cop;
     for (i32 i = 0; i < i32(at(app, kRacerCount)); ++i)
     {
         const u32 racer = at(app, kRacers + u32(i) * 4);
         if (racerOut(app, racer))
             continue;
-        const auto gap = sliceGap(app, ts, at(app, racer + kCarSlice), copSlice);
-        if (!gap)
-            return std::nullopt;
-        left = *gap <= 0 ? u32(0) - u32(*gap) : u32(*gap);
-        if (i32(left) > kNearSlices)
+        const auto gap = sliceGap(app, at(app, racer + kCarSlice), copSlice);
+        const u32 size = gap <= 0 ? u32(0) - u32(gap) : u32(gap);
+        if (i32(size) > kNearSlices)
             continue;
-        const auto speed = sliceSpeed(app, ts, at(app, racer + kCarSlice));
-        if (!speed)
-            return std::nullopt;
-        const float over = float(fp::sub(f32(app, racer + kCarSpeedSize), *speed));
-        left = belowOrEqual(f32(app, racer + kCarClocked), Float(over)) ? floatBits(over)
-                                                                         : at(app, racer + kCarClocked);
-        put(app, racer + kCarClocked, left);
-        if (i32(left) > kTwoOverBits)
+        const auto speed = sliceSpeed(app, at(app, racer + kCarSlice));
+        const float over = float(fp::sub(f32(app, racer + kCarSpeedSize), speed));
+        const u32 clocked = belowOrEqual(f32(app, racer + kCarClocked), Float(over)) ? floatBits(over)
+                                                                                    : at(app, racer + kCarClocked);
+        put(app, racer + kCarClocked, clocked);
+        if (i32(clocked) > kTwoOverBits)
         {
-            left = at(app, racer + kCarPursuit);
-            if (at(app, left + kPursuitClocked) == 0)
-                put(app, left + kPursuitClocked, 1);
+            const u32 racerPursuit = at(app, racer + kCarPursuit);
+            if (at(app, racerPursuit + kPursuitClocked) == 0)
+                put(app, racerPursuit + kPursuitClocked, 1);
         }
     }
-    return left;
-}
-
-/* Cop eax. */
-nfs::u32 clockRacers(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, cop = args.eax] { return clockRacersFor(app, ts, cop); });
-    return args.eax;
-}
-
-/* 0x4018b0 (stdcall, its fourth on the stack): a pursuit joined -- `how`, the cop, the racer, 0.
- * What it gives, nullopt when the game stopped.  By address: startChase leaves what it gives in
- * eax, which airace::joinPursuitOf gives only as whether it joined. */
-std::optional<u32> joinPursuit(App* app, ThreadState& ts, u32 how, u32 cop, u32 racer)
-{
-    return guest::direct<0x4018b0, airace::joinPursuitLeaving>(app, ts, how, cop, racer, 0.0f);
 }
 
 /* 0x4053b0: a cop with its siren on and no one to chase starts after the racer nearest it
  * ([+0x730]) where it was clocked past 2 over ([+0x6f0], a float's bits compared as an integer,
  * as the code does: any NaN with its sign clear is past) and is not finished or busted
- * (joinPursuit 2).  What the code leaves in eax: the cop, or what joinPursuit gives; nullopt
- * when the game stopped. */
-std::optional<u32> startChase(App* app, ThreadState& ts, u32 cop)
+ * (0x4018b0, airace::joinPursuitOf, kind 2). */
+void startChase(App* app, u32 cop)
 {
     if ((byte(app, cop + kCarCopFlags) & kCopSiren) == 0 || at(app, cop + kCarChased) != 0)
-        return cop;
+        return;
     const u32 racer = at(app, cop + kCarNearestRacer);
     if (racer == 0 || i32(at(app, racer + kCarClocked)) <= kTwoOverBits || racerIn(app, racer, kStateFinished)
         || racerIn(app, racer, kStateBusted))
-        return cop;
-    return joinPursuit(app, ts, kJoinChase, cop, racer);
-}
-
-/* Cop eax. */
-nfs::u32 startPursuit(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, cop = args.eax] { return startChase(app, ts, cop); });
-    return args.eax;
+        return;
+    airace::joinPursuitOf(app, kJoinChase, cop, racer, 0.0f);
 }
 
 /* Whether the car cop chases ([+0x624]) is at its own car's end: a human's in state 7, a
@@ -982,25 +655,22 @@ bool chasedAtEnd(App* app, u32 cop)
  * [kBustSpeed], the race under way and the cop upright -- the first time (0x4127b0) a grace of
  * 0x18 frames ([+0x720], [+0x710] 0x40), after it the pursuit's record ([+0x628]) set to 2 with
  * 0x280 frames ([+0x28]) and the bust where the car is at its end; out of reach the grace is
- * gone, and a pursuit at 2 busts where the car is at its end and the frames are up.  nullopt
- * when the game stopped. */
-std::optional<bool> busts(App* app, ThreadState& ts, u32 cop)
+ * gone, and a pursuit at 2 busts where the car is at its end and the frames are up. */
+bool busts(App* app, u32 cop)
 {
     if (at(app, cop + kCarChased) == 0)
         return false;
     const u32 pursuit = at(app, cop + kCarPursuit);
     if (at(app, pursuit + kPursuitStage) == kPursuitBusting && chasedAtEnd(app, cop))
         return true;
-    const auto distance = distanceApart(app, ts, at(app, cop + kCarChased) + kCarPlace, cop + kCarPlace);
-    if (!distance)
-        return std::nullopt;
-    const Float apart = Float(float(*distance));
+    const auto distance = distanceApart(app, at(app, cop + kCarChased) + kCarPlace, cop + kCarPlace);
+    const Float apart = Float(float(distance));
     bool inReach = false;
-    if (below(apart, f64(app, kBustReach)))
+    if (below(apart, Float(kBustReach)))
     {
         const u32 chased = at(app, cop + kCarChased);
         if (belowOrEqual(f32(app, chased + kCarSpeedSize), f32(app, kBustSpeed)) && half(app, cop + kCarStage) == 0)
-            inReach = above(f32(app, cop + kCarUpright), f64(app, kUprightEnough));
+            inReach = above(f32(app, cop + kCarUpright), Float(kUprightEnough));
     }
     if (inReach)
     {
@@ -1028,74 +698,50 @@ std::optional<bool> busts(App* app, ThreadState& ts, u32 cop)
            && i32(at(app, kRaceFrame)) > i32(at(app, pursuit + kPursuitEnd));
 }
 
-/* Cop eax; eax 1 for the bust. */
-nfs::u32 bustCheck(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, cop = args.eax] { return busts(app, ts, cop); });
-    return args.eax;
-}
-
 /* 0x405630: a pursuit's step: with the siren on, the car chased within 300 and not finished,
- * whether it is busted (busts); else the pursuit given up (0x401a80) and 0.  nullopt when the
- * game stopped. */
-std::optional<bool> chaseStep(App* app, ThreadState& ts, u32 cop)
+ * whether it is busted (busts); else the pursuit given up (0x401a80) and 0. */
+bool chaseStep(App* app, u32 cop)
 {
     bool keep = false;
     if ((byte(app, cop + kCarCopFlags) & kCopSiren) != 0)
     {
-        const auto distance = distanceApart(app, ts, at(app, cop + kCarChased) + kCarPlace, cop + kCarPlace);
-        if (!distance)
-            return std::nullopt;
-        if (belowOrEqual(Float(float(*distance)), f64(app, kChaseReach)))
+        const auto distance = distanceApart(app, at(app, cop + kCarChased) + kCarPlace, cop + kCarPlace);
+        if (belowOrEqual(Float(float(distance)), Float(kChaseReach)))
             keep = !racerIn(app, at(app, cop + kCarChased), kStateFinished);
     }
     if (keep)
-        return busts(app, ts, cop);
-    if (!guest::direct<0x401a80, airace::giveUpPursuitOf>(app, ts, cop))
-        return std::nullopt;
+        return busts(app, cop);
+    airace::giveUpPursuitOf(app, cop);
     return false;
-}
-
-/* Cop eax; eax 1 for a bust. */
-nfs::u32 pursuitStep(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, cop = args.eax] { return chaseStep(app, ts, cop); });
-    return args.eax;
 }
 
 /* 0x4056e0: car's pursuit dropped: the computer no longer drives it ([+0x200] 2), its state 2
  * ([+0x6e0]), its pursuit's record's 0; put back on the road (0x429100) where its flag says
- * ([+0x621] 0x40).  What the code leaves in eax (the car, or the putting back's), nullopt when
- * the game stopped. */
-std::optional<u32> dropChase(App* app, ThreadState& ts, u32 car)
+ * ([+0x621] 0x40). */
+void dropChase(App* app, u32 car)
 {
     putByte(app, car + kCarKind, byte(app, car + kCarKind) & ~kKindComputer);
     const u32 pursuit = at(app, car + kCarPursuit);
     put(app, car + kCarCopState, kCopStateDropped);
     put(app, pursuit + kPursuitStage, 0);
     if ((byte(app, car + kCarAiFlags2) & kAi2PutBack) != 0)
-        return guest::direct<0x429100, racestart::resetCarOf>(app, ts, car);
-    return car;
-}
-
-/* Car eax. */
-nfs::u32 dropPursuit(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return dropChase(app, ts, car); });
-    return args.eax;
+        racestart::resetCarOf(app, car);
 }
 
 // A cop's states (+0x6e0) by the code's table of targets (0x405714): the start (and any past 7),
 // driving, a racer's driving, patrolling, chasing, the bust, out of the race, the end.
-constexpr u32 kCopStateTable = 0x405714;
 constexpr u32 kCopStart = 0x40575a, kCopDriving = 0x4057af, kCopRacing = 0x4057c2, kCopPatrol = 0x40583b,
                 kCopChasing = 0x405888, kCopBusting = 0x4058ea, kCopOut = 0x405920, kCopEnd = 0x4059b0;
+// The table by state (nfs3.exe 0x405714).
+constexpr u32 kCopStateTable[8] = {kCopStart, kCopDriving, kCopRacing, kCopPatrol, kCopChasing, kCopBusting, kCopOut,
+                                   kCopEnd};
 constexpr u32 kCopStateRacing = 2, kCopStatePatrol = 3, kCopStateChasing = 4, kCopStateBust = 5,
                 kCopStateOut = 6, kCopStateEnd = 7;
 // A cop's timer (+0x6ec), its frames out of the race; its pursuit's record's say to drop it (+0x2c).
 constexpr u32 kCarCopTimer = 0x6ec, kCopOutFrames = 0x140, kPursuitKept = 0x2c;
 // Upright enough (a double) and slow enough (a double) to leave the race's end.
-constexpr u32 kCopUpright = 0x5361cc, kCopSlow = 0x5361d4;
+constexpr double kCopUpright = 0.9;  // [0x5361cc]
+constexpr double kCopSlow = 3.0;  // [0x5361d4]
 /* 0x405740: a cop's driver, by its state [+0x6e0] through the table at 0x405714: 0 the start (3
  * for a cop, its chase cleared; 2 else); 1 driving; 2 a racer's driving (with the lanes' votes, or
  * the three slices), 6 with 0x140 frames once the pursuit's say says so; 3 patrolling and 4
@@ -1103,57 +749,22 @@ constexpr u32 kCopUpright = 0x5361cc, kCopSlow = 0x5361d4;
  * -- or kept up, 5 on a bust, 3 again without one to chase); 5 the bust (back to 3 at its end); 6
  * out of the race (7 or dropped once it stands upright and slow, or its time is up); 7 the end (to
  * 2 and put back where the say is no, dropped where its record says).  The store after state 0's
- * ret (0x405791) is never reached: nothing jumps there, the table neither.  What the code leaves
- * in eax; nullopt when the game stopped. */
-std::optional<u32> driveCop(App* app, ThreadState& ts, u32 cop)
+ * ret (0x405791) is never reached: nothing jumps there, the table neither. */
+void driveCop(App* app, u32 cop)
 {
-    std::optional<u32> left = cop;
-    // The calls of the car's that leave their eax: a car's three slices, a pursuit's say, a cop stopping
-    // by, a bust's end; false when the game stopped.
-    const auto slicesLeaving = [&] {
-        left = guest::direct<0x40e350, aiplan::findCarSlicesLeaving>(app, ts, cop);
-        return !ts.terminate;
-    };
-    const auto sayLeaving = [&] {
-        left = guest::direct<0x401500, airace::pulledOverOf>(app, ts, cop);
-        return !ts.terminate;
-    };
-    const auto stopsByLeaving = [&] {
-        left = guest::direct<0x401e40, airace::copStopsByLeaving>(app, ts, cop);
-        return left.has_value();
-    };
-    const auto bustEndLeaving = [&] {
-        const std::optional<bool> over = guest::direct<0x401fb0, airace::stopOverOf>(app, ts, cop);
-        if (!over)
-            return false;
-        left = *over ? 1u : 0u;
-        return true;
-    };
-    // The cop's lane votes acted on (0x40de30): its eax kept; false when the game stopped.
-    const auto lanesDone = [&] { return bool(left = feCore<0x40de30, frontend::sima::laneSteer>(app, ts, cop)); };
-    // Those called as C++: the race's leader, a car's three slices, the cop stopped, the roadside
-    // target and a lane's time counted; false when the game stopped.
-    const auto raceLeader = [&] {
-        guest::direct<0x404c80, airace::findLeaderOf>(app, ts, cop);
-        return !ts.terminate;
-    };
-    const auto threeSlices = [&] {
-        guest::direct<0x40e350, aiplan::findCarSlices>(app, ts, cop);
-        return !ts.terminate;
-    };
-    const auto copStopped = [&] { return guest::direct<0x40ce70, aiplan::brakeToStopDone>(app, ts, cop); };
     // The cops' watch: the racers clocked and watched, the siren, the roadblock.
     const auto watch = [&] {
-        if (!raceLeader() || !threeSlices() || !clockRacersFor(app, ts, cop) || !watchRacersFor(app, ts, cop))
-            return false;
+        airace::findLeaderOf(app, cop);
+        aiplan::findCarSlices(app, cop);
+        clockRacersFor(app, cop);
+        watchRacersFor(app, cop);
         switchSiren(app, cop);
-        return callRoadblockFor(app, ts, cop).has_value();
+        callRoadblockFor(app, cop);
     };
     const u32 state = at(app, cop + kCarCopState);
-    switch (state <= 7 ? at(app, kCopStateTable + state * 4) : kCopStart)
+    switch (state <= 7 ? kCopStateTable[state] : kCopStart)
     {
     default:  // kCopStart; its compare of the play mode for this machine's player is never used
-        left = state;
         if ((byte(app, cop + kCarKind) & kKindCop) != 0)
         {
             put(app, cop + kCarChased, 0);
@@ -1163,139 +774,113 @@ std::optional<u32> driveCop(App* app, ThreadState& ts, u32 cop)
             put(app, cop + kCarCopState, kCopStateRacing);
         break;
     case kCopDriving:
-        // The three slices: its eax is what the code leaves.
-        if (!raceLeader() || !slicesLeaving())
-            return std::nullopt;
+        airace::findLeaderOf(app, cop);
+        aiplan::findCarSlices(app, cop);
         break;
     case kCopRacing:
-        if (!raceLeader())
-            return std::nullopt;
+    {
+        airace::findLeaderOf(app, cop);
         if (gameSettings(app).raceOptionLaneVotes != 0)
         {
-            if (!guest::direct<0x40dd60, aiplan::beginPlanning>(app, ts, cop)
-                || !guest::direct<0x4096b0, pursuit::scoreLaneOf>(app, ts, cop)
-                || !guest::direct<0x40ddb0, aiplan::pickLane>(app, ts, cop))
-                return std::nullopt;
-            guest::direct<0x409660, pursuit::growLaneTimesBy>(app, ts);
-            if (ts.terminate || !lanesDone())
-                return std::nullopt;
+            aiplan::beginPlanning(app, cop);
+            pursuit::scoreLaneOf(app, cop);
+            aiplan::pickLane(app, cop);
+            pursuit::growLaneTimesBy(app);
+            frontend::simopponents::laneSteer(app, cop);
         }
-        else if (!threeSlices())
-            return std::nullopt;
-        if (!sayLeaving())
-            return std::nullopt;
-        if (*left != 0)
+        else
+            aiplan::findCarSlices(app, cop);
+        // The pursuit's say: whether it has the car pulled over.
+        if (airace::pulledOverOf(app, cop) != 0)
         {
             const u8 kind = byte(app, cop + kCarKind);
             put(app, cop + kCarCopState, kCopStateOut);
-            left = at(app, kRaceFrame) + kCopOutFrames;
-            put(app, cop + kCarCopTimer, *left);
+            put(app, cop + kCarCopTimer, at(app, kRaceFrame) + kCopOutFrames);
             putByte(app, cop + kCarKind, kind | kKindComputer);
         }
         break;
+    }
     case kCopPatrol:
-        if (!watch() || !(left = startChase(app, ts, cop)))
-            return std::nullopt;
+        watch();
+        startChase(app, cop);
         if (at(app, cop + kCarChased) != 0)
             put(app, cop + kCarCopState, kCopStateChasing);
         break;
     case kCopChasing:
     {
-        if (!watch())
-            return std::nullopt;
-        const auto bust = chaseStep(app, ts, cop);
-        if (!bust)
-            return std::nullopt;
-        left = *bust ? 1 : 0;
-        if (*bust)
+        watch();
+        const auto bust = chaseStep(app, cop);
+        if (bust)
         {
             put(app, cop + kCarCopState, kCopStateBust);
-            if (!stopsByLeaving())
-                return std::nullopt;
+            airace::copStopsByDone(app, cop);
         }
         if (at(app, cop + kCarChased) == 0)
             put(app, cop + kCarCopState, kCopStatePatrol);
         break;
     }
     case kCopBusting:
-        if (!raceLeader())
-            return std::nullopt;
+    {
+        airace::findLeaderOf(app, cop);
         put(app, cop + kCarSpeedWanted, 0);
-        if (!copStopped() || !bustEndLeaving())
-            return std::nullopt;
-        if (*left != 0)
+        aiplan::brakeToStopDone(app, cop);
+        // A bust's end.
+        if (airace::stopOverOf(app, cop))
             put(app, cop + kCarCopState, kCopStatePatrol);
         break;
+    }
     case kCopOut:
     {
-        if (!raceLeader() || !threeSlices())
-            return std::nullopt;
-        guest::direct<0x408b30, pursuit::stopAtRoadside>(app, ts, cop);
-        if (ts.terminate)
-            return std::nullopt;
-        guest::direct<0x408bd0, pursuit::addLaneTime>(app, ts, cop);
-        if (ts.terminate || !lanesDone())
-            return std::nullopt;
+        airace::findLeaderOf(app, cop);
+        aiplan::findCarSlices(app, cop);
+        pursuit::stopAtRoadside(app, cop);
+        pursuit::addLaneTime(app, cop);
+        frontend::simopponents::laneSteer(app, cop);
         if (half(app, cop + kCarStage) != 0)
             break;
         const Float upright = f32(app, cop + kCarUpright);
-        left = statusInto(*left, upright, f64(app, kCopUpright));
-        if (!above(upright, f64(app, kCopUpright)))
+        if (!above(upright, Float(kCopUpright)))
             break;
         const Float speed = f32(app, cop + kCarSpeedSize);
-        left = statusInto(*left, speed, f64(app, kCopSlow));
-        if (!below(speed, f64(app, kCopSlow)))
+        if (!below(speed, Float(kCopSlow)))
         {
-            left = at(app, kRaceFrame);
-            if (i32(*left) <= i32(at(app, cop + kCarCopTimer)))
+            if (i32(at(app, kRaceFrame)) <= i32(at(app, cop + kCarCopTimer)))
                 break;
         }
-        left = at(app, cop + kCarPursuit);
-        if (at(app, *left + kPursuitKept) != 0)
+        const u32 pursuit = at(app, cop + kCarPursuit);
+        if (at(app, pursuit + kPursuitKept) != 0)
         {
             put(app, cop + kCarCopState, kCopStateEnd);
             break;
         }
-        if (!(left = dropChase(app, ts, cop)))
-            return std::nullopt;
+        dropChase(app, cop);
         break;
     }
     case kCopEnd:
     {
-        if (!raceLeader())
-            return std::nullopt;
+        airace::findLeaderOf(app, cop);
         put(app, cop + kCarSpeedWanted, 0);
-        if (!copStopped() || !copStopped())
-            return std::nullopt;
-        const bool pulledOver = guest::direct<0x401500, airace::isPulledOver>(app, ts, cop);
-        if (ts.terminate)
-            return std::nullopt;
+        aiplan::brakeToStopDone(app, cop);
+        aiplan::brakeToStopDone(app, cop);
+        const bool pulledOver = airace::isPulledOver(app, cop);
         if (!pulledOver)
         {
             const u8 kind = byte(app, cop + kCarKind);
             put(app, cop + kCarCopState, kCopStateRacing);
             putByte(app, cop + kCarKind, kind & ~kKindComputer);
-            if (!guest::direct<0x429100, racestart::resetCarOf>(app, ts, cop))
-                return std::nullopt;
+            racestart::resetCarOf(app, cop);
         }
-        left = at(app, cop + kCarPursuit);
-        if (at(app, *left + kPursuitKept) == 0 && !(left = dropChase(app, ts, cop)))
-            return std::nullopt;
+        const u32 pursuit = at(app, cop + kCarPursuit);
+        if (at(app, pursuit + kPursuitKept) == 0)
+            dropChase(app, cop);
         break;
     }
     }
-    return left;
-}
-
-/* Cop eax. */
-nfs::u32 copDriver(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, cop = args.eax] { return driveCop(app, ts, cop); });
-    return args.eax;
 }
 
 // How near counts: the smaller gap's share (a float, a quarter) and the reach (a float, 366).
-constexpr u32 kNearShare = 0x5361dc, kNearReach = 0x5361e0;
+constexpr float kNearShare = 0.25f;  // [0x5361dc]
+constexpr float kNearReach = 366.0f;  // [0x5361e0]
 
 /* The size of a float the code's way: fldz; fcomp; jae -- the value itself where 0 is below it
  * (or it is a NaN), else negated. */
@@ -1313,17 +898,9 @@ bool nearPlace(App* app, u32 place, u32 car)
     const float acrossZ = sizeOf(float(fp::sub(f32(app, place + 8), f32(app, car + kCarPlace + 8))));
     const float acrossX = sizeOf(float(fp::sub(f32(app, place), f32(app, car + kCarPlace))));
     const float near = above(Float(acrossX), Float(acrossZ))
-                           ? float(fp::add(fp::mul(Float(acrossZ), f32(app, kNearShare)), Float(acrossX)))
-                           : float(fp::add(fp::mul(Float(acrossX), f32(app, kNearShare)), Float(acrossZ)));
-    return belowOrEqual(Float(near), f32(app, kNearReach));
-}
-
-/* The place eax, car edx; eax 1 near. */
-nfs::u32 nearCar(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = nearPlace(app, args.eax, args.edx) ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
+                           ? float(fp::add(fp::mul(Float(acrossZ), Float(kNearShare)), Float(acrossX)))
+                           : float(fp::add(fp::mul(Float(acrossX), Float(kNearShare)), Float(acrossZ)));
+    return belowOrEqual(Float(near), Float(kNearReach));
 }
 
 /* 0x405af0: the first human's car ([kHumans]) near car's place (nearPlace), or 0.  The code
@@ -1339,35 +916,17 @@ u32 humanNear(App* app, u32 car)
     return 0;
 }
 
-/* Car eax. */
-nfs::u32 nearHuman(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = humanNear(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x405c80: the first human's car within 50 slices of `slice` (either way), or 0; nullopt when
- * the game stopped. */
-std::optional<u32> humanNearSliceOf(App* app, ThreadState& ts, u32 slice)
+/* 0x405c80: the first human's car within 50 slices of `slice` (either way), or 0. */
+u32 humanNearSliceOf(App* app, u32 slice)
 {
     for (i32 i = 0; i < i32(at(app, kHumanCount)); ++i)
     {
-        const auto gap = sliceGap(app, ts, at(app, at(app, kHumans + u32(i) * 4) + kCarSlice), slice);
-        if (!gap)
-            return std::nullopt;
-        const u32 size = *gap <= 0 ? u32(0) - u32(*gap) : u32(*gap);
+        const auto gap = sliceGap(app, at(app, at(app, kHumans + u32(i) * 4) + kCarSlice), slice);
+        const u32 size = gap <= 0 ? u32(0) - u32(gap) : u32(gap);
         if (i32(size) < kNearSlices)
             return at(app, kHumans + u32(i) * 4);
     }
     return 0;
-}
-
-/* Slice eax. */
-nfs::u32 humanNearSlice(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, slice = args.eax] { return humanNearSliceOf(app, ts, slice); });
-    return args.eax;
 }
 
 /* 0x405cd0: whether traffic car (on the road, [+0x620] 2) is out of every human's sight: not
@@ -1385,28 +944,17 @@ bool unwatched(App* app, u32 car)
     return human == 0;
 }
 
-/* Car eax; eax 1 unwatched. */
-nfs::u32 trafficUnwatched(App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x40eed0 (aiplan::trackTuningDistance): traffic's life. */
+u32 trafficLife(App* app)
 {
-    args.eax = unwatched(app, args.eax) ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x40eed0 (aiplan::trackTuningDistance): traffic's life; nullopt when the game stopped. */
-std::optional<u32> trafficLife(App* app, ThreadState& ts)
-{
-    const u32 life = guest::direct<0x40eed0, aiplan::trackTuningDistance>(app, ts);
-    if (ts.terminate)
-        return std::nullopt;
+    const u32 life = aiplan::trackTuningDistance(app);
     return life;
 }
 
 /* 0x405d40: extra car comes onto the road: near the first car ([+0x6d8]), its life a random
  * share (the game's random numbers, seed by multiplier) of what traffic's life gives, plus 1
- * ([+0x650]); counted among the extra cars, on the road ([+0x620] 4), [+0x89] 0.  Its life,
- * nullopt when the game stopped. */
-std::optional<u32> bringOn(App* app, ThreadState& ts, u32 car)
+ * ([+0x650]); counted among the extra cars, on the road ([+0x620] 4), [+0x89] 0. */
+void trafficStartDone(App* app, u32 car)
 {
     put(app, car + kCarNearHuman, at(app, kFirstCar));
     const u32 product = at(app, kSeed) * at(app, kMultiplier);
@@ -1414,86 +962,48 @@ std::optional<u32> bringOn(App* app, ThreadState& ts, u32 car)
     const u32 seed = product & 0xffff;
     put(app, kSeed, seed);
     const u32 share = (product & 0xffff00) >> 8;
-    const auto life = trafficLife(app, ts);
-    if (!life)
-        return std::nullopt;
-    const u32 frames = ((*life * share) >> 16) + 1;
+    const auto life = trafficLife(app);
+    put(app, car + kCarLife, ((life * share) >> 16) + 1);
     putByte(app, car + kCarHeld, 0);
-    put(app, car + kCarLife, frames);
     put(app, kExtraCars, at(app, kExtraCars) + 1);
     putByte(app, car + kCarAiFlags, byte(app, car + kCarAiFlags) | kAiOnRoadExtra);
-    return frames;
-}
-
-/* Car eax; eax its life with ah the flags' byte, as the code leaves it. */
-nfs::u32 trafficStart(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax]() -> std::optional<u32> {
-        const auto life = bringOn(app, ts, car);
-        if (!life)
-            return std::nullopt;
-        return (*life & 0xffff00ff) | u32(byte(app, car + kCarAiFlags)) << 8;
-    });
-    return args.eax;
 }
 
 /* 0x405dc0: extra car leaves the road: one fewer extra car, off the road ([+0x620] 4 cleared),
  * [+0x89] 1; a traffic car's (0x40c590, its kind as it came) and a cop's (0x4029c0, its kind as
- * that leaves it) own leaving.  What the code leaves in eax -- the last leaving's, or the car
- * with the flags' byte in its second -- nullopt when the game stopped. */
-std::optional<u32> takeOff(App* app, ThreadState& ts, u32 car)
+ * that leaves it) own leaving. */
+void takeOff(App* app, u32 car)
 {
     const u8 flags = byte(app, car + kCarAiFlags) & ~kAiOnRoadExtra;
     const u8 kind = byte(app, car + kCarKind);
     putByte(app, car + kCarHeld, 1);
     put(app, kExtraCars, at(app, kExtraCars) - 1);
     putByte(app, car + kCarAiFlags, flags);
-    u32 left = (car & 0xffff00ff) | u32(flags) << 8;
     if ((kind & kKindTraffic) != 0)
-    {
-        const std::optional<u32> placed = guest::direct<0x40c590, aiplan::placeTraffic>(app, ts, car);
-        if (!placed)
-            return std::nullopt;
-        left = *placed;
-    }
+        aiplan::placeTraffic(app, car);
     if ((byte(app, car + kCarKind) & kKindCop) != 0)
-        return guest::direct<0x4029c0, airace::placeCopAtStartLeaving>(app, ts, car);
-    return left;
-}
-
-/* Car eax. */
-nfs::u32 trafficStop(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return takeOff(app, ts, car); });
-    return args.eax;
+    {
+        airace::placeCopAtStartOf(app, car);
+        return;
+    }
 }
 
 /* 0x405e20: an extra car's step: a traffic car's (0x40c210), a cop's (the always-one rule,
- * airace::alwaysOneOf, 0x402c70), 0 for any other.  What the step gives, nullopt when the game stopped. */
-std::optional<u32> stepExtraCar(App* app, ThreadState& ts, u32 car)
+ * airace::alwaysOneOf, 0x402c70), 0 for any other.  What the step gives. */
+u32 stepExtraCar(App* app, u32 car)
 {
     const u8 kind = byte(app, car + kCarKind);
     if ((kind & kKindTraffic) != 0)
     {
-        const std::optional<bool> done = guest::direct<0x40c210, pursuit::countdownDoneOf>(app, ts, car);
-        if (!done)
-            return std::nullopt;
-        return *done ? 1u : 0u;
+        const bool done = pursuit::countdownDoneOf(app, car);
+        return done ? 1u : 0u;
     }
     if ((kind & kKindCop) != 0)
     {
-        const u32 one = guest::direct<0x402c70, airace::alwaysOneOf>(app, ts);
-        if (ts.terminate)
-            return std::nullopt;
+        const u32 one = airace::alwaysOneOf(app);
         return one;
     }
     return 0;
-}
-
-nfs::u32 extraCarStep(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return stepExtraCar(app, ts, car); });
-    return args.eax;
 }
 
 /* 0x405e60: the AI's tuning, set as a race starts: the steering's gains and limits
@@ -1516,77 +1026,52 @@ void tuneDriving(App* app)
         put(app, store[0], store[1]);
 }
 
-/* eax left the last value stored; the code's other registers are popped. */
-nfs::u32 setDrivingConstants(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    tuneDriving(app);
-    args.eax = std::end(kDrivingConstants)[-1][1];
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x405fb0: an empty hook. */
-nfs::u32 drivingNothing(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    ts.sp += 4;
-    return args.eax;
-}
-
 // setReversing's: on, off, and (any other) turned over.
 constexpr u32 kReverseOn = 0, kReverseOff = 1, kReverseTurnOver = 2;
 
 /* The reverse started: one more ([+0x658]), for `frames` where that is not 0 ([+0x7d0] its end,
- * timed in [+0x620]), else untimed.  The frame it ends at, or the reverses' count, as the code
- * leaves them in edx (`edx` where neither). */
-u32 startReverse(App* app, u32 car, u32 frames, bool countLeft, u32 edx)
+ * timed in [+0x620]), else untimed. */
+void startReverse(App* app, u32 car, u32 frames)
 {
-    const u32 reverses = at(app, car + kCarReverses) + 1;
     put(app, car + kCarReversing, 1);
-    put(app, car + kCarReverses, reverses);
+    put(app, car + kCarReverses, at(app, car + kCarReverses) + 1);
     if (frames == 0)
     {
         putByte(app, car + kCarAiFlags, byte(app, car + kCarAiFlags) & ~kAiTimedReverse);
-        return countLeft ? reverses : edx;
+        return;
     }
     const u32 end = at(app, kRaceFrame) + frames;
     put(app, car + kCarReverseEnd, end);
     putByte(app, car + kCarAiFlags, byte(app, car + kCarAiFlags) | kAiTimedReverse);
-    return end;
 }
 
 /* 0x405fd0: car's reversing, by `how`: on (kReverseOn) for `frames` where that is not 0; off;
- * any other turned over -- off where it was on (left on while its time is not up), else on.
- * Returns what its code leaves in edx: the end frame, the reverses' count, the race's frame or
- * `how` itself. */
-u32 setReversing(App* app, u32 car, u32 how, u32 frames)
+ * any other turned over -- off where it was on (left on while its time is not up), else on. */
+void setReversing(App* app, u32 car, u32 how, u32 frames)
 {
     if (how == kReverseOn)
-        return startReverse(app, car, frames, true, how);
+    {
+        startReverse(app, car, frames);
+        return;
+    }
     if (how == kReverseOff)
     {
         const u8 flags = byte(app, car + kCarAiFlags);
         put(app, car + kCarReversing, 0);
         putByte(app, car + kCarAiFlags, flags & ~kAiTimedReverse);
-        return how;
+        return;
     }
     if (at(app, car + kCarReversing) != 1)
-        return startReverse(app, car, frames, false, how);
+    {
+        startReverse(app, car, frames);
+        return;
+    }
     const u8 flags = byte(app, car + kCarAiFlags);
     put(app, car + kCarReversing, 0);
     if ((flags & kAiTimedReverse) == 0)
-        return how;
-    const u32 frame = at(app, kRaceFrame);
-    if (i32(frame) < i32(at(app, car + kCarReverseEnd)))
+        return;
+    if (i32(at(app, kRaceFrame)) < i32(at(app, car + kCarReverseEnd)))
         put(app, car + kCarReversing, 1);
-    return frame;
-}
-
-/* Car eax, how edx, frames ebx; eax left the car. */
-nfs::u32 setReverse(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    setReversing(app, args.eax, args.edx, args.ebx);
-    ts.sp += 4;
-    return args.eax;
 }
 
 /* 0x4060d0: car's reverse ended where it is timed and its time is up (setReversing off); while
@@ -1604,17 +1089,11 @@ void reverseCheckFor(App* app, u32 car)
     put(app, car + kCarEasedOffset, 0);
 }
 
-/* Car eax; the registers setReversing's code changes are popped. */
-nfs::u32 reverseCheck(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    reverseCheckFor(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
 // The speed under which a car counts as stuck (doubles: 10 and, for the tipped test, its own),
 // how far down its nose points then (a double, -0.5), the reverse's frames then.
-constexpr u32 kStuckSpeed = 0x5361ec, kTippedSpeed = 0x5361f4, kTippedDown = 0x5361fc;
+constexpr double kStuckSpeed = 10.0;  // [0x5361ec]
+constexpr double kTippedSpeed = 10.0;  // [0x5361f4]
+constexpr double kTippedDown = -0.5;  // [0x5361fc]
 constexpr u32 kStuckFrames = 0x80;
 
 /* Whether car counts as moving: [+0x168]'s float not 0 (either sign), tested as bits. */
@@ -1627,68 +1106,25 @@ bool moving(App* app, u32 car)
  * it did. */
 bool reverseIfSlow(App* app, u32 car)
 {
-    if (!moving(app, car) || !below(f32(app, car + kCarSpeedSize), f64(app, kStuckSpeed)))
+    if (!moving(app, car) || !below(f32(app, car + kCarSpeedSize), Float(kStuckSpeed)))
         return false;
     setReversing(app, car, kReverseTurnOver, kStuckFrames);
     return true;
 }
 
-/* Car eax; eax left with the compare's status word in its low word where it was made and the
- * reverse not turned over. */
-nfs::u32 reverseWhenSlow(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 car = args.eax;
-    if (!reverseIfSlow(app, car) && moving(app, car))
-        args.eax = statusInto(car, f32(app, car + kCarSpeedSize), f64(app, kStuckSpeed));
-    ts.sp += 4;
-    return args.eax;
-}
-
 /* 0x406160: as reverseIfSlow, where its nose also points down past -0.5: its dot product with
- * the vector `down` (0x4e01f0).  False when the game stopped; eax and edx left as the code leaves
- * them (the compares' status words in ax, setReversing's edx). */
-struct TippedLeft
-{
-    u32 eax;
-    std::optional<u32> edx;  // changed only where the reverse was turned over
-};
-
-std::optional<TippedLeft> reverseTippedLeaving(App* app, ThreadState& ts, u32 car, u32 down)
+ * the vector `down` (0x4e01f0), three floats where the caller holds them. */
+void host::reverseIfTipped(App* app, u32 car, const float* down)
 {
     if (!moving(app, car))
-        return TippedLeft{car, std::nullopt};
+        return;
     const Float speed = f32(app, car + kCarSpeedSize);
-    if (!below(speed, f64(app, kTippedSpeed)))
-        return TippedLeft{statusInto(car, speed, f64(app, kTippedSpeed)), std::nullopt};
-    // By address: the compare's status word goes into the eax the dot product leaves.
-    const auto nose = dotLeavingEax(app, ts, car + kCarNose, down);
-    if (!nose)
-        return std::nullopt;
-    if (!below(nose->product, f64(app, kTippedDown)))
-        return TippedLeft{statusInto(nose->eax, nose->product, f64(app, kTippedDown)), nose->edx};
-    return TippedLeft{car, setReversing(app, car, kReverseTurnOver, kStuckFrames)};
-}
-
-bool reverseIfTipped(App* app, ThreadState& ts, u32 car, u32 down)
-{
-    return reverseTippedLeaving(app, ts, car, down).has_value();
-}
-
-/* Car eax, the vector edx. */
-nfs::u32 reverseWhenTipped(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 ebx = args.ebx, ecx = args.ecx, ebp = args.ebp;
-    const auto left = reverseTippedLeaving(app, ts, args.eax, args.edx);
-    if (!left)
-        return args.eax;
-    args.eax = left->eax;
-    if (left->edx)
-        args.edx = *left->edx;
-    args.ebx = ebx;
-    args.ecx = ecx;
-    args.ebp = ebp;
-    ts.sp += 4;
-    return args.eax;
+    if (!below(speed, Float(kTippedSpeed)))
+        return;
+    const Float nose = Float(vertices::vec::dot(floatsAt(app, car + kCarNose), down));
+    if (!below(nose, Float(kTippedDown)))
+        return;
+    setReversing(app, car, kReverseTurnOver, kStuckFrames);
 }
 
 // The engine's: past the slice's speed by this (a double, 10) it aims high; the aims by the top
@@ -1697,14 +1133,17 @@ nfs::u32 reverseWhenTipped(App* app, nfs::ThreadState& ts, nfs::Args& args)
 // change's frames (+0x10), the gears' revs by speed (+0x94, reverse's first), its idle and top
 // revs (+0x1c0, +0x1c4).  A car's gear (+0x50b), its gear change's frames (+0x64c), its revs
 // (+0x590).  Nothing nearer than this (100000 as a float's bits).
-constexpr u32 kPastSliceSpeed = 0x536204, kAimLowFast = 0x53620c, kSlowAgainstWanted = 0x536214,
-                kAimHighFast = 0x53621c, kAimLowSlow = 0x536224, kAimHighSlow = 0x53622c;
+constexpr double kPastSliceSpeed = 10.0;  // [0x536204]
+constexpr double kAimLowFast = 0.4;  // [0x53620c]
+constexpr double kSlowAgainstWanted = 20.0;  // [0x536214]
+constexpr double kAimHighFast = 0.8;  // [0x53621c]
+constexpr double kAimLowSlow = 0.2;  // [0x536224]
+constexpr double kAimHighSlow = 0.5;  // [0x53622c]
 constexpr u32 kTopShort = 0xc8;
 constexpr u32 kPerformanceGears = 8, kPerformanceChangeFrames = 0x10, kPerformanceGearRevs = 0x94,
                 kPerformanceIdle = 0x1c0, kPerformanceTop = 0x1c4;
 constexpr u32 kCarGear = 0x50b, kCarGearChange = 0x64c, kCarRevs = 0x590;
 constexpr u32 kNoneNearerBits = 0x47c35000;
-constexpr u32 kEnginePushed = 0x18, kEngineFrame = 0x30;
 
 /* 0x4061b0: the computer's car's engine: the revs it aims at -- its performance's top revs by 0.4
  * and 0.8 (or 200 short of them) while the speed it wants is past its slice's speed and 10, by
@@ -1712,45 +1151,40 @@ constexpr u32 kEnginePushed = 0x18, kEngineFrame = 0x30;
  * change's frames counted down by the substeps (__CHP keeps eax); reversing, the reverse gear's
  * revs at its speed; else the gear (2 up to [+8]) whose revs at its speed come nearest the second
  * aim, its change started ([+0x10]) where it is another; never under the idle ([+0x1c0]); the
- * revs ([+0x590]) an eighth of the way there.  Where no gear comes nearer than 100000 (none, or
- * NaNs) the code's revs are what its frame's slot holds and its gear the caller's ebx (`noGear`):
- * the frame stays at the code's depth for that.  What the code leaves in eax (the revs' step, or
- * the aim where they are there); nullopt when the game stopped. */
-std::optional<u32> runEngine(App* app, ThreadState& ts, u32 car, u32 noGear)
+ * revs ([+0x590]) an eighth of the way there.  Where no gear comes nearer than 100000 (a car of
+ * fewer than three gears, or NaNs) the code reads its revs from a slot of its frame it never
+ * set, what the call before left there; the port keeps the car's revs then (no step), and its
+ * gear is the caller's `noGear`. */
+void runEngine(App* app, u32 car, u32 noGear)
 {
-    const GuestFrame frame(ts, kEnginePushed, kEngineFrame);
     const float wanted = sizeOf(app->getMemory<float>(car + kCarSpeedWanted));
-    const auto speed = sliceSpeed(app, ts, at(app, car + kCarSlice));
-    if (!speed)
-        return std::nullopt;
+    const auto speed = sliceSpeed(app, at(app, car + kCarSlice));
     const u32 performance = at(app, car + kCarPerformance);
     const Float top = Float(s32(at(app, performance + kPerformanceTop)));
     float firstAim, secondAim;
-    if (below(fp::add(*speed, f64(app, kPastSliceSpeed)), Float(double(wanted))))
+    if (below(fp::add(speed, Float(kPastSliceSpeed)), Float(double(wanted))))
     {
-        firstAim = float(fp::mul(top, f64(app, kAimLowFast)));
+        firstAim = float(fp::mul(top, Float(kAimLowFast)));
         const float wantedSize = sizeOf(app->getMemory<float>(car + kCarSpeedWanted));
-        if (below(fp::add(f32(app, car + kCarSpeedSize), f64(app, kSlowAgainstWanted)), Float(wantedSize)))
+        if (below(fp::add(f32(app, car + kCarSpeedSize), Float(kSlowAgainstWanted)), Float(wantedSize)))
             secondAim = float(Float(s32(at(app, at(app, car + kCarPerformance) + kPerformanceTop) - kTopShort)));
         else
             secondAim = float(fp::mul(Float(s32(at(app, at(app, car + kCarPerformance) + kPerformanceTop))),
-                                      f64(app, kAimHighFast)));
+                                      Float(kAimHighFast)));
     }
     else
     {
-        firstAim = float(fp::mul(top, f64(app, kAimLowSlow)));
-        secondAim = float(fp::mul(top, f64(app, kAimHighSlow)));
+        firstAim = float(fp::mul(top, Float(kAimLowSlow)));
+        secondAim = float(fp::mul(top, Float(kAimHighSlow)));
     }
-    u32 revs = at(app, frame - 8);
+    u32 revs = at(app, car + kCarRevs);
     u32 gear = noGear;
     const u32 changing = at(app, car + kCarGearChange);
     if (i32(changing) > 0)
     {
         const u32 substeps = at(app, kSubsteps);
-        const auto chopped = chop(app, ts, Float(firstAim));
-        if (!chopped)
-            return std::nullopt;
-        revs = u32(fp::toInteger<i32>(*chopped));
+        const auto chopped = chop(app, Float(firstAim));
+        revs = u32(fp::toInteger<i32>(chopped));
         put(app, car + kCarGearChange, changing - substeps);
     }
     else
@@ -1758,11 +1192,9 @@ std::optional<u32> runEngine(App* app, ThreadState& ts, u32 car, u32 noGear)
         if (at(app, car + kCarReversing) == 1)
         {
             gear = 0;
-            const auto chopped = chop(app, ts,
+            const auto chopped = chop(app,
                                       fp::mul(-f32(app, performance + kPerformanceGearRevs), f32(app, car + kCarSpeedSize)));
-            if (!chopped)
-                return std::nullopt;
-            revs = u32(fp::toInteger<i32>(*chopped));
+            revs = u32(fp::toInteger<i32>(chopped));
         }
         else
         {
@@ -1777,10 +1209,8 @@ std::optional<u32> runEngine(App* app, ThreadState& ts, u32 car, u32 noGear)
                 if (below(Float(off), Float(nearest)))
                 {
                     gear = i;
-                    const auto chopped = chop(app, ts, Float(inGearF));
-                    if (!chopped)
-                        return std::nullopt;
-                    revs = u32(fp::toInteger<i32>(*chopped));
+                    const auto chopped = chop(app, Float(inGearF));
+                    revs = u32(fp::toInteger<i32>(chopped));
                     nearest = off;
                 }
             }
@@ -1799,28 +1229,22 @@ std::optional<u32> runEngine(App* app, ThreadState& ts, u32 car, u32 noGear)
     {
         const u32 step = u32(i32(revs - now) >> 3);
         put(app, car + kCarRevs, now + step);
-        return step;
+        return;
     }
     if (i32(revs) < i32(now))
     {
         const u32 step = u32(i32(now - revs) >> 3);
         put(app, car + kCarRevs, at(app, car + kCarRevs) - step);
-        return step;
+        return;
     }
-    return revs;
-}
-
-/* Car eax. */
-nfs::u32 engineRevs(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax, noGear = args.ebx] { return runEngine(app, ts, car, noGear); });
-    return args.eax;
 }
 
 // The brake's: none where its size is under this (a double, 0.5); doubled (a double, 2) for a cop
 // and going backwards; by 1.25 (a double) where +0x200 8 asks; let off past this shortfall (a
 // double, -5).  The performance's brake (+0x1d8).
-constexpr u32 kNoBrakeUnder = 0x536234, kBrakeDouble = 0x53623c, kBrakeEighth = 0x536244, kBrakeOffPast = 0x53624c;
+constexpr u32 kBrakeDouble = 0x53623c, kBrakeEighth = 0x536244;
+constexpr double kNoBrakeUnder = 0.5;  // [0x536234]
+constexpr double kBrakeOffPast = -5.0;  // [0x53624c]
 constexpr u32 kPerformanceBrake = 0x1d8;
 // +0x200's: braking harder.
 constexpr u8 kKindHarder = 8;
@@ -1829,14 +1253,14 @@ constexpr u8 kKindHarder = 8;
 bool brakesAlready(App* app, u32 car, float shortfall)
 {
     return byte(app, car + kCarBrake) == 0xff && (at(app, car + kCarSpeedWanted) & 0x7fffffff) == 0
-           && below(Float(sizeOf(shortfall)), f64(app, kNoBrakeUnder));
+           && below(Float(sizeOf(shortfall)), Float(kNoBrakeUnder));
 }
 
 /* 0x4063e0: the computer's car's brake for `shortfall` -- 0 where it brakes already; else its
  * performance's brake, doubled for a cop and again going backwards, by 1.25 where +0x200 8 asks
  * (0x404610's say unused); the brake on ([+0x509] 0xff), let off where it moves and the
- * shortfall is past -5.  nullopt when the game stopped. */
-std::optional<float> brakeOf(App* app, ThreadState& ts, u32 car, float shortfall)
+ * shortfall is past -5. */
+float brakeOf(App* app, u32 car, float shortfall)
 {
     if (brakesAlready(app, car, shortfall))
         return 0.0f;
@@ -1851,39 +1275,12 @@ std::optional<float> brakeOf(App* app, ThreadState& ts, u32 car, float shortfall
         scale(kBrakeDouble);
     if ((byte(app, car + kCarKind) & kKindHarder) != 0)
     {
-        guest::direct<0x404610, airace::classRuleOf>(app, ts, car);
-        if (ts.terminate)
-            return std::nullopt;
+        airace::classRuleOf(app, car);
         scale(kBrakeEighth);
     }
-    if ((at(app, car + kCarSpeedSize) & 0x7fffffff) != 0 && above(Float(shortfall), f64(app, kBrakeOffPast)))
+    if ((at(app, car + kCarSpeedSize) & 0x7fffffff) != 0 && above(Float(shortfall), Float(kBrakeOffPast)))
         putByte(app, car + kCarBrake, 0);
     return brake;
-}
-
-/* Car eax, the shortfall on the stack (ret 4); the brake onto the x87's stack.  eax the brake's
- * bits, or where it brakes already as the code's compares leave it. */
-nfs::u32 brakeForce(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 car = args.eax;
-    const float shortfall = app->getMemory<float>(ts.sp + 4);
-    asThunk(
-        ts, args,
-        [&]() -> std::optional<u32> {
-            const bool already = brakesAlready(app, car, shortfall);
-            const auto brake = brakeOf(app, ts, car, shortfall);
-            if (!brake)
-                return std::nullopt;
-            args.floatSet = true;
-            args.floatResult = double(Float(*brake));
-            if (!already)
-                return floatBits(*brake);
-            const u32 left = below(Float(0.0), Float(shortfall)) ? floatBits(shortfall)
-                                                                   : statusInto(car, Float(0.0), Float(shortfall));
-            return statusInto(left, Float(sizeOf(shortfall)), f64(app, kNoBrakeUnder));
-        },
-        4);
-    return args.eax;
 }
 
 /* Whether car goes against the race's way: its +0x621 0x10, turned over on a race run backwards. */
@@ -1902,14 +1299,11 @@ constexpr i32 kOneBits = 0x3f800000;
  * shortfall's bits compared as an integer, as the code does: no negative float is past, any NaN
  * with its sign clear is -- its pull (0x4064f0) into [+0x4e8] and a step's worth of it added, no
  * further than the speed wanted; else its brake (brakeOf, the shortfall handed on), negated, the
- * same way; its size to [+0x7c4], whose bits the code leaves in eax.  nullopt when the game
- * stopped. */
-std::optional<u32> runAlongRoad(App* app, ThreadState& ts, u32 car)
+ * same way; its size to [+0x7c4]. */
+void runAlongRoad(App* app, u32 car)
 {
-    const auto chopped = chop(app, ts, Float(againstRace(app, car) ? -1.0 : 1.0));
-    if (!chopped)
-        return std::nullopt;
-    const i32 sign = fp::toInteger<i32>(*chopped);
+    const auto chopped = chop(app, Float(againstRace(app, car) ? -1.0 : 1.0));
+    const i32 sign = fp::toInteger<i32>(chopped);
     const Float signF = Float(float(Float(sign)));
     const float shortfall = float(fp::sub(fp::mul(f32(app, car + kCarSpeedWanted), signF),
                                           fp::mul(f32(app, car + kCarSpeedAlong), signF)));
@@ -1917,17 +1311,13 @@ std::optional<u32> runAlongRoad(App* app, ThreadState& ts, u32 car)
     Float force;
     if (pulling)
     {
-        const auto pull = pullOf(app, ts, car);
-        if (!pull)
-            return std::nullopt;
-        force = *pull;
+        const auto pull = pullOf(app, car);
+        force = pull;
     }
     else
     {
-        const auto brake = brakeOf(app, ts, car, shortfall);
-        if (!brake)
-            return std::nullopt;
-        force = -Float(*brake);
+        const auto brake = brakeOf(app, car, shortfall);
+        force = -Float(brake);
     }
     put(app, car + kCarForce, floatBits(float(force)));
     put(app, car + kCarSpeedAlong,
@@ -1939,90 +1329,54 @@ std::optional<u32> runAlongRoad(App* app, ThreadState& ts, u32 car)
     put(app, car + kCarSpeedAlong, at(app, car + (keep ? kCarSpeedAlong : kCarSpeedWanted)));
     const u32 size = floatBits(sizeOf(app->getMemory<float>(car + kCarSpeedAlong)));
     put(app, car + kCarSpeedSize, size);
-    return size;
-}
-
-/* Car eax. */
-nfs::u32 speedAlongRoad(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return runAlongRoad(app, ts, car); });
-    return args.eax;
 }
 
 // The lane's error's scale (a double).
-constexpr u32 kLaneErrorScale = 0x536284;
+constexpr double kLaneErrorScale = 8.0;  // [0x536284]
 
 /* 0x406880: how far car is from the lane's offset it wants ([+0x7b4] - [+0x7b8]), scaled. */
 Float laneErrorOf(App* app, u32 car)
 {
     return fp::mul(fp::sub(f32(app, car + kCarLaneWanted), f32(app, car + kCarLaneOffset)),
-                   f64(app, kLaneErrorScale));
-}
-
-/* Car eax; the error onto the x87's stack. */
-nfs::u32 laneError(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.floatSet = true;
-    args.floatResult = double(laneErrorOf(app, args.eax));
-    ts.sp += 4;
-    return args.eax;
+                   Float(kLaneErrorScale));
 }
 
 // A car's: its spin (+0xe4), a ghost's way (+0x621 0x10).
 constexpr u32 kCarSpin = 0xe4;
-// The car's way against the race's, handed on as it glides.
-constexpr u32 kGlidePushed = 0x18, kGlideFrame = 0x20;
 
 /* 0x4068a0: the computer's car glides along the road, its speed set rather than driven (when a
  * ghost: [+0x88]): its speed along the road (runAlongRoad), its speed's vector the nose by it plus
- * the road's across by the lane's error (in the code's frame, 0x4e0050, 0x4dffb0), no spin, its
- * forward speed [+0x4f4]; then 0x4a0980 with its way against the race's.  The eax that leaves;
- * nullopt when the game stopped. */
-std::optional<u32> glide(App* app, ThreadState& ts, u32 car)
+ * the road's across by the lane's error (in locals, 0x4e0050, 0x4dffb0), no spin, its forward
+ * speed [+0x4f4]; then 0x4a0980 with its way against the race's. */
+void glide(App* app, u32 car)
 {
-    const GuestFrame frame(ts, kGlidePushed, kGlideFrame);
     const float error = float(laneErrorOf(app, car));
-    if (!runAlongRoad(app, ts, car))
-        return std::nullopt;
-    copy3(app, car + kCarRoadAxes, frame - 0x14);
-    copy3(app, car + kCarNose, frame - 0x20);
-    if (!scaleVector(app, ts, frame - 0x14, error, frame - 0x14))
-        return std::nullopt;
+    runAlongRoad(app, car);
+    float across[3], nose[3];
+    copy3(app, car + kCarRoadAxes, across);
+    copy3(app, car + kCarNose, nose);
+    scaleVector(across, error, across);
     const float speed = app->getMemory<float>(car + kCarSpeedSize);
-    if (!scaleVector(app, ts, frame - 0x20, speed, frame - 0x20)
-        || !addVectors(app, ts, frame - 0x20, frame - 0x14, car + kCarSpeed))
-        return std::nullopt;
+    scaleVector(nose, speed, nose);
+    addVectors(nose, across, floatsAt(app, car + kCarSpeed));
     put(app, car + kCarSpin, 0);
     put(app, car + kCarSpin + 4, 0);
     put(app, car + kCarSpin + 8, 0);
     put(app, car + kCarForwardSpeed, floatBits(float(f32(app, car + kCarSpeedAlong))));
-    const std::optional<port::conv::Left> left =
-        guest::direct<0x4a0980, port::conv::frameFromRoad>(app, ts, car, againstRace(app, car) ? 1u : 0u);
-    if (!left)
-        return std::nullopt;
-    return left->eax;
-}
-
-/* Car eax; eax as 0x4a0980 leaves it. */
-nfs::u32 glideAlongRoad(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return glide(app, ts, car); });
-    return args.eax;
+    port::conv::frameFromRoad(app, car, againstRace(app, car) ? 1u : 0u);
 }
 
 /* 0x406980: the slice car looks ahead to: the slice its pace gives -- that one on the track's
  * kind 0 between slices 0x225 and 0x235 -- else from 4 slices on (back, against the race's way),
  * on while the road keeps straight (each slice's curve against the car's past 0.7 in size) up to
- * it.  nullopt when the game stopped. */
-std::optional<u32> lookAhead(App* app, ThreadState& ts, u32 car)
+ * it. */
+u32 lookAhead(App* app, u32 car)
 {
     const i32 step = againstRace(app, car) ? -1 : 1;
     const u32 slice = at(app, car + kCarSlice);
-    const auto paced = sliceByPace(app, ts, car);
-    if (!paced)
-        return std::nullopt;
+    const auto paced = sliceByPace(app, car);
     if (gameSettings(app).track == 0 && i32(slice) >= kPaceFirstSlice && i32(slice) <= kPaceLastSlice)
-        return *paced;
+        return paced;
     // A slice on by `by`, wrapped round the track.
     const auto on = [&](u32 from, i32 by) {
         const u32 to = from + u32(by);
@@ -2034,223 +1388,142 @@ std::optional<u32> lookAhead(App* app, ThreadState& ts, u32 car)
     float curve = 1.0f;
     for (;;)
     {
-        const auto gap = sliceGap(app, ts, ahead, *paced);
-        if (!gap)
-            return std::nullopt;
-        if (*gap == 0)
+        const auto gap = sliceGap(app, ahead, paced);
+        if (gap == 0)
             return ahead;
         // The curve's size the code's way: 0 at most (or a NaN) it is kept, else negated.
         const float size = belowOrEqual(Float(0.0), Float(curve)) ? curve : float(-Float(curve));
-        if (belowOrEqual(Float(size), f64(app, kStraightCurve)))
+        if (belowOrEqual(Float(size), Float(kStraightCurve)))
             return ahead;
         ahead = on(ahead, step);
-        const auto next = sliceCurve(app, ts, slice, ahead);
-        if (!next)
-            return std::nullopt;
-        curve = float(*next);
+        const auto next = sliceCurve(app, slice, ahead);
+        curve = float(next);
     }
 }
 
-/* Car eax; eax the slice. */
-nfs::u32 lookAheadSlice(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return lookAhead(app, ts, car); });
-    return args.eax;
-}
-
 // The slice's right's scale (a double, 1/65536).
-constexpr u32 kRightScale = 0x536294;
-// The pushes of sidewaysToRoad's code and its frame.
-constexpr u32 kSidewaysPushed = 0xc, kSidewaysFrame = 0x10;
+constexpr double kRightScale = 1.52587890625e-05;  // [0x536294]
 
 /* 0x406a80: car's speed across the road two slices on: its speed's vector (+0xa4) dotted with the
- * slice's right (by 512 and 1/65536), the right in the code's frame (handed to the dot product).
- * nullopt when the game stopped. */
-std::optional<DotLeft> sidewaysSpeed(App* app, ThreadState& ts, u32 car)
+ * slice's right (by 512 and 1/65536). */
+Float sidewaysSpeed(App* app, u32 car)
 {
-    const GuestFrame frame(ts, kSidewaysPushed, kSidewaysFrame);
-    const auto slice = sliceAhead(app, ts, car, 2);
-    if (!slice)
-        return std::nullopt;
-    const u32 right = at(app, kSlices) + *slice * kSliceSize + kSliceRight;
-    const auto axis = [&](u32 i) { return Float(i32(std::int8_t(byte(app, right + i))) * 512); };
-    const Float scale = f64(app, kRightScale);
-    put(app, frame - 0x10, floatBits(float(fp::mul(axis(0), scale))));
-    put(app, frame - 0xc, floatBits(float(fp::mul(axis(1), scale))));
-    put(app, frame - 8, floatBits(float(fp::mul(scale, axis(2)))));
-    // By address: sidewaysToRoad leaves the eax the dot product leaves.
-    return dotLeavingEax(app, ts, car + kCarSpeed, frame - 0x10);
+    const auto slice = sliceAhead(app, car, 2);
+    const u32 record = at(app, kSlices) + slice * kSliceSize + kSliceRight;
+    const auto axis = [&](u32 i) { return Float(i32(std::int8_t(byte(app, record + i))) * 512); };
+    const Float scale = Float(kRightScale);
+    float right[3];
+    right[0] = float(fp::mul(axis(0), scale));
+    right[1] = float(fp::mul(axis(1), scale));
+    right[2] = float(fp::mul(scale, axis(2)));
+    return Float(vertices::vec::dot(floatsAt(app, car + kCarSpeed), right));
 }
 
-/* Car eax; the speed onto the x87's stack, eax as the dot product leaves it. */
-nfs::u32 sidewaysToRoad(App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* Three floats from `from` to `to`. */
+void copy3(const float* from, float* to)
 {
-    asThunk(ts, args, [&, car = args.eax] {
-        const auto speed = sidewaysSpeed(app, ts, car);
-        if (!speed)
-            return false;
-        args.eax = speed->eax;
-        args.floatSet = true;
-        args.floatResult = double(speed->product);
-        return true;
-    });
-    return args.eax;
-}
-
-/* The pushes of the ways' code (ebx, ecx, edx, edi, ebp), the frames below them. */
-constexpr u32 kWayPushed = 0x14, kTowardTargetFrame = 0x10, kTowardAheadFrame = 0x1c, kTowardSliceFrame = 0x2c,
-                kTowardSlowingFrame = 0x30;
-
-/* A way's thunk: car eax, the way to [esi].  The code leaves eax the way's address and esi past
- * its own copy in its frame (`copied` under the pushes), the registers it pushed as they were (a
- * callee's no matter).  The x86's direction flag is clear, as Watcom's code keeps it: movsd
- * steps up. */
-template <bool (*Way)(App*, ThreadState&, u32, u32)>
-nfs::u32 wayThunk(App* app, ThreadState& ts, nfs::Args& args, u32 copied)
-{
-    const u32 car = args.eax, out = args.esi, esp = ts.sp;
-    const bool went = asThunk(ts, args, [&]() -> std::optional<u32> {
-        if (!Way(app, ts, car, out))
-            return std::nullopt;
-        return out;
-    });
-    if (went)
-        args.esi = esp - kWayPushed - copied + 12;
-    return args.eax;
+    std::memcpy(to, from, 3 * sizeof(float));
 }
 
 /* 0x406b00: the way from car to the car it chases ([+0x624]), to `out`; whose offset it takes up
- * ([+0x7c8]).  The way is worked out in the code's frame.  False when the game stopped. */
-bool wayToChased(App* app, ThreadState& ts, u32 car, u32 out)
+ * ([+0x7c8]).  The way is worked out in a local. */
+void wayToChased(App* app, u32 car, float* out)
 {
-    const GuestFrame frame(ts, kWayPushed, kTowardTargetFrame);
     const u32 chased = at(app, car + kCarChased);
-    if (!subtractVectors(app, ts, chased + kCarPlace, car + kCarPlace, frame - 0x10))
-        return false;
+    float way[3];
+    subtractVectors(floatsAt(app, chased + kCarPlace), floatsAt(app, car + kCarPlace), way);
     put(app, car + kCarEasedOffset, at(app, at(app, car + kCarChased) + kCarLaneOffset));
-    copy3(app, frame - 0x10, out);
-    return true;
-}
-
-nfs::u32 towardTarget(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return wayThunk<wayToChased>(app, ts, args, kTowardTargetFrame);
+    copy3(way, out);
 }
 
 // The share of the chased car's speed it is ahead by (a float, 0.4).
-constexpr u32 kAheadShare = 0x53629c;
+constexpr float kAheadShare = 0.4f;  // [0x53629c]
 
 /* 0x406b60: the way from car to where the car it chases will be (its place plus 0.4 of its
- * speed), to `out`; its offset taken up.  False when the game stopped. */
-bool wayToChasedAhead(App* app, ThreadState& ts, u32 car, u32 out)
+ * speed), to `out`; its offset taken up. */
+void wayToChasedAhead(App* app, u32 car, float* out)
 {
-    const GuestFrame frame(ts, kWayPushed, kTowardAheadFrame);
     const u32 chased = at(app, car + kCarChased);
-    const Float share = f32(app, kAheadShare);
-    put(app, frame - 0x10, floatBits(float(fp::mul(f32(app, chased + kCarSpeed), share))));
-    put(app, frame - 0xc, floatBits(float(fp::mul(f32(app, chased + kCarSpeed + 4), share))));
-    put(app, frame - 8, floatBits(float(fp::mul(share, f32(app, chased + kCarSpeed + 8)))));
-    if (!addVectors(app, ts, chased + kCarPlace, frame - 0x10, frame - 0x10)
-        || !subtractVectors(app, ts, frame - 0x10, car + kCarPlace, frame - 0x1c))
-        return false;
+    const Float share = Float(kAheadShare);
+    float ahead[3], way[3];
+    ahead[0] = float(fp::mul(f32(app, chased + kCarSpeed), share));
+    ahead[1] = float(fp::mul(f32(app, chased + kCarSpeed + 4), share));
+    ahead[2] = float(fp::mul(share, f32(app, chased + kCarSpeed + 8)));
+    addVectors(floatsAt(app, chased + kCarPlace), ahead, ahead);
+    subtractVectors(ahead, floatsAt(app, car + kCarPlace), way);
     put(app, car + kCarEasedOffset, at(app, at(app, car + kCarChased) + kCarLaneOffset));
-    copy3(app, frame - 0x1c, out);
-    return true;
-}
-
-nfs::u32 towardTargetAhead(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return wayThunk<wayToChasedAhead>(app, ts, args, kTowardAheadFrame);
+    copy3(way, out);
 }
 
 /* A slice's point (16.16 integers at the slice's record) by `scale` into `to`, three floats --
  * x and y by the scale, the scale by z, as the code's x87 has them. */
-void slicePointTo(App* app, u32 slice, u32 scale, u32 to)
+void slicePointTo(App* app, u32 slice, u32 scale, float* to)
 {
     const u32 point = at(app, kSlices) + slice * kSliceSize;
     const Float by = f64(app, scale);
     const auto axis = [&](u32 i) { return Float(s32(at(app, point + i))); };
     const float x = float(fp::mul(axis(0), by)), y = float(fp::mul(axis(4), by)), z = float(fp::mul(by, axis(8)));
-    put(app, to, floatBits(x));
-    put(app, to + 4, floatBits(y));
-    put(app, to + 8, floatBits(z));
+    to[0] = x;
+    to[1] = y;
+    to[2] = z;
+}
+
+/* The same into the game's floats at `to`. */
+void slicePointTo(App* app, u32 slice, u32 scale, u32 to)
+{
+    slicePointTo(app, slice, scale, floatsAt(app, to));
 }
 
 // The slices' points' scales (doubles), and the speed by the way's length (a double, 32).
-constexpr u32 kSlicePointScale = 0x5362a4, kSlowingPointScale = 0x5362ac, kSpeedByWay = 0x5362b4;
+constexpr u32 kSlicePointScale = 0x5362a4, kSlowingPointScale = 0x5362ac;
+constexpr double kSpeedByWay = 32.0;  // [0x5362b4]
 
-/* 0x406c00: the way from car to its slice's point, to `out`.  False when the game stopped. */
-bool wayToSlice(App* app, ThreadState& ts, u32 car, u32 out)
+/* 0x406c00: the way from car to its slice's point, to `out`. */
+void wayToSlice(App* app, u32 car, float* out)
 {
-    const GuestFrame frame(ts, kWayPushed, kTowardSliceFrame);
-    slicePointTo(app, at(app, car + kCarSlice), kSlicePointScale, frame - 0x20);
-    if (!subtractVectors(app, ts, frame - 0x20, car + kCarPlace, frame - 0x2c))
-        return false;
-    copy3(app, frame - 0x2c, out);
-    return true;
-}
-
-nfs::u32 towardSlice(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return wayThunk<wayToSlice>(app, ts, args, kTowardSliceFrame);
+    float point[3], way[3];
+    slicePointTo(app, at(app, car + kCarSlice), kSlicePointScale, point);
+    subtractVectors(point, floatsAt(app, car + kCarPlace), way);
+    copy3(way, out);
 }
 
 /* 0x406c90: the way from car to its slice's point, to `out`; the speed it wants ([+0x7b0]) 32 by
- * the way's length (0x4e06a0): it slows as it comes.  False when the game stopped. */
-bool wayToSliceSlowing(App* app, ThreadState& ts, u32 car, u32 out)
+ * the way's length (0x4e06a0's, on the host's vector): it slows as it comes. */
+void wayToSliceSlowing(App* app, u32 car, float* out)
 {
-    const GuestFrame frame(ts, kWayPushed, kTowardSlowingFrame);
-    slicePointTo(app, at(app, car + kCarSlice), kSlowingPointScale, frame - 0x24);
-    if (!subtractVectors(app, ts, frame - 0x24, car + kCarPlace, frame - 0x30))
-        return false;
-    const auto way = length(app, ts, frame - 0x30);
-    if (!way)
-        return false;
-    put(app, car + kCarSpeedWanted, floatBits(float(fp::mul(*way, f64(app, kSpeedByWay)))));
-    copy3(app, frame - 0x30, out);
-    return true;
-}
-
-nfs::u32 towardSliceSlowing(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return wayThunk<wayToSliceSlowing>(app, ts, args, kTowardSlowingFrame);
+    float point[3], way[3];
+    slicePointTo(app, at(app, car + kCarSlice), kSlowingPointScale, point);
+    subtractVectors(point, floatsAt(app, car + kCarPlace), way);
+    const Float wayLength = Float(vertices::vec::length(way));
+    put(app, car + kCarSpeedWanted, floatBits(float(fp::mul(wayLength, Float(kSpeedByWay)))));
+    copy3(way, out);
 }
 
 // The lane's point's scale (a double), the slices where the track's kind 0 keeps left, and by
 // how much (-10 as a float's bits).
 constexpr u32 kLanePointScale = 0x5362bc, kKeepLeftBits = 0xc1200000;
 constexpr i32 kKeepLeftFirst = 0x205, kKeepLeftLast = 0x20f;
-constexpr u32 kTowardLaneFrame = 0x4c;
 
 /* 0x406d40: the way from car to its lane at the slice it looks ahead to (lookAhead), to `out`:
  * the slice's point plus the road's across by the offset it eases to (10 more to the left on the
- * track's kind 0 between slices 0x205 and 0x20f, keeping left).  False when the game stopped. */
-bool wayToLane(App* app, ThreadState& ts, u32 car, u32 out)
+ * track's kind 0 between slices 0x205 and 0x20f, keeping left). */
+void wayToLane(App* app, u32 car, float* out)
 {
-    const GuestFrame frame(ts, kWayPushed, kTowardLaneFrame);
-    const auto slice = lookAhead(app, ts, car);
-    if (!slice)
-        return false;
+    const auto slice = lookAhead(app, car);
     u32 keepLeft = 0;
-    if (i32(*slice) <= kKeepLeftLast && i32(*slice) >= kKeepLeftFirst && gameSettings(app).track == 0
+    if (i32(slice) <= kKeepLeftLast && i32(slice) >= kKeepLeftFirst && gameSettings(app).track == 0
         && !belowOrEqual(Float(0.0), f32(app, car + kCarEasedOffset)))
         keepLeft = kKeepLeftBits;
-    slicePointTo(app, *slice, kLanePointScale, frame - 0x28);
-    copy3(app, car + kCarRoadAxes, frame - 0x1c);
+    float point[3], across[3], lane[3], way[3];
+    slicePointTo(app, slice, kLanePointScale, point);
+    copy3(app, car + kCarRoadAxes, across);
     float keepLeftF;
     std::memcpy(&keepLeftF, &keepLeft, sizeof keepLeftF);
     const float offset = float(fp::add(f32(app, car + kCarEasedOffset), Float(keepLeftF)));
-    if (!scaleVector(app, ts, frame - 0x1c, offset, frame - 0x40)
-        || !addVectors(app, ts, frame - 0x28, frame - 0x40, frame - 0x40)
-        || !subtractVectors(app, ts, frame - 0x40, car + kCarPlace, frame - 0x4c))
-        return false;
-    copy3(app, frame - 0x4c, out);
-    return true;
-}
-
-nfs::u32 towardLane(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    return wayThunk<wayToLane>(app, ts, args, kTowardLaneFrame);
+    scaleVector(across, offset, lane);
+    addVectors(point, lane, lane);
+    subtractVectors(lane, floatsAt(app, car + kCarPlace), way);
+    copy3(way, out);
 }
 
 // A car's: a cop's flags' second byte (+0x711: 2 leading), how long it has been stuck (+0x7d8).
@@ -2262,73 +1535,60 @@ nfs::u32 towardLane(App* app, nfs::ThreadState& ts, nfs::Args& args)
 constexpr u32 kCarCopFlags2 = 0x711, kCarStuck = 0x7d8;
 constexpr u8 kCopLeading = 2, kAi2RidesWith = 0x80, kAi2GoesFor = 0x20, kAi2Slowing = 8;
 constexpr i32 kLeadSlices = 4;
-constexpr u32 kStuckUnder = 0x5362c4, kUnstuckPast = 0x5362cc;
+constexpr double kStuckUnder = 3.0;  // [0x5362c4]
+constexpr double kUnstuckPast = 10.0;  // [0x5362cc]
 constexpr i32 kStuckFramesOut = 0x3e8, kReversesOut = 8, kReversesToSlice = 4;
 constexpr u8 kStuckToSlice = 0x40;
-constexpr u32 kWayToGoFrame = 0x10;
-
-/* 0x406e50: the way car goes, to `out`, each way worked out into the code's frame and copied.
+/* 0x406e50: the way car goes, to `out`, each way worked out into a local and copied.
  * Chasing a car ([+0x624]): straight at it where it rides with it ([+0x621] 0x80), where it leads
  * it (a cop with [+0x711] 2 within 4 slices: where it will be), or where [+0x621] 0x20 says; else
  * its lane.  Chasing none: its slice's point slowing where [+0x621] 8 says; where 0x40f110 says it
  * is off its way, stuck time counted ([+0x7d8], while slower than 3) -- its slice's point every
  * 0x40 of it, its lane else, put back on the road past 1000; else, not stuck: put back after 8
  * reverses ([+0x658], cleared past 10 of speed), its slice's point after 4 where its lane is past
- * the road's lanes, its lane else.  False when the game stopped. */
-bool wayToGoFor(App* app, ThreadState& ts, u32 car, u32 out)
+ * the road's lanes, its lane else.  Put back on the road after 8
+ * reverses, the code copies its way without working one out: what an earlier call left
+ * there, 0 here. */
+void host::wayToGoFor(App* app, u32 car, float* out)
 {
-    const GuestFrame frame(ts, kWayPushed, kWayToGoFrame);
-    // A way into the frame, called at the code's depth (its return address's slot).
-    const auto way = [&](bool (*toward)(App*, ThreadState&, u32, u32)) {
-        ts.sp -= 4;
-        const bool going = toward(app, ts, car, frame - 0x10);
-        ts.sp += 4;
-        return going;
-    };
-    bool going = true;
+    float toGo[3] = {};
+    // A way into the local.
+    const auto way = [&](void (*toward)(App*, u32, float*)) { toward(app, car, toGo); };
     if (at(app, car + kCarChased) != 0)
     {
         if ((byte(app, car + kCarAiFlags2) & kAi2RidesWith) != 0)
-            going = way(wayToChased);
+            way(wayToChased);
         else
         {
             bool led = false;
             if ((byte(app, car + kCarKind) & kKindCop) != 0 && (byte(app, car + kCarCopFlags2) & kCopLeading) != 0)
             {
-                const auto first = sliceGap(app, ts, at(app, car + kCarSlice), at(app, at(app, car + kCarChased) + kCarSlice));
-                if (!first)
-                    return false;
-                const auto gap = sliceGap(app, ts, at(app, car + kCarSlice), at(app, at(app, car + kCarChased) + kCarSlice));
-                if (!gap)
-                    return false;
-                const u32 size = *first > 0 ? u32(*gap) : u32(0) - u32(*gap);
+                const auto first = sliceGap(app, at(app, car + kCarSlice), at(app, at(app, car + kCarChased) + kCarSlice));
+                const auto gap = sliceGap(app, at(app, car + kCarSlice), at(app, at(app, car + kCarChased) + kCarSlice));
+                const u32 size = first > 0 ? u32(gap) : u32(0) - u32(gap);
                 if (i32(size) < kLeadSlices)
                 {
                     led = true;
-                    going = way(wayToChasedAhead);
+                    way(wayToChasedAhead);
                 }
             }
             if (!led)
-                going = way((byte(app, car + kCarAiFlags2) & kAi2GoesFor) != 0 ? wayToChased : wayToLane);
+                way((byte(app, car + kCarAiFlags2) & kAi2GoesFor) != 0 ? wayToChased : wayToLane);
         }
     }
     else if ((byte(app, car + kCarAiFlags2) & kAi2Slowing) != 0)
-        going = way(wayToSliceSlowing);
+        way(wayToSliceSlowing);
     else
     {
-        const bool off = guest::direct<0x40f110, aiplan::boxedIn>(app, ts, car);
-        if (ts.terminate)
-            return false;
+        const bool off = aiplan::boxedIn(app, car);
         if (off)
         {
-            if (below(Float(sizeOf(app->getMemory<float>(car + kCarForwardSpeed))), f64(app, kStuckUnder)))
+            if (below(Float(sizeOf(app->getMemory<float>(car + kCarForwardSpeed))), Float(kStuckUnder)))
                 put(app, car + kCarStuck, at(app, car + kCarStuck) + 1);
-            if (!way((byte(app, car + kCarStuck) & kStuckToSlice) != 0 ? wayToSlice : wayToLane))
-                return false;
+            way((byte(app, car + kCarStuck) & kStuckToSlice) != 0 ? wayToSlice : wayToLane);
             if (i32(at(app, car + kCarStuck)) > kStuckFramesOut)
             {
-                if (!guest::direct<0x429100, racestart::resetCarOf>(app, ts, car))
-                    return false;
+                racestart::resetCarOf(app, car);
                 put(app, car + kCarStuck, 0);
             }
         }
@@ -2337,12 +1597,11 @@ bool wayToGoFor(App* app, ThreadState& ts, u32 car, u32 out)
             const Float speed = f32(app, car + kCarSpeedSize);
             put(app, car + kCarStuck, 0);
             bool lane = true;
-            if (above(speed, f64(app, kUnstuckPast)))
+            if (above(speed, Float(kUnstuckPast)))
                 put(app, car + kCarReverses, 0);
             else if (i32(at(app, car + kCarReverses)) > kReversesOut)
             {
-                if (!guest::direct<0x429100, racestart::resetCarOf>(app, ts, car))
-                    return false;
+                racestart::resetCarOf(app, car);
                 put(app, car + kCarReverses, 0);
                 lane = false;
             }
@@ -2352,81 +1611,64 @@ bool wayToGoFor(App* app, ThreadState& ts, u32 car, u32 out)
                 const i32 mine = i32(at(app, car + kCarLane));
                 if (6 - i32((lanes >> 4) & 0xf) > mine || i32(lanes & 0xf) + 7 < mine)
                 {
-                    if (!way(wayToSlice))
-                        return false;
+                    way(wayToSlice);
                     lane = false;
                 }
             }
             if (lane)
-                going = way(wayToLane);
+                way(wayToLane);
         }
     }
-    if (!going)
-        return false;
-    copy3(app, frame - 0x10, out);
-    return true;
+    copy3(toGo, out);
 }
 
-/* Car eax, the way to [esi]. */
-nfs::u32 wayToGo(App* app, nfs::ThreadState& ts, nfs::Args& args)
+void wayToGoFor(App* app, u32 car, u32 out)
 {
-    return wayThunk<wayToGoFor>(app, ts, args, kWayToGoFrame);
+    host::wayToGoFor(app, car, floatsAt(app, out));
 }
 
 // A car's: the force in its axes (+0x4e0), the step's acceleration (+0x2e8) and spin's change
 // (+0x2f4), both in the world's.
 constexpr u32 kCarAxesForce = 0x4e0, kCarAcceleration = 0x2e8, kCarSpinChange = 0x2f4;
-constexpr u32 kIntegratePushed = 0x10, kIntegrateFrame = 0x58;
 
-/* 0x4e0110 (simd's): the matrix at `matrix` transposed to `to`; false when the game stopped. */
-bool transpose(App* app, ThreadState& ts, u32 matrix, u32 to)
+/* 0x4e0110 (simcameras's): the matrix at `matrix` transposed to `to`. */
+void transpose(App* app, u32 matrix, u32 to)
 {
-    return feCore<0x4e0110, frontend::simd::transpose>(app, ts, matrix, to).has_value();
+    frontend::simcameras::transpose(app, matrix, to);
 }
 
 /* 0x4071a0: the computer's car's step integrated: the force in its axes (+0x4e0) and the push
  * handed on ([kPush], in the road's axes) into the world's (+0x2e8, through the axes transposed in
  * the code's frame), the spin's change (+0x2f4); its speed by a step of the acceleration, damped
  * ([kDamping], the substeps' times over), its spin by a step of the spin's change; each product
- * and sum in the code's order of operands.  What the code leaves in eax -- the substeps damped,
- * or the spin's change's last bits; nullopt when the game stopped. */
-std::optional<u32> integrateStep(App* app, ThreadState& ts, u32 car)
+ * and sum in the code's order of operands. */
+void integrateStep(App* app, u32 car)
 {
-    const GuestFrame frame(ts, kIntegratePushed, kIntegrateFrame);
-    const u32 axes = frame - 0x58, roadAxes = frame - 0x34;
-    if (!transpose(app, ts, car + kCarAxes, axes) || !transpose(app, ts, car + kCarRoadAxes, roadAxes))
-        return std::nullopt;
+    using vertices::vec::floats;
+    float axes[9], roadAxes[9];
+    vertices::vec::transpose(floats(app, car + kCarAxes), axes);
+    vertices::vec::transpose(floats(app, car + kCarRoadAxes), roadAxes);
     const u32 acceleration = car + kCarAcceleration;
     for (u32 i = 0; i < 3; ++i)
     {
-        const auto along = dot(app, ts, car + kCarAxesForce, axes + 0xc * i);
-        if (!along)
-            return std::nullopt;
-        put(app, acceleration + 4 * i, floatBits(float(*along)));
+        const Float along = Float(vertices::vec::dot(floats(app, car + kCarAxesForce), axes + 3 * i));
+        put(app, acceleration + 4 * i, floatBits(float(along)));
     }
     for (u32 i = 0; i < 3; ++i)
     {
-        const auto pushed = dot(app, ts, kPush, roadAxes + 0xc * i);
-        if (!pushed)
-            return std::nullopt;
-        put(app, acceleration + 4 * i, floatBits(float(fp::add(*pushed, f32(app, acceleration + 4 * i)))));
+        const Float pushed = Float(vertices::vec::dot(floats(app, kPush), roadAxes + 3 * i));
+        put(app, acceleration + 4 * i, floatBits(float(fp::add(pushed, f32(app, acceleration + 4 * i)))));
     }
     Float spin[3];
     for (u32 i = 0; i < 3; ++i)
-    {
-        const auto turned = dot(app, ts, car + kCarSpinChange, axes + 0xc * i);
-        if (!turned)
-            return std::nullopt;
-        spin[i] = *turned;
-    }
+        spin[i] = Float(vertices::vec::dot(floats(app, car + kCarSpinChange), axes + 3 * i));
     const Float step = f32(app, kStep);
     const Float a0 = fp::mul(f32(app, acceleration), step), a1 = fp::mul(f32(app, acceleration + 4), step),
                 a2 = fp::mul(step, f32(app, acceleration + 8));
     const u32 spinChange = car + kCarSpinChange;
     put(app, spinChange, floatBits(float(spin[0])));
     put(app, spinChange + 4, floatBits(float(spin[1])));
-    u32 left = floatBits(float(spin[2]));
-    put(app, spinChange + 8, left);
+    put(app, spinChange + 8, floatBits(float(spin[2])));
     const u32 speed = car + kCarSpeed;
     const float vx = float(fp::add(a0, f32(app, speed))), vy = float(fp::add(a1, f32(app, speed + 4))),
                 vz = float(fp::add(a2, f32(app, speed + 8)));
@@ -2437,7 +1679,7 @@ std::optional<u32> integrateStep(App* app, ThreadState& ts, u32 car)
     if ((at(app, kDamping) & 0x7fffffff) != 0)
     {
         const Float damping = f32(app, kDamping);
-        for (left = 0; i32(left) < i32(at(app, kSubsteps)); ++left)
+        for (i32 substep = 0; substep < i32(at(app, kSubsteps)); ++substep)
         {
             const float x = float(fp::mul(f32(app, speed), damping)), y = float(fp::mul(f32(app, speed + 4), damping)),
                         z = float(fp::mul(damping, f32(app, speed + 8)));
@@ -2454,14 +1696,6 @@ std::optional<u32> integrateStep(App* app, ThreadState& ts, u32 car)
     put(app, spinning + 4, floatBits(sy));
     put(app, spinning + 8, floatBits(sz));
     put(app, spinning, floatBits(sx));
-    return left;
-}
-
-/* Car eax. */
-nfs::u32 integrate(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return integrateStep(app, ts, car); });
-    return args.eax;
 }
 
 /* The size of a float the code's other way: fldz; fcomp; ja -- the value itself where 0 is at
@@ -2497,9 +1731,14 @@ constexpr u32 kCarGrip = 0xb8, kCarAcross = 0x4ec, kCarSpinInAxes = 0x4f8, kCarY
 // between these forward (doubles: 5 and -10), the skid's share of the speed, the yaw past which
 // it skids more and the across's cut (doubles).
 constexpr i32 kCoastUprightBits = 0x3f666666;
-constexpr u32 kCoastGrip = 0x536304, kCoastSlippery = 0x53630c, kCoastGripping = 0x536314,
-                kCoastAcross = 0x53631c, kCoastHalf = 0x536324, kCoastHalvedUnder = 0x53632c,
-                kCoastHalvedOver = 0x536334, kCoastSkidShare = 0x53633c, kCoastYawSkid = 0x536344;
+constexpr u32 kCoastSlippery = 0x53630c, kCoastGripping = 0x536314;
+constexpr double kCoastGrip = 22.3515;  // [0x536304]
+constexpr double kCoastAcross = 0.85;  // [0x53631c]
+constexpr double kCoastHalf = 0.5;  // [0x536324]
+constexpr double kCoastHalvedUnder = 5.0;  // [0x53632c]
+constexpr double kCoastHalvedOver = -10.0;  // [0x536334]
+constexpr double kCoastSkidShare = 0.1;  // [0x53633c]
+constexpr double kCoastYawSkid = 0.2;  // [0x536344]
 
 /* 0x407380: a finished car coasts (while racing and upright: [+0x10c] at least 0.9): its pedals,
  * steering and skid let go, the brake on, its forward speed damped (0.95, 0.98 with grip past
@@ -2515,22 +1754,22 @@ bool coast(App* app, u32 car)
     for (const u32 field : {kCarThrottle, kCarShifting, kCarClutch})
         putByte(app, car + field, 0);
     putByte(app, car + kCarBrake, 0xff);
-    const bool slippery = below(f32(app, car + kCarGrip), f64(app, kCoastGrip));
+    const bool slippery = below(f32(app, car + kCarGrip), Float(kCoastGrip));
     put(app, car + kCarForwardSpeed,
         floatBits(float(fp::mul(f32(app, car + kCarForwardSpeed), f64(app, slippery ? kCoastSlippery : kCoastGripping)))));
-    const Float across = fp::mul(f32(app, car + kCarAcross), f64(app, kCoastAcross));
-    const Float yaw = fp::mul(f32(app, car + kCarYaw), f64(app, kCoastHalf));
+    const Float across = fp::mul(f32(app, car + kCarAcross), Float(kCoastAcross));
+    const Float yaw = fp::mul(f32(app, car + kCarYaw), Float(kCoastHalf));
     const Float forward = f32(app, car + kCarForwardSpeed);
     put(app, car + kCarAcross, floatBits(float(across)));
     put(app, car + kCarYaw, floatBits(float(yaw)));
-    const bool halved = below(forward, f64(app, kCoastHalvedUnder)) && above(forward, f64(app, kCoastHalvedOver));
+    const bool halved = below(forward, Float(kCoastHalvedUnder)) && above(forward, Float(kCoastHalvedOver));
     if (halved)
-        put(app, car + kCarForwardSpeed, floatBits(float(fp::mul(forward, f64(app, kCoastHalf)))));
+        put(app, car + kCarForwardSpeed, floatBits(float(fp::mul(forward, Float(kCoastHalf)))));
     else
         put(app, car + kCarSkidAhead,
             floatBits(float(fp::mul(Float(sizeBelow(app->getMemory<float>(car + kCarForwardSpeed))),
-                                    f64(app, kCoastSkidShare)))));
-    if (above(Float(sizeBelow(app->getMemory<float>(car + kCarYaw))), f64(app, kCoastYawSkid)))
+                                    Float(kCoastSkidShare)))));
+    if (above(Float(sizeBelow(app->getMemory<float>(car + kCarYaw))), Float(kCoastYawSkid)))
         put(app, car + kCarSkidAhead,
             floatBits(float(fp::add(f32(app, car + kCarSkidAhead), Float(sizeBelow(app->getMemory<float>(car + kCarYaw)))))));
     const float acrossSize = sizeBelow(app->getMemory<float>(car + kCarAcross));
@@ -2538,22 +1777,11 @@ bool coast(App* app, u32 car)
     {
         put(app, car + kCarSkid, floatBits(acrossSize));
         put(app, car + kCarSkidAhead, floatBits(acrossSize));
-        put(app, car + kCarAcross, floatBits(float(fp::mul(f32(app, car + kCarAcross), f64(app, kCoastYawSkid)))));
+        put(app, car + kCarAcross, floatBits(float(fp::mul(f32(app, car + kCarAcross), Float(kCoastYawSkid)))));
     }
     transformInto(app, car + kCarAcross, car + kCarAxes, car + kCarSpeed);
     transformInto(app, car + kCarSpinInAxes, car + kCarAxes, car + kCarSpin);
     return true;
-}
-
-/* Car eax; eax left 0x18 past its speed in its axes where it coasted, as the code's products
- * leave it. */
-nfs::u32 coastAfterFinish(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const u32 car = args.eax;
-    if (coast(app, car))
-        args.eax = car + kCarAcross + 0x18;
-    ts.sp += 4;
-    return args.eax;
 }
 
 /* The clamps the steering's code inlines (fst; fcomp; jbe and the like): the x87's value at most
@@ -2591,21 +1819,12 @@ constexpr u32 kSkidAcross = 0x56ebd0, kLaneGain = 0x56ebd4, kLaneLimit = 0x56ebd
 // 0.0015), the speed past which the turn drags (a double, 44.7), the racer's drag over its
 // performance's (a double), the skid's share (a double).  A car's pull's share (+0x7bc), its
 // performance's drag (+0x248).
-constexpr u32 kHalf = 0x53634c, kGainGrowth = 0x536354, kDragSpeed = 0x53635c, kRacerDrag = 0x536364,
-                kSkidShare = 0x53636c;
+constexpr double kHalf = 0.5;  // [0x53634c]
+constexpr float kGainGrowth = 0.0015f;  // [0x536354]
+constexpr double kDragSpeed = 44.703;  // [0x53635c]
+constexpr double kRacerDrag = 3.45;  // [0x536364]
+constexpr double kSkidShare = 0.15;  // [0x53636c]
 constexpr u32 kCarPullShare = 0x7bc, kPerformanceDrag = 0x248;
-constexpr u32 kSteerPushed = 0x18, kSteerOnRoadFrame = 0xfc;
-
-/* A core of this file called as the code calls it: at its depth, the return address's slot below
- * esp (a callee of it is handed an address in its frame). */
-template <class Core>
-auto atDepth(ThreadState& ts, Core&& core)
-{
-    ts.sp -= 4;
-    auto result = core();
-    ts.sp += 4;
-    return result;
-}
 
 /* 0x4076b0: the computer's car steered on the road.  The yaw it wants: its heading's error
  * (aiHeading's, [kHeadingError]) by a gain, cut to a limit, plus its lane's error ([+0x7b8]
@@ -2617,15 +1836,12 @@ auto atDepth(ThreadState& ts, Core&& core)
  * speed past 44.7: the push by the speed's half, its performance's +0x248 for a racer), by the way
  * it goes; a skid past 7 across.  The push to [kPush] (in the road's axes), the forces in its own
  * axes cleared.  Each product and sum in the code's order of operands, a float where it stores
- * one.  The spin's change's bits (what the code leaves in eax); nullopt when the game stopped. */
-std::optional<u32> steerOn(App* app, ThreadState& ts, u32 car)
+ * one. */
+void steerOn(App* app, u32 car)
 {
-    const GuestFrame frame(ts, kSteerPushed, kSteerOnRoadFrame);
     const i32 way = againstRace(app, car) ? -1 : 1;
-    const auto sideways = atDepth(ts, [&] { return sidewaysSpeed(app, ts, car); });
-    if (!sideways)
-        return std::nullopt;
-    const float across = float(sideways->product);
+    const Float sideways = sidewaysSpeed(app, car);
+    const float across = float(sideways);
     const float one = 1.0f;
 
     // The yaw wanted: the heading's, cut.
@@ -2639,7 +1855,7 @@ std::optional<u32> steerOn(App* app, ThreadState& ts, u32 car)
                           f32(app, kLaneGain)),
                   laneLimit),
         laneLimit);
-    const float grip = float(fp::mul(f32(app, car + kCarGrip), f64(app, kHalf)));
+    const float grip = float(fp::mul(f32(app, car + kCarGrip), Float(kHalf)));
     lane = atLeastNegated(atMostF(lane, grip), grip);
     // Both cut further by the speed where it is slow.
     if (below(f32(app, car + kCarSpeedSize), f32(app, kSlowTurn)))
@@ -2657,7 +1873,7 @@ std::optional<u32> steerOn(App* app, ThreadState& ts, u32 car)
 
     // The push's gains (its limit, the across's; its gain, the along's) by its forward speed by
     // 0.0015 plus 1, scaled by its pull's share where that is past 1.
-    const Float growth = fp::add(fp::mul(f32(app, car + kCarForwardSpeed), f32(app, kGainGrowth)), Float(1.0));
+    const Float growth = fp::add(fp::mul(f32(app, car + kCarForwardSpeed), Float(kGainGrowth)), Float(1.0));
     float pushLimit = float(fp::mul(f32(app, kPushAcrossGain), growth));
     float pushGain = float(fp::mul(growth, f32(app, kPushAlongGain)));
     const Float share = f32(app, car + kCarPullShare);
@@ -2681,17 +1897,13 @@ std::optional<u32> steerOn(App* app, ThreadState& ts, u32 car)
     Float force;
     if (below(Float(0.0), Float(shortfall)))
     {
-        const auto pull = pullOf(app, ts, car);
-        if (!pull)
-            return std::nullopt;
-        force = *pull;
+        const auto pull = pullOf(app, car);
+        force = pull;
     }
     else
     {
-        const auto brake = brakeOf(app, ts, car, shortfall);
-        if (!brake)
-            return std::nullopt;
-        force = -Float(*brake);
+        const auto brake = brakeOf(app, car, shortfall);
+        force = -Float(brake);
     }
     float along = float(force);
     const bool braking = above(Float(0.0), Float(along));
@@ -2699,10 +1911,10 @@ std::optional<u32> steerOn(App* app, ThreadState& ts, u32 car)
     // doubles), its sign by the way the push goes; for a racer its performance's own.
     const Float forward = f32(app, car + kCarForwardSpeed);
     if (above(forward, Float(sizeBelow(floatAt(app, car + kCarAcross)))) && below(Float(0.0), Float(along))
-        && above(forward, f64(app, kDragSpeed)))
+        && above(forward, Float(kDragSpeed)))
     {
         const auto overHalf = [&] {
-            const Float half = fp::mul(Float(double(floatAt(app, car + kCarForwardSpeed))), f64(app, kHalf));
+            const Float half = fp::mul(Float(double(floatAt(app, car + kCarForwardSpeed))), Float(kHalf));
             return fp::div(Float(acrossPush), belowOrEqual(Float(0.0), half) ? half : -half);
         };
         const Float drag = above(Float(0.0), overHalf()) ? -overHalf() : overHalf();
@@ -2711,7 +1923,7 @@ std::optional<u32> steerOn(App* app, ThreadState& ts, u32 car)
         {
             const u32 performance = at(app, car + kCarPerformance);
             if ((at(app, performance + kPerformanceDrag) & 0x7fffffff) != 0)
-                dragF = float(fp::div(f64(app, kRacerDrag), f32(app, performance + kPerformanceDrag)));
+                dragF = float(fp::div(Float(kRacerDrag), f32(app, performance + kPerformanceDrag)));
         }
         along = float(fp::sub(Float(along), Float(dragF)));
     }
@@ -2724,8 +1936,8 @@ std::optional<u32> steerOn(App* app, ThreadState& ts, u32 car)
     const Float past = fp::sub(Float(sizeOf(across)), f32(app, kSkidAcross));
     if (below(Float(0.0), past))
     {
-        put(app, car + kCarSkid, floatBits(float(fp::mul(past, f64(app, kSkidShare)))));
-        put(app, car + kCarSkidAhead, braking ? floatBits(float(fp::mul(past, f64(app, kHalf)))) : 0);
+        put(app, car + kCarSkid, floatBits(float(fp::mul(past, Float(kSkidShare)))));
+        put(app, car + kCarSkidAhead, braking ? floatBits(float(fp::mul(past, Float(kHalf)))) : 0);
     }
     else
     {
@@ -2743,16 +1955,7 @@ std::optional<u32> steerOn(App* app, ThreadState& ts, u32 car)
     put(app, car + kCarSpinChange + 8, 0);
     put(app, kPush, floatBits(pushAcross));
     put(app, kPushZ, floatBits(pushAlong));
-    return floatBits(turn);
 }
-
-/* Car eax. */
-nfs::u32 steerOnRoad(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return steerOn(app, ts, car); });
-    return args.eax;
-}
-
 // The backwards steering's tuning (setDrivingConstants): the side's limit, the across's limit and
 // gain, the heading's gain and limit, the yaw's limit and gain, the side's and the heading's
 // shares of the grip.  The error's turn's scale and the speed wanted's cap (doubles; the cap
@@ -2760,7 +1963,8 @@ nfs::u32 steerOnRoad(App* app, nfs::ThreadState& ts, nfs::Args& args)
 constexpr u32 kBackSideLimit = 0x56ec04, kBackAcrossLimit = 0x56ec08, kBackAcrossGain = 0x56ec0c,
                 kBackHeadingGain = 0x56ec10, kBackHeadingLimit = 0x56ec14, kBackYawLimit = 0x56ec18,
                 kBackYawGain = 0x56ec1c, kBackSideGrip = 0x56ec24, kBackHeadingGrip = 0x56ec28;
-constexpr u32 kBackTurnScale = 0x536374, kBackSpeedCap = 0x53637c;
+constexpr double kBackTurnScale = 6.283184714;  // [0x536374]
+constexpr double kBackSpeedCap = 16.4109;  // [0x53637c]
 constexpr std::uint64_t kBackSpeedCapBits = 0x40306930be0ded29ull;
 
 /* 0x407c30: the computer's car steered backwards (reversing, or moving backwards): its heading's
@@ -2768,9 +1972,8 @@ constexpr std::uint64_t kBackSpeedCapBits = 0x40306930be0ded29ull;
  * cut to a limit and its grip; the yaw's (+0x2f8) and the across's (+0x4e0) errors by gains and
  * limits; along, its pull or brake by the speed wanted (its size, 16.41 at most) against its
  * forward speed -- reversing, against the speed wanted backwards, negated.  The push and the
- * spin's other parts cleared.  The spin's change's bits (what the code leaves in eax); nullopt
- * when the game stopped. */
-std::optional<u32> steerBack(App* app, ThreadState& ts, u32 car)
+ * spin's other parts cleared. */
+void steerBack(App* app, u32 car)
 {
     // The heading's yaw, cut to a share of the grip.
     const float headingLimit = floatAt(app, kBackHeadingLimit);
@@ -2781,8 +1984,8 @@ std::optional<u32> steerBack(App* app, ThreadState& ts, u32 car)
     // The side: the sine of the error's turn (by one more where it is under 0) by the forward
     // speed, cut to a limit and a share of the grip.
     const Float error = Float(double(floatAt(app, kHeadingError)));
-    const Float sine = above(Float(0.0), error) ? -fp::sin(fp::mul(fp::add(Float(1.0), error), f64(app, kBackTurnScale)))
-                                                : fp::sin(fp::mul(error, f64(app, kBackTurnScale)));
+    const Float sine = above(Float(0.0), error) ? -fp::sin(fp::mul(fp::add(Float(1.0), error), Float(kBackTurnScale)))
+                                                : fp::sin(fp::mul(error, Float(kBackTurnScale)));
     const float sideLimit = floatAt(app, kBackSideLimit);
     float side = atLeastNegated(atMostF(float(fp::mul(sine, f32(app, car + kCarForwardSpeed))), sideLimit), sideLimit);
     const float sideGrip = sizeOf(float(fp::mul(f32(app, car + kCarGrip), f32(app, kBackSideGrip))));
@@ -2799,7 +2002,7 @@ std::optional<u32> steerBack(App* app, ThreadState& ts, u32 car)
     // Along: the speed wanted's size, 16.41 at most.
     const float wanted = sizeOf(floatAt(app, car + kCarSpeedWanted));
     double target = double(wanted);
-    if (above(Float(wanted), f64(app, kBackSpeedCap)))
+    if (above(Float(wanted), Float(kBackSpeedCap)))
         std::memcpy(&target, &kBackSpeedCapBits, sizeof target);
     const float targetF = float(target);
     float force;
@@ -2809,17 +2012,13 @@ std::optional<u32> steerBack(App* app, ThreadState& ts, u32 car)
         Float along;
         if (below(Float(1.0), shortfall))
         {
-            const auto pull = pullOf(app, ts, car);
-            if (!pull)
-                return std::nullopt;
-            along = *pull;
+            const auto pull = pullOf(app, car);
+            along = pull;
         }
         else
         {
-            const auto brake = brakeOf(app, ts, car, float(shortfall));
-            if (!brake)
-                return std::nullopt;
-            along = -Float(*brake);
+            const auto brake = brakeOf(app, car, float(shortfall));
+            along = -Float(brake);
         }
         force = float(along);
     }
@@ -2828,17 +2027,13 @@ std::optional<u32> steerBack(App* app, ThreadState& ts, u32 car)
         Float along;
         if (below(-Float(targetF), f32(app, car + kCarForwardSpeed)))
         {
-            const auto pull = pullOf(app, ts, car);
-            if (!pull)
-                return std::nullopt;
-            along = *pull;
+            const auto pull = pullOf(app, car);
+            along = pull;
         }
         else
         {
-            const auto brake = brakeOf(app, ts, car, 0.0f);
-            if (!brake)
-                return std::nullopt;
-            along = -Float(*brake);
+            const auto brake = brakeOf(app, car, 0.0f);
+            along = -Float(brake);
         }
         // Its sign bit flipped, as the code does.
         force = -float(along);
@@ -2852,16 +2047,7 @@ std::optional<u32> steerBack(App* app, ThreadState& ts, u32 car)
     put(app, car + kCarAxesForce + 8, floatBits(force));
     put(app, kPushZ, 0);
     put(app, car + kCarSpinChange + 4, floatBits(turn));
-    return floatBits(turn);
 }
-
-/* Car eax. */
-nfs::u32 steerReversing(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return steerBack(app, ts, car); });
-    return args.eax;
-}
-
 // The off-road steering's tuning (setDrivingConstants): the side's limit, the across's limit and
 // gain, the heading's gain and limit, the yaw's limit and gain, the side's and the heading's shares
 // of the grip.  The game's constants (doubles): the heading by 10 (and the push along's share
@@ -2872,8 +2058,11 @@ nfs::u32 steerReversing(App* app, nfs::ThreadState& ts, nfs::Args& args)
 constexpr u32 kOffSideLimit = 0x56ec30, kOffAcrossLimit = 0x56ec34, kOffAcrossGain = 0x56ec38,
                 kOffHeadingGain = 0x56ec3c, kOffHeadingLimit = 0x56ec40, kOffYawLimit = 0x56ec44,
                 kOffYawGain = 0x56ec48, kOffSideGrip = 0x56ec50, kOffHeadingGrip = 0x56ec54;
-constexpr u32 kOffByTen = 0x536384, kOffHalf = 0x53638c, kOffQuarterSteps = 0x536394, kOffSlideMany = 0x53639c,
-                kOffSlideTurn = 0x5363a4;
+constexpr double kOffByTen = 10.0;  // [0x536384]
+constexpr double kOffHalf = 0.5;  // [0x53638c]
+constexpr double kOffQuarterSteps = 0.25;  // [0x536394]
+constexpr double kOffSlideMany = 1.1;  // [0x53639c]
+constexpr double kOffSlideTurn = 50.0;  // [0x5363a4]
 constexpr u32 kPerformancePullFirst = 0x2ec, kCarSurface = 0x18c, kCarTrackKind = 0x160;
 constexpr i32 kKickBefore = 0x14;
 constexpr u32 kSkidKickBits = 0x41200000;
@@ -2891,9 +2080,8 @@ bool equalOrUnordered(const Float& a, const Float& b)
  * across's errors by gains and limits; along, its pull (and where [+0x200] 8 asks at the first 20
  * of the race with the pull at its table's first, a random kick now and then for its player) or
  * its brake; a skid past 7 across -- on a slippery surface (its grip under 1 against the frame's
- * quarter steps) and where 0x404610 lets it, the push slipping (by 10 and 50 in a race of many).
- * The spin's change's bits (what the code leaves in eax); nullopt when the game stopped. */
-std::optional<u32> steerOff(App* app, ThreadState& ts, u32 car)
+ * quarter steps) and where 0x404610 lets it, the push slipping (by 10 and 50 in a race of many). */
+void steerOff(App* app, u32 car)
 {
     const float scale = 1.0f;
     put(app, kDamping, floatBits(1.0f));
@@ -2902,7 +2090,7 @@ std::optional<u32> steerOff(App* app, ThreadState& ts, u32 car)
     const float headingLimit = floatAt(app, kOffHeadingLimit);
     const float yaw = atLeastNegated(
         atMostX87(fp::mul(-f32(app, kHeadingError), f32(app, kOffHeadingGain)), headingLimit), headingLimit);
-    const float byTen = float(fp::mul(Float(yaw), f64(app, kOffByTen)));
+    const float byTen = float(fp::mul(Float(yaw), Float(kOffByTen)));
     const float headingGrip = sizeOf(float(fp::mul(f32(app, car + kCarGrip), f32(app, kOffHeadingGrip))));
     const float heading = atLeastNegated(atMostF(yaw, headingGrip), headingGrip);
     const float sideLimit = floatAt(app, kOffSideLimit);
@@ -2914,7 +2102,7 @@ std::optional<u32> steerOff(App* app, ThreadState& ts, u32 car)
     const float yawLimit = floatAt(app, kOffYawLimit);
     float turn = atLeastNegated(
         atMostX87(fp::mul(fp::mul(-fp::sub(f32(app, car + kCarYaw), Float(heading)), f32(app, kOffYawGain)),
-                          f64(app, kOffHalf)),
+                          Float(kOffHalf)),
                   yawLimit),
         yawLimit);
     const float acrossLimit = floatAt(app, kOffAcrossLimit);
@@ -2927,10 +2115,8 @@ std::optional<u32> steerOff(App* app, ThreadState& ts, u32 car)
     bool kicked = false;
     if (below(Float(1.0), shortfall))
     {
-        const auto pull = pullOf(app, ts, car);
-        if (!pull)
-            return std::nullopt;
-        force = float(*pull);
+        const auto pull = pullOf(app, car);
+        force = float(pull);
         if ((byte(app, car + kCarKind) & kKindHarder) != 0 && i32(at(app, car + kCarEight)) < kKickBefore
             && equalOrUnordered(Float(force), f32(app, at(app, car + kCarPerformance) + kPerformancePullFirst)))
         {
@@ -2941,7 +2127,7 @@ std::optional<u32> steerOff(App* app, ThreadState& ts, u32 car)
             const u32 twice = ((product & 0xffff00) >> 8) * 2;
             if (((twice * 8 - twice) >> 16) == at(app, car + kCarPlayer))
             {
-                const Float half = f64(app, kOffHalf);
+                const Float half = Float(kOffHalf);
                 const Float pushed = fp::add(Float(acrossForce), half);
                 acrossForce = float(pushed);
                 turn = float(fp::add(fp::mul(half, pushed), Float(turn)));
@@ -2951,16 +2137,14 @@ std::optional<u32> steerOff(App* app, ThreadState& ts, u32 car)
     }
     else
     {
-        const auto brake = brakeOf(app, ts, car, float(shortfall));
-        if (!brake)
-            return std::nullopt;
-        force = float(-Float(*brake));
+        const auto brake = brakeOf(app, car, float(shortfall));
+        force = float(-Float(brake));
     }
     // By the scale (1), and the turn by a half where that is under the scale.
     force = float(fp::mul(Float(force), Float(scale)));
     acrossForce = float(fp::mul(Float(acrossForce), Float(scale)));
     double share = double(scale);
-    if (above(f64(app, kOffHalf), Float(double(scale))))
+    if (above(Float(kOffHalf), Float(double(scale))))
         share = 0.5;
     turn = float(fp::mul(Float(turn), Float(share)));
     // A skid past 7 across; slipping on a slippery surface.
@@ -2974,21 +2158,19 @@ std::optional<u32> steerOff(App* app, ThreadState& ts, u32 car)
             app, kSurfaceGrips + at(app, car + kCarSurface) * kSurfaceRow + at(app, car + kCarTrackKind) * 4)));
         if (above(Float(1.0), grip))
         {
-            const Float steps = fp::mul(Float((i32(at(app, kRaceFrame)) >> 2) & 7), f64(app, kOffQuarterSteps));
+            const Float steps = fp::mul(Float((i32(at(app, kRaceFrame)) >> 2) & 7), Float(kOffQuarterSteps));
             if (above(steps, grip) && (byte(app, car + kCarKind) & kKindHarder) != 0)
             {
-                const u32 kind = guest::direct<0x404610, airace::classRuleOf>(app, ts, car);
-                if (ts.terminate)
-                    return std::nullopt;
+                const u32 kind = airace::classRuleOf(app, car);
                 const u8 frame = byte(app, kRaceFrame);
                 const bool slide = kind == 1 ? (frame & 0x20) != 0 : kind != 0 ? (frame & 0x60) == 0 : true;
                 if (slide)
                 {
                     const bool many = gameSettings(app).seriesRace == 1;
-                    const Float across = many ? fp::mul(Float(acrossForce), f64(app, kOffSlideMany))
-                                              : fp::mul(Float(acrossForce), f64(app, kOffByTen));
-                    const Float turned = many ? fp::mul(f64(app, kOffSlideMany), Float(turn))
-                                              : fp::mul(Float(turn), f64(app, kOffSlideTurn));
+                    const Float across = many ? fp::mul(Float(acrossForce), Float(kOffSlideMany))
+                                              : fp::mul(Float(acrossForce), Float(kOffByTen));
+                    const Float turned = many ? fp::mul(Float(kOffSlideMany), Float(turn))
+                                              : fp::mul(Float(turn), Float(kOffSlideTurn));
                     acrossForce = float(across);
                     turn = float(turned);
                 }
@@ -3011,38 +2193,26 @@ std::optional<u32> steerOff(App* app, ThreadState& ts, u32 car)
     put(app, car + kCarAxesForce + 8, floatBits(force));
     put(app, kPushZ, 0);
     put(app, car + kCarSpinChange + 4, floatBits(turn));
-    return floatBits(turn);
 }
-
-/* Car eax. */
-nfs::u32 steerOffRoad(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return steerOff(app, ts, car); });
-    return args.eax;
-}
-
 // A car's: its +8, its axes (+0xc0, nine floats), +0x204 and +0x208, its track's place (+0xc,
 // 0x78 bytes).
 constexpr u32 kCarTrackPlace = 0xc, kCar204 = 0x204, kCar208 = 0x208;
 constexpr u32 kTrackPlaceBytes = 0x78;
 
-/* 0x4e070c: `bytes` at `to` zeroed.  False when the game stopped. */
-bool fillZero(App* app, ThreadState& ts, u32 to, u32 bytes)
+/* 0x4e070c: `bytes` at `to` zeroed. */
+void fillZero(App* app, u32 to, u32 bytes)
 {
-    guest::direct<0x4e070c, ea::clearBytes>(app, ts, to, bytes);
-    return !ts.terminate;
+    ea::clearBytes(app, to, bytes);
 }
 
 /* 0x408520: car rides with the car it follows ([+0x624], read again for each, as the code does):
  * its place, axes, spin, speed and +0x204/+0x208 copied, its track's place cleared and found anew
- * at the other's slice (0x41e940), its +8 and its brake the other's.  What the code leaves in eax
- * (the followed car with its brake's byte in al, or car where none); nullopt when the game
- * stopped. */
-std::optional<u32> rideWith(App* app, ThreadState& ts, u32 car)
+ * at the other's slice (0x41e940), its +8 and its brake the other's. */
+void rideWith(App* app, u32 car)
 {
     const auto followed = [&] { return at(app, car + kCarChased); };
     if (followed() == 0)
-        return car;
+        return;
     copy3(app, followed() + kCarPlace, car + kCarPlace);
     for (u32 i = 0; i < 9 * 4; i += 4)
         put(app, car + kCarAxes + i, at(app, followed() + kCarAxes + i));
@@ -3050,34 +2220,20 @@ std::optional<u32> rideWith(App* app, ThreadState& ts, u32 car)
     copy3(app, followed() + kCarSpeed, car + kCarSpeed);
     put(app, car + kCar204, at(app, followed() + kCar204));
     put(app, car + kCar208, at(app, followed() + kCar208));
-    if (!fillZero(app, ts, car + kCarTrackPlace, kTrackPlaceBytes))
-        return std::nullopt;
+    fillZero(app, car + kCarTrackPlace, kTrackPlaceBytes);
     put(app, car + kCarSlice, at(app, followed() + kCarSlice));
     put(app, car + kCarEight, at(app, followed() + kCarEight));
-    guest::direct<0x41e940, trackdata::resetPlace>(app, ts, at(app, car + kCarSlice), car + kCarTrackPlace);
-    if (ts.terminate)
-        return std::nullopt;
-    const u32 other = followed();
-    putByte(app, car + kCarBrake, byte(app, other + kCarBrake));
-    return (other & 0xffffff00) | byte(app, other + kCarBrake);
-}
-
-/* Car eax. */
-nfs::u32 rideWithTarget(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return rideWith(app, ts, car); });
-    return args.eax;
+    trackdata::resetPlace(app, at(app, car + kCarSlice), car + kCarTrackPlace);
+    putByte(app, car + kCarBrake, byte(app, followed() + kCarBrake));
 }
 
 /* 0x408870: the lane's offset car eases to ([+0x7c8]) a step toward the one it wants ([+0x7b4]),
- * no further.  The sum's compare is of the x87's value, not of the float stored.  What the code
- * leaves in eax: the offset wanted's bits where it went past, else the last compare's status word
- * in the car's low word. */
-u32 easeLaneBy(App* app, u32 car, float step)
+ * no further.  The sum's compare is of the x87's value, not of the float stored. */
+void easeLaneBy(App* app, u32 car, float step)
 {
     const Float eased = f32(app, car + kCarEasedOffset), wanted = f32(app, car + kCarLaneWanted);
     if (eased == wanted || eased != eased || wanted != wanted)
-        return statusInto(car, eased, wanted);
+        return;
     const bool up = below(eased, wanted);
     const Float moved = up ? fp::add(eased, Float(step)) : fp::sub(eased, Float(step));
     put(app, car + kCarEasedOffset, floatBits(float(moved)));
@@ -3085,17 +2241,7 @@ u32 easeLaneBy(App* app, u32 car, float step)
     if (up ? above(moved, limit) : below(moved, limit))
     {
         put(app, car + kCarEasedOffset, at(app, car + kCarLaneWanted));
-        return at(app, car + kCarLaneWanted);
     }
-    return statusInto(car, moved, limit);
-}
-
-/* Car eax, the step on the stack (ret 4). */
-nfs::u32 easeLane(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = easeLaneBy(app, args.eax, app->getMemory<float>(ts.sp + 4));
-    ts.sp += 8;
-    return args.eax;
 }
 
 // The step's: a car's turn skipped (0x4be1a0, its kind 0x20 and the car's first word), the step's
@@ -3106,8 +2252,8 @@ nfs::u32 easeLane(App* app, nfs::ThreadState& ts, nfs::Args& args)
 constexpr u32 kTurnKind = 0x20, kStepBits = 0x3d000000;
 constexpr u32 kCarHeldStill = 0x8a, kCarStepAcceleration = 0x2e4, kCarGhost = 0x88;
 constexpr u8 kAiOffRoad = 4, kAiRidesWith = 0x80;
-constexpr u32 kHeldUpright = 0x5363d4, kRevsDown = 0x1f4;
-constexpr u32 kStepPushed = 0x18, kStepFrame = 4;
+constexpr u32 kRevsDown = 0x1f4;
+constexpr double kHeldUpright = 0.9;  // [0x5363d4]
 
 // A car's: how it lies (+0xd0; tipped under 0.3 as a float's bits, compared as an integer as the
 // code does), its other kind's byte (+0x201: 2 keeps it on the road), traffic's time before it
@@ -3118,10 +2264,12 @@ constexpr u32 kStepPushed = 0x18, kStepFrame = 4;
 constexpr u32 kCarLie = 0xd0, kCarKind2 = 0x201, kCarTrafficTime = 0x65c, kSliceLeftWidth = 0x17;
 constexpr i32 kTippedBits = 0x3e99999a;
 constexpr u8 kKind2OnRoad = 2;
-constexpr u32 kOffHeadingShare = 0x5363ac, kOffSlow = 0x5363b4, kOffGrip = 0x5363bc, kOffSliding = 0x5363c4,
-                kBackwardsUnder = 0x5363cc;
+constexpr float kOffHeadingShare = 0.04f;  // [0x5363ac]
+constexpr double kOffSlow = 0.5;  // [0x5363b4]
+constexpr double kOffGrip = 2.5;  // [0x5363bc]
+constexpr float kOffSliding = 0.5f;  // [0x5363c4]
+constexpr double kBackwardsUnder = 13.4109;  // [0x5363cc]
 constexpr float kLaneStep = 0.2f;
-constexpr u32 kPhysicsPushed = 0x14, kPhysicsFrame = 0x10;
 
 /* 0x408600: the computer's car's physics while racing: tipped over ([+0xd0] under 0.3) settled at
  * rest (0x4aa8e7); finished or busted, the coast and its revs; else its lane eased (by 0.2), its
@@ -3129,40 +2277,36 @@ constexpr u32 kPhysicsPushed = 0x14, kPhysicsFrame = 0x10;
  * time ([+0x65c]); then steered backwards (reversing, or going backwards), off the road (past the
  * road's edges, the heading's error past 0.04 of the surface's grip, slower than 0.5, before its
  * time, or sliding where its grip is past 2.5), backwards again under 13.41 where [+0x201] 2 or
- * on the road, on the road else -- and the step integrated.  `noGear` the caller's ebx, the
- * engine's gear where none comes nearer.  Its cores are called at the code's depth (their frames'
- * addresses handed on).  What the code leaves in eax; nullopt when the game stopped. */
-std::optional<u32> runPhysics(App* app, ThreadState& ts, u32 car, u32 noGear)
+ * on the road, on the road else -- and the step integrated.  `noGear` the engine's gear where none comes
+ * nearer. */
+void runPhysics(App* app, u32 car, u32 noGear)
 {
-    const GuestFrame frame(ts, kPhysicsPushed, kPhysicsFrame);
     if (half(app, car + kCarStage) != 0)
-        return car;
+        return;
     if (i32(at(app, car + kCarLie)) < kTippedBits)
-        return guest::direct<0x4aa8e7, handling::settleCar>(app, ts, car);
+    {
+        handling::settleCar(app, car);
+        return;
+    }
     if (racerOut(app, car))
     {
         coast(app, car);
-        return atDepth(ts, [&] { return runEngine(app, ts, car, noGear); });
+        runEngine(app, car, noGear);
+        return;
     }
     easeLaneBy(app, car, kLaneStep);
-    if (!atDepth(ts, [&] { return runEngine(app, ts, car, noGear); }))
-        return std::nullopt;
+    runEngine(app, car, noGear);
     reverseCheckFor(app, car);
-    if (!feCore<0x4070c0, frontend::sima::headingError>(app, ts, car))
-        return std::nullopt;
+    frontend::simopponents::headingError(app, car);
     if (i32(at(app, kRaceFrame)) < i32(at(app, car + kCarTrafficTime)) && (byte(app, car + kCarKind) & kKindTraffic) != 0)
         put(app, car + kCarSpeedWanted, 0);
     const float grip = floatAt(
         app, kSurfaceGrips + at(app, car + kCarSurface) * kSurfaceRow + at(app, car + kCarTrackKind) * 4);
-    const auto steer = [&](std::optional<u32> (*how)(App*, ThreadState&, u32)) {
-        return atDepth(ts, [&] { return how(app, ts, car); }).has_value();
-    };
-    const auto integrated = [&] { return atDepth(ts, [&] { return integrateStep(app, ts, car); }); };
     if (at(app, car + kCarReversing) == 1 || above(Float(0.0), f32(app, car + kCarForwardSpeed)))
     {
-        if (!steer(steerBack))
-            return std::nullopt;
-        return integrated();
+        steerBack(app, car);
+        integrateStep(app, car);
+        return;
     }
     bool offRoad = false;
     if ((byte(app, car + kCarKind2) & kKind2OnRoad) == 0)
@@ -3174,33 +2318,20 @@ std::optional<u32> runPhysics(App* app, ThreadState& ts, u32 car, u32 noGear)
         const u32 left = u32(0) - u32(i32(u32(byte(app, slice + kSliceLeftWidth)) << 15) * i32((lanes >> 4) & 0xf));
         const u32 right = u32(i32(u32(byte(app, slice + kSliceRightWidth)) << 15) * i32(lanes & 0xf));
         if (!above(Float(s32(left)), offset) && !below(Float(s32(right)), offset)
-            && !below(fp::mul(Float(grip), f32(app, kOffHeadingShare)), Float(sizeOf(floatAt(app, kHeadingError))))
-            && !below(f32(app, car + kCarSpeedSize), f64(app, kOffSlow))
+            && !below(fp::mul(Float(grip), Float(kOffHeadingShare)), Float(sizeOf(floatAt(app, kHeadingError))))
+            && !below(f32(app, car + kCarSpeedSize), Float(kOffSlow))
             && i32(at(app, kRaceFrame)) >= i32(at(app, car + kCarTrafficTime)))
-            offRoad = above(f32(app, car + kCarGrip), f64(app, kOffGrip))
-                      && below(fp::mul(f32(app, car + kCarForwardSpeed), f32(app, kOffSliding)),
+            offRoad = above(f32(app, car + kCarGrip), Float(kOffGrip))
+                      && below(fp::mul(f32(app, car + kCarForwardSpeed), Float(kOffSliding)),
                                Float(sizeOf(floatAt(app, car + kCarAcross))));
     }
     if (offRoad)
-    {
-        if (!steer(steerOff))
-            return std::nullopt;
-    }
-    else if (below(f32(app, car + kCarSpeedSize), f64(app, kBackwardsUnder)))
-    {
-        if (!steer(steerBack))
-            return std::nullopt;
-    }
-    else if (!steer(steerOn))
-        return std::nullopt;
-    return integrated();
-}
-
-/* Car eax; ebx the engine's gear where none comes nearer, as the caller's code leaves it. */
-nfs::u32 aiPhysics(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax, noGear = args.ebx] { return runPhysics(app, ts, car, noGear); });
-    return args.eax;
+        steerOff(app, car);
+    else if (below(f32(app, car + kCarSpeedSize), Float(kBackwardsUnder)))
+        steerBack(app, car);
+    else
+        steerOn(app, car);
+    integrateStep(app, car);
 }
 
 /* 0x4088f0: the computer's car's step, each frame: nothing while 0x4be1a0 says so or it is off the
@@ -3209,23 +2340,19 @@ nfs::u32 aiPhysics(App* app, nfs::ThreadState& ts, nfs::Args& args)
  * (0x4aa8e7); before the cars move, its speed and spin 0; racing, its speed and spin in its own
  * axes (dot products with its axes), then it glides as a ghost ([+0x88]), rides with the car it
  * follows ([+0x620] 0x80) or drives (runPhysics, the engine's fallback gear the spin's address's
- * low byte, as the code's ebx has it there).  What the code leaves in eax; nullopt when the game
- * stopped. */
-std::optional<u32> stepCar(App* app, ThreadState& ts, u32 car)
+ * low byte, as the code's ebx has it there). */
+void stepCar(App* app, u32 car)
 {
-    const GuestFrame frame(ts, kStepPushed, kStepFrame);
-    const auto skipped = feCore<0x4be1a0, frontend::simc::offBeat>(app, ts, kTurnKind, at(app, car));
-    if (!skipped)
-        return std::nullopt;
-    if (*skipped != 0)
-        return *skipped;
+    const u32 skipped = frontend::simviews::offBeat(app, kTurnKind, at(app, car));
+    if (skipped != 0)
+        return;
     put(app, kStep, kStepBits);
     put(app, kSubsteps, 1);
     const u8 flags = byte(app, car + kCarAiFlags);
     if ((flags & kAiOffRoad) != 0)
-        return u32(flags) << 8;
+        return;
     // (A compare's status word the code leaves in ax here is overwritten on either way on.)
-    if (byte(app, car + kCarHeldStill) != 0 || below(f32(app, car + kCarUpright), f64(app, kHeldUpright)))
+    if (byte(app, car + kCarHeldStill) != 0 || below(f32(app, car + kCarUpright), Float(kHeldUpright)))
     {
         put(app, car + kCarSlip, 0);
         put(app, car + kCarSkid, 0);
@@ -3236,7 +2363,8 @@ std::optional<u32> stepCar(App* app, ThreadState& ts, u32 car)
         put(app, car + kCarRevs,
             i32(at(app, performance + kPerformanceIdle) + kRevsDown) < i32(revs) ? revs - kRevsDown
                                                                                  : at(app, performance + kPerformanceIdle));
-        return guest::direct<0x4aa8e7, handling::settleCar>(app, ts, car);
+        handling::settleCar(app, car);
+        return;
     }
     const u32 move = at(app, kCarsMove);
     put(app, car + kCarStepAcceleration, 0);
@@ -3244,36 +2372,30 @@ std::optional<u32> stepCar(App* app, ThreadState& ts, u32 car)
     {
         for (const u32 field : {kCarSpeed + 4, kCarSpeed + 8, kCarSpin, kCarSpin + 4, kCarSpin + 8, kCarSpeed})
             put(app, car + field, 0);
-        return 0;
+        return;
     }
     if (half(app, car + kCarStage) != 0)
-        return move;
+        return;
     // Its speed and spin in its axes, each through the three axes in turn.
     u32 to = car + kCarAcross;
     for (const u32 vector : {kCarSpeed, kCarSpin})
         for (u32 axis = 0; axis < 3; ++axis)
         {
-            const auto along = dot(app, ts, car + vector, car + kCarAxes + 0xc * axis);
-            if (!along)
-                return std::nullopt;
-            put(app, to, floatBits(float(*along)));
+            const auto along = dot(app, car + vector, car + kCarAxes + 0xc * axis);
+            put(app, to, floatBits(float(along)));
             to += 4;
         }
-    std::optional<u32> driven;
     if (byte(app, car + kCarGhost) != 0)
-        driven = atDepth(ts, [&] { return glide(app, ts, car); });
-    else if ((byte(app, car + kCarAiFlags) & kAiRidesWith) != 0)
-        driven = atDepth(ts, [&] { return rideWith(app, ts, car); });
-    else
-        driven = atDepth(ts, [&] { return runPhysics(app, ts, car, car + kCarSpin); });
-    return driven;
-}
-
-/* Car eax. */
-nfs::u32 aiStep(App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    asThunk(ts, args, [&, car = args.eax] { return stepCar(app, ts, car); });
-    return args.eax;
+    {
+        glide(app, car);
+        return;
+    }
+    if ((byte(app, car + kCarAiFlags) & kAiRidesWith) != 0)
+    {
+        rideWith(app, car);
+        return;
+    }
+    runPhysics(app, car, car + kCarSpin);
 }
 
 }  // namespace aidrive

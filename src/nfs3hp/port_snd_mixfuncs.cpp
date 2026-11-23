@@ -1,9 +1,10 @@
 #include "port_snd.h"
 #include "port_snd_calls.h"
+#include "port_snd_mixer.h"
 #include "port_snd_stream_calls.h"
-#include "native_frontend_tail.h"
+#include "native_frontend_racetick.h"
 #include "native_mix.h"
-#include "native_watcom.h"
+#include "crt.h"
 
 #include <cstring>
 
@@ -19,23 +20,18 @@
  * most of the resamplers itself; these are the entries the game's code and the
  * library still call through the channels' pointers.
  *
- * Each is here twice, as in port_snd.h: as C++ with arguments and a result,
- * and as the entry the game's code knows (a thunk named as it was).  The
- * records stay where the game has them -- a channel's resampler, a decoder's
- * state, the bit reader -- and are read and written in place, in the order
- * the code has it: the MMX decoders (mix::xaMono, mix::interpolateMono8 ...)
- * run on the same memory.  Only the x87 is the host's: the floats the coded
- * sound is made of are doubles that are stored as floats where the code
- * stores them (the x87 at the 53 bits the port runs it at), and the sums
- * are done in the order its code has them.
+ * Each is C++ with arguments and a result.  The records stay where the game
+ * has them -- a channel's resampler, a decoder's state, the bit reader -- and
+ * are read and written in place, in the order the code has it: the MMX
+ * decoders (mix::xaMonoDecoded, mix::interpolatedMono8With ...) run on the
+ * same memory.  Only the x87 is the host's: the floats the coded sound is made
+ * of are doubles that are stored as floats where the code stores them (the
+ * x87 at the 53 bits the port runs it at), and the sums are done in the order
+ * its code has them.
  *
- * What none of the game's callers reads of the registers is not left: the
- * decoders and set-ups give back eax and leave every other register as the
- * caller had it.  The mixer calls these through its pointers (native_mixer.cpp
- * takes only eax), the library's start-up through callGame; the direct callers
- * of the conversions (0x4e1b6a.. in iSNDconvertsample) use the registers it
- * keeps across them, which the conversions leave as they were (the code pushes
- * all of them). */
+ * The mix (port_snd_mixer.cpp) calls them by the addresses a channel's slots
+ * hold, a channel's start (port_snd_mixsetup.cpp) the set-ups by the
+ * tables'. */
 namespace nfs3hp
 {
 namespace port
@@ -45,17 +41,6 @@ namespace
 {
 
 // What the code calls: EA's sine and cosine, memset, the packet players, the MMX decoders.
-constexpr u32 kSineCosine = 0x4eac60;  // eax angle, edx and ebx where the two go
-constexpr u32 kFill = 0x4e0640;        // memset: eax where, edx the byte, ebx how many
-constexpr u32 kPacketPlayerOf = 0x52d160;
-constexpr u32 kNextPacket = 0x5118fc;          // eax the player, edx where the packet's length goes
-constexpr u32 kPacketFramesPlayed = 0x511998;  // eax the player, edx the frames taken
-constexpr u32 kXaMono = 0x52d1a0;    // mix::xaMono (cdecl: the state)
-constexpr u32 kXaStereo = 0x52d250;  // mix::xaStereo (cdecl: the state)
-constexpr u32 kInterpolateMono8 = 0x5270f0, kInterpolateStereo8 = 0x527170;
-constexpr u32 kInterpolateMono16 = 0x527210, kInterpolateStereo16 = 0x527290;
-constexpr Var<u32> kRefill{0x5678b4};  // what a streamed sound asks its next chunk of
-constexpr Var<u32> kMmxEnd{0x9f6b24};  // the mixer's emms
 
 // The memory as the code reads and writes it.
 uint32_t word(App* app, u32 at) { return load<uint32_t>(app, at); }
@@ -109,11 +94,9 @@ void copyForward(App* app, u32 to, u32 from, uint32_t bytes)
 }
 
 /* memset by the game's fill (0x4e0640): the byte 0, how many. */
-bool clearBytes(App* app, ThreadState& ts, u32 esp, u32 where, uint32_t bytes)
+void clearBytes(App* app, u32 where, uint32_t bytes)
 {
-    ts.sp = esp;
-    guest::direct<kFill, watcom::clib::memset>(app, ts, where, 0u, u32(bytes));
-    return !ts.terminate;
+    crt::memset(app, where, 0u, u32(bytes));
 }
 
 /* Halves written to `at`, moving on: a decoder's output. */
@@ -160,26 +143,6 @@ struct Resampler8Stereo
 };
 static_assert(sizeof(Resampler8Stereo) == 0x20, "a resampler's state");
 
-struct Resampler16Mono
-{
-    uint32_t frame, fraction, step;
-    uint16_t earlierFrame;
-    uint16_t keptFrame;
-    uint8_t hasEarlier;
-    uint8_t hasKept;
-    int8_t leftover;
-};
-
-struct Resampler16Stereo
-{
-    uint32_t frame, fraction, step;
-    uint16_t earlier[2];
-    uint16_t kept[2];
-    uint8_t hasEarlier;
-    uint8_t hasKept;
-    int8_t leftover;
-};
-
 #pragma pack(pop)
 
 // Where each format keeps its flags, for the frames needed.
@@ -187,7 +150,7 @@ struct Flags
 {
     u32 earlier, kept, leftover;
 };
-constexpr Flags kMono8Flags{0xe, 0xf, 0x10}, kStereo8Flags{0x10, 0x11, 0x12}, kStereo16Flags{0x14, 0x15, 0x16};
+constexpr Flags kMono8Flags{0xe, 0xf, 0x10}, kStereo8Flags{0x10, 0x11, 0x12};
 
 // The functions the step selects for each format: frames needed and resampler, down / same / up.
 struct StepFunctions
@@ -196,8 +159,8 @@ struct StepFunctions
     u32 neededDown, neededSame, neededUp;
     u32 down, same, up;
 };
-constexpr StepFunctions kMono8Steps{kMono8Flags, 0x51f930, 0x51f978, 0x51f980, 0x51f9ac, 0x51fa80, 0x51fa8c};
-constexpr StepFunctions kStereo8Steps{kStereo8Flags, 0x51fc80, 0x51fcc8, 0x51fcd0, 0x51fcfc, 0x51fe24, 0x51fe30};
+constexpr StepFunctions kMono8Steps{kMono8Flags, u32(Mix::NeededMono8Down), u32(Mix::NeededMono8Same), u32(Mix::NeededMono8Up), u32(Mix::ResampleMono8Down), u32(Mix::ResampleMono8Same), u32(Mix::ResampleMono8Up)};
+constexpr StepFunctions kStereo8Steps{kStereo8Flags, u32(Mix::NeededStereo8Down), u32(Mix::NeededStereo8Same), u32(Mix::NeededStereo8Up), u32(Mix::ResampleStereo8Down), u32(Mix::ResampleStereo8Same), u32(Mix::ResampleStereo8Up)};
 
 /* The volume as the MMX multiplies by it: the level in the top byte and,
  * as a word, the level times 256. */
@@ -208,9 +171,9 @@ uint32_t volumeLevel(uint32_t v) { return (v << 24) | ((v << 8) & 0xffff); }
 void hookMonoVolume(App* app, u32 state, u32 addSlot, u32 volumeSlot)
 {
     setWord(app, state + 0x10, addSlot);
-    setWord(app, addSlot, 0x51f5dd);
+    setWord(app, addSlot, u32(Mix::Add8Mono));
     setWord(app, state + 0x14, volumeSlot);
-    setWord(app, volumeSlot, 0x51f5a4);
+    setWord(app, volumeSlot, u32(Mix::Levels8Mono));
 }
 
 /* A mono source's volume: left twice, then right twice. */
@@ -225,9 +188,9 @@ void setMonoLevels(App* app, u32 state, uint32_t left, uint32_t right)
 void hookStereoVolume(App* app, u32 state, u32 addSlot, u32 volumeSlot)
 {
     setWord(app, state + 8, addSlot);
-    setWord(app, addSlot, 0x51f6c7);
+    setWord(app, addSlot, u32(Mix::Add8Stereo));
     setWord(app, state + 0xc, volumeSlot);
-    setWord(app, volumeSlot, 0x51f6a4);
+    setWord(app, volumeSlot, u32(Mix::Levels8Stereo));
 }
 
 /* A stereo source's volume: right's level over left's word, twice. */
@@ -239,18 +202,14 @@ void setStereoLevels(App* app, u32 state, uint32_t left, uint32_t right)
 }
 
 /* A pan's two sides from `angle` (64ths of EA's sine table's steps): the sine
- * and cosine of angle >> 6 (0x4eac60 leaves them on the stack), each moved by
- * the rest (angle & 63) towards the other.  The two values; `esp` is the
- * esp at entry (the code pushes three registers and keeps 8 bytes). */
-Result panOffsets(App* app, ThreadState& ts, u32 esp, uint32_t angle, int32_t& first, int32_t& second)
+ * and cosine of angle >> 6 (0x4eac60 leaves them in two words), each moved by
+ * the rest (angle & 63) towards the other.  The two values. */
+int32_t panOffsets(App* app, uint32_t angle, int32_t& first, int32_t& second)
 {
-    const u32 f = esp - 3 * 4 - 8;
     const uint32_t rest = angle & 0x3f;
-    ts.sp = f;
-    guest::direct<0x4eac60, frontend::tail::angleParts>(app, ts, uint32_t(int32_t(angle) >> 6), f, f + 4);
-    if (ts.terminate)
-        return std::nullopt;
-    const int32_t sine = signedWord(app, f), cosine = signedWord(app, f + 4);
+    u32 sineWord = 0, cosineWord = 0;
+    frontend::racetick::host::angleParts(app, uint32_t(int32_t(angle) >> 6), &sineWord, &cosineWord);
+    const int32_t sine = int32_t(sineWord), cosine = int32_t(cosineWord);
     const int32_t step = imul(int32_t(rest), 0x6487e) >> 9;
     first = int32_t(uint32_t(sine) + uint32_t(imul(cosine >> 2, step) >> 0x15));
     second = int32_t(uint32_t(cosine) - uint32_t(imul(step, sine >> 2) >> 0x15));
@@ -259,26 +218,21 @@ Result panOffsets(App* app, ThreadState& ts, u32 esp, uint32_t angle, int32_t& f
 
 /* A voice's place for DirectSound 3D, as three floats at `to`: x, y and z
  * from the angle `angle` around and the elevation (EA's sine table's
- * elevation, 0x400 up at a turn's quarter, and the pan's sides).  `esp` is the
- * esp at entry (two pushed registers, 0x18 bytes kept).  eax as the code
- * leaves it: the pan's second side. */
-Result voiceBufferPosition(App* app, ThreadState& ts, u32 esp, uint32_t angle, uint32_t elevation, u32 to)
+ * elevation, 0x400 up at a turn's quarter, and the pan's sides).  The result: the pan's
+ * second side. */
+int32_t voiceBufferPosition(App* app, uint32_t angle, uint32_t elevation, float* to)
 {
-    const u32 f = esp - 2 * 4 - 0x18;
     const uint32_t lift = 0x400 - uint32_t(int32_t(elevation & 0xffff) >> 6);
-    ts.sp = f;
-    guest::direct<0x4eac60, frontend::tail::angleParts>(app, ts, lift, f + 0xc, f + 8);
-    if (ts.terminate)
-        return std::nullopt;
-    const int32_t cosElevation = signedWord(app, f + 8), sinElevation = signedWord(app, f + 0xc);
+    u32 cosineWord = 0, sineWord = 0;
+    frontend::racetick::host::angleParts(app, lift, &sineWord, &cosineWord);
+    const int32_t cosElevation = int32_t(cosineWord), sinElevation = int32_t(sineWord);
     int32_t first, second;
-    // The call at 0x51f520, from the esp the code has here.
-    if (!panOffsets(app, ts, f - 4, angle, first, second))
-        return std::nullopt;
+    // The call at 0x51f520.
+    panOffsets(app, angle, first, second);
     const double c1 = doubleAt(app, 0x54e174), c2 = doubleAt(app, 0x54e17c);
-    setSingle(app, to, (double(cosElevation) * double(first)) * c1);
-    setSingle(app, to + 4, double(sinElevation) * c2);
-    setSingle(app, to + 8, c1 * (double(cosElevation) * double(second)));
+    to[0] = float((double(cosElevation) * double(first)) * c1);
+    to[1] = float(double(sinElevation) * c2);
+    to[2] = float(c1 * (double(cosElevation) * double(second)));
     return second;
 }
 
@@ -296,7 +250,7 @@ void setupResampler8Mono(App* app, u32 s, u32 stepSlot, u32 neededSlot, u32 resa
     st.stepSlot = stepSlot;
     st.neededSlot = neededSlot;
     st.resamplerSlot = resamplerSlot;
-    setWord(app, st.stepSlot, 0x51fb94);
+    setWord(app, st.stepSlot, u32(Mix::Step8Mono));
 }
 
 void setupResampler8Stereo(App* app, u32 s, u32 stepSlot, u32 neededSlot, u32 resamplerSlot)
@@ -310,7 +264,7 @@ void setupResampler8Stereo(App* app, u32 s, u32 stepSlot, u32 neededSlot, u32 re
     st.stepSlot = stepSlot;
     st.neededSlot = neededSlot;
     st.resamplerSlot = resamplerSlot;
-    setWord(app, st.stepSlot, 0x51ff88);
+    setWord(app, st.stepSlot, u32(Mix::Step8Stereo));
 }
 
 /* A resampler's step set: across 1.0 (or from one) the frames it keeps are
@@ -359,26 +313,18 @@ uint32_t framesNeededUp(App* app, u32 s, uint32_t frames, const Flags& flags)
     return needed - uint32_t(signedByte(app, s + flags.earlier));
 }
 
-/* At the step 1.0 the source itself is the target: a block resampled is the
- * source, as it is; `target` is where the pointer to the block goes. */
-void useSourceAsBlock(App* app, u32 source, u32 targetSlot) { setWord(app, targetSlot, source); }
-
-/* 0x5270f0 .. 0x527290 (`Address`, its typed function `Interpolated`), the
- * MMX interpolations of a block's frames but the last: the position kept as
- * 16.16 in a cell of the stack (`f`) and back.  The words pushed are what it
- * takes (cdecl). */
-template <u32 Address, auto Interpolated>
-bool interpolateBlock(App* app, ThreadState& ts, u32 f, u32 s, uint32_t count, u32 source, u32 target)
+/* 0x5270f0 and 0x527170 (`interpolated`: mix::interpolatedMono8With,
+ * interpolatedStereo8With), the MMX interpolations of a block's frames but
+ * the last: the position's fraction kept as 16.16 in a local (`position`,
+ * which it is handed for the cell the code gives it) and back. */
+void interpolateBlock(App* app, void (*interpolated)(App*, const mix::Interpolate&, u32*), u32 s, uint32_t count,
+                      u32 source, u32 target)
 {
     const uint32_t step = word(app, s + 8);
     const u32 whole = step >> 16, fraction = step << 16;
-    setWord(app, f, word(app, s + 4) << 16);
-    ts.sp = f;
-    guest::direct<Address, Interpolated>(app, ts, mix::Interpolate{count, source, target, s, f, whole, fraction});
-    if (ts.terminate)
-        return false;
-    setWord(app, s + 4, word(app, f) >> 16);
-    return true;
+    u32 position = word(app, s + 4) << 16;
+    interpolated(app, mix::Interpolate{count, source, target, s, 0, whole, fraction}, &position);
+    setWord(app, s + 4, position >> 16);
 }
 
 /* A block's last frame, one sample between source samples a and b by the
@@ -393,19 +339,17 @@ uint32_t lastSample8(int32_t a, int32_t b, uint32_t fraction)
 /* An 8-bit mono block resampled down (a step over 1.0): the frame kept from
  * the last block put in front, all but the last frame by the MMX
  * interpolation, the last here; the next block's start and what it leaves
- * kept.  `esp` is the esp at entry (four pushed registers, 4 bytes kept). */
-Result resampleDown8Mono(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t count, u32 source, u32 targetSlot)
+ * kept. */
+int32_t resampleDown8Mono(App* app, u32 s, uint32_t count, u32 source, u32 target)
 {
     auto& st = record<Resampler8Mono>(app, s);
-    const u32 f = esp - 4 * 4 - 4;
     if (st.hasKept != 0)
     {
         --source;
         setByte(app, source, st.keptFrame);
     }
-    const u32 target = word(app, targetSlot);
-    if (--count != 0 && !interpolateBlock<kInterpolateMono8, mix::interpolatedMono8>(app, ts, f, s, count, source, target))
-        return std::nullopt;
+    if (--count != 0)
+        interpolateBlock(app, mix::interpolatedMono8With, s, count, source, target);
     const uint32_t i = st.frame, fraction = st.fraction;
     const uint32_t last = lastSample8(signedByte(app, source + i), signedByte(app, source + i + 1), fraction);
     setByte(app, target + count, uint8_t(int32_t(last) >> 8));
@@ -413,35 +357,30 @@ Result resampleDown8Mono(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t cou
     const uint32_t position = st.fraction + st.step;
     st.fraction = position & 0xffff;
     st.frame += position >> 16;
-    const int32_t eax = st.leftover;
+    const int32_t outcome = st.leftover;
     st.hasKept = 1;
-    st.frame = uint32_t(eax);
-    return eax;
+    st.frame = uint32_t(outcome);
+    return outcome;
 }
 
 /* The same under 1.0: the frames kept from the last two blocks first, and
  * whether the next block needs this one's last frame kept. */
-Result resampleUp8Mono(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t count, u32 source, u32 targetSlot)
+int32_t resampleUp8Mono(App* app, u32 s, uint32_t count, u32 source, u32 target)
 {
     auto& st = record<Resampler8Mono>(app, s);
-    const u32 f = esp - 4 * 4 - 4;
-    uint32_t eax = s;
     if (st.hasKept != 0)
     {
         --source;
         setByte(app, source, st.keptFrame);
-        eax = (eax & 0xffffff00) | st.keptFrame;
     }
     if (st.hasEarlier != 0)
     {
         --source;
         setByte(app, source, st.earlierFrame);
-        eax = (eax & 0xffffff00) | st.earlierFrame;
     }
-    const u32 target = word(app, targetSlot);
     st.frame = 0;
-    if (--count != 0 && !interpolateBlock<kInterpolateMono8, mix::interpolatedMono8>(app, ts, f, s, count, source, target))
-        return std::nullopt;
+    if (--count != 0)
+        interpolateBlock(app, mix::interpolatedMono8With, s, count, source, target);
     const uint32_t i = st.frame, fraction = st.fraction;
     const uint32_t last = lastSample8(signedByte(app, source + i), signedByte(app, source + i + 1), fraction);
     setByte(app, target + count, uint8_t(int32_t(last) >> 8));
@@ -450,18 +389,15 @@ Result resampleUp8Mono(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t count
     const uint32_t step = st.step;
     st.fraction = position & 0xffff;
     st.frame += position >> 16;
-    eax = st.fraction;
-    if (eax < step)
+    if (st.fraction < step)
         st.hasEarlier = 0;
     else
     {
-        const uint8_t lastFrame = byteAt(app, source + st.frame);
         st.hasEarlier = 1;
-        eax = (eax & 0xffffff00) | lastFrame;
-        st.earlierFrame = lastFrame;
+        st.earlierFrame = byteAt(app, source + st.frame);
     }
     st.hasKept = 1;
-    return int32_t(eax);
+    return int32_t(st.fraction);  // its callers read no answer
 }
 
 /* An 8-bit stereo block's last frame at `last`: each side between source
@@ -480,252 +416,66 @@ void lastFrame8Stereo(App* app, Resampler8Stereo& st, u32 source, u32 last)
     st.kept[1] = byteAt(app, source + i * 2 + 3);
 }
 
-/* An 8-bit stereo block resampled down, as 8-bit mono (four pushed registers,
- * 8 bytes kept). */
-Result resampleDown8Stereo(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t count, u32 source, u32 targetSlot)
+/* An 8-bit stereo block resampled down, as 8-bit mono. */
+int32_t resampleDown8Stereo(App* app, u32 s, uint32_t count, u32 source, u32 target)
 {
     auto& st = record<Resampler8Stereo>(app, s);
-    const u32 f = esp - 4 * 4 - 8;
     if (st.hasKept != 0)
     {
         const uint8_t right = st.kept[1], left = st.kept[0];
         setByte(app, --source, right);
         setByte(app, --source, left);
     }
-    const u32 target = word(app, targetSlot);
-    if (--count != 0 && !interpolateBlock<kInterpolateStereo8, mix::interpolatedStereo8>(app, ts, f, s, count, source, target))
-        return std::nullopt;
+    if (--count != 0)
+        interpolateBlock(app, mix::interpolatedStereo8With, s, count, source, target);
     lastFrame8Stereo(app, st, source, target + count * 2);
     const uint32_t position = st.fraction + st.step;
     st.fraction = position & 0xffff;
     st.frame += position >> 16;
-    const int32_t eax = st.leftover;
+    const int32_t outcome = st.leftover;
     st.hasKept = 1;
-    st.frame = uint32_t(eax);
-    return eax;
+    st.frame = uint32_t(outcome);
+    return outcome;
 }
 
-Result resampleUp8Stereo(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t count, u32 source, u32 targetSlot)
+int32_t resampleUp8Stereo(App* app, u32 s, uint32_t count, u32 source, u32 target)
 {
     auto& st = record<Resampler8Stereo>(app, s);
-    const u32 f = esp - 4 * 4 - 4;
-    uint32_t eax = s;
     if (st.hasKept != 0)
     {
         const uint8_t right = st.kept[1], left = st.kept[0];
         setByte(app, --source, right);
         setByte(app, --source, left);
-        eax = (eax & 0xffffff00) | left;
     }
     if (st.hasEarlier != 0)
     {
         const uint8_t right = st.earlier[1], left = st.earlier[0];
         setByte(app, --source, right);
         setByte(app, --source, left);
-        eax = (eax & 0xffffff00) | left;
     }
-    const u32 target = word(app, targetSlot);
     st.frame = 0;
-    if (--count != 0 && !interpolateBlock<kInterpolateStereo8, mix::interpolatedStereo8>(app, ts, f, s, count, source, target))
-        return std::nullopt;
+    if (--count != 0)
+        interpolateBlock(app, mix::interpolatedStereo8With, s, count, source, target);
     lastFrame8Stereo(app, st, source, target + count * 2);
     const uint32_t position = st.fraction + st.step;
     const uint32_t step = st.step;
     st.fraction = position & 0xffff;
     st.frame += position >> 16;
-    eax = st.fraction;
-    if (eax < step)
+    if (st.fraction < step)
         st.hasEarlier = 0;
     else
     {
         st.hasEarlier = 1;
         st.earlier[0] = byteAt(app, source + st.frame * 2);
-        const uint8_t right = byteAt(app, source + st.frame * 2 + 1);
-        eax = (st.frame & 0xffffff00) | right;
-        st.earlier[1] = right;
+        st.earlier[1] = byteAt(app, source + st.frame * 2 + 1);
     }
     st.hasKept = 1;
-    return int32_t(eax);
-}
-
-/* A 16-bit mono block's last frame at `last`: the first sample's share
- * written, then the second's added to it; the next frame kept. */
-void lastFrame16Mono(App* app, Resampler16Mono& st, u32 source, u32 last)
-{
-    const uint32_t i = st.frame, fraction = st.fraction;
-    setHalf(app, last, uint16_t(uint32_t(imul(signedHalf(app, source + i * 2), int32_t(0xffff - fraction))) >> 16));
-    const uint32_t second = uint32_t(imul(int32_t(fraction), signedHalf(app, source + i * 2 + 2))) >> 16;
-    setHalf(app, last, uint16_t(uint32_t(int32_t(int16_t(half(app, last)))) + second));
-    st.keptFrame = half(app, source + st.frame * 2 + 2);
-}
-
-/* A 16-bit mono block resampled down, as 8-bit mono (four pushed registers,
- * 4 bytes kept). */
-Result resampleDown16Mono(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t count, u32 source, u32 targetSlot)
-{
-    auto& st = record<Resampler16Mono>(app, s);
-    const u32 f = esp - 4 * 4 - 4;
-    if (st.hasKept != 0)
-    {
-        source -= 2;
-        setHalf(app, source, st.keptFrame);
-    }
-    const u32 target = word(app, targetSlot);
-    if (--count != 0 && !interpolateBlock<kInterpolateMono16, mix::interpolatedMono16>(app, ts, f, s, count, source, target))
-        return std::nullopt;
-    lastFrame16Mono(app, st, source, target + count * 2);
-    const uint32_t position = st.fraction + st.step;
-    st.fraction = position & 0xffff;
-    st.frame += position >> 16;
-    const int32_t eax = st.leftover;
-    st.hasKept = 1;
-    st.frame = uint32_t(eax);
-    return eax;
-}
-
-Result resampleUp16Mono(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t count, u32 source, u32 targetSlot)
-{
-    auto& st = record<Resampler16Mono>(app, s);
-    const u32 f = esp - 4 * 4 - 4;
-    uint32_t eax = s;
-    if (st.hasKept != 0)
-    {
-        source -= 2;
-        setHalf(app, source, st.keptFrame);
-        eax = (eax & 0xffff0000) | st.keptFrame;
-    }
-    if (st.hasEarlier != 0)
-    {
-        source -= 2;
-        setHalf(app, source, st.earlierFrame);
-        eax = (eax & 0xffff0000) | st.earlierFrame;
-    }
-    const u32 target = word(app, targetSlot);
-    st.frame = 0;
-    if (--count != 0 && !interpolateBlock<kInterpolateMono16, mix::interpolatedMono16>(app, ts, f, s, count, source, target))
-        return std::nullopt;
-    lastFrame16Mono(app, st, source, target + count * 2);
-    const uint32_t position = st.fraction + st.step;
-    const uint32_t step = st.step;
-    st.fraction = position & 0xffff;
-    st.frame += position >> 16;
-    eax = st.fraction;
-    if (eax < step)
-        st.hasEarlier = 0;
-    else
-    {
-        st.hasEarlier = 1;
-        const uint16_t lastFrame = half(app, source + st.frame * 2);
-        eax = (st.frame & 0xffff0000) | lastFrame;
-        st.earlierFrame = lastFrame;
-    }
-    st.hasKept = 1;
-    return int32_t(eax);
-}
-
-/* A 16-bit stereo block's last frame at `last`: each side's first share
- * written, then its second's added; the next frame kept. */
-void lastFrame16Stereo(App* app, Resampler16Stereo& st, u32 source, u32 last)
-{
-    const uint32_t i = st.frame, fraction = st.fraction;
-    const u32 frame = source + i * 4;
-    setHalf(app, last, uint16_t(uint32_t(imul(signedHalf(app, frame), int32_t(0xffff - fraction))) >> 16));
-    uint32_t second = uint32_t(imul(signedHalf(app, frame + 4), int32_t(fraction))) >> 16;
-    setHalf(app, last, uint16_t(uint32_t(int32_t(int16_t(half(app, last)))) + second));
-    setHalf(app, last + 2, uint16_t(uint32_t(imul(signedHalf(app, frame + 2), int32_t(0xffff - fraction))) >> 16));
-    second = uint32_t(imul(signedHalf(app, frame + 6), int32_t(fraction))) >> 16;
-    setHalf(app, last + 2, uint16_t(uint32_t(int32_t(int16_t(half(app, last + 2)))) + second));
-    st.kept[0] = half(app, frame + 4);
-    st.kept[1] = half(app, frame + 6);
-}
-
-/* What a 16-bit stereo block keeps in front of it: the last block's frame
- * when it has one.  The source moved back. */
-u32 putKeptFrames16Stereo(App* app, const Resampler16Stereo& st, u32 source)
-{
-    if (st.hasKept != 0)
-    {
-        source -= 2;
-        setHalf(app, source, st.kept[1]);
-        source -= 2;
-        setHalf(app, source, st.kept[0]);
-    }
-    return source;
-}
-
-Result resampleDown16Stereo(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t count, u32 source,
-                            u32 targetSlot)
-{
-    auto& st = record<Resampler16Stereo>(app, s);
-    const u32 f = esp - 4 * 4 - 4;
-    source = putKeptFrames16Stereo(app, st, source);
-    const u32 target = word(app, targetSlot);
-    if (--count != 0 && !interpolateBlock<kInterpolateStereo16, mix::interpolatedStereo16>(app, ts, f, s, count, source, target))
-        return std::nullopt;
-    lastFrame16Stereo(app, st, source, target + count * 4);
-    const uint32_t position = st.fraction + st.step;
-    st.fraction = position & 0xffff;
-    st.frame += position >> 16;
-    const int32_t eax = st.leftover;
-    st.hasKept = 1;
-    st.frame = uint32_t(eax);
-    return eax;
-}
-
-Result resampleUp16Stereo(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t count, u32 source, u32 targetSlot)
-{
-    auto& st = record<Resampler16Stereo>(app, s);
-    const u32 f = esp - 4 * 4 - 4;
-    source = putKeptFrames16Stereo(app, st, source);
-    if (st.hasEarlier != 0)
-    {
-        source -= 2;
-        setHalf(app, source, st.earlier[1]);
-        source -= 2;
-        setHalf(app, source, st.earlier[0]);
-    }
-    const u32 target = word(app, targetSlot);
-    st.frame = 0;
-    if (--count != 0 && !interpolateBlock<kInterpolateStereo16, mix::interpolatedStereo16>(app, ts, f, s, count, source, target))
-        return std::nullopt;
-    lastFrame16Stereo(app, st, source, target + count * 4);
-    const uint32_t position = st.fraction + st.step;
-    const uint32_t step = st.step;
-    st.fraction = position & 0xffff;
-    st.frame += position >> 16;
-    uint32_t eax = st.fraction;
-    if (eax < step)
-        st.hasEarlier = 0;
-    else
-    {
-        st.hasEarlier = 1;
-        st.earlier[0] = half(app, source + st.frame * 4);
-        const uint16_t right = half(app, source + st.frame * 4 + 2);
-        eax = (st.frame & 0xffff0000) | right;
-        st.earlier[1] = right;
-    }
-    st.hasKept = 1;
-    return int32_t(eax);
+    return int32_t(st.fraction);  // its callers read no answer
 }
 
 /* ---------------------------------------------------------------- PCM */
 
 #pragma pack(push, 1)
-struct PcmOnce
-{
-    uint32_t data, frame, length;
-    uint8_t shift;  // a frame is 1 << shift bytes
-};
-struct PcmLooped
-{
-    uint32_t data, frame, loopStart, last;
-    uint8_t shift;
-};
-struct PcmStreamed
-{
-    uint32_t data, chunkFrames, frame;
-    uint8_t shift;
-};
 struct PcmFile
 {
     uint32_t data, chunkFrames, frame, stream;
@@ -734,123 +484,34 @@ struct PcmFile
 };
 #pragma pack(pop)
 
-/* PCM played once: its frames copied, those past its end silence.  1; -1 at
- * its end.  `esp` is the esp at entry (four pushed registers, 4 bytes kept). */
-Result playPcmOnce(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t wanted, u32 target)
-{
-    auto& st = record<PcmOnce>(app, s);
-    const uint32_t frame = st.frame, length = st.length;
-    if (frame >= length)
-        return -1;
-    const uint8_t shift = st.shift & 0x1f;
-    st.frame = frame + wanted;
-    if (frame + wanted < length)
-        copyForward(app, target, st.data + (frame << shift), wanted << shift);
-    else
-    {
-        const uint32_t left = length - frame;
-        copyForward(app, target, st.data + (frame << shift), left << shift);
-        if (!clearBytes(app, ts, esp - 4 * 4 - 4, (left << shift) + target, (wanted - left) << shift))
-            return std::nullopt;
-    }
-    return 1;
-}
-
-/* PCM looped: copied a stretch at a time, back to the loop's start past the
- * end.  1. */
-int32_t playPcmLooped(App* app, u32 s, int32_t wanted, u32 target)
-{
-    auto& st = record<PcmLooped>(app, s);
-    while (wanted > 0)
-    {
-        uint32_t n = st.last - st.frame + 1;
-        if (wanted < int32_t(n))
-            n = uint32_t(wanted);
-        const uint8_t shift = st.shift & 0x1f;
-        copyForward(app, target, st.data + (st.frame << shift), n << shift);
-        wanted -= int32_t(n);
-        const uint32_t frame = st.frame + n;
-        target += n << shift;
-        st.frame = frame;
-        if (frame > st.last)
-            st.frame = st.loopStart;
-    }
-    return 1;
-}
-
-/* PCM streamed from memory: each chunk copied, the next asked of the refill
- * (eax the state, edx where its length goes); none, and the rest is silence.
- * 1; -1 with no data.  (four pushed registers, 0xc bytes kept) */
-Result playPcmStreamed(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
-{
-    auto& st = record<PcmStreamed>(app, s);
-    const u32 f = esp - 4 * 4 - 0xc;
-    if (st.data == 0)
-        return -1;
-    while (wanted > 0)
-    {
-        if (int32_t(st.frame) >= int32_t(st.chunkFrames))
-        {
-            u32 more;
-            if (!pointerGame(app, ts, f, kRefill(app), {s, s + 4}, {}, more))
-                return std::nullopt;
-            if (more != 0 || st.data == 0)
-            {
-                if (!clearBytes(app, ts, f, target, uint32_t(wanted) << (st.shift & 0x1f)))
-                    return std::nullopt;
-                st.frame = 0;
-                st.chunkFrames = 0;
-                return 1;
-            }
-            st.frame = more;
-        }
-        uint32_t n = st.chunkFrames - st.frame;
-        if (int32_t(n) > wanted)
-            n = uint32_t(wanted);
-        const uint8_t shift = st.shift & 0x1f;
-        copyForward(app, target, st.data + (st.frame << shift), n << shift);
-        st.frame += n;
-        target += n << shift;
-        wanted -= int32_t(n);
-    }
-    return 1;
-}
-
 /* PCM streamed from a file: the frames taken last time given back, each chunk
- * copied, the next asked of the stream's packet player (it leaves the chunk's
- * length in the stack cell it is given); none, and the rest is silence.  The
- * frames taken this time.  (four pushed registers, 0xc bytes kept) */
-Result playPcmFromFile(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
+ * copied, the next asked of the stream's packet player (which leaves the
+ * chunk's length where it is told); none, and the rest is silence.  The frames
+ * taken this time. */
+int32_t playPcmFromFile(App* app, u32 s, int32_t wanted, u32 target)
 {
     auto& st = record<PcmFile>(app, s);
-    const u32 f = esp - 4 * 4 - 0xc;
     if (st.taken != 0)
     {
-        ts.sp = f;
-        if (!guest::direct<kPacketFramesPlayed, stream::packetFramesPlayedOf>(
-                app, ts, f - 4, int32_t(st.stream), u32(st.taken)))
-            return std::nullopt;
+        stream::packetFramesPlayedOf(app, int32_t(st.stream), u32(st.taken));
         st.taken = 0;
     }
     while (wanted > 0)
     {
         if (int32_t(st.frame) >= int32_t(st.chunkFrames))
         {
-            ts.sp = f;
-            const Result next = guest::direct<kNextPacket, stream::packetTaken>(
-                    app, ts, f - 4, int32_t(st.stream), u32(f));
-            if (!next)
-                return std::nullopt;
-            const u32 packet = u32(*next);
+            u32 length = 0;
+            const int32_t next = stream::packetTaken(app, int32_t(st.stream), length);
+            const u32 packet = u32(next);
             st.data = packet;
             if (packet == 0)
             {
-                if (st.taken != 0 && !clearBytes(app, ts, f, target, uint32_t(wanted) << (st.shift & 0x1f)))
-                    return std::nullopt;
+                if (st.taken != 0)
+                    clearBytes(app, target, uint32_t(wanted) << (st.shift & 0x1f));
                 break;
             }
             st.frame = 0;
-            st.chunkFrames = word(app, f);
+            st.chunkFrames = length;
         }
         uint32_t n = st.chunkFrames - st.frame;
         if (int32_t(n) > wanted)
@@ -868,12 +529,9 @@ Result playPcmFromFile(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted
 /* PCM streamed from a file set up, after its packet player (0x52d160): a
  * frame of `frameBytes` bytes; the decoder's slot given the decoder.  0x14,
  * the state's size. */
-Result setupPcmFile(App* app, ThreadState& ts, u32 esp, u32 stream, int32_t frameBytes, u32 decoderSlot, u32 s)
+int32_t setupPcmFile(App* app, u32 stream, int32_t frameBytes, u32 decoderSlot, u32 s)
 {
-    ts.sp = esp;
-    const u32 player = u32(guest::direct<kPacketPlayerOf, packetPlayerOfVoice>(app, ts, stream));
-    if (ts.terminate)
-        return std::nullopt;
+    const u32 player = u32(packetPlayerOfVoice(app, stream));
     auto& st = record<PcmFile>(app, s);
     st.data = 0;
     st.chunkFrames = 0xffffffff;
@@ -881,7 +539,7 @@ Result setupPcmFile(App* app, ThreadState& ts, u32 esp, u32 stream, int32_t fram
     st.taken = 0;
     st.stream = player;
     st.shift = int16_t(frameBytes >> 1);
-    setWord(app, decoderSlot, 0x52cba0);
+    setWord(app, decoderSlot, u32(Mix::DecodePcmFile));
     return 0x14;
 }
 
@@ -940,217 +598,24 @@ int32_t copyKeptStereo(App* app, int32_t there, u32 from, int32_t wanted, u32 ou
 // The frames a decoder keeps, as halves from `base`; `index` signed, as the code adds it.
 u32 keptAt(u32 base, int32_t index) { return base + u32(index) * 2; }
 
-bool decodeXaMono(App* app, ThreadState& ts, u32 esp, u32 s)
+void decodeXaMono(App* app, u32 s)
 {
-    ts.sp = esp;
-    guest::direct<kXaMono, mix::xaMonoDecoded>(app, ts, s);
-    return !ts.terminate;
+    mix::xaMonoDecoded(app, s);
 }
 
-bool decodeXaStereo(App* app, ThreadState& ts, u32 esp, u32 s)
+void decodeXaStereo(App* app, u32 s)
 {
-    ts.sp = esp;
-    guest::direct<kXaStereo, mix::xaStereoDecoded>(app, ts, s);
-    return !ts.terminate;
-}
-
-/* Mono XA played once: its state has the data at +0x10, the length at +0x14,
- * the frame at +0x18, the frames kept at +0x1c and the kept samples from
- * +0x1e.  The kept frames first, then whole blocks by mix::xaMono, what a
- * block leaves over kept; past the end, silence.  1; -1 at its end.  (four
- * pushed registers) */
-Result playXaMonoOnce(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t wanted, u32 target)
-{
-    if (signedWord(app, s + 0x18) >= signedWord(app, s + 0x14))
-        return -1;
-    Output out{app, target};
-    const int32_t held = signedHalf(app, s + 0x1c);
-    if (int32_t(wanted) <= held)
-    {
-        int32_t i = 0;
-        for (; i < int32_t(wanted); ++i)
-            out.put(half(app, s + 0x1e + 2 * i));
-        uint32_t left = 0;
-        for (; i < signedHalf(app, s + 0x1c); ++i, ++left)
-            setHalf(app, s + 0x1e + 2 * left, half(app, s + 0x1e + 2 * i));
-        setHalf(app, s + 0x1c, uint16_t(left));
-        setWord(app, s + 0xc, out.at);
-        return 1;
-    }
-    for (int32_t i = 0; i < held; ++i)
-        out.put(half(app, s + 0x1e + 2 * i));
-    const uint32_t rest = wanted - uint32_t(held);
-    int32_t left = signedWord(app, s + 0x14) - signedWord(app, s + 0x18);
-    if (left < 0)
-        left = 0;
-    const uint32_t n = int32_t(rest) >= left ? uint32_t(left) : rest;
-    setWord(app, s + 0xc, out.at);
-    setWord(app, s, n);
-    setWord(app, s + 8, word(app, s + 0x10) + xaMonoBlockBytes(word(app, s + 0x18)));
-    if (!decodeXaMono(app, ts, esp - 4 * 4, s))
-        return std::nullopt;
-    setWord(app, s + 0x18, word(app, s + 0x18) + n);
-    setWord(app, s + 0x18, word(app, s + 0x18) - word(app, s));
-    out.at = word(app, s + 0xc);
-    if (left == int32_t(n))
-    {
-        int32_t silence = int32_t(rest - n - (word(app, s + 0x18) - word(app, s + 0x14)));
-        for (; silence > 0; --silence)
-            out.put(0);
-        setWord(app, s + 0xc, out.at);
-    }
-    else
-    {
-        const int32_t over = signedWord(app, s);
-        uint32_t kept = 0;
-        for (int32_t k = over; k < 0; ++k, ++kept)
-            setHalf(app, s + 0x1e + 2 * kept, half(app, out.at + 2 * u32(k)));
-        setHalf(app, s + 0x1c, uint16_t(kept));
-    }
-    return 1;
-}
-
-/* Mono XA looped: the state as above but the loop's start at +0x1c, the
- * length at +0x20, the frames kept at +0x24 and from +0x26, and the decoder's
- * history at the loop at +0x94 and +0x96.  The kept frames first, then whole
- * blocks; the block across the end decoded into the kept frames, and the
- * loop's start (its block decoded on the stack, the frames from the start
- * kept) after it.  1.  (four pushed registers, 0x44 bytes kept) */
-Result playXaMonoLooped(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
-{
-    const u32 f = esp - 4 * 4 - 0x44;
-    setWord(app, s + 0xc, target);
-    if (wanted > 0)
-    {
-        do
-        {
-            if (half(app, s + 0x24) != 0)
-            {
-                const int32_t copied = copyKeptMono(app, signedHalf(app, s + 0x24), s + 0x26, wanted, s + 0xc);
-                setHalf(app, s + 0x24, uint16_t(half(app, s + 0x24) - copied));
-                wanted -= copied;
-            }
-            else if (signedWord(app, s + 0x18) + 0x1b < signedWord(app, s + 0x20))
-            {
-                setWord(app, s + 8, word(app, s + 0x10) + xaMonoBlockBytes(word(app, s + 0x18)));
-                setWord(app, s, 0x1c);
-                if (!decodeXaMono(app, ts, f, s))
-                    return std::nullopt;
-                setWord(app, s + 0x18, word(app, s + 0x18) + 0x1c);
-                wanted -= 0x1c;
-            }
-            else
-            {
-                // The block across the end, into the kept frames.
-                const u32 saved = word(app, s + 0xc);
-                setWord(app, s + 8, word(app, s + 0x10) + xaMonoBlockBytes(word(app, s + 0x18)));
-                setWord(app, s, 0x1c);
-                setWord(app, s + 0xc, s + 0x26);
-                if (!decodeXaMono(app, ts, f, s))
-                    return std::nullopt;
-                setWord(app, s + 0x18, word(app, s + 0x18) + 0x1c);
-                const uint16_t overshoot = uint16_t(half(app, s + 0x18) - half(app, s + 0x20));
-                setHalf(app, s + 0x24, uint16_t(0x1c - overshoot + 1));
-                // Then the decoder where the loop starts: its history, its block.
-                setHalf(app, s + 6, half(app, s + 0x94));
-                setHalf(app, s + 4, half(app, s + 0x96));
-                setWord(app, s + 0x18, uint32_t(imul(idiv(int32_t(word(app, s + 0x1c)), 0x1c), 0x1c)));
-                if (int32_t(word(app, s + 0x1c)) % 0x1c != 0)
-                {
-                    setWord(app, s, 0x1c);
-                    setWord(app, s + 8, word(app, s + 0x10) + xaMonoBlockBytes(word(app, s + 0x18)));
-                    setWord(app, s + 0xc, f);
-                    if (!decodeXaMono(app, ts, f, s))
-                        return std::nullopt;
-                    const uint32_t frame = word(app, s + 0x18) + 0x1c;
-                    const uint32_t from = frame - word(app, s + 0x1c);
-                    setWord(app, s + 0x18, frame);
-                    u32 sample = f + 2 * (0x1c - from);
-                    for (int32_t j = 0; int32_t(from) > 0 && j < int32_t(from); ++j, sample += 2)
-                    {
-                        setHalf(app, keptAt(s + 0x26, signedHalf(app, s + 0x24)), half(app, sample));
-                        setHalf(app, s + 0x24, uint16_t(half(app, s + 0x24) + 1));
-                    }
-                }
-                setWord(app, s + 0xc, saved);
-            }
-        } while (wanted > 0);
-    }
-    setWord(app, s + 0xc, word(app, s + 0xc) + uint32_t(wanted) * 2);
-    for (; wanted < 0; ++wanted)
-    {
-        setHalf(app, keptAt(s + 0x26, signedHalf(app, s + 0x24)), half(app, word(app, s + 0xc)));
-        setWord(app, s + 0xc, word(app, s + 0xc) + 2);
-        setHalf(app, s + 0x24, uint16_t(half(app, s + 0x24) + 1));
-    }
-    return 1;
-}
-
-/* Mono XA with an intro: the state as the loop's.  The kept frames first,
- * then the intro's blocks up to the loop's start, what the last leaves over
- * kept; at the loop the decoder's slot (+0x98) given the loop decoder, its
- * history saved for it, and the rest of the frames asked of it.  1.  (four
- * pushed registers, 8 bytes kept) */
-Result playXaMonoIntro(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
-{
-    const u32 f = esp - 4 * 4 - 8;
-    Output out{app, target};
-    const int32_t held = signedHalf(app, s + 0x24);
-    if (held >= wanted)
-    {
-        int32_t i = 0;
-        for (; i < wanted; ++i)
-            out.put(half(app, s + 0x26 + 2 * i));
-        uint32_t left = 0;
-        for (; i < signedHalf(app, s + 0x24); ++i, ++left)
-            setHalf(app, s + 0x26 + 2 * left, half(app, s + 0x26 + 2 * i));
-        setHalf(app, s + 0x24, uint16_t(left));
-        setWord(app, s + 0xc, out.at);
-        return 1;
-    }
-    for (int32_t i = 0; i < held; ++i)
-        out.put(half(app, s + 0x26 + 2 * i));
-    setWord(app, s + 0xc, out.at);
-    int32_t rest = wanted - held;
-    int32_t n = signedWord(app, s + 0x1c) - signedWord(app, s + 0x18) - 0x1b;
-    if (n > rest)
-        n = rest;
-    if (n < 0)
-        n = 0;
-    setWord(app, s + 8, word(app, s + 0x10) + xaMonoBlockBytes(word(app, s + 0x18)));
-    setWord(app, s, uint32_t(n));
-    if (!decodeXaMono(app, ts, f, s))
-        return std::nullopt;
-    setWord(app, s + 0x18, word(app, s + 0x18) + uint32_t(n) - word(app, s));
-    const int32_t over = signedWord(app, s);
-    const u32 from = word(app, s + 0xc);
-    uint32_t kept = 0;
-    for (int32_t k = over; k < 0; ++k, ++kept)
-        setHalf(app, s + 0x26 + 2 * kept, half(app, from + 2 * u32(k)));
-    rest -= n;
-    setHalf(app, s + 0x24, uint16_t(kept));
-    setWord(app, s + 0xc, word(app, s + 0xc) - 2 * kept);
-    if (int32_t(word(app, s + 0x1c) - word(app, s + 0x18)) < 0x1c)
-    {
-        setHalf(app, s + 0x94, half(app, s + 6));
-        setHalf(app, s + 0x96, half(app, s + 4));
-        setWord(app, word(app, s + 0x98), 0x5291a8);
-        if (rest > 0 && !playXaMonoLooped(app, ts, f - 4, s, rest, word(app, s + 0xc)))
-            return std::nullopt;
-    }
-    return 1;
+    mix::xaStereoDecoded(app, s);
 }
 
 /* Mono XA streamed from memory: the state has the chunk's data at +0x10, its
  * length at +0x14, the frame at +0x18, the frames kept at +0x1c and from
  * +0x1e.  The kept frames, whole blocks of the chunk, the block across its
- * end; at its end the next chunk asked of the refill (eax and edx the data's
- * and the length's slots), its first eight bytes the decoder's history; none,
- * and the rest is silence.  1; -1 with no chunk.  (three pushed registers,
- * 0x10 bytes kept, and the code's push) */
-Result playXaMonoStreamed(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
+ * end; at its end the next chunk asked of the refill (the data's and the
+ * length's slots handed), its first eight bytes the decoder's history; none,
+ * and the rest is silence.  1; -1 with no chunk. */
+int32_t playXaMonoStreamed(App* app, u32 s, int32_t wanted, u32 target)
 {
-    const u32 f = esp - 3 * 4 - 0x10 - 4;
     if (word(app, s + 0x10) == 0)
         return -1;
     setWord(app, s + 0xc, target);
@@ -1172,8 +637,7 @@ Result playXaMonoStreamed(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wan
                     blocks = uint32_t(imul(idiv(wanted + 0x1b, 0x1c), 0x1c));
                 setWord(app, s, blocks);
                 setWord(app, s + 8, word(app, s + 0x10) + xaMonoBlockBytes(word(app, s + 0x18)));
-                if (!decodeXaMono(app, ts, f, s))
-                    return std::nullopt;
+                decodeXaMono(app, s);
                 setWord(app, s + 0x18, word(app, s + 0x18) + blocks);
                 wanted -= int32_t(blocks);
             }
@@ -1183,21 +647,18 @@ Result playXaMonoStreamed(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wan
                 {
                     setWord(app, s, 0x1c);
                     setWord(app, s + 8, word(app, s + 0x10) + xaMonoBlockBytes(word(app, s + 0x18)));
-                    if (!decodeXaMono(app, ts, f, s))
-                        return std::nullopt;
+                    decodeXaMono(app, s);
                     const uint32_t frame = word(app, s + 0x18) + 0x1c;
                     const uint32_t overshoot = frame - word(app, s + 0x14);
                     setWord(app, s + 0x18, frame);
                     wanted -= int32_t(0x1c - overshoot);
                     setWord(app, s + 0xc, word(app, s + 0xc) - overshoot * 2);
                 }
-                if (!pointerGame(app, ts, f, kRefill(app), {s + 0x10, s + 0x14}))
-                    return std::nullopt;
+                stream::refillChunk(app, s + 0x10, s + 0x14);
                 const u32 data = word(app, s + 0x10);
                 if (data == 0)
                 {
-                    if (!clearBytes(app, ts, f, word(app, s + 0xc), uint32_t(wanted) * 2))
-                        return std::nullopt;
+                    clearBytes(app, word(app, s + 0xc), uint32_t(wanted) * 2);
                     setWord(app, s + 0xc, word(app, s + 0xc) + uint32_t(wanted) * 2);
                     wanted = 0;
                     break;
@@ -1226,17 +687,13 @@ Result playXaMonoStreamed(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wan
  * packet's whole blocks and the block across its end; at its end the next
  * packet (0x5118fc), its first eight bytes the decoder's history; none, and
  * the rest is silence -- what a block left over kept.  The frames taken this
- * time.  (four pushed registers, 0xc bytes kept) */
-Result playXaMonoPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
+ * time. */
+int32_t playXaMonoPackets(App* app, u32 s, int32_t wanted, u32 target)
 {
-    const u32 f = esp - 4 * 4 - 0xc;
     setWord(app, s + 0xc, target);
     if (word(app, s + 0x20) != 0)
     {
-        ts.sp = f;
-        if (!guest::direct<kPacketFramesPlayed, stream::packetFramesPlayedOf>(
-                app, ts, f - 4, int32_t(word(app, s + 0x1c)), u32(word(app, s + 0x20))))
-            return std::nullopt;
+        stream::packetFramesPlayedOf(app, int32_t(word(app, s + 0x1c)), u32(word(app, s + 0x20)));
         setWord(app, s + 0x20, 0);
     }
     while (wanted > 0)
@@ -1257,8 +714,7 @@ Result playXaMonoPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t want
                 blocks = uint32_t(imul(idiv(wanted + 0x1b, 0x1c), 0x1c));
             setWord(app, s + 8, word(app, s + 0x10) + xaMonoBlockBytes(word(app, s + 0x18)));
             setWord(app, s, blocks);
-            if (!decodeXaMono(app, ts, f, s))
-                return std::nullopt;
+            decodeXaMono(app, s);
             setWord(app, s + 0x18, word(app, s + 0x18) + blocks);
             setWord(app, s + 0x20, word(app, s + 0x20) + blocks);
             wanted -= int32_t(blocks);
@@ -1268,8 +724,7 @@ Result playXaMonoPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t want
         {
             setWord(app, s + 8, word(app, s + 0x10) + xaMonoBlockBytes(word(app, s + 0x18)));
             setWord(app, s, 0x1c);
-            if (!decodeXaMono(app, ts, f, s))
-                return std::nullopt;
+            decodeXaMono(app, s);
             const uint32_t frame = word(app, s + 0x18) + 0x1c;
             const uint32_t overshoot = frame - word(app, s + 0x14);
             const uint32_t inside = 0x1c - overshoot;
@@ -1279,12 +734,8 @@ Result playXaMonoPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t want
             setWord(app, s + 0xc, out - overshoot * 2);
             setWord(app, s + 0x20, word(app, s + 0x20) + inside);
         }
-        ts.sp = f;
-        const Result next = guest::direct<kNextPacket, stream::packetTaken>(
-                app, ts, f - 4, int32_t(word(app, s + 0x1c)), u32(s + 0x14));
-        if (!next)
-            return std::nullopt;
-        const u32 packet = u32(*next);
+        const int32_t next = stream::packetTaken(app, int32_t(word(app, s + 0x1c)), record<u32>(app, s + 0x14));
+        const u32 packet = u32(next);
         setWord(app, s + 0x10, packet);
         if (packet != 0)
         {
@@ -1296,8 +747,8 @@ Result playXaMonoPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t want
         }
         if (wanted <= 0)
             continue;
-        if (word(app, s + 0x20) != 0 && !clearBytes(app, ts, f, word(app, s + 0xc), uint32_t(wanted) * 2))
-            return std::nullopt;
+        if (word(app, s + 0x20) != 0)
+            clearBytes(app, word(app, s + 0xc), uint32_t(wanted) * 2);
         setWord(app, s + 0xc, word(app, s + 0xc) + uint32_t(wanted) * 2);
         wanted = 0;
     }
@@ -1318,10 +769,9 @@ Result playXaMonoPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t want
  * decode, the history of both sides, +0xc where it reads and +0x10 where it
  * writes), the data at +0x14, the length at +0x18, the frame at +0x1c, the
  * samples kept at +0x20 (two a frame) and from +0x24.  As the mono's, two
- * samples a frame.  1; -1 at its end.  (four pushed registers, 4 bytes kept) */
-Result playXaStereoOnce(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
+ * samples a frame.  1; -1 at its end. */
+int32_t playXaStereoOnce(App* app, u32 s, int32_t wanted, u32 target)
 {
-    const u32 f = esp - 4 * 4 - 4;
     if (signedWord(app, s + 0x1c) >= signedWord(app, s + 0x18))
         return -1;
     Output out{app, target};
@@ -1349,8 +799,7 @@ Result playXaStereoOnce(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wante
     setWord(app, s + 0x10, out.at);
     setWord(app, s, uint32_t(n));
     setWord(app, s + 0xc, word(app, s + 0x14) + xaStereoBlockBytes(word(app, s + 0x1c)));
-    if (!decodeXaStereo(app, ts, f, s))
-        return std::nullopt;
+    decodeXaStereo(app, s);
     setWord(app, s + 0x1c, word(app, s + 0x1c) + uint32_t(n) - word(app, s));
     out.at = word(app, s + 0x10);
     if (left == n)
@@ -1377,11 +826,9 @@ Result playXaStereoOnce(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wante
 /* Stereo XA looped: the state has the data at +0x14, the frame at +0x1c, the
  * loop's start at +0x20, the length at +0x24, the frames kept at +0x28 and
  * from +0x2c, the history of the four at the loop at +0x108 and the decoder's
- * slot at +0x110.  As the mono's.  1.  (four pushed registers, 0x7c bytes
- * kept) */
-Result playXaStereoLooped(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
+ * slot at +0x110.  As the mono's.  1. */
+int32_t playXaStereoLooped(App* app, u32 s, int32_t wanted, u32 target)
 {
-    const u32 f = esp - 4 * 4 - 0x7c;
     setWord(app, s + 0x10, target);
     if (wanted > 0)
     {
@@ -1397,8 +844,7 @@ Result playXaStereoLooped(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wan
             {
                 setWord(app, s + 0xc, word(app, s + 0x14) + xaStereoBlockBytes(word(app, s + 0x1c)));
                 setWord(app, s, 0x1c);
-                if (!decodeXaStereo(app, ts, f, s))
-                    return std::nullopt;
+                decodeXaStereo(app, s);
                 setWord(app, s + 0x1c, word(app, s + 0x1c) + 0x1c);
                 wanted -= 0x1c;
             }
@@ -1408,8 +854,7 @@ Result playXaStereoLooped(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wan
                 setWord(app, s + 0xc, word(app, s + 0x14) + xaStereoBlockBytes(word(app, s + 0x1c)));
                 setWord(app, s, 0x1c);
                 setWord(app, s + 0x10, s + 0x2c);
-                if (!decodeXaStereo(app, ts, f, s))
-                    return std::nullopt;
+                decodeXaStereo(app, s);
                 setWord(app, s + 0x1c, word(app, s + 0x1c) + 0x1c);
                 const uint16_t overshoot = uint16_t(half(app, s + 0x1c) - half(app, s + 0x24));
                 setHalf(app, s + 0x28, uint16_t(0x1c - overshoot + 1));
@@ -1420,15 +865,17 @@ Result playXaStereoLooped(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wan
                 setWord(app, s + 0x1c, uint32_t(imul(idiv(int32_t(word(app, s + 0x20)), 0x1c), 0x1c)));
                 if (int32_t(word(app, s + 0x20)) % 0x1c != 0)
                 {
+                    // Its 28 frames in the arena: the decoder is handed them in the state.
+                    const arena::Locals locals(app, 0x70);
+                    const u32 block = locals.address();
                     setWord(app, s, 0x1c);
                     setWord(app, s + 0xc, word(app, s + 0x14) + xaStereoBlockBytes(word(app, s + 0x1c)));
-                    setWord(app, s + 0x10, f);
-                    if (!decodeXaStereo(app, ts, f, s))
-                        return std::nullopt;
+                    setWord(app, s + 0x10, block);
+                    decodeXaStereo(app, s);
                     const uint32_t frame = word(app, s + 0x1c) + 0x1c;
                     const uint32_t from = frame - word(app, s + 0x20);
                     setWord(app, s + 0x1c, frame);
-                    u32 sample = f + 4 * (0x1c - from);
+                    u32 sample = block + 4 * (0x1c - from);
                     for (int32_t j = 0; int32_t(from) > 0 && j < int32_t(from); ++j, sample += 4)
                     {
                         const u32 kept = s + 0x2c + u32(signedHalf(app, s + 0x28)) * 4;
@@ -1454,11 +901,9 @@ Result playXaStereoLooped(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wan
     return 1;
 }
 
-/* Stereo XA with an intro: as the mono's, two samples a frame.  1.  (four
- * pushed registers, 0xc bytes kept) */
-Result playXaStereoIntro(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
+/* Stereo XA with an intro: as the mono's, two samples a frame.  1. */
+int32_t playXaStereoIntro(App* app, u32 s, int32_t wanted, u32 target)
 {
-    const u32 f = esp - 4 * 4 - 0xc;
     Output out{app, target};
     const int32_t held = signedHalf(app, s + 0x28);
     const auto putKeptFrame = [&](int32_t i) {
@@ -1491,8 +936,7 @@ Result playXaStereoIntro(App* app, ThreadState& ts, u32 esp, u32 s, int32_t want
         n = 0;
     setWord(app, s, uint32_t(n));
     setWord(app, s + 0xc, word(app, s + 0x14) + xaStereoBlockBytes(word(app, s + 0x1c)));
-    if (!decodeXaStereo(app, ts, f, s))
-        return std::nullopt;
+    decodeXaStereo(app, s);
     setWord(app, s + 0x1c, word(app, s + 0x1c) + uint32_t(n) - word(app, s));
     const int32_t over = signedWord(app, s);
     uint32_t kept = 0;
@@ -1511,175 +955,11 @@ Result playXaStereoIntro(App* app, ThreadState& ts, u32 esp, u32 s, int32_t want
         setHalf(app, s + 0x10a, half(app, s + 4));
         setHalf(app, s + 0x10c, half(app, s + 0xa));
         setHalf(app, s + 0x10e, half(app, s + 8));
-        setWord(app, word(app, s + 0x110), 0x529cfc);
-        if (rest > 0 && !playXaStereoLooped(app, ts, f - 4, s, rest, word(app, s + 0x10)))
-            return std::nullopt;
+        setWord(app, word(app, s + 0x110), u32(Mix::DecodeXaStereoLoop));
+        if (rest > 0)
+            playXaStereoLooped(app, s, rest, word(app, s + 0x10));
     }
     return 1;
-}
-
-/* Stereo XA streamed from memory: the state has the chunk's data at +0x14,
- * its length at +0x18, the frame at +0x1c, the frames kept (a word) at +0x20
- * and from +0x24.  As the mono's, two samples a frame and the history four
- * halves; its silence written by halves.  1; -1 with no chunk.  (three
- * pushed registers, 0xc bytes kept, and the code's push) */
-Result playXaStereoStreamed(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
-{
-    const u32 f = esp - 3 * 4 - 0xc - 4;
-    if (word(app, s + 0x14) == 0)
-        return -1;
-    setWord(app, s + 0x10, target);
-    if (wanted > 0)
-    {
-        do
-        {
-            if (word(app, s + 0x20) != 0)
-            {
-                const int32_t copied = copyKeptStereo(app, signedWord(app, s + 0x20), s + 0x24, wanted, s + 0x10);
-                setWord(app, s + 0x20, word(app, s + 0x20) - uint32_t(copied));
-                wanted -= copied;
-                continue;
-            }
-            if (signedWord(app, s + 0x1c) + 0x1b < signedWord(app, s + 0x18))
-            {
-                setWord(app, s + 0xc, word(app, s + 0x14) + xaStereoBlockBytes(word(app, s + 0x1c)));
-                setWord(app, s, 0x1c);
-                if (!decodeXaStereo(app, ts, f, s))
-                    return std::nullopt;
-                setWord(app, s + 0x1c, word(app, s + 0x1c) + 0x1c);
-                wanted -= 0x1c;
-                continue;
-            }
-            if (word(app, s + 0x14) != 1)
-            {
-                setWord(app, s + 0xc, word(app, s + 0x14) + xaStereoBlockBytes(word(app, s + 0x1c)));
-                setWord(app, s, 0x1c);
-                if (!decodeXaStereo(app, ts, f, s))
-                    return std::nullopt;
-                const uint32_t frame = word(app, s + 0x1c) + 0x1c;
-                setWord(app, s + 0x1c, frame);
-                const uint32_t overshoot = frame - word(app, s + 0x18);
-                wanted -= int32_t(0x1c - overshoot);
-                setWord(app, s + 0x10, word(app, s + 0x10) - (overshoot << 2));
-            }
-            if (!pointerGame(app, ts, f, kRefill(app), {s + 0x14, s + 0x18}))
-                return std::nullopt;
-            const u32 data = word(app, s + 0x14);
-            if (data == 0)
-            {
-                Output silence{app, word(app, s + 0x10)};
-                for (wanted *= 2; wanted > 0; --wanted)
-                    silence.put(0);
-                setWord(app, s + 0x10, silence.at);
-                continue;
-            }
-            setHalf(app, s + 6, half(app, data));
-            setHalf(app, s + 4, half(app, data + 2));
-            setHalf(app, s + 0xa, half(app, data + 4));
-            setHalf(app, s + 8, half(app, data + 6));
-            setWord(app, s + 0x1c, 0);
-            setWord(app, s + 0x14, data + 8);
-        } while (wanted > 0);
-    }
-    setWord(app, s + 0x10, word(app, s + 0x10) + uint32_t(wanted) * 4);
-    for (; wanted < 0; ++wanted)
-    {
-        const u32 out = word(app, s + 0x10);
-        const u32 kept = s + 0x24 + word(app, s + 0x20) * 4;
-        setHalf(app, kept, half(app, out));
-        setHalf(app, kept + 2, half(app, out + 2));
-        setWord(app, s + 0x10, out + 4);
-        setWord(app, s + 0x20, word(app, s + 0x20) + 1);
-    }
-    return 1;
-}
-
-/* Stereo XA from a packet player: the state has the packet's data at +0x14,
- * its length at +0x18, the frame at +0x1c, the frames kept (a word) at +0x20,
- * the player at +0x24, the frames taken since the last release at +0x28 and
- * the kept samples from +0x2c.  As the mono's, two samples a frame.  The
- * frames taken this time.  (four pushed registers, 8 bytes kept) */
-Result playXaStereoPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 target)
-{
-    const u32 f = esp - 4 * 4 - 8;
-    setWord(app, s + 0x10, target);
-    if (word(app, s + 0x28) != 0)
-    {
-        ts.sp = f;
-        if (!guest::direct<kPacketFramesPlayed, stream::packetFramesPlayedOf>(
-                app, ts, f - 4, int32_t(word(app, s + 0x24)), u32(word(app, s + 0x28))))
-            return std::nullopt;
-        setWord(app, s + 0x28, 0);
-    }
-    while (wanted > 0)
-    {
-        if (word(app, s + 0x20) != 0)
-        {
-            const int32_t copied = copyKeptStereo(app, signedWord(app, s + 0x20), s + 0x2c, wanted, s + 0x10);
-            wanted -= copied;
-            setWord(app, s + 0x20, word(app, s + 0x20) - uint32_t(copied));
-            setWord(app, s + 0x28, word(app, s + 0x28) + uint32_t(copied));
-            continue;
-        }
-        if (signedWord(app, s + 0x1c) + 0x1b < signedWord(app, s + 0x18))
-        {
-            setWord(app, s + 0xc, word(app, s + 0x14) + xaStereoBlockBytes(word(app, s + 0x1c)));
-            setWord(app, s, 0x1c);
-            if (!decodeXaStereo(app, ts, f, s))
-                return std::nullopt;
-            setWord(app, s + 0x1c, word(app, s + 0x1c) + 0x1c);
-            setWord(app, s + 0x28, word(app, s + 0x28) + 0x1c);
-            wanted -= 0x1c;
-            continue;
-        }
-        if (word(app, s + 0x14) != 0)
-        {
-            setWord(app, s + 0xc, word(app, s + 0x14) + xaStereoBlockBytes(word(app, s + 0x1c)));
-            setWord(app, s, 0x1c);
-            if (!decodeXaStereo(app, ts, f, s))
-                return std::nullopt;
-            const uint32_t frame = word(app, s + 0x1c) + 0x1c;
-            setWord(app, s + 0x1c, frame);
-            const uint32_t overshoot = frame - word(app, s + 0x18);
-            const uint32_t inside = 0x1c - overshoot;
-            const u32 out = word(app, s + 0x10) - (overshoot << 2);
-            wanted -= int32_t(inside);
-            setWord(app, s + 0x10, out);
-            setWord(app, s + 0x28, word(app, s + 0x28) + inside);
-        }
-        ts.sp = f;
-        const Result next = guest::direct<kNextPacket, stream::packetTaken>(
-                app, ts, f - 4, int32_t(word(app, s + 0x24)), u32(s + 0x18));
-        if (!next)
-            return std::nullopt;
-        const u32 packet = u32(*next);
-        setWord(app, s + 0x14, packet);
-        if (packet != 0)
-        {
-            setHalf(app, s + 6, half(app, packet));
-            setHalf(app, s + 4, half(app, packet + 2));
-            setHalf(app, s + 0xa, half(app, packet + 4));
-            setHalf(app, s + 8, half(app, packet + 6));
-            setWord(app, s + 0x1c, 0);
-            setWord(app, s + 0x14, packet + 8);
-            continue;
-        }
-        if (wanted <= 0)
-            continue;
-        if (word(app, s + 0x28) != 0 && !clearBytes(app, ts, f, word(app, s + 0x10), uint32_t(wanted) << 2))
-            return std::nullopt;
-        setWord(app, s + 0x10, word(app, s + 0x10) + (uint32_t(wanted) << 2));
-        wanted = 0;
-    }
-    setWord(app, s + 0x10, word(app, s + 0x10) + (uint32_t(wanted) << 2));
-    if (wanted < 0)
-    {
-        const uint32_t over = uint32_t(-wanted);
-        copyForward(app, s + 0x2c + (word(app, s + 0x20) << 2), word(app, s + 0x10), over * 4);
-        setWord(app, s + 0x20, word(app, s + 0x20) + over);
-        setWord(app, s + 0x28, word(app, s + 0x28) - over);
-    }
-    return int32_t(word(app, s + 0x28));
 }
 
 /* ------------------------------------------------------- frame-coded */
@@ -1863,13 +1143,9 @@ void synthesize(App* app, u32 s, uint32_t first, int32_t blocks, bool round)
 /* A frame-coded sound's decoder set up, the mixer's emms first: its bit
  * reader on the data after the first byte, its header (a flag, a shift, a
  * scale and the gains -- 64 floats, each the scale times the last) and its
- * history cleared.  (two pushed registers, 8 bytes kept, and the code's
- * push) */
-Result startCoded(App* app, ThreadState& ts, u32 esp, u32 data, u32 s)
+ * history cleared. */
+int32_t startCoded(App* app, u32 data, u32 s)
 {
-    const u32 f = esp - 2 * 4 - 8;
-    if (!pointerGame(app, ts, f - 4, kMmxEnd(app)))
-        return std::nullopt;
     setWord(app, s + 8, 8);
     setWord(app, s + 4, byteAt(app, data));
     setWord(app, s, data + 1);
@@ -1897,13 +1173,9 @@ Result startCoded(App* app, ThreadState& ts, u32 esp, u32 data, u32 s)
  * the past excitation at its lag by one gain plus the pulses (every other
  * one, the rest interpolated and the gain scaled) by the other; the
  * excitation kept, then the synthesis filter over 12, 12, 12 and 396
- * samples, the coefficients a step nearer before each.  (five pushed
- * registers, 0x230 bytes kept) */
-Result decodeCodedFrame(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t round)
+ * samples, the coefficients a step nearer before each. */
+int32_t decodeCodedFrame(App* app, u32 s, uint32_t round)
 {
-    const u32 f = esp - 5 * 4 - 0x230;
-    if (!pointerGame(app, ts, f, kMmxEnd(app)))
-        return std::nullopt;
     float deltas[12];
     const double quarter = doubleAt(app, 0x55211c);
     const auto delta = [&](int32_t i, uint32_t index, u32 table) {
@@ -1962,7 +1234,7 @@ Result decodeCodedFrame(App* app, ThreadState& ts, u32 esp, u32 s, uint32_t roun
             setSingle(app, s + 0x114 + 4 * i, double(deltas[i]) + singleAt(app, s + 0x114 + 4 * i));
         synthesize(app, s, p[0], int32_t(p[1]), round != 0);
     }
-    return int32_t(s + 0xd44);  // as the last synthesis leaves eax: past the last sample it filtered
+    return int32_t(s + 0xd44);  // as the last synthesis leaves it: past the last sample it filtered
 }
 
 /* A decoded frame's samples as dwords, each to 16 bits, clipped by its low 17
@@ -1984,10 +1256,9 @@ uint32_t clipToWords(App* app, u32 from, u32 to, int32_t count)
 /* A frame-coded sound: what is left of the frame (432 samples as dwords at
  * +0x684, the length at +0xd44, the samples of the frame left at +0xd48, the
  * frames played at +0xd4c) first, then frame after frame; past the end,
- * silence.  1; -1 at its end.  (four pushed registers, 0xc bytes kept) */
-Result playCoded(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 out)
+ * silence.  1; -1 at its end. */
+int32_t playCoded(App* app, u32 s, int32_t wanted, u32 out)
 {
-    const u32 f = esp - 4 * 4 - 0xc;
     const uint32_t played = word(app, s + 0xd4c);
     if (played >= word(app, s + 0xd44))
         return -1;
@@ -2012,8 +1283,7 @@ Result playCoded(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 
     {
         do
         {
-            if (!decodeCodedFrame(app, ts, f - 4, s, 1))
-                return std::nullopt;
+            decodeCodedFrame(app, s, 1);
             setWord(app, s + 0xd48, 0x1b0);
             copy(wanted < 0x1b0 ? wanted : 0x1b0);
         } while (wanted > 0);
@@ -2024,17 +1294,16 @@ Result playCoded(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 
 }
 
 /* A frame-coded sound set up, its decoder by startCoded.  0xd50, the state's
- * size.  (the code pushes esi) */
-Result setupCoded(App* app, ThreadState& ts, u32 esp, u32 data, uint32_t length, u32 s, u32 decoderSlot,
+ * size. */
+int32_t setupCoded(App* app, u32 data, uint32_t length, u32 s, u32 decoderSlot,
                   u32 playedSlot)
 {
-    if (!startCoded(app, ts, esp - 4 - 4, data, s))
-        return std::nullopt;
+    startCoded(app, data, s);
     setWord(app, s + 0xd48, 0);
     setWord(app, s + 0xd4c, 0);
     setWord(app, s + 0xd44, length);
-    setWord(app, decoderSlot, 0x52a668);
-    setWord(app, playedSlot, 0x52a610);
+    setWord(app, decoderSlot, u32(Mix::DecodeCoded));
+    setWord(app, playedSlot, u32(Mix::SecondCoded));
     return 0xd50;
 }
 
@@ -2050,40 +1319,36 @@ void startRawBlock(App* app, u32 s, u32 chunk)
 /* A frame-coded sound streamed from memory: the chunk at +0xd44, its samples
  * at +0xd48, the sample in it at +0xd4c and the samples of the decoded frame
  * left at +0xd50.  Frame after frame, the chunk's end asked of the refill
- * (eax and edx the chunk's and its samples' slots); a chunk starting with 0 a
+ * (the chunk's and its samples' slots handed); a chunk starting with 0 a
  * raw block, any other its decoder's set-up; none, and the rest is silence.
- * 1; -1 with no chunk.  (four pushed registers, 0xc bytes kept) */
-Result playCodedStreamed(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 out)
+ * 1; -1 with no chunk. */
+int32_t playCodedStreamed(App* app, u32 s, int32_t wanted, u32 out)
 {
-    const u32 f = esp - 4 * 4 - 0xc;
     if (word(app, s + 0xd44) == 0)
         return -1;
     while (wanted > 0)
     {
         if (signedWord(app, s + 0xd4c) >= signedWord(app, s + 0xd48))
         {
-            u32 more;
-            if (!pointerGame(app, ts, f, kRefill(app), {s + 0xd44, s + 0xd48}, {}, more))
-                return std::nullopt;
+            const int32_t refilled = stream::refillChunk(app, s + 0xd44, s + 0xd48);
+            const u32 more = u32(refilled);
             const u32 chunk = word(app, s + 0xd44);
             if (more != 0 || chunk == 0)
             {
-                if (!clearBytes(app, ts, f, out, uint32_t(wanted) * 2))
-                    return std::nullopt;
+                clearBytes(app, out, uint32_t(wanted) * 2);
                 setWord(app, s + 0xd4c, 0);
                 setWord(app, s + 0xd48, 0);
                 return 1;
             }
             if (byteAt(app, chunk) == 0)
                 startRawBlock(app, s, chunk);
-            else if (!startCoded(app, ts, f - 4, chunk + 1, s))
-                return std::nullopt;
+            else
+                startCoded(app, chunk + 1, s);
             setWord(app, s + 0xd4c, 0);
         }
         if (signedWord(app, s + 0xd50) <= 0)
         {
-            if (!decodeCodedFrame(app, ts, f - 4, s, 1))
-                return std::nullopt;
+            decodeCodedFrame(app, s, 1);
             setWord(app, s + 0xd50, 0x1b0);
         }
         int32_t n = signedWord(app, s + 0xd48) - signedWord(app, s + 0xd4c);
@@ -2109,7 +1374,7 @@ void setupCodedStreamed(App* app, u32 s, u32 decoderSlot, u32 resultSlot)
     setWord(app, s + 0xd4c, 0);
     setWord(app, s + 0xd50, 0);
     setWord(app, resultSlot, 0);
-    setWord(app, decoderSlot, 0x52a7e0);
+    setWord(app, decoderSlot, u32(Mix::DecodeCodedStream));
 }
 
 /* A frame-coded sound from a packet player: the packet at +0xd44, its
@@ -2117,41 +1382,32 @@ void setupCodedStreamed(App* app, u32 s, u32 decoderSlot, u32 resultSlot)
  * release at +0xd50, and (words) the sample in the packet at +0xd54 and the
  * samples of the decoded frame left at +0xd56.  As the streamed one's, the
  * packets from 0x5118fc, those taken given back (0x511998).  The frames taken
- * this time.  (four pushed registers, 8 bytes kept) */
-Result playCodedPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wanted, u32 out)
+ * this time. */
+int32_t playCodedPackets(App* app, u32 s, int32_t wanted, u32 out)
 {
-    const u32 f = esp - 4 * 4 - 8;
     if (word(app, s + 0xd50) != 0)
     {
-        ts.sp = f;
-        if (!guest::direct<kPacketFramesPlayed, stream::packetFramesPlayedOf>(
-                app, ts, f - 4, int32_t(word(app, s + 0xd4c)), u32(word(app, s + 0xd50))))
-            return std::nullopt;
+        stream::packetFramesPlayedOf(app, int32_t(word(app, s + 0xd4c)), u32(word(app, s + 0xd50)));
         setWord(app, s + 0xd50, 0);
     }
     while (wanted > 0)
     {
         if (int32_t(half(app, s + 0xd54)) >= signedWord(app, s + 0xd48))
         {
-            ts.sp = f;
-            const Result next = guest::direct<kNextPacket, stream::packetTaken>(
-                    app, ts, f - 4, int32_t(word(app, s + 0xd4c)), u32(s + 0xd48));
-            if (!next)
-                return std::nullopt;
-            const u32 packet = u32(*next);
+            const int32_t next = stream::packetTaken(app, int32_t(word(app, s + 0xd4c)), record<u32>(app, s + 0xd48));
+            const u32 packet = u32(next);
             setWord(app, s + 0xd44, packet);
             if (packet == 0)
             {
-                if (word(app, s + 0xd50) != 0 && !clearBytes(app, ts, f, out, uint32_t(wanted) * 2))
-                    return std::nullopt;
+                if (word(app, s + 0xd50) != 0)
+                    clearBytes(app, out, uint32_t(wanted) * 2);
                 setHalf(app, s + 0xd54, 0);
                 setWord(app, s + 0xd48, 0);
                 break;
             }
             if (byteAt(app, packet) != 0)
             {
-                if (!startCoded(app, ts, f - 4, packet + 1, s))
-                    return std::nullopt;
+                startCoded(app, packet + 1, s);
             }
             else
                 startRawBlock(app, s, packet);
@@ -2159,8 +1415,7 @@ Result playCodedPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wante
         }
         if (signedHalf(app, s + 0xd56) <= 0)
         {
-            if (!decodeCodedFrame(app, ts, f - 4, s, 1))
-                return std::nullopt;
+            decodeCodedFrame(app, s, 1);
             setHalf(app, s + 0xd56, 0x1b0);
         }
         int32_t n = int32_t(word(app, s + 0xd48) - half(app, s + 0xd54));
@@ -2180,13 +1435,9 @@ Result playCodedPackets(App* app, ThreadState& ts, u32 esp, u32 s, int32_t wante
 
 /* A frame-coded sound from a packet player set up, its player by 0x52d160.
  * 0xd58, the state's size. */
-Result setupCodedPackets(App* app, ThreadState& ts, u32 esp, u32 sound, u32 s, u32 decoderSlot,
-                         u32 resultSlot)
+int32_t setupCodedPackets(App* app, u32 sound, u32 s, u32 decoderSlot, u32 resultSlot)
 {
-    ts.sp = esp;
-    const u32 player = u32(guest::direct<kPacketPlayerOf, packetPlayerOfVoice>(app, ts, sound));
-    if (ts.terminate)
-        return std::nullopt;
+    const u32 player = u32(packetPlayerOfVoice(app, sound));
     setWord(app, s + 0xd44, 0);
     setWord(app, s + 0xd48, 0);
     setHalf(app, s + 0xd54, 0);
@@ -2194,7 +1445,7 @@ Result setupCodedPackets(App* app, ThreadState& ts, u32 esp, u32 sound, u32 s, u
     setWord(app, s + 0xd4c, player);
     setWord(app, s + 0xd50, 0);
     setWord(app, resultSlot, 0);
-    setWord(app, decoderSlot, 0x52a9c0);
+    setWord(app, decoderSlot, u32(Mix::DecodeCodedPackets));
     return 0xd58;
 }
 
@@ -2267,7 +1518,7 @@ u32 floatsToWords(App* app, uint32_t frames, u32 from, u32 to)
             w = bits >= 0x80000 ? 0x8000 : 0x7fff;
         setHalf(app, to, w);
     }
-    return a;  // where the loop stopped: eax as the code leaves it
+    return a;  // where the loop stopped, as the code leaves it
 }
 
 /* The history of stereo XA and of mono, kept by the code in the game's
@@ -2373,372 +1624,79 @@ void decodeXaMonoFloats(App* app, u32 s)
 
 }  // namespace
 
-/* The entries the game's code knows.  The mixer's volume set-ups, the
- * resamplers' and the decoders' are cdecl (the state, then the arguments, on the
- * stack; the caller pops them) or Watcom's (the state in eax, the frames wanted
- * in edx, where they go in ebx); the set-ups the mixer start calls are stdcall
- * of four words. */
+/* The 8-bit volume and resampler functions and the decoders' set-ups here, as
+ * C++ (port_snd_mixer.h), and the game's entries over them. */
 
-// ------------------------------------------------------------ volumes
-
-/* 0x51f580 (cdecl: state, the add's slot, the volume's slot): a mono
- * source's add and volume, MMX's own pair. */
-nfs::u32 volumeMonoPair(App* app, ThreadState& ts, nfs::Args& args)
+void monoVolumeHooked(App* app, u32 state, u32 addSlot, u32 volumeSlot)
 {
-    const Entry e(ts, args);
-    hookMonoVolume(app, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, e.eax);
+    hookMonoVolume(app, state, addSlot, volumeSlot);
 }
 
-/* 0x51f5a4 (cdecl: state, left, right): a mono source's volume, left twice,
- * then right twice. */
-nfs::u32 volumeMonoLevels(App* app, ThreadState& ts, nfs::Args& args)
+void stereoVolumeHooked(App* app, u32 state, u32 addSlot, u32 volumeSlot)
 {
-    const Entry e(ts, args);
-    setMonoLevels(app, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, e.eax);
+    hookStereoVolume(app, state, addSlot, volumeSlot);
 }
 
-/* 0x51f774: the same, the MMX set's other entry. */
-nfs::u32 volumeMonoLevelsMmx(App* app, ThreadState& ts, nfs::Args& args) { return volumeMonoLevels(app, ts, args); }
-
-/* 0x51f680 (cdecl: state, the add's slot, the volume's slot): a stereo
- * source's. */
-nfs::u32 volumeStereoPair(App* app, ThreadState& ts, nfs::Args& args)
+void monoLevelsSet(App* app, u32 state, u32 left, u32 right)
 {
-    const Entry e(ts, args);
-    hookStereoVolume(app, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, e.eax);
+    setMonoLevels(app, state, left, right);
 }
 
-/* 0x51f6a4 (cdecl: state, left, right): a stereo source's volume, right's
- * level over left's word, twice. */
-nfs::u32 volumeStereoLevels(App* app, ThreadState& ts, nfs::Args& args)
+void stereoLevelsSet(App* app, u32 state, u32 left, u32 right)
 {
-    const Entry e(ts, args);
-    setStereoLevels(app, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, e.eax);
+    setStereoLevels(app, state, left, right);
 }
 
-/* 0x51f874: the same, the MMX set's other entry. */
-nfs::u32 volumeStereoLevelsMmx(App* app, ThreadState& ts, nfs::Args& args) { return volumeStereoLevels(app, ts, args); }
-
-// ---------------------------------------------------------------- pan
-
-/* 0x51f520 (eax the angle, edx and ebx where the two sides go): a pan's two
- * sides from the angle, its sine and cosine moved by the rest of the table's
- * step.  eax the second side. */
-nfs::u32 panSides(App* app, ThreadState& ts, nfs::Args& args)
+void mono8ResamplerSetUp(App* app, u32 state, u32 stepSlot, u32 neededSlot, u32 resamplerSlot)
 {
-    const Entry e(ts, args);
-    int32_t first, second;
-    if (!panOffsets(app, ts, e.esp, e.eax, first, second))
-        return args.eax;
-    setWord(app, e.edx, uint32_t(first));
-    setWord(app, e.ebx, uint32_t(second));
-    return e.back(ts, args, uint32_t(second));
+    setupResampler8Mono(app, state, stepSlot, neededSlot, resamplerSlot);
 }
 
-Result bufferPositioned(App* app, ThreadState& ts, u32 esp, uint32_t angle, uint32_t elevation, u32 to)
+void stereo8ResamplerSetUp(App* app, u32 state, u32 stepSlot, u32 neededSlot, u32 resamplerSlot)
 {
-    return voiceBufferPosition(app, ts, esp, angle, elevation, to);
+    setupResampler8Stereo(app, state, stepSlot, neededSlot, resamplerSlot);
 }
 
-/* 0x4ffce0 (eacsnd's buffer position; eax the angle, edx the elevation, ebx
- * where the three floats go): a voice's place for DirectSound 3D. */
-nfs::u32 bufferPosition(App* app, ThreadState& ts, nfs::Args& args)
+void mono8StepSet(App* app, u32 state, u32 step)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, voiceBufferPosition(app, ts, e.esp, e.eax, e.edx, e.ebx));
+    setResamplerStep(app, state, step, kMono8Steps);
 }
 
-// ---------------------------------------------------------- resamplers
-
-/* 0x51fc38 (cdecl: state, the step setter's slot, the frames needed's, the
- * resampler's): an 8-bit mono source's resampler, its step setter given. */
-nfs::u32 resample8MonoSetup(App* app, ThreadState& ts, nfs::Args& args)
+void stereo8StepSet(App* app, u32 state, u32 step)
 {
-    const Entry e(ts, args);
-    setupResampler8Mono(app, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3));
-    return e.back(ts, args, 0);
+    setResamplerStep(app, state, step, kStereo8Steps);
 }
 
-/* 0x52002c: the same for 8-bit stereo. */
-nfs::u32 resample8StereoSetup(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x527520's and its kin's: PCM streamed from a file, `frameBytes` a frame --
+ * the second function's slot none, the packet player the voice's.  0x14. */
+int32_t pcmFileDecoder(App* app, const DecoderStart& d, int32_t frameBytes)
 {
-    const Entry e(ts, args);
-    setupResampler8Stereo(app, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3));
-    return e.back(ts, args, 0);
+    setWord(app, d.secondSlot, 0);
+    return setupPcmFile(app, d.voice, frameBytes, d.decoderSlot, d.state);
 }
 
-/* 0x51fb94 (cdecl: state, step): an 8-bit mono resampler's step set, and by
- * it its frames needed's and its resampler: down, the same or up. */
-nfs::u32 resample8MonoStep(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x529778's: XA streamed set up, its first chunk to come (the length the
+ * chunk's).  0x54, the state's size. */
+int32_t xaStreamDecoder(App* app, const DecoderStart& d)
 {
-    const Entry e(ts, args);
-    setResamplerStep(app, e.arg(app, 0), e.arg(app, 1), kMono8Steps);
-    return e.back(ts, args, 0);
-}
-
-/* 0x51ff88: the same for 8-bit stereo. */
-nfs::u32 resample8StereoStep(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    setResamplerStep(app, e.arg(app, 0), e.arg(app, 1), kStereo8Steps);
-    return e.back(ts, args, 0);
-}
-
-/* The frames needed (cdecl: state, frames): down, the same, up -- the source
- * frames `frames` take at a step over 1.0, 1.0 and under.  The 16-bit mono
- * one has the 8-bit stereo one's state. */
-nfs::u32 resample8MonoNeededDown(App* app, ThreadState& ts, nfs::Args& args) // 0x51f930
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, framesNeededDown(app, e.arg(app, 0), e.arg(app, 1), kMono8Flags));
-}
-nfs::u32 resample8MonoNeededUp(App* app, ThreadState& ts, nfs::Args& args) // 0x51f980
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, framesNeededUp(app, e.arg(app, 0), e.arg(app, 1), kMono8Flags));
-}
-nfs::u32 resample8StereoNeededDown(App* app, ThreadState& ts, nfs::Args& args) // 0x51fc80
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, framesNeededDown(app, e.arg(app, 0), e.arg(app, 1), kStereo8Flags));
-}
-nfs::u32 resample8StereoNeededUp(App* app, ThreadState& ts, nfs::Args& args) // 0x51fcd0
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, framesNeededUp(app, e.arg(app, 0), e.arg(app, 1), kStereo8Flags));
-}
-nfs::u32 resample16MonoNeededDown(App* app, ThreadState& ts, nfs::Args& args) // 0x520070
-{
-    return resample8StereoNeededDown(app, ts, args);
-}
-nfs::u32 resample16MonoNeededUp(App* app, ThreadState& ts, nfs::Args& args) // 0x5200c0
-{
-    return resample8StereoNeededUp(app, ts, args);
-}
-nfs::u32 resample16StereoNeededDown(App* app, ThreadState& ts, nfs::Args& args) // 0x5203f0
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, framesNeededDown(app, e.arg(app, 0), e.arg(app, 1), kStereo16Flags));
-}
-nfs::u32 resample16StereoNeededUp(App* app, ThreadState& ts, nfs::Args& args) // 0x520440
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, framesNeededUp(app, e.arg(app, 0), e.arg(app, 1), kStereo16Flags));
-}
-
-/* At the step 1.0 as many (cdecl: state, frames). */
-nfs::u32 resample8MonoNeededSame(App* app, ThreadState& ts, nfs::Args& args) // 0x51f978
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, e.arg(app, 1));
-}
-nfs::u32 resample8StereoNeededSame(App* app, ThreadState& ts, nfs::Args& args) { return resample8MonoNeededSame(app, ts, args); }    // 0x51fcc8
-nfs::u32 resample16MonoNeededSame(App* app, ThreadState& ts, nfs::Args& args) { return resample8MonoNeededSame(app, ts, args); }     // 0x5200b8
-nfs::u32 resample16StereoNeededSame(App* app, ThreadState& ts, nfs::Args& args) { return resample8MonoNeededSame(app, ts, args); }   // 0x520438
-
-/* At 1.0 the source itself is the target (cdecl: state, count, source, the
- * target's slot). */
-nfs::u32 resample8MonoSame(App* app, ThreadState& ts, nfs::Args& args) // 0x51fa80
-{
-    const Entry e(ts, args);
-    useSourceAsBlock(app, e.arg(app, 2), e.arg(app, 3));
-    return e.back(ts, args, e.arg(app, 2));
-}
-nfs::u32 resample8StereoSame(App* app, ThreadState& ts, nfs::Args& args) { return resample8MonoSame(app, ts, args); }    // 0x51fe24
-nfs::u32 resample16MonoSame(App* app, ThreadState& ts, nfs::Args& args) { return resample8MonoSame(app, ts, args); }     // 0x5201d8
-nfs::u32 resample16StereoSame(App* app, ThreadState& ts, nfs::Args& args) { return resample8MonoSame(app, ts, args); }   // 0x5205b0
-
-/* A block resampled, down (a step over 1.0) and up (cdecl: state, count,
- * source, the target's slot); the block that is left where the slot says. */
-nfs::u32 resample8MonoDown(App* app, ThreadState& ts, nfs::Args& args) // 0x51f9ac
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resampleDown8Mono(app, ts, e.esp, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)));
-}
-nfs::u32 resample8MonoUp(App* app, ThreadState& ts, nfs::Args& args) // 0x51fa8c
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resampleUp8Mono(app, ts, e.esp, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)));
-}
-nfs::u32 resample8StereoDown(App* app, ThreadState& ts, nfs::Args& args) // 0x51fcfc
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resampleDown8Stereo(app, ts, e.esp, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)));
-}
-nfs::u32 resample8StereoUp(App* app, ThreadState& ts, nfs::Args& args) // 0x51fe30
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resampleUp8Stereo(app, ts, e.esp, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)));
-}
-nfs::u32 resample16MonoDown(App* app, ThreadState& ts, nfs::Args& args) // 0x5200ec
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resampleDown16Mono(app, ts, e.esp, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)));
-}
-nfs::u32 resample16MonoUp(App* app, ThreadState& ts, nfs::Args& args) // 0x5201e4
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resampleUp16Mono(app, ts, e.esp, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)));
-}
-nfs::u32 resample16StereoDown(App* app, ThreadState& ts, nfs::Args& args) // 0x52046c
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resampleDown16Stereo(app, ts, e.esp, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)));
-}
-nfs::u32 resample16StereoUp(App* app, ThreadState& ts, nfs::Args& args) // 0x5205bc
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, resampleUp16Stereo(app, ts, e.esp, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)));
-}
-
-// ---------------------------------------------------------------- PCM
-
-/* 0x52c8f0 (eax the state): a PCM sound's frames played so far. */
-nfs::u32 pcmPlayed(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, word(app, e.eax + 4));
-}
-
-/* The decoders (eax the state, edx the frames wanted, ebx where they go; the
- * frames wanted given: 1 or the frames taken; -1 at the end or with no
- * data), the PCM ones: 0x52c8f4 played once, 0x52c9d0 looped, 0x52ca80
- * streamed from memory, 0x52cba0 streamed from a file. */
-nfs::u32 pcmOnceDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playPcmOnce(app, ts, e.esp, e.eax, e.edx, e.ebx));
-}
-nfs::u32 pcmLoopedDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, playPcmLooped(app, e.eax, int32_t(e.edx), e.ebx));
-}
-nfs::u32 pcmStreamedDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playPcmStreamed(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-nfs::u32 pcmFileDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playPcmFromFile(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-
-/* 0x52ccb8 (eax the stream, ebx the frame's bytes, ecx the decoder's slot,
- * edx the state): PCM streamed from a file set up.  0x14, the state's size. */
-nfs::u32 pcmFileSetup(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, setupPcmFile(app, ts, e.esp, e.eax, int32_t(e.ebx), e.ecx, e.edx));
-}
-
-namespace
-{
-
-/* 0x527520 and its kin (stdcall, 4 words): PCM streamed from a file, `bytes`
- * a frame -- [esp+0xc] the decoder's slot, [esp+0x10] the second function's,
- * none. */
-nfs::u32 pcmFileEntry(App* app, ThreadState& ts, nfs::Args& args, int32_t bytes)
-{
-    const Entry e(ts, args);
-    setWord(app, e.arg(app, 3), 0);
-    // Called from here as the code does: its esp one return address down.
-    return e.finish(ts, args, setupPcmFile(app, ts, e.esp - 4, e.eax, bytes, e.arg(app, 2), e.edx), 0x10);
-}
-
-}  // namespace
-
-nfs::u32 pcmFileMono(App* app, ThreadState& ts, nfs::Args& args) { return pcmFileEntry(app, ts, args, 1); }
-nfs::u32 pcmFileStereo(App* app, ThreadState& ts, nfs::Args& args) { return pcmFileEntry(app, ts, args, 2); }
-nfs::u32 pcmFileStereo2(App* app, ThreadState& ts, nfs::Args& args) { return pcmFileEntry(app, ts, args, 2); }
-nfs::u32 pcmFileQuad(App* app, ThreadState& ts, nfs::Args& args) { return pcmFileEntry(app, ts, args, 4); }
-
-// ------------------------------------------------------------ XA, mono
-
-/* 0x528f70 (eax the state): an XA sound's frames played so far. */
-nfs::u32 xaPlayed(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, word(app, e.eax + 0x18));
-}
-
-/* 0x528f74 (eax the state, edx the frames wanted, ebx where): XA played once. */
-nfs::u32 xaOnceDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaMonoOnce(app, ts, e.esp, e.eax, e.edx, e.ebx));
-}
-
-/* 0x529140 (eax how many there are, edx where they are, ebx how many are
- * wanted, ecx the slot of where they go): the frames an XA loop kept, as
- * many as are wanted copied out and the rest moved to the front.  How many
- * were copied. */
-nfs::u32 xaKeptCopy(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, uint32_t(copyKeptMono(app, int32_t(e.eax), e.edx, int32_t(e.ebx), e.ecx)));
-}
-
-/* 0x5291a8: XA looped. */
-nfs::u32 xaLoopDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaMonoLooped(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-
-/* 0x529384: XA with an intro before its loop. */
-nfs::u32 xaIntroDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaMonoIntro(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-
-/* 0x529590: XA streamed from memory. */
-nfs::u32 xaStreamDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaMonoStreamed(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-
-/* 0x529778 (stdcall, 4 words; edx the state, ecx the chunk's length): XA
- * streamed set up, its first chunk to come.  0x54, the state's size. */
-nfs::u32 xaStreamSetup(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const u32 s = e.edx;
+    const u32 s = d.state;
     setWord(app, s + 0x10, 1);
     setWord(app, s + 0x18, 0);
     setHalf(app, s + 0x1c, 0);
     setHalf(app, s + 6, 0);
     setHalf(app, s + 4, 0);
-    setWord(app, s + 0x14, e.ecx);
-    setWord(app, e.arg(app, 2), 0x529590);
-    setWord(app, e.arg(app, 3), 0);
-    return e.back(ts, args, 0x54, 0x10);
+    setWord(app, s + 0x14, d.length);
+    setWord(app, d.decoderSlot, u32(Mix::DecodeXaStream));
+    setWord(app, d.secondSlot, 0);
+    return 0x54;
 }
 
-/* 0x5297c0: XA from a packet player. */
-nfs::u32 xaPacketDecode(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x5299f4's: XA from a packet player set up, its player by 0x52d160 (the
+ * length the packet's).  0x5c, the state's size. */
+int32_t xaPacketDecoder(App* app, const DecoderStart& d)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaMonoPackets(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-
-/* 0x5299f4 (stdcall, 4 words; eax the sound, ecx the packet's length, edx the
- * state): XA from a packet player set up, its player by 0x52d160.  0x5c, the
- * state's size. */
-nfs::u32 xaPacketSetup(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const u32 player = u32(guest::direct<kPacketPlayerOf, packetPlayerOfVoice>(app, ts, e.eax));
-    if (ts.terminate)
-        return args.eax;
-    const u32 s = e.edx;
+    const u32 player = u32(packetPlayerOfVoice(app, d.voice));
+    const u32 s = d.state;
     setWord(app, s + 0x10, 0);
     setWord(app, s + 0x18, 0);
     setHalf(app, s + 0x24, 0);
@@ -2746,251 +1704,176 @@ nfs::u32 xaPacketSetup(App* app, ThreadState& ts, nfs::Args& args)
     setHalf(app, s + 4, 0);
     setWord(app, s + 0x20, 0);
     setWord(app, s + 0x1c, player);
-    setWord(app, s + 0x14, e.ecx);
-    setWord(app, e.arg(app, 2), 0x5297c0);
-    setWord(app, e.arg(app, 3), 0);
-    return e.back(ts, args, 0x5c, 0x10);
+    setWord(app, s + 0x14, d.length);
+    setWord(app, d.decoderSlot, u32(Mix::DecodeXaPackets));
+    setWord(app, d.secondSlot, 0);
+    return 0x5c;
 }
 
-// ---------------------------------------------------------- XA, stereo
-
-/* 0x529a50 (eax the state): a stereo XA sound's frames played so far. */
-nfs::u32 xaStereoPlayed(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x529c2c's: stereo XA played once set up.  0x90, the state's size. */
+int32_t xaStereoOnceDecoder(App* app, const DecoderStart& d)
 {
-    const Entry e(ts, args);
-    return e.back(ts, args, word(app, e.eax + 0x1c));
-}
-
-/* 0x529a54: stereo XA played once. */
-nfs::u32 xaStereoOnceDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaStereoOnce(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-
-/* 0x529c2c (stdcall, 4 words; edx the state, ebx the data, ecx the length):
- * stereo XA played once set up.  0x90, the state's size. */
-nfs::u32 xaStereoOnceSetup(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const u32 s = e.edx;
+    const u32 s = d.state;
     setWord(app, s + 0x1c, 0);
     setHalf(app, s + 0x20, 0);
     setHalf(app, s + 6, 0);
     setHalf(app, s + 4, 0);
     setHalf(app, s + 0xa, 0);
     setHalf(app, s + 8, 0);
-    setWord(app, s + 0x14, e.ebx);
-    setWord(app, s + 0x18, e.ecx);
-    setWord(app, e.arg(app, 2), 0x529a54);
-    setWord(app, e.arg(app, 3), 0x529a50);
-    return e.back(ts, args, 0x90, 0x10);
+    setWord(app, s + 0x14, d.data);
+    setWord(app, s + 0x18, d.length);
+    setWord(app, d.decoderSlot, u32(Mix::DecodeXaStereoOnce));
+    setWord(app, d.secondSlot, u32(Mix::SecondXaStereoOnce));
+    return 0x90;
 }
 
-/* 0x529c80: the kept copy for stereo -- frames of two samples. */
-nfs::u32 xaStereoKeptCopy(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x52a144's: stereo XA with an intro set up (the loop's start and the
+ * length on the stack).  0x114, the state's size. */
+int32_t xaStereoIntroDecoder(App* app, const DecoderStart& d)
 {
-    const Entry e(ts, args);
-    return e.back(ts, args, uint32_t(copyKeptStereo(app, int32_t(e.eax), e.edx, int32_t(e.ebx), e.ecx)));
-}
-
-/* 0x529cfc: stereo XA looped. */
-nfs::u32 xaStereoLoopDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaStereoLooped(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-
-/* 0x529f24: stereo XA with an intro. */
-nfs::u32 xaStereoIntroDecode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaStereoIntro(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
-}
-
-/* 0x52a144 (stdcall, 4 words; edx the state, ebx the data, ecx its bytes; the
- * loop's start, the length, the decoder's slot, the second function's):
- * stereo XA with an intro set up.  0x114, the state's size. */
-nfs::u32 xaStereoIntroSetup(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const u32 s = e.edx;
+    const u32 s = d.state;
     setWord(app, s + 0x1c, 0);
     setHalf(app, s + 0x28, 0);
     setHalf(app, s + 6, 0);
     setHalf(app, s + 4, 0);
     setHalf(app, s + 0xa, 0);
     setHalf(app, s + 8, 0);
-    setWord(app, s + 0x14, e.ebx);
-    setWord(app, s + 0x18, e.ecx);
-    setWord(app, s + 0x20, e.arg(app, 0));
-    setWord(app, s + 0x24, e.arg(app, 1));
-    setWord(app, s + 0x110, e.arg(app, 2));
-    setWord(app, e.arg(app, 2), 0x529f24);
-    setWord(app, e.arg(app, 3), 0);
-    return e.back(ts, args, 0x114, 0x10);
+    setWord(app, s + 0x14, d.data);
+    setWord(app, s + 0x18, d.length);
+    setWord(app, s + 0x20, d.loopStart);
+    setWord(app, s + 0x24, d.loopEnd);
+    setWord(app, s + 0x110, d.decoderSlot);
+    setWord(app, d.decoderSlot, u32(Mix::DecodeXaStereoIntro));
+    setWord(app, d.secondSlot, 0);
+    return 0x114;
 }
 
-/* 0x52a1a0: stereo XA streamed from memory. */
-nfs::u32 xaStereoStreamDecode(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x52a790's: a frame-coded sound set up, its decoder by 0x52de94. */
+int32_t codedDecoder(App* app, const DecoderStart& d)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaStereoStreamed(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
+    return setupCoded(app, d.data, d.length, d.state, d.decoderSlot, d.secondSlot);
 }
 
-/* 0x52a3a0: stereo XA from a packet player. */
-nfs::u32 xaStereoPacketDecode(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x52a970's: a frame-coded sound streamed set up.  0xd54, the state's size. */
+int32_t codedStreamDecoder(App* app, const DecoderStart& d)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, playXaStereoPackets(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
+    setupCodedStreamed(app, d.state, d.decoderSlot, d.secondSlot);
+    return 0xd54;
 }
 
-// ------------------------------------------------------- frame-coded
-
-/* 0x52a610 (eax the state): a frame-coded sound's frames played so far. */
-nfs::u32 framesPlayedCoded(App* app, ThreadState& ts, nfs::Args& args)
+/* 0x52ab70's: a frame-coded sound from a packet player set up, its player by
+ * 0x52d160. */
+int32_t codedPacketDecoder(App* app, const DecoderStart& d)
 {
-    const Entry e(ts, args);
-    return e.back(ts, args, word(app, e.eax + 0xd4c));
+    return setupCodedPackets(app, d.voice, d.state, d.decoderSlot, d.secondSlot);
 }
 
-/* 0x52a618 (eax the decoded samples as dwords, edx where, ebx how many):
- * each to 16 bits, clipped by its low 17 bits.  eax the last as written. */
-nfs::u32 codedToWords(App* app, ThreadState& ts, nfs::Args& args)
+/* What the mix calls through a channel's slots (port_snd_mixer.h). */
+
+// ---------------------------------------------------------------- pan
+
+int32_t bufferPositioned(App* app, uint32_t angle, uint32_t elevation, float* to)
 {
-    const Entry e(ts, args);
-    return e.back(ts, args, clipToWords(app, e.eax, e.edx, int32_t(e.ebx)));
+    return voiceBufferPosition(app, angle, elevation, to);
 }
 
-/* 0x52a668 (eax the state, edx frames wanted, ebx where): a frame-coded
- * sound. */
-nfs::u32 codedDecode(App* app, ThreadState& ts, nfs::Args& args)
+int32_t bufferPositioned(App* app, uint32_t angle, uint32_t elevation, u32 to)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, playCoded(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
+    return voiceBufferPosition(app, angle, elevation, &app->getMemory<float>(to));
 }
 
-/* 0x52a790 (stdcall, 4 words; ebx the data, ecx the length, edx the state):
- * a frame-coded sound set up, its decoder by 0x52de94.  0xd50, the state's
- * size. */
-nfs::u32 codedSetup(App* app, ThreadState& ts, nfs::Args& args)
+// ---------------------------------------------------------- resamplers
+
+u32 mono8NeededDown(App* app, u32 state, u32 frames)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, setupCoded(app, ts, e.esp, e.ebx, e.ecx, e.edx, e.arg(app, 2), e.arg(app, 3)), 0x10);
+    return framesNeededDown(app, state, frames, kMono8Flags);
 }
 
-/* 0x52a7e0: a frame-coded sound streamed. */
-nfs::u32 codedStreamDecode(App* app, ThreadState& ts, nfs::Args& args)
+u32 mono8NeededUp(App* app, u32 state, u32 frames)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, playCodedStreamed(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
+    return framesNeededUp(app, state, frames, kMono8Flags);
 }
 
-/* 0x52a970 (stdcall, 4 words; edx the state): a frame-coded sound streamed
- * set up, its first chunk to come.  0xd54, the state's size. */
-nfs::u32 codedStreamSetup(App* app, ThreadState& ts, nfs::Args& args)
+u32 stereo8NeededDown(App* app, u32 state, u32 frames)
 {
-    const Entry e(ts, args);
-    setupCodedStreamed(app, e.edx, e.arg(app, 2), e.arg(app, 3));
-    return e.back(ts, args, 0xd54, 0x10);
+    return framesNeededDown(app, state, frames, kStereo8Flags);
 }
 
-/* 0x52a9c0: a frame-coded sound from a packet player. */
-nfs::u32 codedPacketDecode(App* app, ThreadState& ts, nfs::Args& args)
+u32 stereo8NeededUp(App* app, u32 state, u32 frames)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, playCodedPackets(app, ts, e.esp, e.eax, int32_t(e.edx), e.ebx));
+    return framesNeededUp(app, state, frames, kStereo8Flags);
 }
 
-/* 0x52ab70 (stdcall, 4 words; eax the sound, edx the state): a frame-coded
- * sound from a packet player set up, its player by 0x52d160.  0xd58, the
- * state's size. */
-nfs::u32 codedPacketSetup(App* app, ThreadState& ts, nfs::Args& args)
+int32_t mono8ResampledDown(App* app, u32 state, u32 count, u32 source, u32 target)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, setupCodedPackets(app, ts, e.esp, e.eax, e.edx, e.arg(app, 2), e.arg(app, 3)), 0x10);
+    return resampleDown8Mono(app, state, count, source, target);
 }
 
-/* 0x52d370 (eax the bit reader, edx how many): the next bits. */
-nfs::u32 codedBits(App* app, ThreadState& ts, nfs::Args& args)
+int32_t mono8ResampledUp(App* app, u32 state, u32 count, u32 source, u32 target)
 {
-    const Entry e(ts, args);
-    return e.back(ts, args, readCodedBits(app, e.eax, e.edx));
+    return resampleUp8Mono(app, state, count, source, target);
 }
 
-/* 0x52d3cc (eax the bit reader, edx how many): bits passed over. */
-nfs::u32 codedSkip(App* app, ThreadState& ts, nfs::Args& args)
+int32_t stereo8ResampledDown(App* app, u32 state, u32 count, u32 source, u32 target)
 {
-    const Entry e(ts, args);
-    skipCodedBits(app, e.eax, e.edx);
-    return e.back(ts, args, e.eax);
+    return resampleDown8Stereo(app, state, count, source, target);
 }
 
-/* 0x52d428 (eax the bit reader, edx the kind, ebx where, ecx the step): a
- * subframe's pulses, every ecx-th of 0x6c floats. */
-nfs::u32 codedPulses(App* app, ThreadState& ts, nfs::Args& args)
+int32_t stereo8ResampledUp(App* app, u32 state, u32 count, u32 source, u32 target)
 {
-    const Entry e(ts, args);
-    const u32 out = e.ebx;
-    readPulses(app, e.eax, e.edx, int32_t(e.ecx), [&](int32_t i, uint32_t bits) { setWord(app, out + 4 * u32(i), bits); });
-    return e.back(ts, args, e.eax);
+    return resampleUp8Stereo(app, state, count, source, target);
 }
 
-/* 0x52d5cc (eax the samples): the odd samples between the even ones, 0x36 of
- * them.  eax past them. */
-nfs::u32 codedInterpolate(App* app, ThreadState& ts, nfs::Args& args)
+// ------------------------------------------------------------ decoders
+
+int32_t pcmFileDecoded(App* app, u32 state, int32_t wanted, u32 target)
 {
-    const Entry e(ts, args);
-    // The samples from 5 before the first to 5 after the last it reads.
-    float buffer[5 + 107 + 5];
-    std::memcpy(buffer, &app->getMemory<uint8_t>(e.eax - 5 * 4), sizeof buffer);
-    interpolateExcitation(app, buffer + 5);
-    for (u32 i = 0; i < 0x1b0 / 8; ++i)
-        store<float>(app, e.eax + 8 * i, buffer[5 + 2 * i]);
-    return e.back(ts, args, e.eax + 0x1b0);
+    return playPcmFromFile(app, state, wanted, target);
 }
 
-/* 0x52d618 (eax the 12 reflection coefficients, edx where): the synthesis
- * filter's 12 coefficients from them. */
-nfs::u32 codedFilter(App* app, ThreadState& ts, nfs::Args& args)
+int32_t xaStreamDecoded(App* app, u32 state, int32_t wanted, u32 target)
 {
-    const Entry e(ts, args);
-    float out[12];
-    lattice(app, e.eax, out);
-    for (u32 i = 0; i < 12; ++i)
-        store<float>(app, e.edx + 4 * i, out[i]);
-    return e.back(ts, args, bitsOf(out[11]));
+    return playXaMonoStreamed(app, state, wanted, target);
 }
 
-/* 0x52d6d8 (eax the state, edx the first sample, ebx how many blocks of 12,
- * ecx whether to round): the synthesis filter.  eax past the last block's
- * start. */
-nfs::u32 codedSynthesis(App* app, ThreadState& ts, nfs::Args& args)
+int32_t xaPacketsDecoded(App* app, u32 state, int32_t wanted, u32 target)
 {
-    const Entry e(ts, args);
-    synthesize(app, e.eax, e.edx, int32_t(e.ebx), e.ecx != 0);
-    return e.back(ts, args, e.edx * 4 + e.eax + 0x684 + (int32_t(e.ebx) > 0 ? e.ebx * 0x30 : 0));
+    return playXaMonoPackets(app, state, wanted, target);
 }
 
-/* 0x52de94 (eax the data, edx the state): a frame-coded sound's decoder set
- * up. */
-nfs::u32 codedStart(App* app, ThreadState& ts, nfs::Args& args)
+int32_t xaStereoOnceDecoded(App* app, u32 state, int32_t wanted, u32 target)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, startCoded(app, ts, e.esp, e.eax, e.edx));
+    return playXaStereoOnce(app, state, wanted, target);
 }
 
-/* 0x52df80 (eax the state, edx whether to round): one frame of 432 samples. */
-nfs::u32 codedFrame(App* app, ThreadState& ts, nfs::Args& args)
+int32_t xaStereoLoopDecoded(App* app, u32 state, int32_t wanted, u32 target)
 {
-    const Entry e(ts, args);
-    return e.finish(ts, args, decodeCodedFrame(app, ts, e.esp, e.eax, e.edx));
+    return playXaStereoLooped(app, state, wanted, target);
+}
+
+int32_t xaStereoIntroDecoded(App* app, u32 state, int32_t wanted, u32 target)
+{
+    return playXaStereoIntro(app, state, wanted, target);
+}
+
+int32_t codedDecoded(App* app, u32 state, int32_t wanted, u32 target)
+{
+    return playCoded(app, state, wanted, target);
+}
+
+int32_t codedStreamDecoded(App* app, u32 state, int32_t wanted, u32 target)
+{
+    return playCodedStreamed(app, state, wanted, target);
+}
+
+int32_t codedPacketsDecoded(App* app, u32 state, int32_t wanted, u32 target)
+{
+    return playCodedPackets(app, state, wanted, target);
 }
 
 // ------------------------------------------------------- conversions
 
-/* The conversions' cores (port_snd_mixer.h): the game's code calls them with the registers kept, eax as it was
- * (nothing reads what they leave in it, only calls by address). */
+/* The conversions' cores (port_snd_mixer.h): the result register as it was, the registers kept, as the game's code has them. */
 void samples16Converted(App* app, int32_t count, u32 from, u32 to)
 {
     shortsToFloats(app, count, from, to);
@@ -3014,48 +1897,6 @@ void xaStereoConverted(App* app, u32 state)
 void xaMonoConverted(App* app, u32 state)
 {
     decodeXaMonoFloats(app, state);
-}
-
-/* 0x5008a0 (cdecl: count, 16-bit samples, where): each to a float.  Every
- * register kept (the code pushes them all). */
-nfs::u32 convert16(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    shortsToFloats(app, int32_t(e.arg(app, 0)), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, e.eax);
-}
-
-/* 0x500910 (cdecl: frames, stereo floats, where): each frame to a 16-bit
- * sample.  eax where the loop stopped. */
-nfs::u32 convertToWords(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, floatsToWords(app, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2)));
-}
-
-/* 0x500990 (cdecl: the state): stereo XA by the x87.  Every register kept. */
-nfs::u32 convertXaStereo(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    decodeXaStereoFloats(app, e.arg(app, 0));
-    return e.back(ts, args, e.eax);
-}
-
-/* 0x500b10 (cdecl: count, 8-bit samples, where): each to a float by a table.
- * Every register kept. */
-nfs::u32 convert8(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    bytesToFloats(app, int32_t(e.arg(app, 0)), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, e.eax);
-}
-
-/* 0x500b90 (cdecl: the state): mono XA by the x87.  Every register kept. */
-nfs::u32 convertXaMono(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    decodeXaMonoFloats(app, e.arg(app, 0));
-    return e.back(ts, args, e.eax);
 }
 
 }  // namespace port

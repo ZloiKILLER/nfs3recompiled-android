@@ -25,7 +25,7 @@ struct DisplayAdjustment
 DisplayAdjustment displayAdjustment();
 void setDisplayAdjustment(const DisplayAdjustment& adjustment);
 
-class Renderer: public GenericResource
+class Renderer
 {
 
     friend class ThrashRenderer;
@@ -92,7 +92,7 @@ private: // friend class ThrashRenderer
     void ensureFramePacing();
     /* Holds a new frame back until its time comes: one frame period after the
      * last one's.  Called by the two paths that swap -- the Glide swap and the
-     * DirectDraw flip -- with the guest lock let go. */
+     * DirectDraw flip -- with the arena lock let go. */
     void paceFrame();
 
 private:
@@ -135,9 +135,9 @@ private:
     Uint64          m_presentNs;
     /* Destination of the conversion to RGBA of a DirectDraw frame, sized in
      * setVideoMode().  The GL side's own: the conversion runs there, on the
-     * copy of the guest's frame update() hands it. */
+     * copy of the arena's frame update() hands it. */
     nfs::u8*      m_convertBuffer;
-    /* The 16-bit guest frame as an RGB565 texture, and the framebuffers that
+    /* The 16-bit arena frame as an RGB565 texture, and the framebuffers that
      * copy it into m_texture on the GPU (update()). */
     unsigned int    m_frame565;
     unsigned int    m_frameRead;

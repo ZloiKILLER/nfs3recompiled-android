@@ -1,11 +1,11 @@
 #include <nfs3hp.h>
 #include "native_ea_memory.h"
 #include "native_frontend.h"
-#include "native_frontend_eab.h"
-#include "native_frontend_mova.h"
-#include "native_frontend_wina.h"
+#include "native_frontend_ealibrary.h"
+#include "native_frontend_moviedisplay.h"
+#include "native_frontend_appwindow.h"
 #include "native_game.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "native_thrash.h"
 #include "port_snd.h"
 #include "port_snd_stream_calls.h"
@@ -29,14 +29,14 @@ extern "C" {
  * decomp/mad has decompiled to C and checked against nfs3.exe bit for bit,
  * wired into the game here.
  *
- * - sub_495bc0 (showmad), the player: mad_player_play, the decoder called
+ * - 0x495bc0 (showmad), the player: mad_player_play, the decoder called
  *   straight from it.  Everything it asks of the rest of the game -- EA's
  *   stream and sound libraries, memory, the clock, the keyboard, the display --
  *   goes through MadPlayerHost to the game's own functions, as the original
  *   calls them.  The pointers it hands around are the game's, as host
  *   pointers into its memory.  Its waits let the game's other threads run.
- * - sub_4df2b0, the frame on the screen: not converted to the 16-bit surface
- *   by sub_4fdc90, but to full colour here and handed to the renderer, which
+ * - 0x4df2b0, the frame on the screen: not converted to the 16-bit surface
+ *   by 0x4fdc90, but to full colour here and handed to the renderer, which
  *   scales it onto its place on the GPU (Renderer::presentMovieFrame). */
 
 namespace nfs3hp
@@ -89,9 +89,9 @@ void w32(u8* m, u32 at, u32 v)
 
 // ------------------------------------------------------------------ display
 
-/* sub_4df2b0's frame in full colour: the packed 7-bit 4:2:2 the decoder writes
+/* 0x4df2b0's frame in full colour: the packed 7-bit 4:2:2 the decoder writes
  * (bytes Cr, Cb, Y of the right pixel, Y of the left) through BT.601 as the
- * game's tables have it (sub_4fda20) -- y doubled, chroma about 64 -- but to
+ * game's tables have it (0x4fda20) -- y doubled, chroma about 64 -- but to
  * eight bits a channel, without the 5/6-bit rounding and dither. */
 std::vector<u8> fullColour(const u8* frame, i32 w, i32 h)
 {
@@ -124,7 +124,7 @@ std::vector<u8> fullColour(const u8* frame, i32 w, i32 h)
     return rgba;
 }
 
-/* What sub_4df1f0 kept of the display it opened. */
+/* What 0x4df1f0 kept of the display it opened. */
 constexpr u32 kDisplayMode = 0x8ca2d4;  // 2: the software path, the one the player always takes
 constexpr u32 kDisplayX = 0x8ca2e0, kDisplayY = 0x8ca2dc, kDisplayW = 0x8ca2d0, kDisplayH = 0x8ca2c4;
 constexpr u32 kDisplayQuality = 0x8ca2cc;  // 0: 1x; 1-3: 2x
@@ -160,73 +160,97 @@ void playDefaultsAt(nfs::App* app, nfs::u32 at)
 
 }  // namespace
 
-namespace guest
-{
-
-}  // namespace guest
-
 namespace
 {
 
 /* EA's memory, streams and sound, the clock, the keyboard and the display, as
  * showmad calls them: the game's functions' typed cores, called as C++ with
- * what each takes, the frames they make on the guest's stack below the
- * player's own, as the original's calls made them. */
+ * what each takes. */
 struct Game
 {
     nfs::App* app;
-    nfs::ThreadState& ts;
     u8* m;
-    u32 scratch;  // guest memory of the native player's own frame
-    bool dead = false;
+    u32 scratch;  // arena room for the three records below, which game functions take by address
+    bool dead = false;  // asked to stop in a call: the decoder (C) is let run to its end, nothing called
     u32 lastTicks = 0;
 
     static constexpr u32 kParams = 0x00;  // SNDplaysetdef's block, for as long as the sound plays
     static constexpr u32 kStatus = 0x80;  // SNDSTRM_requeststatus's four
     static constexpr u32 kMessage = 0xa0; // a fatal error's text
-    static constexpr u32 kScratchSize = 0x200;
+    static constexpr u32 kScratchSize = 0x100;
 
     u32 g(const void* p) const { return p ? u32(static_cast<const u8*>(p) - m) : 0; }
     void* h(u32 at) const { return at ? m + at : nullptr; }
 
-    /* A function of the game's with a typed core, called as C++ (guest::direct) with what it takes,
-     * every register kept around it (guest::direct keeps them); its result as the game's eax, 0 once
-     * the game stopped. */
-    static u32 valueOf(nfs::u32 v) { return v; }
+    /* A function of the game's called with what it takes, the thread or not: its result as a word, 0
+     * for none.  nfs::Stopped is not let through the decoder's C frames: caught here, the player
+     * calls nothing more and runs to its end, and played() throws it again. */
+    template <typename T>
+    static u32 valueOf(const T& v)
+    {
+        return u32(v);
+    }
     template <typename T>
     static u32 valueOf(const std::optional<T>& v)
     {
         return v ? u32(*v) : 0;
     }
 
-    template <nfs::u32 Address, auto Core, typename... Args>
-    u32 direct(Args... args)
+    template <auto Core, typename... Args>
+    u32 invoke(Args... args)
+    {
+        if constexpr (std::is_invocable_v<decltype(Core), nfs::App*, Args...>)
+        {
+            if constexpr (std::is_void_v<decltype(Core(app, args...))>)
+            {
+                Core(app, args...);
+                return 0;
+            }
+            else
+                return valueOf(Core(app, args...));
+        }
+        else
+        {
+            if constexpr (std::is_void_v<decltype(Core(app, args...))>)
+            {
+                Core(app, args...);
+                return 0;
+            }
+            else
+                return valueOf(Core(app, args...));
+        }
+    }
+
+    template <auto Core, typename... Args>
+    u32 call(Args... args)
     {
         if (dead)
             return 0;
-        u32 result = 0;
         try
         {
-            if constexpr (std::is_void_v<decltype(guest::direct<Address, Core>(app, ts, args...))>)
-                guest::direct<Address, Core>(app, ts, args...);
-            else
-                result = valueOf(guest::direct<Address, Core>(app, ts, args...));
+            return invoke<Core>(args...);
         }
-        catch (const fe::Terminated&)
+        catch (const nfs::Stopped&)
         {
             dead = true;
+            return 0;
         }
-        if (ts.terminate)
-            dead = true;
-        return result;
     }
 
     /* The waits of the original are loops, where the game's other threads
      * get their turn (safepoints); these are the same waits. */
     void letOthersRun()
     {
-        if (app->contextWanted())
-            app->yieldContext(ts);
+        if (dead)
+            return;
+        try
+        {
+            app->safepoint();
+        }
+        catch (const nfs::Stopped&)
+        {
+            dead = true;
+        }
     }
 
     /* A tap on the screen ends the movie, as a key would. */
@@ -241,91 +265,90 @@ Game& game(void* user)
 void* hostAlloc(void* u, uint32_t size)
 {
     Game& G = game(u);
-    return G.h(G.direct<0x4e1620, ea::reserved>(0x53be88u, size, r32(G.m, 0x5643f4)));
+    return G.h(G.call<ea::reserved>(0x53be88u, size, r32(G.m, 0x5643f4)));
 }
 
 void hostRelease(void* u, void* block)
 {
     Game& G = game(u);
-    G.direct<0x4e1890, ea::purgeBlock>(G.g(block));
+    G.call<ea::purgeBlock>(G.g(block));
 }
 
 void* hostStreamCreate(void* u, void* buffer, uint32_t size)
 {
     Game& G = game(u);
-    return G.h(G.direct<0x4cfa80, frontend::wina::streamCreate>(2u, 2u, 2u, G.g(buffer), size));
+    return G.h(G.call<frontend::appwindow::streamCreate>(2u, 2u, 2u, G.g(buffer), size));
 }
 
 void* hostStreamChannel(void* u, void* stream)
 {
     Game& G = game(u);
-    return G.h(G.direct<0x4cfe70, frontend::wina::streamChannel>(G.g(stream), 2u));
+    return G.h(G.call<frontend::appwindow::streamChannel>(G.g(stream), 2u));
 }
 
-/* sub_4cfca0 takes four registers and the stack: channel 1, the sound's,
- * gets the tag 'SC' (0x4353) under the mask 0xffff, which showmad leaves in
- * ecx and ebx from sub_4cfe70 (it keeps them) rather than setting again --
- * so the decompiled call shows two arguments.  Without them that channel
- * takes every chunk and the movie's channel waits for ever. */
+/* 0x4cfca0 takes the tag and the mask besides the channel: channel 1, the sound's,
+ * gets the tag 'SC' (0x4353) under the mask 0xffff (the original's showmad leaves them in
+ * registers from 0x4cfe70 rather than setting them again, so the decompiled call shows two arguments).
+ * Without them that channel takes every chunk and the movie's channel waits for ever. */
 void hostStreamSetup(void* u, void* stream)
 {
     Game& G = game(u);
-    G.direct<0x4cfca0, frontend::wina::streamSetRule>(G.g(stream), 1u, 0xffffu, 0x4353u, 2u);
+    G.call<frontend::appwindow::streamSetRule>(G.g(stream), 1u, 0xffffu, 0x4353u, 2u);
 }
 
 void* hostStreamOpen(void* u, void* stream, const char* path)
 {
     Game& G = game(u);
-    return G.h(G.direct<0x4cfef0, frontend::wina::streamOpenFile>(G.g(stream), G.g(path), 0u, 0u));
+    return G.h(G.call<frontend::appwindow::streamOpenFile>(G.g(stream), G.g(path), 0u, 0u));
 }
 
 const uint8_t* hostStreamNext(void* u, void* channel)
 {
     Game& G = game(u);
     G.letOthersRun();
-    return static_cast<const uint8_t*>(G.h(G.direct<0x4d0300, frontend::wina::streamNextChunk>(G.g(channel))));
+    return static_cast<const uint8_t*>(G.h(G.call<frontend::appwindow::streamNextChunk>(G.g(channel))));
 }
 
 void hostStreamRelease(void* u, void* channel, const uint8_t* chunk)
 {
     Game& G = game(u);
-    G.direct<0x4d03c0, frontend::wina::streamFreeChunk>(G.g(channel), G.g(chunk));
+    G.call<frontend::appwindow::streamFreeChunk>(G.g(channel), G.g(chunk));
 }
 
 int32_t hostStreamEnded(void* u, void* channel)
 {
     Game& G = game(u);
     G.letOthersRun();
-    const i32 ended = i32(G.direct<0x4d04c0, frontend::wina::channelDone>(G.g(channel)));
+    const i32 ended = i32(G.call<frontend::appwindow::channelDone>(G.g(channel)));
     return G.dead ? 1 : ended;
 }
 
 int32_t hostStreamPending(void* u, void* channel)
 {
     Game& G = game(u);
-    return i32(G.direct<0x4d0460, frontend::wina::channelBytes>(G.g(channel)));
+    return i32(G.call<frontend::appwindow::channelBytes>(G.g(channel)));
 }
 
 void hostStreamClose(void* u, void* stream)
 {
     Game& G = game(u);
-    G.direct<0x4cfd30, frontend::wina::streamClose>(G.g(stream));
+    G.call<frontend::appwindow::streamClose>(G.g(stream));
 }
 
 void hostSoundDefaults(void* u, void* params, int32_t count)
 {
     Game& G = game(u);
-    static_cast<void>(count);  // in edx, which SNDplaysetdef keeps for the call after
-    G.direct<0x4e9b20, playDefaultsAt>(G.scratch + Game::kParams);
+    static_cast<void>(count);  // the original hands it to the next call through a register SNDplaysetdef keeps
+    G.call<playDefaultsAt>(G.scratch + Game::kParams);
     std::memcpy(params, G.m + G.scratch + Game::kParams, 0x20);
 }
 
-/* sub_4f3a10 takes edx too: 0x1e, which showmad leaves there from
- * SNDplaysetdef (sub_4e9b20 keeps it). */
+/* 0x4f3a10 takes edx too: 0x1e, which showmad leaves there from
+ * SNDplaysetdef (0x4e9b20 keeps it). */
 uint32_t hostSoundMemory(void* u, int32_t streams)
 {
     Game& G = game(u);
-    return G.direct<0x4f3a10, port::stream::streamMemoryOf>(u32(streams), 0x1eu);
+    return G.call<port::stream::streamMemoryOf>(u32(streams), 0x1eu);
 }
 
 /* The block SNDplaysetdef filled stays where it was filled: the sound
@@ -336,7 +359,7 @@ void* hostSoundCreate(void* u, void* channel, void* params, int32_t streams, int
     Game& G = game(u);
     std::memcpy(G.m + G.scratch + Game::kParams, params, 0x20);
     // stdcall: the memory and its size pushed.
-    return G.h(G.direct<0x4f3a60, port::stream::createQueued>(G.ts.sp - 4 - 2 * 4, G.g(channel),
+    return G.h(G.call<port::stream::createQueued>(G.g(channel),
                                                                   G.scratch + Game::kParams, u32(streams), u32(count),
                                                                   G.g(memory), size));
 }
@@ -344,14 +367,14 @@ void* hostSoundCreate(void* u, void* channel, void* params, int32_t streams, int
 int32_t hostSoundStart(void* u, void* sound, void* file)
 {
     Game& G = game(u);
-    return i32(G.direct<0x4f3a80, port::stream::requestData>(G.ts.sp - 4, G.g(sound), 0u, G.g(file)));
+    return i32(G.call<port::stream::requestData>(G.g(sound), 0u, G.g(file)));
 }
 
 void hostSoundStatus(void* u, int32_t handle, int32_t status[4])
 {
     Game& G = game(u);
     G.letOthersRun();
-    G.direct<0x4f2f50, port::stream::requestStatusOf>(G.ts.sp - 4, u32(handle), G.scratch + Game::kStatus);
+    G.call<port::stream::requestStatusOf>(u32(handle), G.scratch + Game::kStatus);
     std::memcpy(status, G.m + G.scratch + Game::kStatus, 16);
     if (G.dead || G.skipping())
         status[0] = 3;
@@ -360,7 +383,7 @@ void hostSoundStatus(void* u, int32_t handle, int32_t status[4])
 void hostSoundDestroy(void* u, void* sound)
 {
     Game& G = game(u);
-    G.direct<0x4f43c0, port::stream::destroyStreamOf>(G.ts.sp - 4, i32(G.g(sound)));
+    G.call<port::stream::destroyStreamOf>(i32(G.g(sound)));
 }
 
 /* After a tap or once the game is closing, time runs out at once: the
@@ -369,7 +392,7 @@ uint32_t hostTicks(void* u)
 {
     Game& G = game(u);
     G.letOthersRun();
-    const u32 now = G.direct<0x4f2790, frontend::eab::lowTimerTicks>();
+    const u32 now = G.call<frontend::ealibrary::lowTimerTicks>();
     if (G.dead || G.skipping())
         return G.lastTicks += 0x10000000;
     return G.lastTicks = now;
@@ -378,26 +401,26 @@ uint32_t hostTicks(void* u)
 void hostPump(void* u)
 {
     Game& G = game(u);
-    G.direct<0x4e7630, port::stream::runDueTasks>(G.ts.sp - 4, 0u);
+    G.call<port::stream::runDueTasks>(0u);
 }
 
 int32_t hostDisplayMode(void* u)
 {
     Game& G = game(u);
-    return i32(G.direct<0x4df340, frontend::mova::displayMode>());
+    return i32(G.call<frontend::moviedisplay::displayMode>());
 }
 
 int32_t hostKeyPressed(void* u)
 {
     Game& G = game(u);
-    const i32 pressed = i32(G.direct<0x451960, port::text::menuKeyOf>(G.ts.sp - 4, 1u));
+    const i32 pressed = i32(G.call<port::text::menuKeyOf>(1u));
     return G.dead || G.skipping() ? 1 : pressed;
 }
 
 void hostDisplayOpen(void* u, int32_t x, int32_t y, int32_t w, int32_t hgt, int32_t quality, int32_t software)
 {
     Game& G = game(u);
-    G.direct<0x4df1f0, frontend::mova::displayOpen>(u32(x), u32(y), u32(w), u32(hgt), u32(quality), u32(software));
+    G.call<frontend::moviedisplay::displayOpen>(u32(x), u32(y), u32(w), u32(hgt), u32(quality), u32(software));
 }
 
 void hostDisplayFrame(void* u, const uint8_t* frame)
@@ -410,32 +433,31 @@ void hostDisplayFrame(void* u, const uint8_t* frame)
 void hostDisplayClose(void* u)
 {
     Game& G = game(u);
-    G.direct<0x4df310, frontend::mova::displayClose>();
+    G.call<frontend::moviedisplay::displayClose>();
 }
 
 void hostFatal(void* u, const char* message)
 {
     Game& G = game(u);
     SDL_strlcpy(reinterpret_cast<char*>(G.m + G.scratch + Game::kMessage), message, 0x60);
-    G.direct<0x401010, ea::error>(G.scratch + Game::kMessage, guest::Words({}));
+    G.call<ea::error>(G.scratch + Game::kMessage, arena::Words({}));
     G.dead = true;
 }
 
 }
 
-/* sub_495bc0, showmad: the file's name in eax, the flag that drops MADe frames
- * at edx, ebx unused, the quality in ecx, "software" on the stack; ret 4. */
-void madPlay(nfs::App* app, nfs::ThreadState& ts, const nfs::Args& args)
+/* showmad's work: the movie `name` played, `skipExtra` the word that drops
+ * MADe frames (and that a tap marks), `unused`, the quality and "software" as
+ * the player takes them.  Room of its own in the arena while it plays, for the
+ * three records the player hands the game's sound, stream and error functions by
+ * address (the play's options, which the sound keeps pointing at, a request's
+ * status, an Error's text).  Whether the game stopped in it. */
+bool madPlayed(nfs::App* app, const char* name, int32_t* skipExtra, int32_t unused,
+               int32_t quality, int32_t software)
 {
-    // The registers it found are left as they are (args).
-    const u32 eax = args.eax, ebx = args.ebx, ecx = args.ecx, edx = args.edx;
-    const u32 esp = ts.sp;
     u8* m = memoryOf(app);
-    const u32 software = r32(m, esp + 4);
-    // A frame of its own below the return address, for the guest memory the
-    // player hands to the game: the game's calls go below it.
-    ts.sp = (ts.sp - Game::kScratchSize) & ~0xfu;
-    Game G{app, ts, m, ts.sp};
+    const arena::Locals scratch(app, Game::kScratchSize + 0xc);
+    Game G{app, m, (scratch.address() + 0xf) & ~0xfu};
 
     MadPlayerHost host;
     std::memset(&host, 0, sizeof host);
@@ -471,18 +493,14 @@ void madPlay(nfs::App* app, nfs::ThreadState& ts, const nfs::Args& args)
     MadPlayer& p = player();
     p.host = &host;
     std::memset(&p.s, 0, sizeof p.s);
-    int32_t* skipExtra = reinterpret_cast<int32_t*>(m + edx);
-    SDL_Log("[MAD] native: %s", reinterpret_cast<const char*>(m + eax));
-    mad_player_play(&p, reinterpret_cast<const char*>(m + eax), skipExtra, i32(ebx), i32(ecx), i32(software));
+    SDL_Log("[MAD] native: %s", name);
+    mad_player_play(&p, name, skipExtra, unused, quality, software);
     if (G.skipping())
         *skipExtra = 1;  // as the game's player marks a tap
     SDL_Log("[MAD] %d frames shown, %d dropped, %d skipped to a key frame, %d MADe not decoded",
             p.s.frames_shown, p.s.frames_dropped, p.s.dropped_catching_up, p.s.extra_skipped);
     p.host = nullptr;
-    const bool dead = G.dead;
-    ts.sp = esp + 8;
-    if (dead)
-        ts.terminate = true;
+    return G.dead;
 }
 
 namespace
@@ -497,20 +515,15 @@ struct MovieSession
 namespace movie
 {
 
-/* sub_495bc0: the movie marked playing for as long as it plays, for a tap to end it. */
-nfs::u32 play(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
+/* 0x495bc0's as C++ (port_snd_stream_calls.h). */
+void played(nfs::App* app, const char* name, int32_t& skip, int32_t quality, int32_t software)
 {
     MovieSession session;
-    madPlay(app, ts, args);
-    return args.eax;
-}
-
-/* sub_4df2b0: the frame at eax on the screen, if the renderer can take it. */
-nfs::u32 showFrameAt(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    showFrame(app, args.eax);
-    ts.sp += 4;
-    return args.eax;
+    if (madPlayed(app, name, &skip, 0, quality, software))
+    {
+        nfs::thisThread().stopAsked = true;
+        throw nfs::Stopped();
+    }
 }
 
 }

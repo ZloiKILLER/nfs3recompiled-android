@@ -22,7 +22,7 @@ struct Device { u32 gain=10000; bool enabled=true,paused=false; Uint64 pausedAt=
 std::map<Gamepad*,Device> devices;
 }  // namespace
 
-class Effect : public GenericResource {
+class Effect {
 public:
     Gamepad* pad; Guid guid; unsigned kind;
     Parameters params;
@@ -157,12 +157,18 @@ float quantize(float value,float step) { return std::round(value/step)*step; }
  * split screen worked.
  * Beside that level the parts it is made of go out too (Gamepad::RumbleDetail):
  * the jolts, and the game's two textures at full weight with the rate each runs
- * at -- its sine is the engine, its square the road.  A pad's motor cannot
- * vibrate gently, so GameHaptics plays those textures as taps. */
+ * at -- its sine is the engine, its square the road -- which the phone picks
+ * from (GameHaptics); and a pad's two motors, mixed the way the PS3/Vita port
+ * of the game does it (github.com/Buyukcaglar/NFS3, src/runtime/dinput.c,
+ * MIT): the jolts and the slow periodic effects on the large motor, the fast
+ * ones -- a period under 60 ms -- on the small one.  All but the engine: its
+ * sine keeps nearly the same strength all race and follows the revs only by
+ * its rate, which a rumble motor cannot play, so on a pad it was one steady
+ * hum from the start to the finish. */
 void mix() {
     Uint64 now=SDL_GetTicksNS()/1000;
     for(auto& pair:devices) {
-        float level=0,roadPeak=0,enginePeak=0;
+        float level=0,roadPeak=0,enginePeak=0,large=0,small=0;
         Gamepad::RumbleDetail detail;
         // A silenced or paused device cannot contribute, so do not evaluate its
         // waveforms only to throw the result away.
@@ -172,6 +178,8 @@ void mix() {
                 const float s=strength(*e,now);
                 if(!(s>0))continue;
                 level+=s;
+                if(e->kind==3){}
+                else if(e->kind<=1||!(hertz(*e)>1000.f/60.f))large+=s;else small+=s;
                 if(e->kind<=1)detail.impact+=s;
                 // Any other waveform -- the game plays none -- counts as road.
                 else if(e->kind==3){detail.engine+=s/texture;if(s>enginePeak){enginePeak=s;detail.engineHz=hertz(*e);}}
@@ -180,6 +188,8 @@ void mix() {
         const float gain=pair.second.gain/10000.f;
         level*=gain;
         detail.impact*=gain;detail.road*=gain;detail.engine*=gain;
+        detail.large=quantize(std::min(1.f,large*gain),1/255.f);
+        detail.small=quantize(std::min(1.f,small*gain),1/255.f);
 #ifdef __ANDROID__
         level=softLimit(level);
         detail.impact=softLimit(detail.impact);
@@ -206,9 +216,9 @@ u32 create(App* app,Gamepad* pad,const Guid& guid,const Parameters* parameters,E
     *out=nullptr;
     if(!pad||!supported(guid)||!pad->hasForceFeedback())return unsupported;
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    auto* state=new Effect(pad,guid);app->allocateResource(state);devices.try_emplace(pad);
+    auto* state=new Effect(pad,guid);devices.try_emplace(pad);
     effects.push_back(state);
-    if(parameters){u32 result=setParameters(app,state,*parameters,0x3ff);if(result){destroy(app,state);return result;}}
+    if(parameters){u32 result=setParameters(app,state,*parameters,0x3ff);if(result){destroy(state);return result;}}
     *out=state;
     // Effects are created and started constantly during a race; this belongs
     // with the rest of the API trace, not in everybody's release log.
@@ -216,9 +226,13 @@ u32 create(App* app,Gamepad* pad,const Guid& guid,const Parameters* parameters,E
         SDL_Log("ForceFeedback CreateEffect kind=%u duration=%u gain=%u",state->kind,state->params.dwDuration,state->params.dwGain);
     return 0;
 }
-void destroy(App* app,Effect* e){
+void destroy(Effect* e){
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    app->freeResource(e->getResourceIndex());mix();
+    delete e;mix();
+}
+void shutdown(){
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    while(!effects.empty())delete effects.back();
 }
 u32 setParameters(App* app,Effect* effect,const Parameters& parameters,u32 flags){
     const Parameters* p=&parameters;

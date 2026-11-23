@@ -62,10 +62,8 @@
  <string name="orientation_auto">Autorotation — båda liggande riktningarna</string>
  <string name="orientation_landscape">Låst — liggande</string>
  <string name="orientation_landscape_reverse">Låst — liggande, omvänt</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Bildfrekvens</string>
- <string name="fps_error">Ange ett heltal från 1 till 240</string>
+ <string name="fps_normal">Normal</string>
  <string name="save">Spara</string>
  <string name="settings_saved">Inställningarna sparade</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Prova kontrollerna</string>
  <string name="touch_dim_label">Dölj knapparna</string>
  <string name="touch_edge_label">Avstånd från kanterna</string>
+ <string name="touch_notch_safe">Säker zon för notch</string>
+ <string name="touch_notch_safe_note">Håller knapparna borta från kamerans urtag. Av: de kan nå ända ut till skärmkanten. Gäller från nästa gång spelet startar.</string>
  <string name="touch_dim_note">Börjar när alla fingrar lyfts. Dolda knappar svarar direkt.</string>
  <string name="editor_drag_title">Dra knapparna</string>
  <string name="editor_resize_hint">Välj för att ändra storlek</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">Handkontroll 1 spelar spelets effekter som de är. Styrkan ställs in i spelet: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Fäst mot rutnät</string>
  <string name="fps_unlimited">Obegränsat</string>
+ <string name="game_running_title">Spelet körs</string>
+ <string name="game_running_text">Håller loppet vid liv medan spelet är i bakgrunden.</string>
 </resources>

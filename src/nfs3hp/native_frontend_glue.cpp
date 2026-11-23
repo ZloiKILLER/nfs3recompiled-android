@@ -1,4 +1,6 @@
 #include "native_frontend_glue.h"
+#include "menu_handlers.h"
+#include "menu_records.h"
 #include "native_frontend_draw.h"
 #include "game_settings.h"
 #include "native_controls_devices.h"
@@ -6,10 +8,10 @@
 #include "native_ea_support.h"
 #include "native_ea_threads.h"
 #include "native_game.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "os_threads.h"
 #include "port_dialogs.h"
-#include "port_gamecall.h"
+#include "port_snd_stream_calls.h"
 #include "port_sound_music.h"
 #include "native_ea_formats.h"
 #include "port_text.h"
@@ -17,9 +19,7 @@
 #include <lib/app.h>
 
 #include <cstdint>
-#include <initializer_list>
-#include <iterator>
-#include <utility>
+#include <string>
 
 /* What the main menu calls of the game's own: a race started or the game
  * left, the attract mode's movies, the sliders' entries, the mouse and the
@@ -27,8 +27,7 @@
  *
  * The menus' widgets -- the lists by name, the buttons' and the lists' keys,
  * the HUD's art loaded -- are port_buttons.cpp's.  A slider (an item of a
- * screen, 188 bytes, the table at 0x604ee0): its kind (0x42), the function
- * its moves go to (0x78).
+ * screen, menu_records.h's SliderItem): its kind, the function its moves go to.
  *
  * The attract mode: after 0x1400 ticks of the clock (0x79c1a4) with the
  * mouse still and no dialog up, the music stops and the next of titleav.mad,
@@ -39,19 +38,10 @@
  * locks freed; the controls' bindings that are digital noted.  The menus'
  * text and the mouse put on their 640 by 480 screen are port_text.cpp's.
  *
- * Written as their code is: each push and pop to the guest's stack, each call
- * with the return address's slot, the frame's locals in the guest's memory,
- * the registers as the code leaves them.  The switches go by the targets
- * nfs3.exe's tables hold (0x46c930, 0x46c990, 0x46cac8, 0x4961f0).  Windows'
- * functions are the port's own, called as C++; the typed cores of the port's and the libraries' --
- * the music's, the dialogs', the files', the locks', the control sets -- as
- * C++ too (guest::direct: every register but eax kept, as they keep them), every other function of the
- * game's by address.
- *
- * Plan step 5: each function a typed core in frontend::glue (native_frontend_glue.h) -- its
- * arguments into the registers, the code run, eax back, the ret left to the thunk under the
- * game's name, which the calls by address enter.  A core of this file calls another, and
- * native_frontend_draw.cpp's, as C++ (guest::direct). */
+ * Typed C++ (native_frontend_glue.h): each function's arguments its own, its
+ * locals C++'s, what it calls called as C++ -- but the movie player, which
+ * native_movie.cpp keeps behind the game's calling convention (moviePlayed
+ * below). */
 namespace nfs3hp
 {
 namespace frontend
@@ -60,10 +50,9 @@ namespace frontend
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
@@ -76,7 +65,6 @@ constexpr u32 kNetworkPlayers = 0x7a2274;   // the word at 0x7a2276 how many
 constexpr u32 kNetworkPlayerReady = 0x79f5f8, kNetworkPlayerBytes = 0x60;
 constexpr u32 kMouseX = 0x55e5e4, kMouseY = 0x55e5e8, kMouseClick = 0x55e5ec;
 constexpr u32 kMouseButtons = 0x55e5f4, kMouseWheel = 0x55e5f8;
-constexpr u32 kSliderFlags = 0x55eb2e;      // 0x20 a demo's command line, 0x10 ...
 // The attract mode and the movies.
 constexpr u32 kMoviesOff = 0x7a1fdc, kMovieFolder = 0x7a32b4;
 constexpr u32 kClock = 0x79c1a4, kAttractSince = 0x55e548, kAttractMovie = 0x55e54c;
@@ -89,11 +77,6 @@ constexpr u32 kNetworkRecord = 0x79f918;
 // The keyboard's ring.
 constexpr u32 kKeyRing = 0x7f6fe0, kKeyRead = 0x7f7474, kKeyLock = 0x7f7478;
 constexpr u32 kKeyWrite = 0x7f747c, kKeyRingSize = 0x7f7480;
-// What is called by address.
-constexpr u32 kPlayMovieFile = 0x495bc0;
-constexpr u32 kNetworkSlot = 0x4a6690, kClearBuffers = 0x4d5d30;
-constexpr u32 kClearBuffersReset = 0x4d5d70, kFillZero = 0x4e070c;
-constexpr u32 kKeyCharacter = 0x4f0010, kFlushKeys = 0x4f0240;
 
 u16 half(nfs::App* app, u32 address)
 {
@@ -106,58 +89,26 @@ u32 high(nfs::App* app, u32 address)
     return u32(s32(at(app, address)) >> 16);
 }
 
-/* A function of the game's by address, the registers it reads set by the caller: the return
- * address's slot, and esp as the callee leaves it.  False when the game stopped in it. */
-bool callAddress(nfs::App* app, nfs::ThreadState& ts, u32 target, const port::Args& in, u32& eax,
-               std::initializer_list<u32> stack = {})
+menu::SliderItem& sliderAt(nfs::App* app, u32 slider)
 {
-    return port::gameCall(app, ts, ts.sp, target, in, stack, eax);
+    return port::record<menu::SliderItem>(app, slider);
 }
 
-/* ret, the thunks' end: the return address popped, unless the game stopped
- * in the function. */
-void ret(nfs::ThreadState& ts)
+/* The movie named `name` played (0x495bc0, native_movie's showmad) at its best quality, every frame: 3 its
+ * quality, 1 its "software" word, a flag of its own for the tap it marks. */
+void moviePlayed(nfs::App* app, const std::string& name)
 {
-    if (!ts.terminate)
-        ts.sp += 4;
-}
-
-/* The string at `from` copied to `to`, its 0 too; the string's length. */
-u32 copyString(nfs::App* app, u32 to, u32 from)
-{
-    u32 length = 0;
-    for (;; ++length)
-    {
-        const u8 c = byte(app, from + length);
-        putByte(app, to + length, c);
-        if (c == 0)
-            return length;
-    }
+    std::int32_t skip = 0;
+    nfs3hp::movie::played(app, name.c_str(), skip, 3, 1);
 }
 
 }  // namespace
 
-nfs::u32 bindingIsDigital(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 noteDigitalControls(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 sliderValue(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 sliderSetOnMove(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 sliderSetColour(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 playMovie(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-void resetAttractTimer(nfs::App* app, nfs::ThreadState& ts);
-nfs::u32 attractMode(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-void freeNetworkLocks(nfs::App* app, nfs::ThreadState& ts);
-nfs::u32 allPlayersReady(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 mouseKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 pointerInBox(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-nfs::u32 nextKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args);
-
 /* 0x43c000: whether binding eax is digital: 1 unless it is a controller's
  * (its low byte 1), then whether that controller (its top four bits) is a
  * game pad (4 in its record's first byte). */
-nfs::u32 glue::bindingIsDigital(App* app, ThreadState& ts, u32 binding)
+nfs::u32 glue::bindingIsDigital(App* app, u32 binding)
 {
-    // edx and ebp pushed by the code: no call inside, no frame kept here.
-    NFS2_USE(ts);
     if (u32(s32(binding << 24) >> 24) != 1)
         return 1;
     const u32 controller = binding >> 28;
@@ -166,142 +117,91 @@ nfs::u32 glue::bindingIsDigital(App* app, ThreadState& ts, u32 binding)
 
 /* 0x43c040: the game mode's control set (0x4904d0) looked at: whether its
  * steering, throttle and brake are digital (0x6fd2dc on), and the second
- * player's (0x6fd348 on) with two on one screen.  The eax it leaves: the last one's. */
-nfs::u32 glue::noteDigitalControls(App* app, ThreadState& ts)
+ * player's (0x6fd348 on) with two on one screen.  It gives back the last one's. */
+nfs::u32 glue::noteDigitalControls(App* app)
 {
-    ts.sp -= 4 * 4;  // ebx, ecx, edx and ebp pushed by the code
-    const u32 set = guest::direct<0x4904d0, controls::controlSets>(app, ts, gameSettings(app).playMode);
-    if (ts.terminate)
-        return set;
-    u32 eax = set;
+    const u32 set = controls::controlSets(app, gameSettings(app).playMode);
+    u32 lastDigital = set;
     if (gameSettings(app).playMode == 1)
-    {
         for (u32 i = 0; i < 3; ++i)
         {
-            eax = guest::direct<0x43c000, bindingIsDigital>(app, ts, at(app, set + 0x38 + 4 * i));
-            if (ts.terminate)
-                return eax;
-            gameSettings(app).players[1].digital[i] = eax;
+            lastDigital = bindingIsDigital(app, settingsAt<u32>(app, set + 0x38 + 4 * i));
+            gameSettings(app).players[1].digital[i] = lastDigital;
         }
-    }
     for (u32 i = 0; i < 3; ++i)
     {
-        eax = guest::direct<0x43c000, bindingIsDigital>(app, ts, at(app, set + 4 + 4 * i));
-        if (ts.terminate)
-            return eax;
-        gameSettings(app).players[0].digital[i] = eax;
+        lastDigital = bindingIsDigital(app, settingsAt<u32>(app, set + 4 + 4 * i));
+        gameSettings(app).players[0].digital[i] = lastDigital;
     }
-    ts.sp += 4 * 4;
-    return eax;
+    return lastDigital;
 }
 
-/* 0x46c9b0: slider eax's value -- a range's (kind 2) end edx (0x46afd0), 0
- * for kind 1, a single one's (0x469520) else -- as a float, which its thunk
- * leaves on the x87's stack.  eax stays the slider. */
-double glue::sliderValue(App* app, ThreadState& ts, u32 slider, u32 end)
+/* 0x46c9b0: slider `slider`'s value -- a range's (kind 2) end `end` (0x46afd0),
+ * 0 for kind 1, a single one's (0x469520) else -- as a float, which its code
+ * leaves on the x87's stack. */
+double glue::sliderValue(App* app, u32 slider, u32 end)
 {
-    // ebx, ecx and ebp pushed by the code, then the float's local at [ebp - 4]: the frame.
-    ts.sp -= 4 * 3 + 4;
-    const u32 local = ts.sp;
-    const u16 kind = half(app, slider + 0x42);
-    put(app, local, 0);
+    // The code's float local, 0 to begin with.
+    float value = 0.0f;
+    const u16 kind = u16(sliderAt(app, slider).kind);
     // The table at 0x46c990: 0x46c9e0, 0x46c9ea, 0x46c9d6, 0x46c9e0, 0x46c9e0, 0x46c9e0.
     if (kind == 2)
     {
-        const double value = guest::direct<0x46afd0, draw::twoAxisValue>(app, ts, slider, end);
-        if (ts.terminate)
-            return 0.0;
-        app->getMemory<float>(local) = float(value);
+        const double two = draw::twoAxisValue(app, slider, end);
+        value = float(two);
     }
     else if (kind != 1)
     {
-        const double value = guest::direct<0x469520, draw::sliderStoredValue>(app, ts, slider);
-        if (ts.terminate)
-            return 0.0;
-        app->getMemory<float>(local) = float(value);
+        const double single = draw::sliderStoredValue(app, slider);
+        value = float(single);
     }
-    const nfs::Float value = nfs::Float(app->getMemory<float>(local));
-    ts.sp += 4 * 3 + 4;
-    return value;
+    return nfs::Float(value);
 }
 
-/* 0x46cac0: the function slider eax's moves go to, edx (+0x78). */
-void glue::sliderSetOnMove(App* app, ThreadState& ts, u32 slider, u32 function)
+/* 0x46cac0: the function slider `slider`'s moves go to (SliderItem::changed): an ID (menu_handlers.h). */
+void glue::sliderSetOnMove(App* app, u32 slider, u32 function)
 {
-    NFS2_USE(ts);  // ebp pushed and popped by the code: no value kept
-    put(app, slider + 0x78, function);
+    sliderAt(app, slider).changed = function;
 }
 
-/* 0x46cca0: slider eax's bar's colours, bl and dl (+0x3e, +0x3f). */
-void glue::sliderSetColour(App* app, ThreadState& ts, u32 slider, u32 second, u32 first)
+/* 0x46cca0: slider `slider`'s bar's colours, bl and dl (SliderItem's alphaOn and alpha, +0x3e and +0x3f). */
+void glue::sliderSetColour(App* app, u32 slider, u32 second, u32 first)
 {
-    NFS2_USE(ts);
-    putByte(app, slider + 0x3e, u8(first));
-    putByte(app, slider + 0x3f, u8(second));
+    menu::SliderItem& s = sliderAt(app, slider);
+    s.alphaOn = u8(first);
+    s.alpha = u8(second);
 }
 
-/* 0x4960e0: movie eax played from the movies' folder (0x7a32b4), when movies
- * are on and the file is there (0x4e0e60): the keys flushed (0x4f0240), the
- * buffers cleared, the music's stream ended; the movie (0x495bc0) at the
- * quality the processor's speed allows (1 under 133 MHz, 2 under 200, 3),
- * told the processor is slow under 133; the buffers cleared again, the keys
+/* 0x4960e0: movie `movie` played from the movies' folder (0x7a32b4), when
+ * movies are on and the file is there (0x4e0e60): the keys flushed
+ * (0x4f0240), the buffers cleared, the music's stream ended; the movie
+ * (0x495bc0) at the movies' best quality; the buffers cleared again, the keys
  * flushed, the music's stream made again.  1. */
-nfs::u32 glue::playMovie(App* app, ThreadState& ts, u32 movie)
+nfs::u32 glue::playMovie(App* app, u32 movie)
 {
-    // The functions of the game's called by address read the registers set here and keep the others.
-    u32 eax = movie;  // what the code's eax holds as it goes
-    // ebx, ecx, edx, esi, edi and ebp pushed by the code, then 0x100 bytes: the name is built at the
-    // frame's bottom, ebp - 0x7e.
-    const u32 ebp = ts.sp - 4 * 6 - 0x82;
-    ts.sp -= 4 * 6 + 0x100;
-    const u32 name = ebp - 0x7e;
     if (at(app, kMoviesOff) == 0)
     {
-        const u32 folder = copyString(app, name, kMovieFolder);
-        copyString(app, name + folder, movie);
-        const std::optional<bool> there = guest::direct<0x4e0e60, ea::fileThere>(app, ts, name);
-        if (!there)
-            return 0;
-        if (*there)
+        // The folder's name and the movie's, one after the other (the code's buffer in its frame).
+        const std::string folder = arena::text(app, kMovieFolder);
+        const std::string name = folder + arena::text(app, movie);
+        const bool there = ea::host::fileThere(app, name.c_str());
+        if (there)
         {
-            // None of these read eax: the clears leave it, the flush gives 0.
-            const std::optional<u32> flushed = guest::direct<kFlushKeys, ea::menuKeysFlushed>(app, ts);
-            if (!flushed)
-                return 0;
-            eax = *flushed;
-            const std::optional<u32> cleared = guest::direct<0x4d5d30, graphics::clearedTwice>(app, ts);
-            if (!cleared)
-                return 0;
-            eax = *cleared;
-            // The stream's end hands ebx and ecx on to a call that reads neither.
-            const port::Result ended = guest::direct<0x410aa0, port::musicStreamEndOf>(
-                app, ts, ts.sp - 4, eax, 0, 0xfffffffeu - folder);
-            if (!ended)
-                return 0;
-            // The movies' best quality, every frame: no phone is too slow for them.
-            put(app, ebp + 0x7e, 0);
-            if (!callAddress(app, ts, kPlayMovieFile, {name, ebp + 0x7e, 0, 3}, eax, {1}))
-                return 0;
-            const std::optional<u32> reset = guest::direct<0x4d5d70, graphics::clearedTwiceAndReset>(app, ts);
-            if (!reset)
-                return 0;
-            eax = *reset;
-            const std::optional<u32> flushedAgain = guest::direct<kFlushKeys, ea::menuKeysFlushed>(app, ts);
-            if (!flushedAgain)
-                return 0;
-            eax = *flushedAgain;
-            const port::Result made = guest::direct<0x410330, port::musicStreamMade>(app, ts, ts.sp - 4, eax, 3);
-            if (!made)
-                return 0;
+            ea::menuKeysFlushed(app);
+            graphics::clearedTwice(app);
+            port::musicStreamEndOf(app);
+            moviePlayed(app, name);
+            graphics::clearedTwiceAndReset(app);
+            ea::menuKeysFlushed(app);
+            port::musicStreamMade(app);
         }
     }
     return 1;
 }
 
 /* 0x4961e0: the attract mode's wait started again, from the clock now. */
-void glue::resetAttractTimer(App* app, ThreadState& ts)
+void glue::resetAttractTimer(App* app)
 {
-    NFS2_USE(ts);  // ebp pushed and popped by the code: no value kept; no caller reads its eax
     put(app, kAttractSince, at(app, kClock));
 }
 
@@ -309,97 +209,62 @@ void glue::resetAttractTimer(App* app, ThreadState& ts)
  * not off (0x6fbb54), its wait started again while a dialog is up or as the
  * mouse moves (0); 0x1400 ticks on, the music stopped, the next of its four
  * movies played (0x55e54c, 0 to 3), the menus' tune started again, 1. */
-nfs::u32 glue::attractMode(App* app, ThreadState& ts)
+nfs::u32 glue::attractMode(App* app)
 {
-    ts.sp -= 4 * 5;  // ebx, ecx, edx, esi and ebp pushed by the code
     if (at(app, kMoviesOff) != 0 || gameSettings(app).installIsRemote != 0)
-    {
-        ts.sp += 4 * 5;
         return 0;
-    }
     // Whether a dialog is up (port_dialogs.cpp's).
-    const bool dialogUp = guest::direct<0x4438b0, port::dialogs::dialogShownOf>(app, ts) != 0;
-    if (ts.terminate)
-        return 0;
-    if (dialogUp)
-    {
-        guest::direct<0x4961e0, resetAttractTimer>(app, ts);
-        if (ts.terminate)
-            return 0;
-    }
+    if (port::dialogs::dialogShownOf(app) != 0)
+        resetAttractTimer(app);
     const bool moved = at(app, kMouseX) != at(app, kMouseBeforeX) || at(app, kMouseY) != at(app, kMouseBeforeY);
     if (moved)
     {
         put(app, kMouseBeforeX, at(app, kMouseX));
         put(app, kMouseBeforeY, at(app, kMouseY));
-        guest::direct<0x4961e0, resetAttractTimer>(app, ts);
-        if (ts.terminate)
-            return 0;
-        ts.sp += 4 * 5;
+        resetAttractTimer(app);
         return 0;
     }
     const u32 waited = at(app, kClock) - at(app, kAttractSince);
     if (s32(waited) < s32(kAttractTicks))
-    {
-        ts.sp += 4 * 5;
         return 0;
-    }
-    const port::Result stopped = guest::direct<0x4109d0, port::musicStopped>(app, ts, ts.sp - 4, waited);
-    if (!stopped)
-        return 0;
+    port::musicStopped(app);
     const u32 movie = at(app, kAttractMovie);
     // The table at 0x4961f0: 0x4962a3, 0x4962aa, 0x4962b1, 0x4962b8.
     if (movie <= 3)
     {
-        guest::direct<0x4960e0, playMovie>(app, ts, kMovies[movie]);
-        if (ts.terminate)
-            return 0;
+        playMovie(app, kMovies[movie]);
     }
-    const port::Result started = guest::direct<0x4104f0, port::musicStarted>(
-        app, ts, ts.sp - 4, std::int32_t(0x16), std::int32_t(gameSettings(app).menuMusicVolume), std::int32_t(0));
-    if (!started)
-        return 0;
+    port::musicStarted(app, std::int32_t(0x16), std::int32_t(gameSettings(app).menuMusicVolume),
+                            std::int32_t(0));
     put(app, kAttractMovie, u32(s32(at(app, kAttractMovie) + 1) % 4));
-    guest::direct<0x4961e0, resetAttractTimer>(app, ts);
-    if (ts.terminate)
-        return 0;
-    ts.sp += 4 * 5;
+    resetAttractTimer(app);
     return 1;
 }
 
 /* 0x49a4d0: the network's three locks freed (0x4eb360) and forgotten, the
  * record at 0x79f918 cleared. */
-void glue::freeNetworkLocks(App* app, ThreadState& ts)
+void glue::freeNetworkLocks(App* app)
 {
-    ts.sp -= 4 * 2;  // edx and ebp pushed by the code
-    // Lock `lock` freed (native_ea_threads.cpp's); false when the game stopped.
-    const auto freeLock = [&](u32 lock) { return guest::direct<0x4eb360, ea::lockFreed>(app, ts, lock).has_value(); };
-    if (!freeLock(at(app, kNetworkLock)))
-        return;
+    // Lock `lock` freed (native_ea_threads.cpp's).
+    const auto freeLock = [&](u32 lock) { ea::lockFreed(app, lock); };
+    freeLock(at(app, kNetworkLock));
     put(app, kNetworkLock, 0);
-    if (!freeLock(at(app, kNetworkLock2)))
-        return;
+    freeLock(at(app, kNetworkLock2));
     put(app, kNetworkLock2, 0);
-    if (!freeLock(at(app, kNetworkLock3)))
-        return;
+    freeLock(at(app, kNetworkLock3));
     put(app, kNetworkLock3, 0);
-    guest::direct<0x4e070c, ea::clearBytes>(app, ts, kNetworkRecord, kNetworkPlayerBytes);
-    if (ts.terminate)
-        return;
-    ts.sp += 4 * 2;
+    ea::clearBytes(app, kNetworkRecord, kNetworkPlayerBytes);
 }
 
 /* 0x49ab60: 1 when in a network race of two machines or more every other
  * machine's player (0x4a6690) is ready (0x79f5f8, 0x60 a player); else 0. */
-nfs::u32 glue::allPlayersReady(App* app, ThreadState& ts)
+nfs::u32 glue::allPlayersReady(App* app)
 {
-    ts.sp -= 4 * 3;  // ecx, edx and ebp pushed by the code
     if (at(app, kNetworkRace) == 0 || s16(half(app, kNetworkPlayers + 2)) < 2)
         return 0;
     for (u32 player = 1; s32(player) < s32(high(app, kNetworkPlayers)); ++player)
     {
-        const u32 slot = u32(s32(s16(u16(guest::direct<0x4a6690, ea::machineOfPlayerNumber>(
-            app, ts, u32(s32(s16(u16(player)))))))));
+        const u32 slot = u32(s32(s16(u16(ea::machineOfPlayerNumber(app, u32(s32(s16(u16(player)))))))));
         if (slot == 0xffffffff)
             return 0;
         if (byte(app, slot * 0x60 + kNetworkPlayerReady) == 0)
@@ -412,15 +277,10 @@ nfs::u32 glue::allPlayersReady(App* app, ThreadState& ts)
  * and 0x55e5e8 the pointer, 0x55e5f8 the wheel) as a key: a button pressed,
  * the click forgotten (0x55e5ec) and Enter (0xd) for the left, Escape (0x1b)
  * for another; none, 0. */
-nfs::u32 glue::mouseKey(App* app, ThreadState& ts)
+nfs::u32 glue::mouseKey(App* app)
 {
-    const u32 esp = ts.sp;
-    ts.sp -= 4 * 4;  // ebx, ecx, edx and ebp pushed by the code
-    // The port's mouse read (port_text.cpp), as C++, from where the thunk finds the stack.
-    const bool read = port::text::mouseRead(app, ts, ts.sp - 4, kMouseButtons, kMouseX, kMouseY, kMouseWheel);
-    ts.sp = esp;
-    if (!read)
-        return 0;
+    // The port's mouse read (port_text.cpp).
+    port::text::host::mouseRead(app, kMouseButtons, kMouseX, kMouseY, kMouseWheel);
     const u8 buttons = byte(app, kMouseButtons);
     if ((buttons & 0xf) == 0)
         return 0;
@@ -430,160 +290,50 @@ nfs::u32 glue::mouseKey(App* app, ThreadState& ts)
 
 /* 0x49c1f0: whether the menus' pointer is inside box eax (y, x, width,
  * height, words), edges out. */
-nfs::u32 glue::pointerInBox(App* app, ThreadState& ts, u32 box)
+nfs::u32 glue::pointerInBox(App* app, u32 box)
 {
-    // ebx, ecx, edx, esi and ebp pushed by the code: no call inside, no frame kept here.
-    NFS2_USE(ts);
-    const u32 left = high(app, box);
-    if (!(s32(left) < s32(at(app, kMouseX))))
+    return pointerInBoxOf(app, s16(half(app, box)), s16(half(app, box + 2)), s16(half(app, box + 4)),
+                          s16(half(app, box + 6)));
+}
+
+nfs::u32 glue::pointerInBoxOf(App* app, std::int32_t top, std::int32_t left, std::int32_t width, std::int32_t height)
+{
+    if (!(left < s32(at(app, kMouseX))))
         return 0;
-    if (!(s32(left + high(app, box + 2)) > s32(at(app, kMouseX))))
+    if (!(s32(u32(left) + u32(width)) > s32(at(app, kMouseX))))
         return 0;
-    const u32 top = u32(s32(s16(half(app, box))));
-    if (!(s32(top) < s32(at(app, kMouseY))))
+    if (!(top < s32(at(app, kMouseY))))
         return 0;
-    return s32(high(app, box + 4) + top) > s32(at(app, kMouseY)) ? 1 : 0;
+    return s32(u32(height) + u32(top)) > s32(at(app, kMouseY)) ? 1 : 0;
 }
 
 /* 0x4cc970: the next key off the keyboard's ring, under its lock: its scan
  * code in the high word, its character -- the ring's, or the scan code's
  * with the shifts of its low byte (0x4f0010) -- in the low; keys without one
  * passed over; none, 0. */
-nfs::u32 glue::nextKey(App* app, ThreadState& ts)
+nfs::u32 glue::nextKey(App* app)
 {
-    // ebx, ecx, edx, esi, edi and ebp pushed by the code, then the local at [ebp - 4].
-    const u32 ebp = ts.sp - 4 * 6;
-    ts.sp -= 4 * 6 + 4;
     u32 scan = 0, character = 0;
-    if (!os::locks::enter(app, ts, at(app, kKeyLock)))
-        return 0;
+    os::locks::enter(app, at(app, kKeyLock));
     for (;;)
     {
         const u32 write = at(app, kKeyWrite), read = at(app, kKeyRead);
         if (read == write || character != 0)
             break;
         const u32 entry = at(app, read * 4 + kKeyRing);
-        put(app, ebp - 4, entry);
-        scan = byte(app, ebp - 3);
+        // The entry's second byte (the code's local's, [ebp - 3]): its scan code.
+        scan = (entry >> 8) & 0xff;
         character = u32(s32(entry) >> 16);
         if (character == 0)
         {
             // scan in eax and `write` in ecx are what the character function reads.
-            const std::optional<u32> typed = guest::direct<kKeyCharacter, ea::scanCodeCharacter>(app, ts, scan, write);
-            if (!typed)
-                return 0;
-            character = *typed;
+            const u32 typed = ea::scanCodeCharacter(app, scan, write);
+            character = typed;
         }
         put(app, kKeyRead, u32(std::int64_t(s32(read + 1)) % s32(at(app, kKeyRingSize))));
     }
-    if (!os::locks::leave(app, ts, at(app, kKeyLock)))
-        return 0;
+    os::locks::leave(app, at(app, kKeyLock));
     return (scan << 16) | character;
-}
-
-/* The thunks under the game's names, the
- * arguments from the registers, the core, the ret. */
-nfs::u32 bindingIsDigital(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = glue::bindingIsDigital(app, ts, args.eax);
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 noteDigitalControls(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = glue::noteDigitalControls(app, ts);
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 sliderValue(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    const nfs::u32 slider = args.eax;
-    const double value = glue::sliderValue(app, ts, slider, args.edx);
-    if (!ts.terminate)
-    {
-        args.floatSet = true;
-        args.floatResult = value;
-        // The code zeroes edx for a single slider's value (kinds but 1 and 2): no caller reads it.
-        const u16 kind = app->getMemory<u16>(slider + 0x42);
-        if (kind != 1 && kind != 2)
-            args.edx = 0;
-    }
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 sliderSetOnMove(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    glue::sliderSetOnMove(app, ts, args.eax, args.edx);
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 sliderSetColour(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    glue::sliderSetColour(app, ts, args.eax, args.edx, args.ebx);
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 playMovie(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = glue::playMovie(app, ts, args.eax);
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 resetAttractTimer(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    glue::resetAttractTimer(app, ts);
-    args.eax = guest::at(app, kClock);  // what its code leaves in eax: no caller reads it
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 attractMode(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = glue::attractMode(app, ts);
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 freeNetworkLocks(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    glue::freeNetworkLocks(app, ts);
-    args.eax = kNetworkRecord + kNetworkPlayerBytes;  // past the record cleared: no caller reads it
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 allPlayersReady(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = glue::allPlayersReady(app, ts);
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 mouseKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = glue::mouseKey(app, ts);
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 pointerInBox(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = glue::pointerInBox(app, ts, args.eax);
-    ret(ts);
-    return args.eax;
-}
-
-nfs::u32 nextKey(nfs::App* app, nfs::ThreadState& ts, nfs::Args& args)
-{
-    args.eax = glue::nextKey(app, ts);
-    ret(ts);
-    return args.eax;
 }
 
 }  // namespace frontend

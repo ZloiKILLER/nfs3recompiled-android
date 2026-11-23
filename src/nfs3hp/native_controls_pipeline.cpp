@@ -3,10 +3,11 @@
 #include "native_controls_input.h"
 #include "native_controls_pipeline.h"
 #include "native_controls_queue.h"
-#include "native_frontend_eaa.h"
+#include "native_frontend_eadisplay.h"
 #include "native_game.h"
-#include "native_guest.h"
+#include "native_arena.h"
 
+#include <SDL3/SDL.h>
 #include <optional>
 #include <type_traits>
 
@@ -28,15 +29,11 @@
  * The four bytes are handed on to the race's queue of inputs (0x4c6530, the
  * network's 0x4c60c0), which feeds the cars.
  *
- * Each is a typed function under a name of its own, with a thunk under the
- * game's name for the callers still on registers and the dispatch: it leaves
- * eax as the game's code does -- for some, what the last step left there,
- * which no caller reads -- and every other register as the caller had it.
- * The kinds' functions are called through the code's table at 0x554e34 as the
- * code calls them; the joysticks' reading, the device sets and the queue are
- * their files' typed functions, called as C++ (guest::direct, their headers);
- * the keys' state (0x4eb1c0) and the memory's clearing are called by address,
- * or as the code calls them, their registers kept (EspKept). */
+ * Each is a typed function under a name of its own.  The kinds' functions, which the code calls
+ * through its table at 0x554e34, are chosen by the kind; the joysticks' reading,
+ * the device sets and the queue are their files' typed functions, called as
+ * C++ (their headers), and so are the keys' state (0x4eb1c0) and the
+ * memory's clearing. */
 namespace nfs3hp
 {
 namespace controls
@@ -45,15 +42,14 @@ namespace controls
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 
 // The joysticks read: their list (bytes, up to a negative one), each one's
 // 0x84 bytes -- a DIJOYSTATE, x at 0, y at 4, the buttons' bytes at 0x30;
@@ -75,9 +71,8 @@ constexpr u32 kTabKey = 0xf;
 // The keys' state, a byte each by scan code; the one keyHeld clears.
 constexpr u32 kKeys = 0x564818;
 constexpr u32 kClearedKey = 0x56484f;
-// The kinds' functions, by a control's kind.
-constexpr u32 kKinds = 0x554e34;
-constexpr u32 kNone = 0, kAxis = 1, kKey = 4;
+// A control's kind (saved in config.dat).
+constexpr u32 kNone = 0, kAxis = 1, kButton = 2, kHat = 3, kKey = 4, kControlDown = 5;
 // What the kinds' functions answer: held, or how far, 0 to 0xff.
 constexpr u32 kHeld = 0xff, kHalfway = 0x80;
 // The race's actions: each slot a control, from 0x79c340 -- the first
@@ -102,52 +97,17 @@ constexpr u32 kReplayFrames = 0x560104;
 constexpr u32 kQueueStopped = 0x560108;
 constexpr s32 kReplayShown = 2;
 /* `bytes` at `from` cleared (0x4e070c); where the clearing stopped, as it
- * leaves eax.  nullopt when the game stopped. */
-std::optional<u32> zeroFill(App* app, ThreadState& ts, u32 from, u32 bytes)
+ * leaves eax. */
+u32 zeroFill(App* app, u32 from, u32 bytes)
 {
-    const u32 end = guest::direct<0x4e070c, ea::clearBytes>(app, ts, from, bytes);
-    if (ts.terminate)
-        return std::nullopt;
+    const u32 end = ea::clearBytes(app, from, bytes);
     return end;
 }
 
-/* A native_frontend_* file's typed core called as C++ (guest::direct): nothing (false) when the
- * game stopped in it (its calls into the game throw fe::Terminated), every register but eax kept.
- * A u32 result is the eax the function leaves, set to it; after any other, eax is left alone. */
-template <u32 Address, auto Core, typename... Args>
-auto feCore(App* app, ThreadState& ts, Args... args)
+/* Key `key`'s state (eadisplay's, 0x4eb1c0), nonzero held. */
+u32 keyState(App* app, u32 key)
 {
-    using Result = decltype(guest::direct<Address, Core>(app, ts, args...));
-    if constexpr (std::is_void_v<Result>)
-    {
-        try
-        {
-            guest::direct<Address, Core>(app, ts, args...);
-        }
-        catch (const fe::Terminated&)
-        {
-            return false;
-        }
-        return !ts.terminate;
-    }
-    else
-    {
-        try
-        {
-            const Result result = guest::direct<Address, Core>(app, ts, args...);
-            return ts.terminate ? std::optional<Result>() : std::optional<Result>(result);
-        }
-        catch (const fe::Terminated&)
-        {
-            return std::optional<Result>();
-        }
-    }
-}
-
-/* Key `key`'s state (eaa's, 0x4eb1c0), nonzero held. */
-std::optional<u32> keyState(App* app, ThreadState& ts, u32 key)
-{
-    return feCore<0x4eb1c0, frontend::eaa::keyStateByte>(app, ts, key);
+    return frontend::eadisplay::keyStateByte(app, key);
 }
 
 /* movsx of a control's low byte: its kind. */
@@ -156,20 +116,40 @@ u32 kindOf(u32 control)
     return u32(s32(control << 24) >> 24);
 }
 
-/* Control `control` asked of kind `kind`'s function, through the code's
- * table at 0x554e34 (indexed as the code indexes it, whatever the kind is):
- * what it answers, held 0xff or how far 0 to 0xff. */
-std::optional<u32> askKind(App* app, ThreadState& ts, u32 kind, u32 control)
+u32 buttonDown(App* app, u32 control);
+u32 hatDirection(App* app, u32 control);
+u32 axisInto(App* app, u32 control);
+u32 keyDown(App* app, u32 control);
+u32 controlDown(App* app, u32 control);
+
+/* Control `control` asked of kind `kind`'s function (the kind numbers are saved in config.dat): what it
+ * answers, held 0xff or how far 0 to 0xff.  The six kinds are none, an axis, a button, a hat, a key and a
+ * key or one of the others; any other kind answers 0. */
+u32 askKind(App* app, u32 kind, u32 control)
 {
-    nfs::Args registers;
-    registers.eax = control;
-    return guest::pointerCall(app, ts, at(app, kKinds + kind * 4), registers);
+    switch (kind)
+    {
+    case kNone:
+        return 0u;
+    case kAxis:
+        return axisInto(app, control);
+    case kButton:
+        return buttonDown(app, control);
+    case kHat:
+        return hatDirection(app, control);
+    case kKey:
+        return keyDown(app, control);
+    case kControlDown:
+        return controlDown(app, control);
+    default:
+        return 0u;
+    }
 }
 
 /* The same, of the control's own kind. */
-std::optional<u32> askKind(App* app, ThreadState& ts, u32 control)
+u32 askKind(App* app, u32 control)
 {
-    return askKind(app, ts, kindOf(control), control);
+    return askKind(app, kindOf(control), control);
 }
 
 /* A control's device: its top four bits. */
@@ -178,22 +158,11 @@ u32 deviceOf(u32 control)
     return control >> 28;
 }
 
-/* pop ebp, pop edx, ret: the end controlHeld's entries share. */
-nfs::u32 popEbpEdx(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.ebp = at(app, ts.sp);
-    args.edx = at(app, ts.sp + 4);
-    ts.sp += 0xc;
-    return args.eax;
-}
-
 /* 0x431580: no joystick read: their states cleared, their list empty.  Where
  * the clearing stopped, as the code leaves eax. */
-std::optional<u32> forgetJoysticks(App* app, ThreadState& ts)
+u32 forgetJoysticks(App* app)
 {
-    const auto stopped = zeroFill(app, ts, kJoysticks, kAllJoysticksBytes);
-    if (!stopped)
-        return std::nullopt;
+    const auto stopped = zeroFill(app, kJoysticks, kAllJoysticksBytes);
     putByte(app, kPolled, 0xff);
     return stopped;
 }
@@ -202,46 +171,32 @@ std::optional<u32> forgetJoysticks(App* app, ThreadState& ts)
  * it gives none; and, when the race's menus are up or a replay plays and Tab
  * is not held, the first joystick read made the menus' arrows and Enter
  * (0x5f0770): its x or y off its middle, a button held.  A joystick read
- * after the arrows were set adds none.  Returns eax as the code leaves it --
- * what the last joystick's step left there, `unchanged` for none listed --
- * which no caller reads. */
-std::optional<u32> readPolledJoysticks(App* app, ThreadState& ts, u32 unchanged)
+ * after the arrows were set adds none. */
+void readPolledJoysticks(App* app)
 {
-    u32 left = unchanged;
     put(app, kJoystickArrows, 0);
     for (u32 entry = kPolled;; ++entry)
     {
         const u32 number = kindOf(byte(app, entry));  // movsx: a negative byte ends the list
         if (s32(number) <= -1)
             break;
-        const auto read =
-            guest::direct<0x4358f0, controls::readState>(app, ts, number, kJoysticks + number * kJoystickBytes);
-        if (!read)
-            return std::nullopt;
-        left = *read;
-        if (*read == 0)
+        const auto read = controls::readState(app, number, kJoysticks + number * kJoystickBytes);
+        if (read == 0)
         {
             // None read: its state cleared, by the number the list has now.
             const u32 again = kindOf(byte(app, entry));
-            const auto stopped = zeroFill(app, ts, again * kJoystickBytes + kJoysticks, kJoystickBytes);
-            if (!stopped)
-                return std::nullopt;
-            left = *stopped;
+            zeroFill(app, again * kJoystickBytes + kJoysticks, kJoystickBytes);
             continue;
         }
         if (at(app, kRaceMenu) == 0 && s32(gameSettings(app).replayMode) < kReplayShown)
             continue;
         if (at(app, kJoystickArrows) != 0)
             continue;
-        const auto tab = keyState(app, ts, kTabKey);
-        if (!tab)
-            return std::nullopt;
-        left = *tab;
-        if (*tab != 0)
+        const auto tab = keyState(app, kTabKey);
+        if (tab != 0)
             continue;
-        const u32 state = *read;
+        const u32 state = read;
         const s32 x = s32(at(app, state + kJoystickX));
-        left = u32(x);
         if (x < kJoystickLow)
             putByte(app, kJoystickArrows, byte(app, kJoystickArrows) | kArrowLeft);
         else if (x > kJoystickHigh)
@@ -254,7 +209,6 @@ std::optional<u32> readPolledJoysticks(App* app, ThreadState& ts, u32 unchanged)
         if (at(app, state + kJoystickHeld) != 0)
             putByte(app, kJoystickArrows, byte(app, kJoystickArrows) | kArrowEnter);
     }
-    return left;
 }
 
 /* 0x431690: joystick `number` put on the list of those read, if it is not on
@@ -340,20 +294,20 @@ u32 keyDown(App* app, u32 control)
 
 /* 0x43188d: whether control, of a kind not a key, is held: an axis more than
  * half into its half, the others what their kind's function says. */
-std::optional<u32> heldByKind(App* app, ThreadState& ts, u32 control, u32 kind)
+u32 heldByKind(App* app, u32 control, u32 kind)
 {
     if (kind == kAxis)
         return s32(axisInto(app, control)) <= s32(kHalfway) ? 0 : kHeld;
-    return askKind(app, ts, kind, control);
+    return askKind(app, kind, control);
 }
 
 /* 0x431800: 0xff if control is held, else 0: a key held, or one of the
  * menus' arrows or Enter a joystick works (0x5f0770); the others by kind. */
-std::optional<u32> controlDown(App* app, ThreadState& ts, u32 control)
+u32 controlDown(App* app, u32 control)
 {
     const u32 kind = kindOf(control);
     if (kind != kKey)
-        return heldByKind(app, ts, control, kind);
+        return heldByKind(app, control, kind);
     const u32 key = control << 8 >> 16;  // the code does not mask it to a byte here
     if (byte(app, key + kKeys) != 0)
         return kHeld;
@@ -389,17 +343,17 @@ void bindPlayerRest(App* app, u32 first, u32 set, bool lastSwapped)
     for (int i = 0; i < 9; ++i)
     {
         const u32 slot = slots[i] < 0x2d ? first + slots[i] : slots[i] + (first ? 2 : 0);
-        bindAction(app, slot, at(app, set + from[i]));
+        bindAction(app, slot, settingsAt<u32>(app, set + from[i]));
     }
     if (lastSwapped)
     {
-        bindAction(app, first + 0xa, at(app, set + 0x30));
-        bindAction(app, first + 0xb, at(app, set + 0x2c));
+        bindAction(app, first + 0xa, settingsAt<u32>(app, set + 0x30));
+        bindAction(app, first + 0xb, settingsAt<u32>(app, set + 0x2c));
     }
     else
     {
-        bindAction(app, first + 0xb, at(app, set + 0x2c));
-        bindAction(app, first + 0xa, at(app, set + 0x30));
+        bindAction(app, first + 0xb, settingsAt<u32>(app, set + 0x2c));
+        bindAction(app, first + 0xa, settingsAt<u32>(app, set + 0x30));
     }
 }
 
@@ -409,13 +363,13 @@ void bindSteering(App* app, u32 first, u32 set, bool mirrored)
 {
     if (mirrored)
     {
-        bindAction(app, first + 1, at(app, set + kSetSteerLeft));
-        bindAction(app, first, at(app, set + kSetSteerRight));
+        bindAction(app, first + 1, settingsAt<u32>(app, set + kSetSteerLeft));
+        bindAction(app, first, settingsAt<u32>(app, set + kSetSteerRight));
     }
     else
     {
-        bindAction(app, first, at(app, set + kSetSteerLeft));
-        bindAction(app, first + 1, at(app, set + kSetSteerRight));
+        bindAction(app, first, settingsAt<u32>(app, set + kSetSteerLeft));
+        bindAction(app, first + 1, settingsAt<u32>(app, set + kSetSteerRight));
     }
 }
 
@@ -424,11 +378,9 @@ void bindSteering(App* app, u32 first, u32 set, bool mirrored)
  * halves the other way round if 0x6fd4c4 says so -- and their 4 function
  * keys; three function keys the number keys the options chose.  Returns the
  * last number key's control, as the code leaves eax. */
-std::optional<u32> bindPlayers(App* app, ThreadState& ts)
+u32 bindPlayers(App* app)
 {
-    const u32 set = guest::direct<0x4904d0, controls::controlSets>(app, ts, gameSettings(app).playMode);
-    if (ts.terminate)
-        return std::nullopt;
+    const u32 set = controls::playersSets(gameSettings(app).playMode);
     if (gameSettings(app).playMode == kSplitMode)
     {
         bindSteering(app, 0, set, gameSettings(app).mirrored != 0);
@@ -470,19 +422,16 @@ u32 bindOwnKeys(App* app)
  * actions' table, the players' buttons held before, the function keys' ring
  * and another cleared; then the players' controls and the function keys
  * bound.  Returns eax as the code leaves it. */
-std::optional<u32> startControls(App* app, ThreadState& ts)
+u32 startControls(App* app)
 {
-    if (!forgetJoysticks(app, ts))
-        return std::nullopt;
+    forgetJoysticks(app);
     const u32 cleared[][2] = {{kSlots, kSlotsBytes},
                                 {kHeldBefore, kHeldBeforeBytes},
                                 {kFunctionKeyRing, kFunctionKeyRingBytes},
                                 {kOtherRing, kFunctionKeyRingBytes}};
     for (const auto& c : cleared)
-        if (!zeroFill(app, ts, c[0], c[1]))
-            return std::nullopt;
-    if (!bindPlayers(app, ts))
-        return std::nullopt;
+        zeroFill(app, c[0], c[1]);
+    bindPlayers(app);
     return bindOwnKeys(app);
 }
 
@@ -491,36 +440,31 @@ std::optional<u32> startControls(App* app, ThreadState& ts)
  * on one screen (the second's only if the first's was taken), this
  * machine's player's alone, or -- in a race over the network -- sent too
  * (0x4c60c0).  Not while the queue is stopped; in a replay only the frames
- * counted, while the race's menus are not up.  Returns eax as the code
- * leaves it: the queue's answer, else `unchanged`. */
-std::optional<u32> handOnActions(App* app, ThreadState& ts, u32 unchanged)
+ * counted, while the race's menus are not up. */
+void handOnActions(App* app)
 {
     if (s32(gameSettings(app).replayMode) > 1)
     {
         if (at(app, kRaceMenu) == 0 && at(app, kRaceMenuToo) == 0)
             put(app, kReplayFrames, at(app, kReplayFrames) + 1);
-        return unchanged;
+        return;
     }
     if (at(app, kQueueStopped) != 0)
-        return unchanged;
-    // Player's four bytes at `actions` queued: nonzero if they were.
-    const auto queued = [&](u32 player, u32 actions) -> std::optional<u32> {
-        const u32 answer = guest::direct<0x4c6530, controls::queuePlayerInput>(app, ts, player, actions).answer;
-        if (ts.terminate)
-            return std::nullopt;
-        return answer;
-    };
+        return;
     const u32 mode = gameSettings(app).playMode;
     if (mode == kSplitMode)
     {
-        const auto first = queued(0, kActions);
-        if (!first || *first == 0)
-            return first;
-        return queued(1, kSecondActions);
+        // The second's only if the first's was queued.
+        if (controls::queuePlayerInput(app, 0, kActions) != 0)
+            controls::queuePlayerInput(app, 1, kSecondActions);
+        return;
     }
     if (mode == kOneMode)
-        return queued(gameSettings(app).localPlayer, kActions);
-    return guest::direct<0x4c60c0, controls::sendInput>(app, ts, kActions);
+    {
+        controls::queuePlayerInput(app, gameSettings(app).localPlayer, kActions);
+        return;
+    }
+    controls::sendInput(app, kActions);
 }
 
 }  // namespace
@@ -529,32 +473,22 @@ std::optional<u32> handOnActions(App* app, ThreadState& ts, u32 unchanged)
  * player's four bytes (0x79c338, the second's on) made from the table of
  * actions -- the steering the right half's amount less the left's, halved;
  * the throttle's, the brake's amounts; a bit each of the next 8 held -- then
- * the function keys' 32 bits into their ring; and handed on.  Returns eax as
- * the code leaves it. */
-std::optional<u32> readControls(App* app, ThreadState& ts, u32 unchanged)
+ * the function keys' 32 bits into their ring; and handed on. */
+void readControls(App* app)
 {
-    if (!readPolledJoysticks(app, ts, unchanged))
-        return std::nullopt;
+    readPolledJoysticks(app);
     u32 slot = kSlots;
     u32 actions = kActions;
     for (u32 player = 0;;)
     {
         // The steering, the throttle, the brake: each kind's function asked, none's too.
-        const auto left = askKind(app, ts, at(app, slot));
-        if (!left)
-            return std::nullopt;
-        const auto right = askKind(app, ts, at(app, slot + 4));
-        if (!right)
-            return std::nullopt;
-        putByte(app, actions, u8(s32(*right - *left) >> 1));
-        const auto throttle = askKind(app, ts, at(app, slot + 8));
-        if (!throttle)
-            return std::nullopt;
-        putByte(app, actions + 1, u8(*throttle));
-        const auto brake = askKind(app, ts, at(app, slot + 0xc));
-        if (!brake)
-            return std::nullopt;
-        putByte(app, actions + 2, u8(*brake));
+        const auto left = askKind(app, at(app, slot));
+        const auto right = askKind(app, at(app, slot + 4));
+        putByte(app, actions, u8(s32(right - left) >> 1));
+        const auto throttle = askKind(app, at(app, slot + 8));
+        putByte(app, actions + 1, u8(throttle));
+        const auto brake = askKind(app, at(app, slot + 0xc));
+        putByte(app, actions + 2, u8(brake));
         // The next 8 as bits, a control of none skipped.
         slot += 0x10;
         u8 bits = 0;
@@ -563,10 +497,8 @@ std::optional<u32> readControls(App* app, ThreadState& ts, u32 unchanged)
             const u32 control = at(app, slot);
             if (kindOf(control) == kNone)
                 continue;
-            const auto held = askKind(app, ts, control);
-            if (!held)
-                return std::nullopt;
-            if (*held != 0)
+            const auto held = askKind(app, control);
+            if (held != 0)
                 bits |= u8(1u << bit);
         }
         actions += 4;
@@ -589,202 +521,25 @@ std::optional<u32> readControls(App* app, ThreadState& ts, u32 unchanged)
         bits >>= 1;
         if (kindOf(control) == kNone)
             continue;
-        const auto held = controlDown(app, ts, control);
-        if (!held)
-            return std::nullopt;
-        if (*held != 0)
+        const auto held = controlDown(app, control);
+        if (held != 0)
             bits |= 0x80000000;
     }
     const u32 frame = at(app, kFunctionKeyFrame) + 1;
     put(app, kFunctionKeyFrame, frame);
     put(app, (frame & kRingMask) * 4 + kFunctionKeyRing, bits);
-    return handOnActions(app, ts, frame);
+    handOnActions(app);
 }
 
-namespace
+/* The typed cores for callers that call them as C++ (native_controls_pipeline.h). */
+u32 playersBound(App* app)
 {
-
-/* The thunks' end: eax the core's answer, ret. */
-void answer(u32& eax, u32& esp, u32 result)
-{
-    eax = result;
-    esp += 4;
+    return bindPlayers(app);
 }
 
-/* The same, for a core that may stop the game: nothing more when it did. */
-void answer(u32& eax, u32& esp, const std::optional<u32>& result)
+u32 raceControlsStarted(App* app)
 {
-    if (result)
-        answer(eax, esp, *result);
-}
-
-}  // namespace
-
-nfs::u32 clearJoysticks(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 readJoysticks(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 pollJoystick(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 buttonHeld(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 hatPointing(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 axisAmount(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 keyHeld(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 controlHeld(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 controlHeldNo(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 controlHeldYes(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 controlHeldByKind(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 noControl(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 bindPlayersControls(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 startRaceControls(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 readRaceControls(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 bindControl(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 bindFunctionKeys(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 queueRaceControls(App* app, ThreadState& ts, nfs::Args& args);
-
-/* 0x431580: forgetJoysticks. */
-nfs::u32 clearJoysticks(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, forgetJoysticks(app, ts));
-    return args.eax;
-}
-
-/* 0x4315a0: readPolledJoysticks. */
-nfs::u32 readJoysticks(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, readPolledJoysticks(app, ts, args.eax));
-    return args.eax;
-}
-
-/* 0x431690: listJoystick for joystick eax. */
-nfs::u32 pollJoystick(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, listJoystick(app, args.eax));
-    return args.eax;
-}
-
-/* 0x4316c0: buttonDown for control eax. */
-nfs::u32 buttonHeld(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, buttonDown(app, args.eax));
-    return args.eax;
-}
-
-/* 0x4316f0: hatDirection for control eax. */
-nfs::u32 hatPointing(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, hatDirection(app, args.eax));
-    return args.eax;
-}
-
-/* 0x431740: axisInto for control eax. */
-nfs::u32 axisAmount(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, axisInto(app, args.eax));
-    return args.eax;
-}
-
-/* 0x4317d0: keyDown for control eax. */
-nfs::u32 keyHeld(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, keyDown(app, args.eax));
-    return args.eax;
-}
-
-/* 0x431800: controlDown for control eax. */
-nfs::u32 controlHeld(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, controlDown(app, ts, args.eax));
-    return args.eax;
-}
-
-/* 0x431880: controlHeld's end, not held: 0, its frame (ebp, edx pushed)
- * left.  An entry of its own in the disassembly, jumped to from
- * controlHeldByKind. */
-nfs::u32 controlHeldNo(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = 0;
-    popEbpEdx(app, ts, args);
-    return args.eax;
-}
-
-/* 0x431885: controlHeld's end, held: 0xff, its frame left.  An entry of its
- * own in the disassembly, which nothing jumps to by it. */
-nfs::u32 controlHeldYes(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = kHeld;
-    popEbpEdx(app, ts, args);
-    return args.eax;
-}
-
-/* 0x43188d: heldByKind for control eax of kind edx, in controlHeld's frame,
- * which it leaves. */
-nfs::u32 controlHeldByKind(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const auto held = heldByKind(app, ts, args.eax, args.edx);
-    if (!held)
-        return args.eax;
-    args.eax = *held;
-    popEbpEdx(app, ts, args);
-    return args.eax;
-}
-
-/* 0x4318b0: no control: 0. */
-nfs::u32 noControl(App* app, ThreadState& ts, nfs::Args& args)
-{
-    (void)app;
-    answer(args.eax, ts.sp, 0);
-    return args.eax;
-}
-
-/* 0x48f1f0: bindPlayers. */
-nfs::u32 bindPlayersControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, bindPlayers(app, ts));
-    return args.eax;
-}
-
-/* 0x48f4f0: startControls. */
-nfs::u32 startRaceControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, startControls(app, ts));
-    return args.eax;
-}
-
-/* 0x48f550: readControls. */
-nfs::u32 readRaceControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, readControls(app, ts, args.eax));
-    return args.eax;
-}
-
-/* 0x48f940: bindAction of action eax to control edx. */
-nfs::u32 bindControl(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, bindAction(app, args.eax, args.edx));
-    return args.eax;
-}
-
-/* 0x48f970: bindOwnKeys. */
-nfs::u32 bindFunctionKeys(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, bindOwnKeys(app));
-    return args.eax;
-}
-
-/* 0x48fa10: handOnActions. */
-nfs::u32 queueRaceControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    answer(args.eax, ts.sp, handOnActions(app, ts, args.eax));
-    return args.eax;
-}
-
-/* The typed cores of the thunks above, for callers that call them as C++ (native_controls_pipeline.h). */
-std::optional<u32> playersBound(App* app, ThreadState& ts)
-{
-    return bindPlayers(app, ts);
-}
-
-std::optional<u32> raceControlsStarted(App* app, ThreadState& ts)
-{
-    return startControls(app, ts);
+    return startControls(app);
 }
 
 }  // namespace controls

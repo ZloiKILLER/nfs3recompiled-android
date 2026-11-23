@@ -1,16 +1,19 @@
 #include "os_window.h"
+#include "os_threads.h"
 
-#include <lib/thread.h>
 #include <lib/window.h>
 
 #include <SDL3/SDL.h>
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 /* The window's events come from SDL's one queue: the keys and the text SDL gives, and what the
  * port pushes there itself -- the game's messages (nfs::g_gameMessageEvent), the port's own word to
  * stop or to let a window go (nfs::g_portEvent), a character a key gave (nfs::g_characterEvent),
- * and a thread woken to stop (nfs::g_threadStopEvent, Thread::terminate).  The wait blocks in
+ * and a thread woken to stop (nfs::g_threadStopEvent, os::threads' stop).  The wait blocks in
  * SDL_WaitEvent: the original's loop blocked in GetMessageA too, so anything that repaints
  * without input has to post into the queue from somewhere else. */
 namespace nfs3hp
@@ -25,6 +28,11 @@ namespace
 
 // The port's own events under nfs::g_portEvent, by their code.
 constexpr int kStop = 0, kClosed = 1;
+
+/* The windows made and not let go, by the number the game holds (1 on, 0 is none). */
+std::mutex s_windowsLock;
+std::unordered_map<Handle, std::unique_ptr<nfs::Window>> s_windows;
+Handle s_lastWindow = 0;
 
 /* The keys down, by virtual-key code, as the window's thread has taken them. */
 bool s_keyDown[256];
@@ -139,14 +147,14 @@ Event keyEvent(const SDL_KeyboardEvent& key, bool down)
     return event;
 }
 
-Event waitImpl(nfs::ThreadState& ts)
+Event waitImpl()
 {
     SDL_Event event;
     for (;;)
     {
         if (!SDL_WaitEvent(&event))
             continue;
-        if (ts.terminate)
+        if (nfs::thisThread().stopAsked)
             return Event();
         if (event.type == nfs::g_gameMessageEvent)
         {
@@ -170,7 +178,7 @@ Event waitImpl(nfs::ThreadState& ts)
         }
         if (event.type == nfs::g_threadStopEvent)
         {
-            if (word(event.user.data1) == nfs::Thread::currentThreadId())
+            if (word(event.user.data1) == threads::hostId())
                 return Event();
 #ifdef NFS_TRACE_MSG
             ++s_foreignWakes;
@@ -230,7 +238,42 @@ Area clientArea(Handle window)
 
 Handle open(App* app, const char* title, std::int32_t width, std::int32_t height)
 {
-    return app->allocateResource(new nfs::Window(title, 0, 0, width, height));
+    NFS2_USE(app);
+    std::unique_ptr<nfs::Window> made(new nfs::Window(title, 0, 0, width, height));
+    const std::lock_guard<std::mutex> guard(s_windowsLock);
+    const Handle handle = ++s_lastWindow;
+    s_windows.emplace(handle, std::move(made));
+    return handle;
+}
+
+nfs::Window* get(Handle window)
+{
+    const std::lock_guard<std::mutex> guard(s_windowsLock);
+    const auto found = s_windows.find(window);
+    return found != s_windows.end() ? found->second.get() : nullptr;
+}
+
+bool destroy(Handle window)
+{
+    std::unique_ptr<nfs::Window> gone;
+    {
+        const std::lock_guard<std::mutex> guard(s_windowsLock);
+        const auto found = s_windows.find(window);
+        if (found == s_windows.end())
+            return false;
+        gone = std::move(found->second);
+        s_windows.erase(found);
+    }
+    return true;
+}
+
+void shutdown()
+{
+    std::unordered_map<Handle, std::unique_ptr<nfs::Window>> windows;
+    {
+        const std::lock_guard<std::mutex> guard(s_windowsLock);
+        windows.swap(s_windows);
+    }
 }
 
 void close(Handle window)
@@ -239,7 +282,7 @@ void close(Handle window)
     push(nfs::g_portEvent, kClosed, 0, 0, window);
 }
 
-Event wait(App* app, nfs::ThreadState& ts)
+Event wait(App* app)
 {
 #ifdef NFS_TRACE_MSG
     const Uint64 waitStart = SDL_GetTicks();
@@ -247,9 +290,10 @@ Event wait(App* app, nfs::ThreadState& ts)
     s_ignoredEvents = 0;
     s_foreignWakes = 0;
 #endif
-    app->unlockContext(ts);
-    const Event event = waitImpl(ts);
-    app->lockContext(ts);
+    app->unlockContext();
+    const Event event = waitImpl();
+    app->lockContext();
+    nfs::stopIfAsked();
 #ifdef NFS_TRACE_MSG
     /* blocked= is the point: a wait that returns at once every time is being fed by something,
      * one that sits at 3000 ms is waiting for input nobody sends.  frames_meanwhile= says

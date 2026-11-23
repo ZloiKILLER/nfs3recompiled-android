@@ -1,7 +1,7 @@
 #ifndef NFS3HP_PORT_LOOP_H
 #define NFS3HP_PORT_LOOP_H
 
-#include "native_guest.h"
+#include "native_arena.h"
 #include "port.h"
 
 /* The menu loop and what it moves through, rewritten (port.h says how;
@@ -10,10 +10,8 @@
  * key handed to the item that has it, the race settings kept consistent, the
  * help box, the loop itself, and the answers of the dialogs it opens.
  *
- * Each is a thunk under the game's name, which the native
- * whole screens (native_frontend_*.cpp) and the widgets call by address.  The
- * thunk takes the arguments from the registers and the stack and gives back
- * the result in eax, every other register as the caller had it. */
+ * Each is C++ with its arguments and its result, which the screens
+ * (native_frontend_*.cpp) and the widgets call. */
 namespace nfs3hp
 {
 namespace port
@@ -21,83 +19,74 @@ namespace port
 namespace loop
 {
 
-/* The thunks, under the game's functions' names. */
-nfs::u32 itemUsable(App* app, ThreadState& ts, nfs::Args& args);          // 0x4499b0
-nfs::u32 keyAllowed(App* app, ThreadState& ts, nfs::Args& args);          // 0x4499f0
-nfs::u32 drawHelp(App* app, ThreadState& ts, nfs::Args& args);            // 0x449aa0
-nfs::u32 keysTaken(App* app, ThreadState& ts, nfs::Args& args);           // 0x449df0
-nfs::u32 selectable(App* app, ThreadState& ts, nfs::Args& args);          // 0x449e50
-nfs::u32 pointAtSelected(App* app, ThreadState& ts, nfs::Args& args);     // 0x449ea0
-nfs::u32 selectPrevious(App* app, ThreadState& ts, nfs::Args& args);      // 0x449f30
-nfs::u32 selectNext(App* app, ThreadState& ts, nfs::Args& args);          // 0x44a0c0
-nfs::u32 escapeButton(App* app, ThreadState& ts, nfs::Args& args);        // 0x44a240
-nfs::u32 handleKey(App* app, ThreadState& ts, nfs::Args& args);           // 0x44a2d0
-nfs::u32 selectedIndex(App* app, ThreadState& ts, nfs::Args& args);       // 0x44a440
-nfs::u32 selectItem(App* app, ThreadState& ts, nfs::Args& args);          // 0x44a470
-nfs::u32 drawItems(App* app, ThreadState& ts, nfs::Args& args);           // 0x44a4f0
-nfs::u32 releaseMouse(App* app, ThreadState& ts, nfs::Args& args);        // 0x44a690
-nfs::u32 itemUnderMouse(App* app, ThreadState& ts, nfs::Args& args);      // 0x44a6b0
-nfs::u32 itemsShown(App* app, ThreadState& ts, nfs::Args& args);          // 0x44a860
-nfs::u32 passItems(App* app, ThreadState& ts, nfs::Args& args);           // 0x44a8b0
-nfs::u32 hideItems(App* app, ThreadState& ts, nfs::Args& args);           // 0x44a9e0
-nfs::u32 leaveScreen(App* app, ThreadState& ts, nfs::Args& args);         // 0x44aa30
-nfs::u32 resetItems(App* app, ThreadState& ts, nfs::Args& args);          // 0x44aad0
-nfs::u32 enterScreen(App* app, ThreadState& ts, nfs::Args& args);         // 0x44ab40
-nfs::u32 menuByName(App* app, ThreadState& ts, nfs::Args& args);          // 0x44ae60
-nfs::u32 currentMenu(App* app, ThreadState& ts, nfs::Args& args);         // 0x44aeb0
-nfs::u32 popMenu(App* app, ThreadState& ts, nfs::Args& args);             // 0x44aec0
-nfs::u32 pushMenu(App* app, ThreadState& ts, nfs::Args& args);            // 0x44af10
-nfs::u32 setHistory(App* app, ThreadState& ts, nfs::Args& args);          // 0x44af50
-nfs::u32 player1NameAnswer(App* app, ThreadState& ts, nfs::Args& args);   // 0x44af90
-nfs::u32 player2NameAnswer(App* app, ThreadState& ts, nfs::Args& args);   // 0x44b040
-nfs::u32 quitAnswer(App* app, ThreadState& ts, nfs::Args& args);          // 0x44b0f0
-nfs::u32 waitWhileSuspended(App* app, ThreadState& ts, nfs::Args& args);  // 0x44b1a0
-nfs::u32 menuLoop(App* app, ThreadState& ts, nfs::Args& args);            // 0x44b230
-nfs::u32 fitRaceSettings(App* app, ThreadState& ts, nfs::Args& args);     // 0x44be60
+/* The C++ the menus call, and what of the game's each stands for.  A function that gives nothing back is void. */
 
-/* The typed cores the menus call as C++ (guest::direct), and how the game's code calls each by address.  A Result is nullopt when the game stopped in a call.  A core's
- * `eax`, where it takes one, is what the game's code has in eax at the call (the function gives it back where
- * it leaves eax alone).  A core's `esp` is the frame base its thunk hands it: the game's esp on entry, at the
- * return address.  A caller through guest::direct passes ts.sp - 4 - 4 * N, N the stack words the game's call
- * pushes: the esp the thunk hands it, so the core's frame lies where the game's does; by address the call
- * makes it. */
-
-// The game's 0x449df0: whether the keys go to something other than the screen; esp the frame base.
-Result keysTakenOf(App* app, ThreadState& ts, u32 esp, u32 eax);
-// The game's 0x449e50: whether item `offset` of the screen at `menu` can be selected; esp the frame base.
-Result selectableOf(App* app, ThreadState& ts, u32 esp, int32_t offset, u32 menu);
-// The game's 0x449ea0: the pointer moved onto the selected item of the screen at `menu`; esp the frame base.
-Result pointAtSelectedOf(App* app, ThreadState& ts, u32 esp, u32 menu);
-// The game's 0x44a240: the Escape button of the screen at `menu`, its index to `offset`; esp the frame base.
-Result escapeButtonOf(App* app, ThreadState& ts, u32 esp, u32 menu, u32 offset);
-// The game's 0x44a2d0: key `key` on the screen at `menu`; esp the frame base.
-Result handleKeyOf(App* app, ThreadState& ts, u32 esp, u32 menu, u32 key);
-// The game's 0x44a4f0: the items of the screen at `menu` drawn; esp the frame base.
-Result drawItemsOf(App* app, ThreadState& ts, u32 esp, u32 menu);
-// The game's 0x44a6b0: the item of the screen at `menu` under the mouse; esp the frame base.
-Result itemUnderMouseOf(App* app, ThreadState& ts, u32 esp, u32 menu);
-// The game's 0x44a8b0: a pass of the items of the screen at `menu`; esp the frame base.
-Result passItemsOf(App* app, ThreadState& ts, u32 esp, u32 menu);
-// The game's 0x44aa30: the screen at `menu` left, how by `action`; esp the frame base.
-Result leaveScreenOf(App* app, ThreadState& ts, u32 esp, u32 menu, u32 action);
-// The game's 0x44ab40: the screen at `menu` opened; esp the frame base.
-Result enterScreenOf(App* app, ThreadState& ts, u32 esp, u32 menu);
+// The game's 0x449df0: whether the keys go to something other than the screen.
+int32_t keysTaken(App* app);
+// The game's 0x44a470: the item at `it` selected, if the screen shown has it: whether it does.
+int32_t selectItemOf(App* app, u32 it);
+// The game's 0x449e50: whether item `offset` of the screen at `menu` can be selected.
+int32_t selectableOf(App* app, int32_t offset, u32 menu);
+// The game's 0x449ea0: the pointer moved onto the selected item of the screen at `menu`.
+void pointAtSelectedOf(App* app, u32 menu);
+// The game's 0x44a240: the Escape button of the screen at `menu`, its index to `offset` (a place in the game's
+// memory).
+Result escapeButtonOf(App* app, u32 menu, u32 offset);
+namespace host
+{
+// The same, its index to `offset`, a C++ variable.
+int32_t escapeButton(App* app, u32 menu, u32& offset);
+}  // namespace host
+// The game's 0x44a2d0: key `key` on the screen at `menu`.
+int32_t handleKeyOf(App* app, u32 menu, u32 key);
+// The game's 0x44a4f0: the items of the screen at `menu` drawn.
+int32_t drawItemsOf(App* app, u32 menu);
+// The game's 0x44a6b0: the item of the screen at `menu` under the mouse.
+int32_t itemUnderMouseOf(App* app, u32 menu);
+// The widget type (menu::WidgetType) of the item of the screen up at x, y of the menus' 640x480 -- the one
+// itemUnderMouseOf would find there -- without selecting it; -1 for none, and while a dialog is up or the
+// network screens hold the mouse.  Reads the screen's items and nothing else.
+int32_t widgetUnderPoint(App* app, int32_t x, int32_t y);
+// The list at x, y of the menus' 640x480 that a finger scrolls -- an open cascade or drop list, or a select list,
+// not greyed nor hidden -- its item's address; 0 for none, and while a dialog is up or the network screens hold the
+// mouse.
+u32 listUnderPoint(App* app, int32_t x, int32_t y);
+// Whether an item of widget type `type` (menu::WidgetType) does something under a finger: a button, a box to
+// tick, a field, a slider, a list, the colour pickers, the HUD editor's elements -- not a text, a picture or the
+// 3D model.
+bool worksUnderFinger(int32_t type);
+// The port's: where a finger at x, y that is on nothing that works is taken as it taps -- the nearest point inside
+// the nearest item that works (worksUnderFinger), not greyed nor hidden, no further than `reach`, into toX, toY,
+// all on the menus' 640x480.  False for none, and while a dialog is up, the network screens hold the mouse or an
+// item has the keys.
+bool nearestWorkingItem(App* app, int32_t x, int32_t y, int32_t reach, int32_t& toX, int32_t& toY);
+// The port's: on a screen with a 3D model (the car's, the opponent's, the track's screens), its first closed drop
+// list -- the one a finger's swipe steps, as left and right do -- its item's address; 0 for none, and as for
+// nearestWorkingItem.
+u32 carouselList(App* app);
+// The game's 0x44a8b0: a pass of the items of the screen at `menu`.
+void passItemsOf(App* app, u32 menu);
+// The game's 0x44aa30: the screen at `menu` left, how by `action`.
+void leaveScreenOf(App* app, u32 menu, u32 action);
+// The game's 0x44ab40: the screen at `menu` opened.
+int32_t enterScreenOf(App* app, u32 menu);
 // The game's 0x44aeb0: the screen shown.
 u32 currentMenuOf(App* app);
 // The game's 0x44aec0: back to the screen gone from last.
-Result popMenuOf(App* app, ThreadState& ts, u32 eax);
+void popMenuOf(App* app);
 // The game's 0x44af10: the screen shown onto the history.
-Result pushMenuOf(App* app, ThreadState& ts, u32 eax);
-// The game's 0x44b230: the menus from the screen named at `name`, `history` the history; esp the frame base.
-Result menuLoopOf(App* app, ThreadState& ts, u32 esp, u32 name, u32 history);
+void pushMenuOf(App* app);
+// The game's 0x44b230: the menus from the screen named at `name`, `history` the history.
+int32_t menuLoopOf(App* app, u32 name, const u32* history);
+// The game's 0x44af90, 0x44b040: answer `answer` of the dialog asking for player 1's (player 2's) name, `close` the
+// byte that closes it.
+int32_t player1NameAnswerOf(App* app, u32 answer, u32 close);
+int32_t player2NameAnswerOf(App* app, u32 answer, u32 close);
+// The game's 0x44b0f0: answer `answer` of the quit question, `close` the byte that closes it.
+int32_t quitAnswerOf(App* app, u32 answer, u32 close);
 
 }  // namespace loop
 }  // namespace port
-
-namespace guest
-{
-
-}  // namespace guest
 }  // namespace nfs3hp
 
 #endif

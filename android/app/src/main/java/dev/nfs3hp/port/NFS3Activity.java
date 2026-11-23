@@ -48,8 +48,9 @@ public class NFS3Activity extends SDLActivity
     /* A finger works the game's pointer as a touchpad rather than putting it
      * where it lands (GamePreferences.TOUCH_POINTER).  Read once, likewise. */
     private boolean touchpadPointer;
-    /* Frames a second the player chose, 30 or 60 (NFS_FPS_CAP). */
-    private int fpsCap = 30;
+    /* The frame rate mode the player chose (NFS_FPS_CAP): GamePreferences.FPS_NORMAL, 64 a second,
+     * or FPS_UNLIMITED, 0, the display's refresh. */
+    private int fpsCap = GamePreferences.FPS_NORMAL;
     /* Lets the Wi-Fi hand the game broadcasts: how an IPX race is found. */
     private android.net.wifi.WifiManager.MulticastLock multicastLock;
 
@@ -149,13 +150,27 @@ public class NFS3Activity extends SDLActivity
 
         String orientation = preferences.getString(GamePreferences.ORIENTATION,
             GamePreferences.ORIENTATION_AUTO);
-        fpsCap = preferences.getInt(GamePreferences.FPS_CAP, 30);
+        fpsCap = GamePreferences.frameRate(preferences);
         setEnv("NFS_ORIENTATION", orientation);
         setEnv("NFS_FPS_CAP", Integer.toString(fpsCap));
+        /* A finger on the menus, as the phone's own lists take one (nfs3hp_main.cpp, pointerTick): how far
+         * it may wander and still tap, in pixels, and the screen's pixels to a millimetre (by the panel's own
+         * dots per inch, or the density's where a phone reports nonsense). */
+        setEnv("NFS_TOUCH_SLOP", Integer.toString(android.view.ViewConfiguration.get(this).getScaledTouchSlop()));
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        float dpi = (metrics.xdpi + metrics.ydpi) / 2f;
+        if (!(dpi > 100f && dpi < 1200f))
+            dpi = metrics.densityDpi;
+        setEnv("NFS_PIXELS_PER_MM", String.format(java.util.Locale.ROOT, "%.3f", dpi / 25.4f));
         /* The TCP/IP port of a network race, which every player has to share
          * (nfs3hp::networkPort). */
         setEnv("NFS_NET_PORT", Integer.toString(preferences.getInt(GamePreferences.NETWORK_PORT,
             GamePreferences.NETWORK_PORT_MODERN)));
+        /* Whether the pads vibrate: Controls -> Force Feedback set to the gamepad.
+         * Their two motors are mixed and driven natively, through SDL
+         * (nfs::Gamepad); the phone stays GameHaptics'. */
+        setEnv("NFS_PAD_RUMBLE", GamePreferences.FORCE_FEEDBACK_GAMEPAD.equals(
+            GamePreferences.forceFeedback(preferences)) ? "1" : "0");
         /* An IPX race is found by a broadcast on the Wi-Fi, which many phones
          * drop while the screen is on as well as off, unless an app holds the
          * multicast lock.  Held while the game runs; the system lets it go with
@@ -220,6 +235,8 @@ public class NFS3Activity extends SDLActivity
         desktopWindow();
         super.onCreate(savedInstanceState);
         running = true;
+        // Android would end the game's process in the background, and the race with it.
+        GameKeepAlive.start(this);
         attachTouchControls();
         pushGamepadSlots();
         ((InputManager) getSystemService(Context.INPUT_SERVICE))
@@ -241,6 +258,7 @@ public class NFS3Activity extends SDLActivity
     protected void onDestroy()
     {
         running = false;
+        GameKeepAlive.stop(this);
         ((InputManager) getSystemService(Context.INPUT_SERVICE))
             .unregisterInputDeviceListener(gamepadListener);
         if (multicastLock != null && multicastLock.isHeld())
@@ -374,13 +392,6 @@ public class NFS3Activity extends SDLActivity
      * is on, and the effect was routed to the pad and then dropped there.  The
      * game now names the device slot the effect belongs to, so no guessing is
      * needed and these handlers no longer steer the output. */
-    /* What the player last pressed with, for the phone's keyboard (onTextEntry):
-     * a box opened from a pad brings it up at once, since a pad has nothing
-     * else to type with.  Opened any other way the box waits for a finger on
-     * the line being typed in (onTextFieldTap).  Presses only: a mouse resting
-     * on the desk still reports its hovering. */
-    private static final int INPUT_TOUCH=0,INPUT_PAD=1,INPUT_POINTER=2,INPUT_KEYBOARD=3;
-    private int lastInput=INPUT_TOUCH;
     private boolean movieTouch;
     private boolean movieTap;
     private float movieDownX,movieDownY;
@@ -430,8 +441,6 @@ public class NFS3Activity extends SDLActivity
                 return true;
             }
         }
-        if(event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN)
-            lastInput=isExternalPointer(event)?INPUT_POINTER:(isScreenTouch(event)?INPUT_TOUCH:lastInput);
         /* Only the screen presses the on-screen controls.  A pointer driven from
          * elsewhere -- a mouse, or the DualSense touchpad, which Android turns
          * into a mouse pointer but reports with a finger tool type -- goes
@@ -512,10 +521,6 @@ public class NFS3Activity extends SDLActivity
     /* A gamepad in the player's hands: the on-screen controls get out of the way
      * at the first press, and come back with the next touch on the screen. */
     @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
-        if(event.getAction()==android.view.KeyEvent.ACTION_DOWN) {
-            if(GamepadSlots.isGamepad(event.getDevice()))lastInput=INPUT_PAD;
-            else if(isRealKeyboard(event.getDevice()))lastInput=INPUT_KEYBOARD;
-        }
         if(touchControlsOverlay!=null&&event.getAction()==android.view.KeyEvent.ACTION_DOWN
            &&fromFirstPlayersPad(event.getDevice()))
             touchControlsOverlay.hideForGamepad();
@@ -593,9 +598,6 @@ public class NFS3Activity extends SDLActivity
     }
 
     @Override public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
-        if(isGamepadMotion(event))lastInput=INPUT_PAD;
-        else if(isExternalPointer(event)&&event.getActionMasked()==android.view.MotionEvent.ACTION_BUTTON_PRESS)
-            lastInput=INPUT_POINTER;
         if(touchControlsOverlay!=null&&isGamepadMotion(event)&&fromFirstPlayersPad(event.getDevice()))touchControlsOverlay.hideForGamepad();
         /* The rest of a real pointer: moving with no button down, and buttons
          * pressed while another is held, which Android reports here rather than
@@ -642,15 +644,15 @@ public class NFS3Activity extends SDLActivity
         if(haptics!=null){if(focus)haptics.resume();else haptics.pause();}
     }
     /** JNI entry point, invoked only for effects issued by the game.  `slot` is
-     *  the DirectInput device the effect was created on: 0 is player one (the
-     *  phone or the first pad, whichever Controls -> Force Feedback chose), 1
-     *  the second pad. */
+     *  the DirectInput device the effect was created on: 0 is player one, 1
+     *  the second pad.  Only the phone plays them here (GameHaptics, slot 0);
+     *  the pads are driven natively. */
     public void onForceFeedback(int slot, float level, float impact, float road, float roadHz,
                                 float engine, float engineHz) {
         long sent=android.os.SystemClock.uptimeMillis();
         /* `level` is everything mixed; the rest splits it into jolts and the
          * game's two textures with their rates (nfs::Gamepad::RumbleDetail),
-         * which is what a pad and the phone each play in their own way.  A level
+         * of which the phone picks out what suits it.  A level
          * that waited too long for the UI thread is dropped, but a stop never is:
          * an effect runs for seconds until it is told otherwise. */
         runOnUiThread(()->{if(haptics!=null&&(!(level>0)||android.os.SystemClock.uptimeMillis()-sent<100))
@@ -690,26 +692,26 @@ public class NFS3Activity extends SDLActivity
         runOnUiThread(()->{if(touchControlsOverlay!=null)touchControlsOverlay.setMenuMode(!driving);});
     }
 
-    /** The game is taking a name (nfs3hp_main.cpp): the phone's keyboard comes
-     *  up for as long as it is, and goes away when the typing is over, so a
-     *  player never has to ask for it.  Raised through SDL, as the overlay's
-     *  own keyboard button is -- a keyboard raised behind SDL's back deletes
-     *  but types nothing -- and from the UI thread, which is where that has to
-     *  happen.  At once only for a box opened from a pad (lastInput); a finger
-     *  or a pointer opens the box and then the keyboard with a tap on the line
-     *  being typed in (onTextFieldTap).  Never while a real keyboard is
-     *  connected.  Going away is unconditional. */
+    /** The game is taking text (nfs3hp_main.cpp, textEntryTick): a name, an
+     *  address, a chat message.  The phone's keyboard comes up at once, of the
+     *  kind the text wants, however the box was opened, and goes away when the
+     *  typing is over, so a player never has to ask for it.  Raised through
+     *  SDL, as the overlay's own keyboard button is -- a keyboard raised behind
+     *  SDL's back deletes but types nothing -- and from the UI thread, which is
+     *  where that has to happen.  Never while a real keyboard is connected.
+     *  Going away is unconditional. */
     public void onTextEntry(boolean typing) {
         runOnUiThread(()->{
-            if(typing&&(lastInput!=INPUT_PAD||realKeyboardConnected()))return;
+            if(typing&&realKeyboardConnected())return;
             if(typing!=nativeKeyboardActive())nativeToggleKeyboard();
         });
     }
 
     /** A finger on the picture while the game's name box is up (nfs3hp_main.cpp):
-     *  on the line being typed in, the keyboard comes up; anywhere else it goes
-     *  away, as a tap beside a field does everywhere.  The tap still reaches the
-     *  game, so one on Ok or Cancel does what it says as well. */
+     *  on the line being typed in, the keyboard comes back if it was put away;
+     *  anywhere else it goes away, as a tap beside a field does everywhere.  The
+     *  tap still reaches the game, so one on Ok or Cancel does what it says as
+     *  well. */
     public void onTextFieldTap(boolean inside) {
         runOnUiThread(()->{
             boolean wanted=inside&&!realKeyboardConnected();
@@ -760,10 +762,9 @@ public class NFS3Activity extends SDLActivity
         nativeToggleKeyboard();
     }
 
-    /* A finger on the game's picture, in window pixels: TouchPointer.DOWN, MOVE
-     * or UP.  The game reads it as its own pointer -- see nfs3hp_main.cpp, which
-     * turns the place the finger reached into the movement the game's cursor
-     * needs to get there. */
+    /* A finger on the game's picture, in window pixels: TouchPointer.LANDED,
+     * MOVED, LIFTED or TAKEN_AWAY.  The game decides what it does by what is
+     * under it, and moves its own pointer there -- see nfs3hp_main.cpp. */
     private static native void nativeScreenTouch(int action, float x, float y);
     private static native boolean nativeMoviePlaying();
     private static native boolean nativeSkipMovie();
@@ -803,6 +804,23 @@ public class NFS3Activity extends SDLActivity
         }
     }
 
+    /* The display's fastest refresh at the resolution it runs at, in frames a second (Android 11
+     * and later). */
+    @android.annotation.TargetApi(30)
+    private float fastestRefresh()
+    {
+        android.view.Display display = getDisplay();
+        android.view.Display.Mode current = display.getMode();
+        float fastest = current.getRefreshRate();
+        for (android.view.Display.Mode mode : display.getSupportedModes())
+        {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                && mode.getPhysicalHeight() == current.getPhysicalHeight())
+                fastest = Math.max(fastest, mode.getRefreshRate());
+        }
+        return fastest;
+    }
+
     private final class GameSurface extends SDLSurface
     {
         final TouchPointer pointer;
@@ -810,7 +828,7 @@ public class NFS3Activity extends SDLActivity
         GameSurface(Context context)
         {
             super(context);
-            pointer = new TouchPointer(this, NFS3Activity::nativeScreenTouch);
+            pointer = new TouchPointer(NFS3Activity::nativeScreenTouch);
             touchpad = new TouchpadPointer(this, NFS3Activity::nativeTouchpad);
         }
 
@@ -854,15 +872,17 @@ public class NFS3Activity extends SDLActivity
         {
             super.surfaceChanged(holder, format, width, height);
             post(NFS3Activity.this::attachTouchControls);
-            /* The game keeps the frame rate by the clock (Renderer::paceFrame);
-             * the display is asked for the same, so a 120 Hz panel can run at
-             * 60 and each frame land on a refresh of its own. */
-            if (android.os.Build.VERSION.SDK_INT >= 30 && fpsCap > 0)
+            /* Normal: the game keeps 64 frames a second by the clock
+             * (Renderer::paceFrame), and the display is asked for the same, so
+             * it picks the refresh that suits it best.  Unlimited: the display
+             * is asked for its fastest refresh, which the game then draws at. */
+            if (android.os.Build.VERSION.SDK_INT >= 30)
             {
                 try
                 {
-                    holder.getSurface().setFrameRate(fpsCap,
-                        android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                    holder.getSurface().setFrameRate(fpsCap > 0 ? fpsCap : fastestRefresh(),
+                        fpsCap > 0 ? android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+                                   : android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
                 }
                 catch (RuntimeException e)
                 {

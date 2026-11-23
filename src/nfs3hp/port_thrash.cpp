@@ -1,5 +1,8 @@
 #include "port_thrash.h"
+#include "native_frontend_appwindow.h"
+#include "native_game.h"
 #include "native_thrash.h"
+#include "os_window.h"
 #include "thrash.h"
 
 #include <lib/renderer.h>
@@ -56,9 +59,9 @@ namespace driver
 namespace
 {
 
-using guest::at;
-using guest::put;
-using guest::byte;
+using arena::at;
+using arena::put;
+using arena::byte;
 
 /* ---- voodoo2a's data, at its load address (RVA + 0xa82200) ---- */
 
@@ -100,14 +103,14 @@ constexpr Var<u32> kSmooth{0xa91f20};      // thrash::kStateAntiAlias
 constexpr Var<u32> kTwoPass{0xa91f24};     // trilinear mipmapping, thrash::kMipLinear
 constexpr Var<u32> kTextures{0xa91f28};    // the last record THRASH_talloc made; each points at the one before
 constexpr Var<u32> kCombineLocal{0xa91f2c};// thrash::kStateShade's
-constexpr Var<u32> kFindWindow{0xa91f30};  // the game's lambdas, stdcall functions of its own (thrash::kLambda*)
+constexpr Var<u32> kFindWindow{0xa91f30};  // 1 when the game gave its lambda for the window (thrash::kLambda*)
 constexpr Var<u32> kLog{0xa91f34};
-constexpr Var<u32> kLockHook{0xa91f38};    // told 1 before a lock of the frame buffer and 0 after
+constexpr Var<u32> kLockHook{0xa91f38};    // 1 when the game gave its lock lambda: it is told 1 before a lock of the frame buffer and 0 after
 constexpr Var<u32> kExecute{0xa91f3c};     // what ran voodoo2a's mode set on the window's thread
 constexpr Var<u32> kWindowMode{0xa91f44};  // thrash::kStateWindowMode
 constexpr Var<u32> kTexturing{0xa92354};   // 1 while a texture is selected, 0 while none; -1 at first
 constexpr Var<u32> kTextureNext{0xa937a8}; // the next free address of texture memory
-constexpr u32 kDefaultLog = 0xa83a80;      // sub_a83a80, voodoo2a's own log, the lambda's default
+constexpr u32 kDefaultLog = 0xa83a80;      // 0xa83a80, voodoo2a's own log, the lambda's default
 
 /* voodoo2a's constants: z to Glide's 1/z, w to the scale of s and t, and its
  * fog table's top. */
@@ -176,92 +179,78 @@ void openPicture(App* app, u32 window, u32 resolution)
     {
         SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Unsupported resolution: %d", resolution);
     }
-    s_screen = new nfs::Renderer(app, dynamic_cast<nfs::Window*>(app->getResource(window)));
+    s_screen = new nfs::Renderer(app, os::window::get(window));
     s_screen->setVideoMode(width, height, 16);
-    app->allocateResource(s_screen);
     s_renderer = new nfs::ThrashRenderer(s_screen);
-    app->allocateResource(s_renderer);
     const uint16_t texel = 0xff;
     s_renderer->setTextureData(0, 0, &texel, 8, 8, nfs::TF_ARGB_4444);
 }
 
 /* The window let go: grSstWinClose, and grGlideShutdown. */
-void closePicture(App* app)
+void closePicture()
 {
     if (s_renderer)
     {
-        app->freeResource(s_renderer->getResourceIndex());
+        delete s_renderer;
         s_renderer = nullptr;
     }
     if (s_screen)
     {
-        app->freeResource(s_screen->getResourceIndex());
+        delete s_screen;
         s_screen = nullptr;
     }
 }
 
 /* ---- The game's vertices ---- */
 
-/* One of the game's vertices as voodoo2a reads it: x and y, Glide's 1/z (z
- * times kDepthScale), s/w and t/w (u and v times w times kTexelScale), 1/w as
- * it is, and the colour as bytes, r | g << 8 | b << 16 | a << 24.  voodoo2a's
- * code did its x87 arithmetic in the FPU's own type
- * without the precision control's rounding, so this does too,
- * operation by operation, in the same order: in plain double, where each
- * product of floats is exact and only the one of three factors and the stores
- * to float round.  Its colour table only ever held
- * each byte's own value, so the bytes are taken as they are. */
-struct Vertex
+/* One of the game's vertices as voodoo2a reads it, into a slot of the renderer's batch: x and y,
+ * Glide's 1/z (z times kDepthScale), s/w and t/w (u and v times w times kTexelScale), 1/w as it is,
+ * and the colour's bytes b, g, r, a turned to r | g << 8 | b << 16 | a << 24 (its colour table only
+ * ever held each byte's own value); u and v before finishTriangle brings far ones back.
+ * voodoo2a's x87 code worked in the FPU's own type, without the precision control's rounding: each
+ * product of two floats exact in a double and rounded once to a float by the store.  A float's
+ * product is that same rounding, and the scalings by powers of two are exact, so floats give its
+ * bits -- but where 1/w times kTexelScale goes past a float's range (1/w of 2^120 or more), which
+ * the double held: that one the double's way. */
+void readVertex(const u32* in, nfs::ThrashVertex& out)
 {
-    float x, y, ooz, sow, tow;
-    u32 oow;  // the bits as they are
-    u32 colour;
-};
-
-Vertex readVertex(App* app, u32 in)
-{
-    typedef nfs::Float F;
-    const F zk = F(app->getMemory<float>(in + thrash::kVertexZ)) * F(kDepthScale);
-    const F wk = F(app->getMemory<float>(in + thrash::kVertexRhw)) * F(kTexelScale);
-    Vertex out;
-    out.x = float(F(app->getMemory<float>(in + thrash::kVertexX)));
-    out.y = float(F(app->getMemory<float>(in + thrash::kVertexY)));
-    out.oow = at(app, in + thrash::kVertexRhw);
-    out.sow = float(F(app->getMemory<float>(in + thrash::kVertexU)) * wk);
-    out.tow = float(wk * F(app->getMemory<float>(in + thrash::kVertexV)));
-    out.ooz = float(zk);
-    const u32 bgra = at(app, in + thrash::kVertexColour);
-    out.colour = (bgra & 0xff00ff00) | (bgra >> 16 & 0xff) | (bgra & 0xff) << 16;
-    return out;
+    float field[8];
+    std::memcpy(field, in, sizeof field);
+    const float wk = field[thrash::kVertexRhw / 4] * kTexelScale;
+    out.x = field[thrash::kVertexX / 4];
+    out.y = field[thrash::kVertexY / 4];
+    out.z = field[thrash::kVertexZ / 4] * kDepthScale;
+    u32 bgra;
+    std::memcpy(&bgra, &field[thrash::kVertexColour / 4], sizeof bgra);
+    out.color = (bgra & 0xff00ff00) | (bgra >> 16 & 0xff) | (bgra & 0xff) << 16;
+    if (std::isfinite(wk) || !std::isfinite(field[thrash::kVertexRhw / 4]))
+    {
+        out.u = field[thrash::kVertexU / 4] * wk;
+        out.v = wk * field[thrash::kVertexV / 4];
+    }
+    else
+    {
+        const double wide = double(field[thrash::kVertexRhw / 4]) * double(kTexelScale);
+        out.u = float(double(field[thrash::kVertexU / 4]) * wide);
+        out.v = float(wide * double(field[thrash::kVertexV / 4]));
+    }
+    out.oow = field[thrash::kVertexRhw / 4];
 }
 
-/* The vertex in a slot of the renderer's batch: u and v before
- * finishTriangle brings far ones back. */
-void toBatch(const Vertex& v, nfs::ThrashVertex& out)
-{
-    out.x = v.x;
-    out.y = v.y;
-    out.z = v.ooz;
-    out.color = v.colour;
-    out.u = v.sow;
-    out.v = v.tow;
-    std::memcpy(&out.oow, &v.oow, sizeof out.oow);
-}
-
-/* The vertex as Glide's, for the trace. */
-GrVertex traced(const Vertex& v)
+/* A batch slot as Glide's vertex, for the trace. */
+GrVertex traced(const nfs::ThrashVertex& v)
 {
     GrVertex out = {};
     out.x = v.x;
     out.y = v.y;
-    std::memcpy(&out.oow, &v.oow, sizeof out.oow);
-    out.a = float(v.colour >> 24);
-    out.r = float(v.colour & 0xff);
-    out.g = float(v.colour >> 8 & 0xff);
-    out.b = float(v.colour >> 16 & 0xff);
-    out.tmuvtx[0].sow = v.sow;
-    out.tmuvtx[0].tow = v.tow;
-    out.ooz = v.ooz;
+    out.oow = v.oow;
+    out.a = float(v.color >> 24);
+    out.r = float(v.color & 0xff);
+    out.g = float(v.color >> 8 & 0xff);
+    out.b = float(v.color >> 16 & 0xff);
+    out.tmuvtx[0].sow = v.u;
+    out.tmuvtx[0].tow = v.v;
+    out.ooz = v.z;
     return out;
 }
 
@@ -303,12 +292,15 @@ void fitFourThree(bool on)
  * of a quad hold one of its left corners, so the quad narrows as one. */
 void squeezeToLeft(bool on)
 {
-    s_squeezeScale = 1.0f;
-    if (!on || !s_screen)
-        return;
+    s_squeezeScale = on ? fourThreeFactor() : 1.0f;
+}
+
+float fourThreeFactor()
+{
+    if (!s_screen)
+        return 1.0f;
     const float width = float(s_screen->getWidth()), height = float(s_screen->getHeight());
-    if (height > 0 && width * 3 > height * 4)
-        s_squeezeScale = height * 4 / (width * 3);
+    return height > 0 && width * 3 > height * 4 ? height * 4 / (width * 3) : 1.0f;
 }
 
 namespace
@@ -400,7 +392,7 @@ namespace
 
 /* ---- Drawing ---- */
 
-/* How voodoo2a draws, by its two flags (sub_a848e0 pointed its drawing so):
+/* How voodoo2a draws, by its two flags (0xa848e0 pointed its drawing so):
  * Glide's own triangles and lines; antialiased ones (thrash::kStateAntiAlias),
  * of which the port's Glide drew nothing; or trilinear mipmapping in two
  * passes (thrash::kMipLinear), each triangle twice and no lines. */
@@ -411,73 +403,87 @@ struct Drawing
 };
 
 /* grDrawTriangle(a, b, c): traced, then narrowed and fitted into the batch. */
-void plainTriangle(App* app, u32 a, u32 b, u32 c)
+void plainTriangle(const u32* a, const u32* b, const u32* c)
 {
-    const Vertex v[3] = {readVertex(app, a), readVertex(app, b), readVertex(app, c)};
-    if (s_trace)
-        for (const Vertex& corner : v)
-            s_trace->push_back(traced(corner));
     if (!s_renderer)
+    {
+        if (s_trace)
+            for (const u32* corner : {a, b, c})
+            {
+                nfs::ThrashVertex v;
+                readVertex(corner, v);
+                s_trace->push_back(traced(v));
+            }
         return;
+    }
     nfs::ThrashVertex* out = s_renderer->reserveTriangle();
-    for (int i = 0; i < 3; ++i)
-        toBatch(v[i], out[i]);
+    readVertex(a, out[0]);
+    readVertex(b, out[1]);
+    readVertex(c, out[2]);
+    if (s_trace)
+        for (int i = 0; i < 3; ++i)
+            s_trace->push_back(traced(out[i]));
     place(out);
     s_renderer->finishTriangle(out);
 }
 
-/* A triangle as voodoo2a's drawing draws it.  In two passes (sub_a83930,
- * sub_a839b0): the texture weighted by its LOD fraction -- a blend the port's
+/* A triangle as voodoo2a's drawing draws it.  In two passes (0xa83930,
+ * 0xa839b0): the texture weighted by its LOD fraction -- a blend the port's
  * Glide took as nothing -- then by one less it, added on, which it took as the
  * destination blended whole from then on. */
-void triangle(App* app, const Drawing& d, u32 a, u32 b, u32 c)
+void triangle(const Drawing& d, const u32* a, const u32* b, const u32* c)
 {
     if (!d.twoPass)
     {
         if (!d.smooth)
-            plainTriangle(app, a, b, c);
+            plainTriangle(a, b, c);
         return;
     }
     if (!d.smooth)
-        plainTriangle(app, a, b, c);
+        plainTriangle(a, b, c);
     if (s_renderer)
         s_renderer->setAlphaBlendDst(nfs::AB_1);
     if (!d.smooth)
-        plainTriangle(app, a, b, c);
+        plainTriangle(a, b, c);
 }
 
 /* A quad: triangles a b c and c d a. */
-void quad(App* app, const Drawing& d, u32 a, u32 b, u32 c, u32 e)
+void quad(const Drawing& d, const u32* a, const u32* b, const u32* c, const u32* e)
 {
-    triangle(app, d, a, b, c);
-    triangle(app, d, c, e, a);
+    triangle(d, a, b, c);
+    triangle(d, c, e, a);
 }
 
-/* A line, drawn only as Glide's own: none in two passes (sub_a83a30, a bare
+/* A line, drawn only as Glide's own: none in two passes (0xa83a30, a bare
  * ret), and grAADrawLine drew nothing. */
-void line(App* app, const Drawing& d, u32 a, u32 b)
+void line(const Drawing& d, const u32* a, const u32* b)
 {
     if (d.twoPass || d.smooth)
         return;
-    const Vertex from = readVertex(app, a), to = readVertex(app, b);
+    nfs::ThrashVertex ends[2];
+    readVertex(a, ends[0]);
+    readVertex(b, ends[1]);
     if (s_trace)
     {
-        s_trace->push_back(traced(from));
-        s_trace->push_back(traced(to));
-        s_trace->push_back(traced(to));
+        s_trace->push_back(traced(ends[0]));
+        s_trace->push_back(traced(ends[1]));
+        s_trace->push_back(traced(ends[1]));
     }
     if (!s_renderer)
         return;
-    nfs::ThrashVertex ends[2];
-    toBatch(from, ends[0]);
-    toBatch(to, ends[1]);
     batchLine(ends[0], ends[1]);
 }
 
 /* The n-th of a mesh's vertices: an index times the vertex's size. */
-u32 meshVertex(App* app, u32 vertices, u32 index)
+const u32* meshVertex(App* app, u32 vertices, u32 index)
 {
-    return vertices + (at(app, index) << 5);
+    return &app->getMemory<u32>(vertices + (at(app, index) << 5));
+}
+
+/* The vertex at an arena address. */
+const u32* vertexAt(App* app, u32 address)
+{
+    return &app->getMemory<u32>(address);
 }
 
 /* ---- Textures ---- */
@@ -487,7 +493,7 @@ u32 meshVertex(App* app, u32 vertices, u32 index)
  * of the mipmap) and the record before -- from voodoo2a's own malloc, which
  * THRASH_treset gives them back to; 0 when it does not fit.  It starts in the
  * next 2 MB bank if it would straddle one. */
-Result allocateTexture(App* app, ThreadState& ts, u32 width, u32 height, u32 format, u32 levelCount)
+int32_t allocateTexture(App* app, u32 width, u32 height, u32 format, u32 levelCount)
 {
     const int32_t widthLog = exponentOf(width);
     const int32_t heightLog = exponentOf(height);
@@ -512,9 +518,7 @@ Result allocateTexture(App* app, ThreadState& ts, u32 width, u32 height, u32 for
     u32 record = 0;
     if (int32_t(top - start) >= int32_t(size))
     {
-        record = thrashMalloc(app, ts, kRecordBytes);
-        if (ts.terminate)
-            return {};
+        record = thrashMalloc(app, kRecordBytes);
     }
     if (record != 0)
     {
@@ -534,7 +538,7 @@ Result allocateTexture(App* app, ThreadState& ts, u32 width, u32 height, u32 for
 
 /* THRASH_treset, and a window opening: every texture given up, texture memory
  * free again, every record given back. */
-bool resetTextures(App* app, ThreadState& ts)
+void resetTextures(App* app)
 {
     if (s_renderer)
         s_renderer->resetTextures();
@@ -542,26 +546,23 @@ bool resetTextures(App* app, ThreadState& ts)
     while (const u32 record = kTextures(app))
     {
         const u32 before = at(app, record + kRecordBefore);
-        thrashFree(app, ts, record);
-        if (ts.terminate)
-            return false;
+        thrashFree(app, record);
         kTextures.set(app, before);
     }
-    return true;
 }
 
 /* THRASH_tupdate(record, texels, palette): new texels for a record, to the
  * renderer in their format -- grTexDownloadMipMap's four the port took, the
- * rest nothing -- with the guest context let go meanwhile.  A palette went to
+ * rest nothing -- with the arena context let go meanwhile.  A palette went to
  * a table the port's Glide did not keep. */
-u32 updateTexture(App* app, ThreadState& ts, u32 record, u32 texels)
+u32 updateTexture(App* app, u32 record, u32 texels)
 {
     if (texels == 0)
         return record;
     put(app, record + kRecordTexels, texels);
     if (!s_renderer)
         return record;
-    app->unlockContext(ts);
+    app->unlockContext();
     const u32 format = at(app, record + kRecordFormat);
     const u32 start = at(app, record + kRecordStart);
     const void* data = &app->getMemory<const nfs::u8>(texels);
@@ -574,7 +575,7 @@ u32 updateTexture(App* app, ThreadState& ts, u32 record, u32 texels)
         s_renderer->setTextureData(0, start, data, largeLod, smallLod, nfs::TF_ARGB_4444);
     else if (format == kTexFmtArgb8888)
         s_renderer->setTextureData(0, start, data, largeLod, smallLod, nfs::TF_ARGB_8888);
-    app->lockContext(ts);
+    app->lockContext();
     return record;
 }
 
@@ -612,7 +613,7 @@ void selectTexture(App* app, u32 record)
 
 /* ---- State ---- */
 
-/* sub_a83830 and sub_a83870: Glide's fog table for a density -- 1 - e^(-d w)
+/* 0xa83830 and 0xa83870: Glide's fog table for a density -- 1 - e^(-d w)
  * at each of its 64 w, scaled to 1 at the last, times 255 -- worked out as
  * voodoo2a's code works it out, x87 operation by operation in double.
  * w(i) = 2^(3 + i/4) / (8 - i%4), exact (Watcom's pow of 2 with a whole
@@ -622,7 +623,7 @@ double fogW(int i)
     return std::ldexp(1.0, 3 + (i >> 2)) / double(8 - (i & 3));
 }
 
-double fogExp(ThreadState& ts, double w, float density)
+double fogExp(double w, float density)
 {
     const double x = -(w * double(density));
     const double t = 1.4426950408889634 * x;
@@ -630,12 +631,12 @@ double fogExp(ThreadState& ts, double w, float density)
     return fp::scale(1.0 + fp::f2xm1(fraction), t);
 }
 
-void fogTable(ThreadState& ts, float density, uint8_t (&table)[64])
+void fogTable(float density, uint8_t (&table)[64])
 {
-    const float scale = float(1.0 / (1.0 - fogExp(ts, fogW(63), density)));
+    const float scale = float(1.0 / (1.0 - fogExp(fogW(63), density)));
     for (int i = 0; i < 64; ++i)
     {
-        float value = float((1.0 - fogExp(ts, fogW(i), density)) * double(scale));
+        float value = float((1.0 - fogExp(fogW(i), density)) * double(scale));
         u32 bits;
         std::memcpy(&bits, &value, sizeof bits);
         if (int32_t(bits) > 0x3f800000)
@@ -687,7 +688,7 @@ void blend(u32 destination)
 /* THRASH_setstate(state, value): one piece of the driver's state, to the
  * renderer or to voodoo2a's variables.  1 for done, 0 for a state or value it
  * does not take. */
-u32 setState(App* app, ThreadState& ts, u32 state, u32 value)
+u32 setState(App* app, u32 state, u32 value)
 {
     nfs::ThrashRenderer* const r = s_renderer;
     u32 result = 1;
@@ -807,7 +808,7 @@ u32 setState(App* app, ThreadState& ts, u32 state, u32 value)
             if (r)
                 r->setFogMode(2);  // GR_FOG_WITH_TABLE
             uint8_t table[64];
-            fogTable(ts, float(1.0 / double(int32_t(value))), table);
+            fogTable(float(1.0 / double(int32_t(value))), table);
             if (r)
                 r->setFogTable(table);
             result = 0;  // what voodoo2a gives back here
@@ -823,10 +824,10 @@ u32 setState(App* app, ThreadState& ts, u32 state, u32 value)
     case thrash::kStateLambdas:  // four of a record at once, or all four cleared
         if (value != 0)
         {
-            kFindWindow.set(app, at(app, value + thrash::kLambdaAcquireWindow));
+            kFindWindow.set(app, at(app, value + thrash::kLambdaAcquireWindow) != 0 ? 1 : 0);
             kExecute.set(app, at(app, value + thrash::kLambdaExecute));
             kLog.set(app, at(app, value + thrash::kLambdaLog));
-            kLockHook.set(app, at(app, value + thrash::kLambdaLockWindow));
+            kLockHook.set(app, at(app, value + thrash::kLambdaLockWindow) != 0 ? 1 : 0);
         }
         else
         {
@@ -866,7 +867,7 @@ u32 setState(App* app, ThreadState& ts, u32 state, u32 value)
         kExecute.set(app, value);
         break;
     case thrash::kStateLockWindowLambda:
-        kLockHook.set(app, value);
+        kLockHook.set(app, value != 0 ? 1 : 0);
         break;
     case thrash::kStateGamma:
         if (r)
@@ -934,7 +935,7 @@ void queryHardware(App* app)
     put(app, kHardware + 0x1c, 16);
 }
 
-/* sub_a83ac0: from the card, how many colour and auxiliary buffers each mode
+/* 0xa83ac0: from the card, how many colour and auxiliary buffers each mode
  * can have in the frame buffer's memory, and the descriptor's card type and
  * texture memory. */
 void measureModes(App* app, u32 info)
@@ -992,18 +993,18 @@ void measureModes(App* app, u32 info)
     put(app, info + thrash::kAboutTotalMemory, 1);
 }
 
-/* sub_a84180(mode, buffers, auxiliary): the window opened in that mode, and
+/* 0xa84180(mode, buffers, auxiliary): the window opened in that mode, and
  * the driver's state set to its defaults.  A window already open is closed
- * first; no buffers at all only closes it, and gives back what ebx held. */
-Result openMode(App* app, ThreadState& ts, u32 ebx, u32 mode, u32 buffers, u32 auxiliary)
+ * first; no buffers at all only closes it, and gives back 0. */
+int32_t openMode(App* app, u32 mode, u32 buffers, u32 auxiliary)
 {
     if (kFlags(app) & kWindowOpen)
     {
-        closePicture(app);
+        closePicture();
         kFlags.set(app, uint8_t(kFlags(app) & ~kWindowOpen));
     }
     if (buffers == 0)
-        return int32_t(ebx);
+        return int32_t(0);
     u32 resolution = 0xff;  // GR_RESOLUTION_NONE: the window's own size, which the port's Glide did not know
     if (kRush(app) == 0 || kWindowMode(app) == 0)
         resolution = at(app, kResolutions + mode * 4);
@@ -1021,8 +1022,7 @@ Result openMode(App* app, ThreadState& ts, u32 ebx, u32 mode, u32 buffers, u32 a
         kWidth.set(app, at(app, entry + thrash::kModeWidth));
         kHeight.set(app, at(app, entry + thrash::kModeHeight));
     }
-    if (!resetTextures(app, ts))
-        return {};
+    resetTextures(app);
     s_renderer->setAlphaTestRef(0x10);
     static const u32 kDefaults[][2] = {
         {thrash::kStateTexture, 0}, {thrash::kStateCull, thrash::kCullCounterClockwise},
@@ -1034,18 +1034,20 @@ Result openMode(App* app, ThreadState& ts, u32 ebx, u32 mode, u32 buffers, u32 a
         {thrash::kStateGamma, 0x3f800000}, {thrash::kStateDepthBias, 0}, {thrash::kStateLodBias, 0},
     };
     for (const auto& pair : kDefaults)
-        setState(app, ts, pair[0], pair[1]);
-    setState(app, ts, thrash::kStateDepth, int32_t(auxiliary) >= 1 ? thrash::kDepthW : thrash::kDepthOff);
+        setState(app, pair[0], pair[1]);
+    setState(app, thrash::kStateDepth, int32_t(auxiliary) >= 1 ? thrash::kDepthW : thrash::kDepthOff);
     kFlags.set(app, uint8_t(kFlags(app) | kWindowOpen));
     return 1;
 }
 
-/* The game's hook around the frame buffer's locks, when it has set one.  False
- * when the game stopped in it. */
-bool lockHook(App* app, ThreadState& ts, u32 locking)
+/* The game's hook around the frame buffer's locks, when it has set one (kLockHook is 1 then).  The game's lambdas
+ * are THRASH_setstate's (kStateLambdas, kStateLockWindowLambda); the port's code hands them once, the
+ * driver's start's record at 0x56afd0, which nothing writes: its lock lambda
+ * (+0x14) is the graphics' lock, native_frontend_appwindow.cpp's graphicsLock. */
+void lockHook(App* app, u32 locking)
 {
-    const u32 hook = kLockHook(app);
-    return hook == 0 || guest::pointerCall(app, ts, hook, {}, {locking}).has_value();
+    if (kLockHook(app) != 0)
+        frontend::appwindow::graphicsLock(app, locking);
 }
 
 /* ---- THRASH_is ---- */
@@ -1055,12 +1057,12 @@ uint8_t characterClass(App* app, uint8_t c)
     return byte(app, kCharacterClasses + u32(uint8_t(c + 1)));
 }
 
-/* sub_a86b30, strcmp: -1, 0 or 1. */
-int32_t compareText(App* app, u32 a, u32 b)
+/* 0xa86b30, strcmp of a host text with one in the game's memory: -1, 0 or 1. */
+int32_t compareText(App* app, const char* a, u32 b)
 {
     for (;; ++a, ++b)
     {
-        const uint8_t x = byte(app, a), y = byte(app, b);
+        const uint8_t x = uint8_t(*a), y = byte(app, b);
         if (x != y)
             return x < y ? -1 : 1;
         if (x == 0)
@@ -1095,16 +1097,16 @@ bool screenRect(int& x, int& y, int& w, int& h, int& pictureWidth, int& pictureH
     return w > 0 && h > 0 && pictureWidth > 0 && pictureHeight > 0;
 }
 
-void clearPicture(App* app, ThreadState& ts)
+void clearPicture(App* app)
 {
     if (!s_screen || !s_renderer)
         return;
-    app->unlockContext(ts);
+    app->unlockContext();
     s_renderer->setClipWindow(0, 0, s_screen->getWidth(), s_screen->getHeight());
     s_renderer->clear(0);
     if (s_clipWindowSet)
         s_renderer->setClipWindow(s_clipWindow[0], s_clipWindow[1], s_clipWindow[2], s_clipWindow[3]);
-    app->lockContext(ts);
+    app->lockContext();
 }
 
 void setDynamicResolution(u32 width, u32 height)
@@ -1116,98 +1118,120 @@ void setDynamicResolution(u32 width, u32 height)
 /* ---- voodoo2a's exports, typed (port_thrash.h) ---- */
 
 /* THRASH_drawtri(a, b, c). */
-void drawTri(App* app, ThreadState& ts, u32 a, u32 b, u32 c)
+void drawTri(App* app, u32 a, u32 b, u32 c)
 {
-    triangle(app, Drawing(app), a, b, c);
+    triangle(Drawing(app), vertexAt(app, a), vertexAt(app, b), vertexAt(app, c));
+}
+
+/* THRASH_drawtri on vertices (eight words each) the caller holds. */
+void drawTri(App* app, const u32* a, const u32* b, const u32* c)
+{
+    triangle(Drawing(app), a, b, c);
 }
 
 /* THRASH_drawquad(a, b, c, d). */
-void drawQuad(App* app, ThreadState& ts, u32 a, u32 b, u32 c, u32 d)
+void drawQuad(App* app, u32 a, u32 b, u32 c, u32 d)
 {
-    quad(app, Drawing(app), a, b, c, d);
+    quad(Drawing(app), vertexAt(app, a), vertexAt(app, b), vertexAt(app, c), vertexAt(app, d));
+}
+
+/* THRASH_drawquad on vertices (eight words each) the caller holds. */
+void drawQuad(App* app, const u32* a, const u32* b, const u32* c, const u32* d)
+{
+    quad(Drawing(app), a, b, c, d);
 }
 
 /* THRASH_drawquadmesh(count, vertices, quads): four vertex indices each. */
-void drawQuadMesh(App* app, ThreadState& ts, u32 count, u32 vertices, u32 quads)
+void drawQuadMesh(App* app, u32 count, u32 vertices, u32 quads)
 {
     const Drawing d(app);
     u32 entry = quads;
     for (int32_t i = 0; i < int32_t(count); ++i, entry += 0x10)
-        quad(app, d, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4),
+        quad(d, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4),
              meshVertex(app, vertices, entry + 8), meshVertex(app, vertices, entry + 0xc));
 }
 
 /* THRASH_drawtrimesh(count, vertices, triangles): three indices each. */
-void drawTriMesh(App* app, ThreadState& ts, u32 count, u32 vertices, u32 triangles)
+void drawTriMesh(App* app, u32 count, u32 vertices, u32 triangles)
 {
     const Drawing d(app);
     u32 entry = triangles;
     for (int32_t i = 0; i < int32_t(count); ++i, entry += 0xc)
-        triangle(app, d, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4),
+        triangle(d, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4),
                  meshVertex(app, vertices, entry + 8));
 }
 
 /* THRASH_drawtrifan(count, vertices): count triangles around the first
  * vertex, the n-th of it, n + 1 and n + 2. */
-void drawTriFan(App* app, ThreadState& ts, u32 count, u32 vertices)
+void drawTriFan(App* app, u32 count, u32 vertices)
 {
     const Drawing d(app);
+    const u32* const fan = vertexAt(app, vertices);
+    constexpr u32 kWords = thrash::kVertexBytes / 4;
     for (int32_t i = 0; i < int32_t(count); ++i)
-        triangle(app, d, vertices, vertices + u32(i + 1) * thrash::kVertexBytes,
-                 vertices + u32(i + 2) * thrash::kVertexBytes);
+        triangle(d, fan, fan + u32(i + 1) * kWords, fan + u32(i + 2) * kWords);
 }
 
 /* THRASH_drawtristrip(count, vertices): count triangles along the strip, the
  * n-th of vertices n, n + 1 and n + 2 -- every other one n, n + 2, n + 1, all
  * of them wound the same way. */
-void drawTriStrip(App* app, ThreadState& ts, u32 count, u32 vertices)
+void drawTriStrip(App* app, u32 count, u32 vertices)
 {
     const Drawing d(app);
+    constexpr u32 kWords = thrash::kVertexBytes / 4;
     for (int32_t i = 0; i < int32_t(count); ++i)
     {
-        const u32 first = vertices + u32(i) * thrash::kVertexBytes;
-        const u32 second = first + thrash::kVertexBytes, third = second + thrash::kVertexBytes;
+        const u32* const first = vertexAt(app, vertices + u32(i) * thrash::kVertexBytes);
+        const u32* const second = first + kWords;
+        const u32* const third = second + kWords;
         if (i & 1)
-            triangle(app, d, first, third, second);
+            triangle(d, first, third, second);
         else
-            triangle(app, d, first, second, third);
+            triangle(d, first, second, third);
     }
 }
 
 /* THRASH_drawline(a, b). */
-void drawLine(App* app, ThreadState& ts, u32 a, u32 b)
+void drawLine(App* app, u32 a, u32 b)
 {
-    line(app, Drawing(app), a, b);
+    line(Drawing(app), vertexAt(app, a), vertexAt(app, b));
+}
+
+/* THRASH_drawline on vertices (eight words each) the caller holds. */
+void drawLine(App* app, const u32* a, const u32* b)
+{
+    line(Drawing(app), a, b);
 }
 
 /* THRASH_drawlinemesh(count, vertices, lines): two indices each. */
-void drawLineMesh(App* app, ThreadState& ts, u32 count, u32 vertices, u32 lines)
+void drawLineMesh(App* app, u32 count, u32 vertices, u32 lines)
 {
     const Drawing d(app);
     u32 entry = lines;
     for (int32_t i = 0; i < int32_t(count); ++i, entry += 8)
-        line(app, d, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4));
+        line(d, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4));
 }
 
 /* THRASH_drawlinestrip(count, vertices): count lines, the n-th from vertex n
  * to n + 1. */
-void drawLineStrip(App* app, ThreadState& ts, u32 count, u32 vertices)
+void drawLineStrip(App* app, u32 count, u32 vertices)
 {
     const Drawing d(app);
     for (int32_t i = 0; i < int32_t(count); ++i)
-        line(app, d, vertices + u32(i) * thrash::kVertexBytes, vertices + u32(i + 1) * thrash::kVertexBytes);
+        line(d, vertexAt(app, vertices + u32(i) * thrash::kVertexBytes),
+             vertexAt(app, vertices + u32(i + 1) * thrash::kVertexBytes));
 }
 
 /* THRASH_drawpoint(vertex), _drawpointmesh(count, vertices, points) and
  * _drawpointstrip(count, vertices): Glide's points, of which the port's drew
  * none. */
-void drawPoint(App* app, ThreadState& ts, u32 vertex)
+void drawPoint(App* app, u32 vertex)
 {
     NFS2_USE(app);
     NFS2_USE(vertex);
 }
 
-void drawPointMesh(App* app, ThreadState& ts, u32 count, u32 vertices, u32 points)
+void drawPointMesh(App* app, u32 count, u32 vertices, u32 points)
 {
     NFS2_USE(app);
     NFS2_USE(count);
@@ -1215,7 +1239,7 @@ void drawPointMesh(App* app, ThreadState& ts, u32 count, u32 vertices, u32 point
     NFS2_USE(points);
 }
 
-void drawPointStrip(App* app, ThreadState& ts, u32 count, u32 vertices)
+void drawPointStrip(App* app, u32 count, u32 vertices)
 {
     NFS2_USE(app);
     NFS2_USE(count);
@@ -1223,42 +1247,193 @@ void drawPointStrip(App* app, ThreadState& ts, u32 count, u32 vertices)
 }
 
 /* THRASH_talloc(width, height, format, palette, levels). */
-std::optional<u32> tAlloc(App* app, ThreadState& ts, u32 width, u32 height, u32 format, u32 palette, u32 levels)
+u32 tAlloc(App* app, u32 width, u32 height, u32 format, u32 palette, u32 levels)
 {
     NFS2_USE(palette);
-    const Result record = allocateTexture(app, ts, width, height, format, levels);
-    if (!record)
-        return std::nullopt;
-    return u32(*record);
+    const int32_t record = allocateTexture(app, width, height, format, levels);
+    return u32(record);
 }
 
 /* THRASH_treset: 1. */
-std::optional<u32> tReset(App* app, ThreadState& ts)
+u32 tReset(App* app)
 {
-    if (!resetTextures(app, ts))
-        return std::nullopt;
+    resetTextures(app);
     return 1;
 }
 
+/* The port's pictures: an FSH shape (its type at +0, its width and height at
+ * +4 and +6, its texels from +0x10, row after row) made one texture of its own
+ * size, at most kMaxPictureSide a side, in a record of THRASH_talloc's like any
+ * other -- drawn by its record, given up with the rest (THRASH_treset).  The
+ * kinds taken: 565, 1555, 4444 and 8888, each as it is; 8 bits through the
+ * shape's own palette and 24 bits, both made 8888.  With `blackClear` (the
+ * menus' art) a 565 shape's black is see-through (8888 then, the colours
+ * whole), and a palettised one keys out a colour whose alpha has no top bit,
+ * as the menus' 1555 conversion of it does; elsewhere (the loading screen,
+ * drawn by the game into a 16-bit screen) it is opaque.  The game's tiles of
+ * 32 pixels are gone: every picture is one texture. */
+namespace
+{
+
+constexpr u32 kMaxPictureSide = 2048;
+
+/* getshapeclut's (0x4fd1c0): the palette among the records that follow a shape, or 0.  The
+ * menus read its colours from +0x10 on, four bytes each: B, G, R, A. */
+u32 paletteOf(App* app, u32 shape)
+{
+    u32 record = shape;
+    while (record != 0)
+    {
+        const u32 type = at(app, record) & 0xff;
+        if (record != shape && (type == 0x22 || type == 0x24 || type == 0x23 || type == 0x29 || type == 0x2a
+                                || type == 0x2c || type == 0x2d || type == 0x2e))
+            return record;
+        const u32 next = u32(int32_t(at(app, record)) >> 8);
+        record = next != 0 ? record + next : 0;
+    }
+    return 0;
+}
+
+/* The shape's texels as a picture takes them, or false for a shape not taken. */
+bool pictureTexels(App* app, u32 shape, bool blackClear, nfs::TextureFormat& format, u32& width, u32& height,
+                   std::vector<nfs::u8>& keyed, const void*& texels)
+{
+    const u32 kind = byte(app, shape);
+    switch (kind)
+    {
+    case 0x78: format = blackClear ? nfs::TF_ARGB_8888 : nfs::TF_RGB_565; break;
+    case 0x7e: format = nfs::TF_ARGB_1555; break;
+    case 0x6d: format = nfs::TF_ARGB_4444; break;
+    case 0x7d: format = nfs::TF_ARGB_8888; break;
+    case 0x7b: format = nfs::TF_ARGB_8888; break;
+    case 0x7f: format = nfs::TF_ARGB_8888; break;
+    default: return false;
+    }
+    width = app->getMemory<nfs::u16>(shape + 4);
+    height = app->getMemory<nfs::u16>(shape + 6);
+    if (width == 0 || height == 0 || width > kMaxPictureSide || height > kMaxPictureSide)
+        return false;
+    texels = &app->getMemory<const nfs::u8>(shape + 0x10);
+    const std::size_t count = std::size_t(width) * height;
+    if (kind == 0x7b)
+    {
+        // B, G, R, A from the palette; see-through where the colour's alpha has no top bit (menus).
+        const u32 palette = paletteOf(app, shape);
+        if (palette == 0)
+            return false;
+        const nfs::u8* from = static_cast<const nfs::u8*>(texels);
+        const nfs::u8* colours = &app->getMemory<const nfs::u8>(palette + 0x10);
+        keyed.resize(count * 4);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const nfs::u8* c = colours + std::size_t(from[i]) * 4;
+            keyed[i * 4] = c[0];
+            keyed[i * 4 + 1] = c[1];
+            keyed[i * 4 + 2] = c[2];
+            keyed[i * 4 + 3] = !blackClear || (c[3] & 0x80) != 0 ? 0xff : 0;
+        }
+        texels = keyed.data();
+        return true;
+    }
+    if (kind == 0x7f)
+    {
+        // B, G, R, opaque.
+        const nfs::u8* from = static_cast<const nfs::u8*>(texels);
+        keyed.resize(count * 4);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            keyed[i * 4] = from[i * 3];
+            keyed[i * 4 + 1] = from[i * 3 + 1];
+            keyed[i * 4 + 2] = from[i * 3 + 2];
+            keyed[i * 4 + 3] = 0xff;
+        }
+        texels = keyed.data();
+        return true;
+    }
+    if (kind == 0x78 && blackClear)
+    {
+        // B, G, R, A, each channel widened to eight bits; black left see-through.
+        const nfs::u8* from = static_cast<const nfs::u8*>(texels);
+        keyed.resize(std::size_t(width) * height * 4);
+        for (std::size_t i = 0; i < std::size_t(width) * height; ++i)
+        {
+            const u32 p = u32(from[i * 2] | from[i * 2 + 1] << 8);
+            const u32 r = p >> 11 & 0x1f, g = p >> 5 & 0x3f, b = p & 0x1f;
+            keyed[i * 4] = nfs::u8(b << 3 | b >> 2);
+            keyed[i * 4 + 1] = nfs::u8(g << 2 | g >> 4);
+            keyed[i * 4 + 2] = nfs::u8(r << 3 | r >> 2);
+            keyed[i * 4 + 3] = p != 0 ? 0xff : 0;
+        }
+        texels = keyed.data();
+    }
+    return true;
+}
+
+}  // namespace
+
+bool pictureTaken(App* app, u32 shape)
+{
+    nfs::TextureFormat format;
+    u32 width, height;
+    std::vector<nfs::u8> keyed;
+    const void* texels;
+    const u32 kind = byte(app, shape);
+    if (kind == 0x78 || kind == 0x7b || kind == 0x7f)
+    {
+        // Its size alone (and a palette for 8 bits): the conversion is pictureTexture's.
+        width = app->getMemory<nfs::u16>(shape + 4);
+        height = app->getMemory<nfs::u16>(shape + 6);
+        return width != 0 && height != 0 && width <= kMaxPictureSide && height <= kMaxPictureSide
+               && (kind != 0x7b || paletteOf(app, shape) != 0);
+    }
+    return pictureTexels(app, shape, false, format, width, height, keyed, texels);
+}
+
+bool pictureUpdate(App* app, u32 record, u32 shape, bool blackClear)
+{
+    nfs::TextureFormat format;
+    u32 width, height;
+    std::vector<nfs::u8> keyed;
+    const void* texels;
+    if (record == 0 || !pictureTexels(app, shape, blackClear, format, width, height, keyed, texels))
+        return false;
+    if (!s_renderer)
+        return true;
+    const u32 start = at(app, record + kRecordStart);
+    app->unlockContext();
+    s_renderer->setPictureData(start, texels, width, height, format);
+    app->lockContext();
+    return true;
+}
+
+u32 pictureTexture(App* app, u32 shape, bool blackClear)
+{
+    constexpr u32 kPictureFormat = 4;  // the record's: THRASH's 565, which nothing reads back
+    if (!pictureTaken(app, shape))
+        return 0;
+    const int32_t record = allocateTexture(app, 0x100, 0x100, kPictureFormat, 1);
+    if (record != 0)
+        pictureUpdate(app, u32(record), shape, blackClear);
+    return u32(record);
+}
+
 /* THRASH_tupdate(record, texels, palette): the record. */
-u32 tUpdate(App* app, ThreadState& ts, u32 texture, u32 texels, u32 palette)
+u32 tUpdate(App* app, u32 texture, u32 texels, u32 palette)
 {
     NFS2_USE(palette);
-    return updateTexture(app, ts, texture, texels);
+    return updateTexture(app, texture, texels);
 }
 
 /* THRASH_settexture(record): 1. */
-u32 setTexture(App* app, ThreadState& ts, u32 texture)
+u32 setTexture(App* app, u32 texture)
 {
-    NFS2_USE(ts);
     selectTexture(app, texture);
     return 1;
 }
 
 /* THRASH_window(buffer): which buffer to draw into, counted from 1; 0 is 1. */
-u32 window(App* app, ThreadState& ts, u32 buffer)
+u32 window(App* app, u32 buffer)
 {
-    NFS2_USE(ts);
     if (buffer == 0)
         buffer = 1;
     kBuffer.set(app, buffer - 1);
@@ -1268,39 +1443,40 @@ u32 window(App* app, ThreadState& ts, u32 buffer)
 }
 
 /* THRASH_clearwindow: colour and depth cleared to what THRASH_setstate set,
- * the guest context let go meanwhile; the depth back. */
-u32 clearWindow(App* app, ThreadState& ts)
+ * the arena context let go meanwhile; the depth back. */
+u32 clearWindow(App* app)
 {
     const u32 depth = kClearDepth(app);
     if (s_renderer)
     {
-        app->unlockContext(ts);
+        app->unlockContext();
         s_renderer->clear(kClearColour(app));
-        app->lockContext(ts);
+        app->lockContext();
     }
     return depth;
 }
 
 /* THRASH_flushwindow and THRASH_idle: nothing to do on a Voodoo2. */
-void flushWindow(App* app, ThreadState& ts)
+void flushWindow(App* app)
 {
     NFS2_USE(app);
 }
 
-void idle(App* app, ThreadState& ts)
+void idle(App* app)
 {
     NFS2_USE(app);
 }
 
 /* THRASH_pageflip: the buffers swapped -- with nothing ever pending -- the
- * guest context let go meanwhile, then the game layer's look at the frame. */
-void pageFlip(App* app, ThreadState& ts)
+ * arena context let go meanwhile, then the game layer's look at the frame. */
+void pageFlip(App* app)
 {
     if (s_renderer)
     {
-        app->unlockContext(ts);
+        app->unlockContext();
         s_renderer->swap();
-        app->lockContext(ts);
+        app->lockContext();
+        nfs::stopIfAsked();  // the frame's end: a thread asked to stop goes no further
         if (s_swapObserver)
             s_swapObserver(app);
     }
@@ -1310,18 +1486,16 @@ void pageFlip(App* app, ThreadState& ts)
  * for the start of a vertical retrace, 3 tells how much of the FIFO is free.
  * The port's Glide was never busy and had no retrace, which voodoo2a waited
  * for four million tries before it gave up, and a FIFO 0xfff short of full. */
-u32 sync(App* app, ThreadState& ts, u32 what)
+u32 sync(App* app, u32 what)
 {
     NFS2_USE(app);
-    NFS2_USE(ts);
     return what == 1 ? 1 : what == 3 ? 0xf000 : 0;
 }
 
 /* THRASH_clip(minX, minY, maxX, maxY): 1. */
-u32 clip(App* app, ThreadState& ts, u32 minX, u32 minY, u32 maxX, u32 maxY)
+u32 clip(App* app, u32 minX, u32 minY, u32 maxX, u32 maxY)
 {
     NFS2_USE(app);
-    NFS2_USE(ts);
     s_clipWindow[0] = minX;
     s_clipWindow[1] = minY;
     s_clipWindow[2] = maxX;
@@ -1337,19 +1511,16 @@ u32 clip(App* app, ThreadState& ts, u32 minX, u32 minY, u32 maxX, u32 maxY)
  * window's size and the buffer -- or 0, the game's lock hook told before and,
  * when there is no lock, after.  (voodoo2a then asked for a read lock as well,
  * which the port's Glide refused.) */
-std::optional<u32> lockWindow(App* app, ThreadState& ts)
+u32 lockWindow(App* app)
 {
-    if (!lockHook(app, ts, 1))
-        return std::nullopt;
+    lockHook(app, 1);
     u32 record = 0;
     if (s_screen)
     {
         const u32 buffer = kBuffer(app);
         const u32 pixels = s_screen->lock(buffer);
         const u32 stride = s_screen->getWidth() * 2;
-        record = thrashMalloc(app, ts, thrash::kLockBytes);
-        if (ts.terminate)
-            return std::nullopt;
+        record = thrashMalloc(app, thrash::kLockBytes);
         if (record != 0)
         {
             put(app, record + thrash::kLockData, pixels);
@@ -1360,22 +1531,21 @@ std::optional<u32> lockWindow(App* app, ThreadState& ts)
             put(app, record + thrash::kLockBuffer, kBuffer(app));
         }
     }
-    if (record == 0 && !lockHook(app, ts, 0))
-        return std::nullopt;
+    if (record == 0)
+        lockHook(app, 0);
     return record;
 }
 
 /* THRASH_unlockwindow(record): the lock let go, the record freed, the hook
  * told: 1. */
-std::optional<u32> unlockWindow(App* app, ThreadState& ts, u32 lock)
+u32 unlockWindow(App* app, u32 lock)
 {
     if (lock != 0)
     {
         if (s_screen)
             s_screen->unlock(at(app, lock + thrash::kLockBuffer));
-        thrashFree(app, ts, lock);
-        if (ts.terminate || !lockHook(app, ts, 0))
-            return std::nullopt;
+        thrashFree(app, lock);
+        lockHook(app, 0);
     }
     return 1;
 }
@@ -1384,35 +1554,34 @@ std::optional<u32> unlockWindow(App* app, ThreadState& ts, u32 lock)
  * height, pixels): the buffer drawn into read back, or 565 pixels written
  * into it, the game's lock hook told around -- 0, from the port's Glide, which
  * did neither. */
-std::optional<u32> readRect(App* app, ThreadState& ts, u32 x, u32 y, u32 width, u32 height, u32 pixels)
+u32 readRect(App* app, u32 x, u32 y, u32 width, u32 height, u32 pixels)
 {
     NFS2_USE(x);
     NFS2_USE(y);
     NFS2_USE(width);
     NFS2_USE(height);
     NFS2_USE(pixels);
-    if (!lockHook(app, ts, 1) || !lockHook(app, ts, 0))
-        return std::nullopt;
+    lockHook(app, 1);
+    lockHook(app, 0);
     return 0;
 }
 
-std::optional<u32> writeRect(App* app, ThreadState& ts, u32 x, u32 y, u32 width, u32 height, u32 pixels)
+u32 writeRect(App* app, u32 x, u32 y, u32 width, u32 height, u32 pixels)
 {
     NFS2_USE(x);
     NFS2_USE(y);
     NFS2_USE(width);
     NFS2_USE(height);
     NFS2_USE(pixels);
-    if (!lockHook(app, ts, 1) || !lockHook(app, ts, 0))
-        return std::nullopt;
+    lockHook(app, 1);
+    lockHook(app, 0);
     return 0;
 }
 
 /* THRASH_about: the driver described, once -- its name, what it can do, its
  * texture formats and its modes -- from a look at the card. */
-u32 about(App* app, ThreadState& ts)
+u32 about(App* app)
 {
-    NFS2_USE(ts);
     if (at(app, kInfo) == 0)
     {
         std::memset(&app->getMemory<nfs::u8>(kInfo), 0, thrash::kAboutBytes);
@@ -1452,18 +1621,16 @@ u32 about(App* app, ThreadState& ts)
 }
 
 /* THRASH_selectdisplay(board): 1 for one of the boards, else 0. */
-u32 selectDisplay(App* app, ThreadState& ts, u32 board)
+u32 selectDisplay(App* app, u32 board)
 {
-    NFS2_USE(ts);
     return int32_t(board) < int32_t(at(app, kHardware)) ? 1 : 0;
 }
 
 /* THRASH_init: Glide up, board 0, the modes measured.  The number of boards,
  * or 0 when it was already up.  (voodoo2a also had THRASH_restore run at its
  * exit, which never comes on the port.) */
-u32 init(App* app, ThreadState& ts)
+u32 init(App* app)
 {
-    NFS2_USE(ts);
     u32 result = 0;
     if (!(kFlags(app) & kSetUp))
     {
@@ -1482,22 +1649,21 @@ u32 init(App* app, ThreadState& ts)
 }
 
 /* THRASH_is: how well voodoo2a would drive what there is -- for Glide 2.42 up
- * to 2.5, 100; past it, 95; older, 0.  The port's Glide never said which it
- * was, so what voodoo2a read as its version is what its frame held of the
- * stack below it: push ebx, sub esp, 0x50, the version from the bottom --
- * below esp as the export finds it, at its return address.  (Its VOODOO2_IS
- * from the environment never is: its C library's start-up, which would have
- * filled the environment, never runs on the port.) */
-u32 is(App* app, ThreadState& ts)
+ * to 2.5, 100; past it, 95; older, 0.  The port's Glide never says which it
+ * is: voodoo2a read its version from a buffer of its frame that nothing wrote,
+ * what its stack held there; here that buffer is empty, older, 0.  (Its
+ * VOODOO2_IS from the environment never is: its C library's start-up, which
+ * would have filled the environment, never runs on the port.)  The game keeps
+ * the export's pointer but never calls it. */
+u32 is(App* app)
 {
-    // (voodoo2a's push ebx left ebx at esp - 4, a dead slot: nothing written.)
-    const u32 version = ts.sp - 0x54;
+    const char* const version = "";  // the version text the Glide library never gave: empty
     if (kLog(app) == 0)
         kLog.set(app, kDefaultLog);
     queryHardware(app);
     // From its first digit, or its end.
-    u32 number = version;
-    while (byte(app, number) != 0 && !(characterClass(app, byte(app, number)) & 0x20))
+    const char* number = version;
+    while (*number != 0 && !(characterClass(app, uint8_t(*number)) & 0x20))
         ++number;
     if (compareText(app, number, kVersionLow) < 0)
         return 0;
@@ -1507,309 +1673,44 @@ u32 is(App* app, ThreadState& ts)
 }
 
 /* THRASH_setvideomode(mode, buffers, auxiliary): the game's window found, by
- * its lambda when it gave one, and the mode opened: 1 when it opened, or what
- * ebx held for no buffers.  (voodoo2a took the screen by DirectDraw first,
+ * its lambda when it gave one, and the mode opened: 1 when it opened, or 0
+ * for no buffers.  (voodoo2a took the screen by DirectDraw first,
  * brought the window forward and, when the game gave it a way, had the
  * window's own thread open the mode while it waited: none of which the port's
  * Win32 did anything with.) */
-std::optional<u32> setVideoModeEbx(App* app, ThreadState& ts, u32 ebx, u32 mode, u32 buffers, u32 auxiliary)
+u32 setVideoMode(App* app, u32 mode, u32 buffers, u32 auxiliary)
 {
-    if (const u32 findWindow = kFindWindow(app))
-    {
-        nfs::Args none;
-        const std::optional<u32> window = guest::pointerCall(app, ts, findWindow, none);
-        if (!window)
-            return std::nullopt;
-        kWindow.set(app, *window);
-    }
-    const Result opened = openMode(app, ts, ebx, mode, buffers, auxiliary);
-    if (!opened)
-        return std::nullopt;
-    return u32(*opened);
-}
-
-/* The same for native callers: ebx matters only for no buffers, which only restore asks and takes no value of. */
-std::optional<u32> setVideoMode(App* app, ThreadState& ts, u32 mode, u32 buffers, u32 auxiliary)
-{
-    return setVideoModeEbx(app, ts, 0, mode, buffers, auxiliary);
+    // The lambda the port's code hands (lockHook says where; kFindWindow is 1 then): the record's +4, AcquireWindow
+    // (ea::acquireWindow), which only reads the game's window.
+    if (kFindWindow(app) != 0)
+        kWindow.set(app, ea::acquireWindow(app));
+    const int32_t opened = openMode(app, mode, buffers, auxiliary);
+    return u32(opened);
 }
 
 /* THRASH_restore: everything let go, the window first: 1. */
-std::optional<u32> restore(App* app, ThreadState& ts)
+u32 restore(App* app)
 {
     if (kFlagsWord(app) != 0)
     {
-        if ((kFlags(app) & kWindowOpen) && !setVideoMode(app, ts, 0, 0, 0))
-            return std::nullopt;
+        if ((kFlags(app) & kWindowOpen))
+            setVideoMode(app, 0, 0, 0);
         if (kExecute(app) != 0)
             kExecute.set(app, 0);
-        closePicture(app);
+        closePicture();
         kLog.set(app, 0);
         kFlagsWord.set(app, 0);
     }
     return 1;
 }
 
+/* The game ends with the picture still open: the ThrashRenderer let go, then the Renderer it draws in. */
+void shutdown()
+{
+    closePicture();
+}
+
 }  // namespace driver
 }  // namespace port
-
-/* ---- voodoo2a's exports, as the game calls them ---- */
-
-/* Each export's words off the stack, as the game's code pushes them; its
- * typed function called; its result in eax, every other register as the
- * caller had it and the words popped (stdcall) -- nothing when the game
- * stopped in it. */
-
-using port::App;
-using port::ThreadState;
-using port::Entry;
-using port::u32;
-namespace driver = port::driver;
-
-nfs::u32 THRASH_drawtri(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawTri(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, args.eax, 0xc);
-}
-
-nfs::u32 THRASH_drawquad(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawQuad(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3));
-    return e.back(ts, args, args.eax, 0x10);
-}
-
-nfs::u32 THRASH_drawquadmesh(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawQuadMesh(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, args.eax, 0xc);
-}
-
-nfs::u32 THRASH_drawtrimesh(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawTriMesh(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, args.eax, 0xc);
-}
-
-nfs::u32 THRASH_drawtrifan(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawTriFan(app, ts, e.arg(app, 0), e.arg(app, 1));
-    return e.back(ts, args, args.eax, 8);
-}
-
-/* voodoo2a's loop draws six at a time and keeps where the next six start in
- * the argument, which it leaves there. */
-nfs::u32 THRASH_drawtristrip(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const int32_t count = int32_t(e.arg(app, 0));
-    const u32 vertices = e.arg(app, 1);
-    const u32 eax = args.eax;
-    driver::drawTriStrip(app, ts, u32(count), vertices);
-    if (count >= 6)
-        guest::put(app, e.esp + 8, vertices + u32(count / 6) * 6 * thrash::kVertexBytes);
-    return e.back(ts, args, eax, 8);
-}
-
-nfs::u32 THRASH_drawline(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawLine(app, ts, e.arg(app, 0), e.arg(app, 1));
-    return e.back(ts, args, args.eax, 8);
-}
-
-nfs::u32 THRASH_drawlinemesh(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawLineMesh(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, args.eax, 0xc);
-}
-
-nfs::u32 THRASH_drawlinestrip(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawLineStrip(app, ts, e.arg(app, 0), e.arg(app, 1));
-    return e.back(ts, args, args.eax, 8);
-}
-
-nfs::u32 THRASH_drawpoint(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawPoint(app, ts, e.arg(app, 0));
-    return e.back(ts, args, args.eax, 4);
-}
-
-nfs::u32 THRASH_drawpointmesh(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawPointMesh(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2));
-    return e.back(ts, args, args.eax, 0xc);
-}
-
-nfs::u32 THRASH_drawpointstrip(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::drawPointStrip(app, ts, e.arg(app, 0), e.arg(app, 1));
-    return e.back(ts, args, args.eax, 8);
-}
-
-/* thrash::kMipLinear is kMipPoint in two passes: voodoo2a writes kMipPoint
- * over the argument. */
-nfs::u32 THRASH_setstate(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const u32 state = e.arg(app, 0), value = e.arg(app, 1);
-    const u32 result = driver::setState(app, ts, state, value);
-    if (state == thrash::kStateMipFilter && value == thrash::kMipLinear)
-        guest::put(app, e.esp + 8, thrash::kMipPoint);
-    return e.back(ts, args, result, 8);
-}
-
-nfs::u32 THRASH_talloc(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, driver::tAlloc(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3), e.arg(app, 4)),
-             0x14);
-}
-
-nfs::u32 THRASH_treset(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, driver::tReset(app, ts));
-}
-
-nfs::u32 THRASH_tupdate(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::tUpdate(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2)), 0xc);
-}
-
-nfs::u32 THRASH_settexture(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::setTexture(app, ts, e.arg(app, 0)), 4);
-}
-
-nfs::u32 THRASH_window(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::window(app, ts, e.arg(app, 0)), 4);
-}
-
-nfs::u32 THRASH_clearwindow(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::clearWindow(app, ts));
-}
-
-nfs::u32 THRASH_flushwindow(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::flushWindow(app, ts);
-    return e.back(ts, args, args.eax);
-}
-
-nfs::u32 THRASH_idle(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    driver::idle(app, ts);
-    return e.back(ts, args, args.eax);
-}
-
-nfs::u32 THRASH_pageflip(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    const u32 eax = args.eax;
-    driver::pageFlip(app, ts);
-    return e.back(ts, args, eax);
-}
-
-nfs::u32 THRASH_sync(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::sync(app, ts, e.arg(app, 0)), 4);
-}
-
-nfs::u32 THRASH_clip(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::clip(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3)), 0x10);
-}
-
-nfs::u32 THRASH_lockwindow(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, driver::lockWindow(app, ts));
-}
-
-nfs::u32 THRASH_unlockwindow(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, driver::unlockWindow(app, ts, e.arg(app, 0)), 4);
-}
-
-nfs::u32 THRASH_readrect(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, driver::readRect(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3), e.arg(app, 4)),
-             0x14);
-}
-
-nfs::u32 THRASH_writerect(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-                    driver::writeRect(app, ts, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2), e.arg(app, 3), e.arg(app, 4)),
-                    0x14);
-}
-
-nfs::u32 THRASH_about(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::about(app, ts));
-}
-
-nfs::u32 THRASH_selectdisplay(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::selectDisplay(app, ts, e.arg(app, 0)), 4);
-}
-
-nfs::u32 THRASH_init(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::init(app, ts));
-}
-
-nfs::u32 THRASH_is(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, driver::is(app, ts));
-}
-
-nfs::u32 THRASH_setvideomode(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, driver::setVideoModeEbx(app, ts, args.ebx, e.arg(app, 0), e.arg(app, 1), e.arg(app, 2)), 0xc);
-}
-
-nfs::u32 THRASH_restore(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, driver::restore(app, ts));
-}
-
-/* sub_a84360, what voodoo2a's THRASH_setvideomode handed the game to run on
- * its window's thread, message 0x465.  This driver hands it nobody, so it has no mode to open: 1. */
-nfs::u32 THRASH_modemessage(App* app, ThreadState& ts, nfs::Args& args)
-{
-    NFS2_USE(app);
-    const Entry e(ts, args);
-    return e.back(ts, args, 1, 0x18);
-}
 
 }  // namespace nfs3hp

@@ -207,6 +207,8 @@ bool isPrivate(uint32_t address)
 uint32_t routedAddress()
 {
     uint32_t result = htonl(INADDR_LOOPBACK);
+    if (!Socket::startup())
+        return result;
     const Native s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == kNoSocket)
         return result;

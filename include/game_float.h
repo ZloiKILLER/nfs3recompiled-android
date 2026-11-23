@@ -65,7 +65,7 @@ namespace nfs
 
     typedef double Float;
 
-    /* A guest thread's floating-point environment: what the game's runtime reads and sets of the
+    /* A arena thread's floating-point environment: what the game's runtime reads and sets of the
      * x87 with fstcw, fldcw and fnstsw (its _control87, the math library's checks) -- the control
      * word, and with it the precision the game's arithmetic rounds to, and the status word.  No
      * registers and no stack: the port computes in doubles (fp::, below). */

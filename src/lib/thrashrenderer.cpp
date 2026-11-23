@@ -5,21 +5,28 @@
 #include <lib/glfuncs.h>
 #include <lib/glthread.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <thread>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <pthread.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace nfs
 {
 
 static const char g_preamble[] = NFS_GLSL_PREAMBLE;
 
-/* The vertex shader: the fog factor from the draw's table at the corner's w,
- * as the Voodoo2 looked its table up (fogW below). */
+/* The vertex shader: the fog factor is the corner's own, worked out as the triangle was put down
+ * (fogByte below). */
 static const char g_vertexShader[] = ""
 "in vec3 g_position;"
 "in vec4 g_color;"
@@ -30,27 +37,12 @@ static const char g_vertexShader[] = ""
 "out float v_fog;"
 "flat out vec4 v_combine;"
 "uniform mat4 u_transform;"
-"uniform float u_fogW[64];"
-"uniform float u_fogTable[64];"
-"float fogFactor(float oow)"
-"{"
-"    if (oow <= 0.0) return 0.0;"
-"    float w = 1.0 / oow;"
-"    if (w <= u_fogW[0]) return u_fogTable[0];"
-"    if (w >= u_fogW[63]) return u_fogTable[63];"
-"    int octave = 4 * (int(floatBitsToUint(w) >> 23u) - 127);"
-"    int lo = octave + int(w >= u_fogW[octave + 1]) + int(w >= u_fogW[octave + 2])"
-"           + int(w >= u_fogW[octave + 3]);"
-"    float span = u_fogW[lo + 1] - u_fogW[lo];"
-"    float t = span > 0.0 ? (w - u_fogW[lo]) / span : 0.0;"
-"    return u_fogTable[lo] + (u_fogTable[lo + 1] - u_fogTable[lo]) * t;"
-"}"
 "void main()"
 "{"
 "    v_texCoord = g_texCoord;"
 "    v_combine = g_combine;"
 "    v_color = g_color;"
-"    v_fog = g_combine.q > 0.5 ? fogFactor(g_texCoord.p) : 0.0;"
+"    v_fog = g_combine.q > 0.5 ? g_combine.p / 255.0 : 0.0;"
 "    gl_Position = u_transform * vec4(g_position, 1.0);"
 "}";
 
@@ -203,6 +195,44 @@ static void fogW(float (&w)[64])
         w[i] = float(std::pow(2.0, 3.0 + double(i >> 2)) / double(8 - (i & 3)));
 }
 
+/* A vertex's fog, from the table in force, as the Voodoo2 looked it up: its w's place among the table's
+ * (fogW), the two entries about it mixed -- in eighths of a byte's 255, the table's own steps.  Worked out
+ * here, as the triangle is put down, rather than in the vertex shader from the table: a table the game sets
+ * (it changes it from one object to the next) then no longer ends a batch. */
+static nfs::u8 fogByte(const std::array<float, 64>& table, float oow)
+{
+    static const auto s_w = []() {
+        std::array<float, 64> w{};
+        float v[64];
+        fogW(v);
+        std::copy(v, v + 64, w.begin());
+        return w;
+    }();
+    float f;
+    if (!(oow > 0.0f))
+        f = 0.0f;
+    else
+    {
+        const float w = 1.0f / oow;
+        if (w <= s_w[0])
+            f = table[0];
+        else if (w >= s_w[63])
+            f = table[63];
+        else
+        {
+            std::uint32_t bits;
+            std::memcpy(&bits, &w, sizeof bits);
+            const int octave = 4 * (int(bits >> 23) - 127);
+            const int lo = octave + int(w >= s_w[size_t(octave + 1)]) + int(w >= s_w[size_t(octave + 2)])
+                           + int(w >= s_w[size_t(octave + 3)]);
+            const float span = s_w[size_t(lo + 1)] - s_w[size_t(lo)];
+            const float t = span > 0.0f ? (w - s_w[size_t(lo)]) / span : 0.0f;
+            f = table[size_t(lo)] + (table[size_t(lo + 1)] - table[size_t(lo)]) * t;
+        }
+    }
+    return nfs::u8(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f));
+}
+
 ThrashRenderer::ThrashRenderer(Renderer* renderer)
     :   m_renderer(renderer)
     ,   m_depthBuffer(0)
@@ -289,9 +319,12 @@ void ThrashRenderer::initGl()
         glSamplerParameteri(m_samplers[i], GL_TEXTURE_WRAP_T, (i & 2) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     }
 
+    /* 24 bits of depth, as the phones have drawn with (the Voodoo's 16-bit steps in the shader,
+     * needsDepthSteps). */
     glGenRenderbuffers(1, &m_depthBuffer);
     glBindRenderbuffer(GL_RENDERBUFFER, m_depthBuffer);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, m_renderer->m_width, m_renderer->m_height);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, GLsizei(m_renderer->m_width),
+                          GLsizei(m_renderer->m_height));
     glGenFramebuffers(1, &m_framebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_renderer->m_texture, 0);
@@ -354,8 +387,6 @@ void ThrashRenderer::compileShaders(int depthBits, const char* renderer)
     m_locations.texCoord = glGetAttribLocation(m_program, "g_texCoord");
     m_locations.combine = glGetAttribLocation(m_program, "g_combine");
     m_locations.transform = glGetUniformLocation(m_program, "u_transform");
-    m_locations.fogW = glGetUniformLocation(m_program, "u_fogW");
-    m_locations.fogTable = glGetUniformLocation(m_program, "u_fogTable");
     m_locations.fogColor = glGetUniformLocation(m_program, "u_fogColor");
     m_locations.alphaRef = glGetUniformLocation(m_program, "u_alphaRef");
     m_locations.chromaKey = glGetUniformLocation(m_program, "u_chromaKey");
@@ -367,9 +398,6 @@ void ThrashRenderer::compileShaders(int depthBits, const char* renderer)
     m_locations.texture = glGetUniformLocation(m_program, "u_texture");
     glUseProgram(m_program);
     glUniform1i(m_locations.texture, 0);
-    float w[64];
-    fogW(w);
-    glUniform1fv(m_locations.fogW, 64, w);
     glUseProgram(0);
 }
 
@@ -406,6 +434,9 @@ void ThrashRenderer::clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clip
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (!(clipMaxX > clipMinX && clipMaxY > clipMinY)
+        || (clipMinX == 0 && clipMinY == 0 && clipMaxX >= m_renderer->m_width && clipMaxY >= m_renderer->m_height))
+        m_depthClearedWhole = true;
 }
 
 void ThrashRenderer::render(nfs::u32 buffer)
@@ -413,6 +444,120 @@ void ThrashRenderer::render(nfs::u32 buffer)
     if (s_watcher)
         s_watcher->rendered(buffer);
     m_renderer->m_currentBuffer = buffer;
+}
+
+/* Far wrapped texture coordinates brought back by whole repeats: the GPU
+ * interpolates them in floats, which lose the fraction far from the origin. */
+static void rebase(float coord[3], const float oow[3])
+{
+    const float limit = 1024.f;
+    if (!(std::fabs(coord[0]) > limit * oow[0] || std::fabs(coord[1]) > limit * oow[1]
+          || std::fabs(coord[2]) > limit * oow[2]))
+        return;
+    if (!(oow[0] > 0.f && oow[1] > 0.f && oow[2] > 0.f))
+        return;
+    const double lowest = std::min(std::min(double(coord[0]) / oow[0], double(coord[1]) / oow[1]),
+                                   double(coord[2]) / oow[2]);
+    const double shift = std::floor(lowest / 256.0) * 256.0;
+    for (int i = 0; i < 3; ++i)
+        coord[i] = float(double(coord[i]) - shift * double(oow[i]));
+}
+
+/* A draw's corners finished, off the game's thread and the GL one: each triangle's far wrapped texture
+ * coordinates brought back and its fog from the table it was drawn under (fogByte). */
+static void finishDraw(ThrashDraw& draw)
+{
+    for (const ThrashRenderer::Finish& f : draw.finishes)
+    {
+        ThrashVertex* out = draw.vertices + f.first;
+        if (f.flags & (ThrashRenderer::kWrapS | ThrashRenderer::kWrapT))
+        {
+            const float oow[3] = { out[0].oow, out[1].oow, out[2].oow };
+            if (f.flags & ThrashRenderer::kWrapS)
+            {
+                float sow[3] = { out[0].u, out[1].u, out[2].u };
+                rebase(sow, oow);
+                for (int i = 0; i < 3; ++i)
+                    out[i].u = sow[i];
+            }
+            if (f.flags & ThrashRenderer::kWrapT)
+            {
+                float tow[3] = { out[0].v, out[1].v, out[2].v };
+                rebase(tow, oow);
+                for (int i = 0; i < 3; ++i)
+                    out[i].v = tow[i];
+            }
+        }
+        if ((f.flags & ThrashRenderer::kFogged) && f.fogTable < draw.fogTables.size())
+            for (int i = 0; i < 3; ++i)
+                out[i].combine[2] = fogByte(draw.fogTables[f.fogTable], out[i].oow);
+    }
+}
+
+/* The finisher's thread: draws handed over by renderPending, finished in turn (finishDraw), each marked
+ * ready for the GL thread, which waits for it before drawing it -- by then, nearly always, it is. */
+class Finisher
+{
+public:
+    static Finisher& get()
+    {
+        static Finisher* s_finisher = new Finisher();  // for the process's life: never joined
+        return *s_finisher;
+    }
+
+    void post(std::shared_ptr<ThrashDraw> draw)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_queue.push_back(std::move(draw));
+        }
+        m_wake.notify_one();
+    }
+
+private:
+    Finisher()
+    {
+        std::thread([this]() {
+#if defined(__ANDROID__) || defined(__linux__)
+            pthread_setname_np(pthread_self(), "NFSFinish");
+#endif
+            run();
+        }).detach();
+    }
+
+    void run()
+    {
+        while (true)
+        {
+            std::shared_ptr<ThrashDraw> draw;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_wake.wait(lock, [this]() { return !m_queue.empty(); });
+                draw = std::move(m_queue.front());
+                m_queue.pop_front();
+            }
+            finishDraw(*draw);
+            {
+                std::lock_guard<std::mutex> lock(draw->finishing);
+                draw->ready = true;
+            }
+            draw->finished.notify_all();
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_wake;
+    std::deque<std::shared_ptr<ThrashDraw>> m_queue;
+};
+
+static bool sameState(const ThrashRenderer::Batch& a, const ThrashRenderer::Batch& b)
+{
+    return a.texture == b.texture && a.levels == b.levels && a.format == b.format
+           && a.wrapS == b.wrapS && a.wrapT == b.wrapT && a.zTest == b.zTest && a.zTestAlways == b.zTestAlways
+           && a.zBuffer == b.zBuffer && a.alphaBlend == b.alphaBlend && a.cull == b.cull
+           && a.chromaKey == b.chromaKey && a.cullMode == b.cullMode && a.clipMinX == b.clipMinX
+           && a.clipMinY == b.clipMinY && a.clipMaxX == b.clipMaxX && a.clipMaxY == b.clipMaxY
+           && a.gamma == b.gamma;
 }
 
 void ThrashRenderer::flush()
@@ -423,7 +568,6 @@ void ThrashRenderer::flush()
         ++counters.emptyCalls;
         return;
     }
-    ++counters.drawCalls;
     Batch batch;
     batch.end = m_vertexCount;
     batch.texture = m_texture;
@@ -443,7 +587,15 @@ void ThrashRenderer::flush()
     batch.clipMaxX = m_clipMaxX;
     batch.clipMaxY = m_clipMaxY;
     batch.gamma = m_gamma;
-    batch.fogTable = m_fogTableIndex;
+    batch.fogTable = 0;
+    // The same state as the batch before, nothing between them: one draw, not two.
+    if (!m_batches.empty() && sameState(m_batches.back(), batch))
+    {
+        m_batches.back().end = batch.end;
+        ++counters.merged;
+        return;
+    }
+    ++counters.drawCalls;
     m_batches.push_back(batch);
 }
 
@@ -462,10 +614,28 @@ void ThrashRenderer::renderPending()
     draw->chromaKeyColor = m_chromaKeyColor;
     draw->width = m_renderer->m_width;
     draw->height = m_renderer->m_height;
-    if (s_watcher)
-        s_watcher->drawn(*draw);
+    draw->finishes.swap(m_finishes);
+    m_finishes.clear();
+    // NFS_FINISH_INLINE (the debug switch finish_inline): finished here, on the game's thread, as before.
+    static const bool s_inline = [] {
+        const char* value = SDL_getenv("NFS_FINISH_INLINE");
+        return value && *value && *value != '0';
+    }();
+    if (s_watcher || s_inline)
+    {
+        finishDraw(*draw);
+        draw->ready = true;
+        if (s_watcher)
+            s_watcher->drawn(*draw);
+    }
+    else
+        Finisher::get().post(draw);
     m_vertices = takeVertices();
     glthread::post(m_renderer, [this, draw]() {
+        {
+            std::unique_lock<std::mutex> lock(draw->finishing);
+            draw->finished.wait(lock, [&draw]() { return draw->ready; });
+        }
         drawPending(*draw);
         giveVertices(draw->vertices);
     });
@@ -513,16 +683,10 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
                 GLint(draw.chromaKeyColor >> 8 & 0xff), GLint(draw.chromaKeyColor & 0xff));
 
     nfs::u32 first = 0;
-    int fogTable = -1;
     const Batch* previous = nullptr;
     bool scissor = false;
     for (const Batch& batch : draw.batches)
     {
-        if (batch.fogTable != fogTable)
-        {
-            fogTable = batch.fogTable;
-            glUniform1fv(m_locations.fogTable, 64, draw.fogTables[fogTable].data());
-        }
         if (!previous || batch.texture != previous->texture)
         {
             glBindTexture(GL_TEXTURE_2D, batch.texture < m_glTextures.size() ? m_glTextures[batch.texture] : 0);
@@ -605,6 +769,15 @@ void ThrashRenderer::swap()
     m_renderer->paceFrame();
     glthread::post(m_renderer, [this]() {
         glDisable(GL_SCISSOR_TEST);
+        /* The frame's depth is done with, and the next frame clears it, as this one did: told so, a tiled GPU
+         * (Mali, Adreno) does not write it back to memory. */
+        if (m_depthClearedWhole)
+        {
+            glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
+            const GLenum depth = GL_DEPTH_ATTACHMENT;
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
+            m_depthClearedWhole = false;
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glUseProgram(0);
         glBindTexture(GL_TEXTURE_2D, m_renderer->m_texture);
@@ -804,7 +977,7 @@ void ThrashRenderer::setFogTable(const nfs::u8* table)
     if (m_fogTableValid && std::memcmp(table, m_fogTableRaw, sizeof m_fogTableRaw) == 0)
         return;
     ++s_counters.fogTables;
-    flush();
+    // No flush: the table is read as each triangle is put down (fogByte), not by the shader.
     std::memcpy(m_fogTableRaw, table, sizeof m_fogTableRaw);
     m_fogTableValid = true;
     std::array<float, 64> factors;
@@ -841,6 +1014,19 @@ void ThrashRenderer::setTexture(nfs::u32, nfs::u32 address)
         m_textureFormat = found->second.format;
     }
     found->second.useStamp = m_renderStamp;
+}
+
+/* A1 R5 G5 B5 to R5 G5 B5 A1: the alpha bit from the top to the bottom, as
+ * OpenGL's 5551 has it. */
+static void alphaBitDown(std::vector<nfs::u8>& texels)
+{
+    for (std::size_t i = 0; i + 1 < texels.size(); i += 2)
+    {
+        const nfs::u16 p = nfs::u16(texels[i] | texels[i + 1] << 8);
+        const nfs::u16 q = nfs::u16(p << 1 | p >> 15);
+        texels[i] = nfs::u8(q);
+        texels[i + 1] = nfs::u8(q >> 8);
+    }
 }
 
 /* The game's texels as they are, every level it supplies: 565 and 4444 in
@@ -891,16 +1077,7 @@ void ThrashRenderer::setTextureData(nfs::u32, nfs::u32 address, const void* data
     std::vector<nfs::u8> copied(static_cast<const nfs::u8*>(data),
                                   static_cast<const nfs::u8*>(data) + texels * texelBytes);
     if (format == TF_ARGB_1555)
-    {
-        // A1 R5 G5 B5 to R5 G5 B5 A1: the alpha bit from the top to the bottom.
-        for (std::size_t i = 0; i < texels; ++i)
-        {
-            const nfs::u16 p = nfs::u16(copied[i * 2] | copied[i * 2 + 1] << 8);
-            const nfs::u16 q = nfs::u16(p << 1 | p >> 15);
-            copied[i * 2] = nfs::u8(q);
-            copied[i * 2 + 1] = nfs::u8(q >> 8);
-        }
-    }
+        alphaBitDown(copied);
     const nfs::u32 index = texture.index;
     if (s_watcher)
         s_watcher->uploaded(index, size, levels, format, fresh, copied);
@@ -910,11 +1087,51 @@ void ThrashRenderer::setTextureData(nfs::u32, nfs::u32 address, const void* data
             glDeleteTextures(1, &m_glTextures[index]);
             m_glTextures[index] = 0;
         }
-        upload(index, size, levels, format, copied);
+        upload(index, size, size, levels, format, copied);
     });
 }
 
-void ThrashRenderer::upload(nfs::u32 index, nfs::u32 size, nfs::u32 levels, TextureFormat format,
+void ThrashRenderer::setPictureData(nfs::u32 address, const void* data, nfs::u32 width, nfs::u32 height,
+                                    TextureFormat format)
+{
+    if (!width || !height)
+        return;
+    const nfs::u32 texelBytes = format == TF_ARGB_8888 ? 4 : 2;
+    auto found = m_textures.find(address);
+    if (found == m_textures.end())
+    {
+        Texture texture = { m_nextTexture++, 0, 0, 0, 0 };
+        found = m_textures.emplace(address, texture).first;
+    }
+    Texture& texture = found->second;
+    if (texture.useStamp == m_renderStamp && m_vertexCount)
+        renderPending();
+    const int kind = format == TF_RGB_565 ? 1 : format == TF_ARGB_1555 ? 2 : format == TF_ARGB_4444 ? 3 : 0;
+    texture.size = width;
+    texture.levels = 1;
+    texture.format = kind;
+    if (texture.index == m_texture)
+    {
+        m_textureLevels = 1;
+        m_textureFormat = kind;
+    }
+    std::vector<nfs::u8> copied(static_cast<const nfs::u8*>(data),
+                                  static_cast<const nfs::u8*>(data) + std::size_t(width) * height * texelBytes);
+    if (format == TF_ARGB_1555)
+        alphaBitDown(copied);
+    const nfs::u32 index = texture.index;
+    // Always made afresh: its size is its own, not a square of the Voodoo's.
+    glthread::post(m_renderer, [this, index, width, height, format, copied = std::move(copied)]() mutable {
+        if (index < m_glTextures.size() && m_glTextures[index])
+        {
+            glDeleteTextures(1, &m_glTextures[index]);
+            m_glTextures[index] = 0;
+        }
+        upload(index, width, height, 1, format, copied);
+    });
+}
+
+void ThrashRenderer::upload(nfs::u32 index, nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format,
                             std::vector<nfs::u8>& texels)
 {
     GLenum internal = GL_RGBA8, layout = GL_RGBA, type = GL_UNSIGNED_BYTE;
@@ -945,7 +1162,7 @@ void ThrashRenderer::upload(nfs::u32 index, nfs::u32 size, nfs::u32 levels, Text
     {
         glGenTextures(1, &name);
         glBindTexture(GL_TEXTURE_2D, name);
-        glTexStorage2D(GL_TEXTURE_2D, GLsizei(levels), internal, GLsizei(size), GLsizei(size));
+        glTexStorage2D(GL_TEXTURE_2D, GLsizei(levels), internal, GLsizei(width), GLsizei(height));
         if (format == TF_ARGB_4444)
         {
             // OpenGL reads A R G B as R G B A: each channel from the next one along.
@@ -967,10 +1184,10 @@ void ThrashRenderer::upload(nfs::u32 index, nfs::u32 size, nfs::u32 levels, Text
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     const nfs::u8* level = texels.data();
-    for (nfs::u32 at = size, lod = 0; lod < levels; ++lod, at >>= 1)
+    for (nfs::u32 across = width, down = height, lod = 0; lod < levels; ++lod, across >>= 1, down >>= 1)
     {
-        glTexSubImage2D(GL_TEXTURE_2D, GLint(lod), 0, 0, GLsizei(at), GLsizei(at), layout, type, level);
-        level += std::size_t(at) * at * texelBytes;
+        glTexSubImage2D(GL_TEXTURE_2D, GLint(lod), 0, 0, GLsizei(across), GLsizei(down), layout, type, level);
+        level += std::size_t(across) * down * texelBytes;
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
@@ -1003,48 +1220,18 @@ void ThrashRenderer::resetTextures()
     });
 }
 
-/* Far wrapped texture coordinates brought back by whole repeats: the GPU
- * interpolates them in floats, which lose the fraction far from the origin. */
-static void rebase(float coord[3], const float oow[3])
-{
-    const float limit = 1024.f;
-    if (!(std::fabs(coord[0]) > limit * oow[0] || std::fabs(coord[1]) > limit * oow[1]
-          || std::fabs(coord[2]) > limit * oow[2]))
-        return;
-    if (!(oow[0] > 0.f && oow[1] > 0.f && oow[2] > 0.f))
-        return;
-    const double lowest = std::min(std::min(double(coord[0]) / oow[0], double(coord[1]) / oow[1]),
-                                   double(coord[2]) / oow[2]);
-    const double shift = std::floor(lowest / 256.0) * 256.0;
-    for (int i = 0; i < 3; ++i)
-        coord[i] = float(double(coord[i]) - shift * double(oow[i]));
-}
-
+/* What a triangle needs of the renderer's state, taken now; the work on its corners -- the texture
+ * coordinates brought back, the fog -- left to the finisher's thread (finishDraw), off the game's. */
 void ThrashRenderer::finishTriangle(ThrashVertex* out)
 {
     const bool fogged = (m_fogMode & 0x3) == 0x2;
     const nfs::u8 combine[4] = { nfs::u8(m_colorFactor != 0.f), nfs::u8(m_alphaFactor != 0.f), 0,
                                    nfs::u8(fogged) };
-    if (m_wrapS || m_wrapT)
-    {
-        const float oow[3] = { out[0].oow, out[1].oow, out[2].oow };
-        if (m_wrapS)
-        {
-            float sow[3] = { out[0].u, out[1].u, out[2].u };
-            rebase(sow, oow);
-            for (int i = 0; i < 3; ++i)
-                out[i].u = sow[i];
-        }
-        if (m_wrapT)
-        {
-            float tow[3] = { out[0].v, out[1].v, out[2].v };
-            rebase(tow, oow);
-            for (int i = 0; i < 3; ++i)
-                out[i].v = tow[i];
-        }
-    }
     for (int i = 0; i < 3; ++i)
         std::memcpy(out[i].combine, combine, sizeof combine);
+    const nfs::u8 flags = nfs::u8((m_wrapS ? kWrapS : 0) | (m_wrapT ? kWrapT : 0) | (fogged ? kFogged : 0));
+    if (flags)
+        m_finishes.push_back({m_vertexCount, nfs::u16(m_fogTableIndex), flags});
     m_vertexCount += 3;
     DrawCounters& counters = s_counters;
     ++counters.triangles;

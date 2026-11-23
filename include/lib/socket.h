@@ -1,7 +1,6 @@
 #ifndef LIB_SOCKET_H_
 #define LIB_SOCKET_H_
 
-#include <lib/app.h>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -47,16 +46,17 @@ enum class SocketError
     hostNotFound,
 };
 
-/* One of the game's sockets, on one of the host's (src/nfs3hp/os_net.cpp).
+/* One of the game's sockets, on one of the host's (src/nfs3hp/os_net.cpp, which holds it under a
+ * number of its own).
  *
  * The host's socket is always non-blocking.  A call the game makes on a
- * blocking socket waits in poll() instead, so the caller can let the guest lock
+ * blocking socket waits in poll() instead, so the caller can let the arena lock
  * go meanwhile, and closing the socket wakes a thread still waiting on it -- the
  * game's IPX receive thread sits in its receive until its socket is closed.
  *
  * Addresses are IPv4 in network order, ports in host order.  A call that fails
  * leaves why, kept per thread, for lastError(). */
-class Socket : public GenericResource
+class Socket
 {
 public:
     enum Kind { Stream, Datagram };
@@ -101,8 +101,8 @@ public:
     void close() { m_closed = true; }
     bool closed() const { return m_closed; }
 
-    /* Calls in progress on the socket; closing waits for none before the
-     * socket is freed. */
+    /* Calls in progress on the socket; the game's close waits for none before
+     * it returns. */
     std::atomic<int> users{0};
 
     /* The game's choice of not waiting; the host's socket is non-blocking either way. */
@@ -128,6 +128,8 @@ public:
     /* A dotted address, or 0xffffffff. */
     static uint32_t parseAddress(const char* text);
 
+    /* The host's sockets made ready, once (Winsock's start on Windows, nothing elsewhere): false
+     * when there are none.  Each call that needs them asks this itself. */
     static bool startup();
 
 private:

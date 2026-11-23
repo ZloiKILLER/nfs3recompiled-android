@@ -80,7 +80,10 @@ bool supported(const Guid& guid);
 /* An effect for `pad` of the kind `guid` names, with `parameters` (or none
  * yet), to `*effect`; 0, or the error DirectInput would give. */
 u32 create(App* app, Gamepad* pad, const Guid& guid, const Parameters* parameters, Effect** effect);
-void destroy(App* app, Effect* effect);
+/* The effect let go (its pad stops playing it). */
+void destroy(Effect* effect);
+/* Every effect still made let go, when the game ends. */
+void shutdown();
 /* DirectInput's SetParameters, its DIEP_ flags. */
 u32 setParameters(App* app, Effect* effect, const Parameters& parameters, u32 flags);
 u32 start(Effect* effect, u32 iterations, u32 flags);

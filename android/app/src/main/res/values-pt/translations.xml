@@ -62,10 +62,8 @@
  <string name="orientation_auto">Rotação automática — ambos os sentidos</string>
  <string name="orientation_landscape">Fixo — horizontal</string>
  <string name="orientation_landscape_reverse">Fixo — horizontal invertido</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Taxa de imagens</string>
- <string name="fps_error">Introduz um número inteiro de 1 a 240</string>
+ <string name="fps_normal">Normal</string>
  <string name="save">Guardar</string>
  <string name="settings_saved">Definições guardadas</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Experimenta os comandos</string>
  <string name="touch_dim_label">Ocultar botões automaticamente</string>
  <string name="touch_edge_label">Distância às margens</string>
+ <string name="touch_notch_safe">Zona segura do entalhe</string>
+ <string name="touch_notch_safe_note">Mantém os botões longe do recorte da câmera. Desligado: podem ir até a borda da tela. Vale a partir da próxima vez que o jogo iniciar.</string>
  <string name="touch_dim_note">Começa depois de levantares todos os dedos. Os comandos ocultos respondem de imediato.</string>
  <string name="editor_drag_title">Arrasta os comandos</string>
  <string name="editor_resize_hint">Seleciona para redimensionar</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">O comando 1 reproduz os efeitos do jogo tal como são. A sua intensidade define-se no jogo: Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Ajustar à grelha</string>
  <string name="fps_unlimited">Sem limite</string>
+ <string name="game_running_title">Jogo em execução</string>
+ <string name="game_running_text">Mantém a corrida enquanto o jogo está em segundo plano.</string>
 </resources>

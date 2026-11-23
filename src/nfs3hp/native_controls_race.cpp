@@ -3,15 +3,14 @@
 #include "native_controls_input.h"
 #include "native_controls_race.h"
 #include "native_frontend_glue.h"
-#include "native_frontend_simd.h"
+#include "native_frontend_simcameras.h"
 #include "native_game.h"
-#include "native_guest.h"
+#include "native_arena.h"
 #include "native_trackdata.h"
 #include "native_vertices.h"
-#include "native_watcom.h"
+#include "crt.h"
 #include "port_snd_stream_calls.h"
 
-#include <array>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -24,30 +23,19 @@
  * what each frame of a race plays on them from the player's car, and the
  * controllers found compared with config.dat's.
  *
- * Each is a typed function under a name of its own, with a thunk under the
- * game's name for the callers still on registers and the calls through a pointer: it leaves
- * eax -- for some ebx, ecx and edx too, as the code leaves them, which no
- * caller reads -- the x87's stack and its status word as the game's code
- * does.  What they call of other files' typed functions for their answer
- * alone is called as C++ (guest::direct, their headers): the controllers
- * found and described, an axis's force and a device's gain set where nothing
- * keeps its eax, an effect created, the device sets, vectors less another,
- * what a car is on.  The rest of DirectInput's layer and of the game is called
- * by address, the registers kept (EspKept), eax handed over as the code
- * has it where the callee may leave it: what the code keeps of an effect
- * started or stopped, of the actuators, of a gain set, is the eax their code
- * leaves (ebx and edx too of an effect's parameters set), which their headers
- * do not give; and an effect's number is handed as the code holds it, -1 for
- * none, which the callee's code passes over (its core takes one only).  An
- * effect's parameters are handed to it in the
- * caller's frame, and its check reads 16 words on from them -- past them into
- * the registers the frame saved, and into the stack its siblings left: so
- * each frame that holds them, and each a callee lays where a later one's
- * parameters lie, is on the guest's stack at the code's depth with what the
- * code pushes there (GuestFrame, Saved), the code's own locals written into
- * it.  The x87's operations are fp's, in the game's order, a float kept where
- * the game stores one; its compares set the status word, which the code
- * reads. */
+ * Each is a typed function under a name of its own.  What they call of
+ * other files' typed functions is called as C++ (their headers): the
+ * controllers found and described, an axis's force and a device's gain set,
+ * an effect made, started, stopped and its parameters set
+ * (native_controls_input.cpp's), the device sets, vectors less another, what
+ * a car is on.  An effect's numbers -- its direction, its duration, its
+ * strength, its type's parameters -- are the function's own C++ locals,
+ * handed as host pointers; an effect's number is handed as the code holds
+ * it, -1 for none, which is passed over.  createEffects' descriptions are
+ * one C++ array of 0x30 bytes of type's parameters whatever the type, past
+ * what the code writes of them.  The x87's operations are
+ * fp's, in the game's order, a float kept where the game stores one; its
+ * compares set the status word, which the code reads. */
 namespace nfs3hp
 {
 namespace controls
@@ -56,17 +44,16 @@ namespace controls
 namespace
 {
 
-using guest::at;
-using guest::byte;
-using guest::put;
-using guest::putByte;
+using arena::at;
+using arena::byte;
+using arena::put;
+using arena::putByte;
 using nfs::Float;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 
 // The race's force feedback: the controller's number, or -1; the car it is
 // played from; a bump or a jump under way; then each controller's four
@@ -120,26 +107,29 @@ constexpr u32 kRoadCamber = 0x79c4a5;
 constexpr u32 kTimers = 0x7d3690;
 constexpr u32 kSplitMode = 1, kLastMode = 4;
 constexpr u32 kNoPlayer = 0xffffffff;
-// DirectInput's layer (another part's) called by address.
-constexpr u32 kActuatorsOn = 0x435d20, kActuatorsOff = 0x435d90, kSetGain = 0x435df0;
-constexpr u32 kStartEffect = 0x4361e0, kStopEffect = 0x436230;
-constexpr u32 kUnloadEffect = 0x436310, kSetEffect = 0x436330;
+// DirectInput's layer (native_controls_input.cpp's): every device.
 constexpr u32 kAllDevices = 0x10;
 // An effect's parameters set: played (1, started if it does not play); for ever.
 constexpr u32 kPlay = 1, kForEver = 0xffffff;
-// The rest of the game.
-constexpr u32 kControllersChanged = 0x43c040;
-constexpr u32 kRaceForcesFrame = 0x471e10, kForcesEvery = 0xa;
+// The frame's forces, a task on the game's timers (its function's address the task's identifier).
+constexpr u32 kForcesEvery = 0xa;
 // Their constants.
-constexpr u32 kTwo = 0x53af0c;             // double 2: a turn, in half turns
-constexpr u32 kTwoF = 0x53af14, kHalfTurnDegrees = 0x53af18;  // float 2, float 180
-constexpr u32 kImpactScale = 0x53af1c;     // double 70
-constexpr u32 kEighth = 0x53af24, kSteerRange = 0x53af2c, kTenThousandF = 0x53af30;
-constexpr u32 kMinusTenThousand = 0x53af34, kSpringEighth = 0x53af3c, kSpringRange = 0x53af44;
-constexpr u32 kSpringMinus = 0x53af4c;
-constexpr u32 kMillion = 0x53af54, kHalf = 0x53af5c;
+constexpr double kTwo = 2.0;  // [0x53af0c]; 2: a turn, in half turns
+constexpr float kTwoF = 2.0f;  // [0x53af14]
+constexpr float kHalfTurnDegrees = 1.8e+02f;  // [0x53af18]; 2, float 180
+constexpr double kImpactScale = 70.0;  // [0x53af1c]
+constexpr double kEighth = 0.125;  // [0x53af24]
+constexpr float kSteerRange = 3.25e+04f;  // [0x53af2c]
+constexpr float kTenThousandF = 1e+04f;  // [0x53af30]
+constexpr double kMinusTenThousand = -10000.0;  // [0x53af34]
+constexpr double kSpringEighth = 0.125;  // [0x53af3c]
+constexpr float kSpringRange = 1e+04f;  // [0x53af44]
+constexpr double kSpringMinus = -10000.0;  // [0x53af4c]
+constexpr double kMillion = 1000000.0;  // [0x53af54]
+constexpr double kHalf = 0.5;  // [0x53af5c]
 constexpr u32 kSpeeds = 0x53af64;          // floats: 2, 5, 10, 15, 20, 30, 40, 60, 80, 100, 140, 170, 200
-constexpr u32 kEngineMillion = 0x53af9c, kEngineHalf = 0x53afa4;
+constexpr double kEngineMillion = 1000000.0;  // [0x53af9c]
+constexpr double kEngineHalf = 0.5;  // [0x53afa4]
 constexpr u32 kToMph = 0x53afac;           // float 2.24
 constexpr u32 kPlusTenThousand = 0x461c4000, kMinusTenThousandBits = 0xc61c4000, kTwoBits = 0x40000000;
 constexpr s32 kTenThousand = 10000, kMinusTenThousandInt = -10000;
@@ -175,11 +165,6 @@ Float floatAt(App* app, u32 address)
     return Float(app->getMemory<float>(address));
 }
 
-Float doubleAt(App* app, u32 address)
-{
-    return Float(app->getMemory<double>(address));
-}
-
 /* fistp: as the control word rounds it. */
 u32 integerOf(const Float& value)
 {
@@ -204,11 +189,6 @@ bool below(u16 status)
     return (status & 0x0100) != 0;
 }
 
-u32 withStatus(u32 left, u16 status)
-{
-    return (left & 0xffff0000) | status;
-}
-
 /* mov eax, [index*8 + slot]; sar eax, 0x10: the force controller's effect's
  * handle. */
 u32 handle(App* app, u32 index, u32 slot)
@@ -224,122 +204,38 @@ u32 kindOf(u32 control)
     return u32(s32(control << 24) >> 24);
 }
 
-/* A function's frame on the guest's stack at the code's depth: the words it pushes (`pushed` of them,
- * ebp's last, the frame's base; their values are not written), then `bytes` of locals. */
-class GuestFrame
+/* __CHP: the value rounded toward zero. */
+Float chop(App* app, const Float& value)
 {
-public:
-    GuestFrame(ThreadState& ts, unsigned pushed, u32 bytes) : ts_(ts), esp_(ts.sp)
-    {
-        base_ = ts.sp - 4 * pushed;
-        ts_.sp = base_ - bytes;
-    }
-    ~GuestFrame() { ts_.sp = esp_; }
-    u32 operator-(u32 offset) const { return base_ - offset; }
-    u32 operator+(u32 offset) const { return base_ + offset; }
-    u32 base() const { return base_; }
-
-private:
-    ThreadState& ts_;
-    const u32 esp_;
-    u32 base_;
-};
-
-/* A core calling a core whose frame's depth counts: the return address's
- * slot made, as the call does. */
-class CallSlot
-{
-public:
-    explicit CallSlot(ThreadState& ts) : ts_(ts) { ts_.sp -= 4; }
-    ~CallSlot() { ts_.sp += 4; }
-
-private:
-    ThreadState& ts_;
-};
-
-/* A native_frontend_* file's typed core called as C++ (guest::direct): nothing (false) when the
- * game stopped in it (its calls into the game throw fe::Terminated). */
-template <u32 Address, auto Core, typename... Args>
-auto feCore(App* app, ThreadState& ts, Args... args)
-{
-    using Result = decltype(guest::direct<Address, Core>(app, ts, args...));
-    if constexpr (std::is_void_v<Result>)
-    {
-        try
-        {
-            guest::direct<Address, Core>(app, ts, args...);
-        }
-        catch (const fe::Terminated&)
-        {
-            return false;
-        }
-        return !ts.terminate;
-    }
-    else
-    {
-        try
-        {
-            const Result result = guest::direct<Address, Core>(app, ts, args...);
-            return ts.terminate ? std::optional<Result>() : std::optional<Result>(result);
-        }
-        catch (const fe::Terminated&)
-        {
-            return std::optional<Result>();
-        }
-    }
+    return Float(crt::chop(app, double(value)));
 }
 
-/* __CHP: the value rounded toward zero; never nullopt (the optional is the callers' stop signal). */
-std::optional<Float> chop(App* app, ThreadState& ts, const Float& value)
+/* atan2 (simcameras's, 0x4ea9c0, stdcall) of the two words, the first on top. */
+Float atan2Of(App* app, u32 first, u32 second)
 {
-    return Float(guest::direct<0x4dfd56, watcom::clib::chop>(app, ts, double(value)));
+    return Float(frontend::simcameras::angleOfFloatsValue(app, first, second));
 }
 
-/* atan2 (simd's, 0x4ea9c0, stdcall) of the two words, the first on top. */
-std::optional<Float> atan2Of(App* app, ThreadState& ts, u32 first, u32 second)
+/* Effect `effect`'s parameters set (0x436330, changeEffect): `how` (1
+ * played), its direction at *direction, its duration at *duration (each made
+ * DirectInput's in place), its strength's percent at *gain, its type's
+ * parameters at `parameters`, its trigger button at *trigger -- none for
+ * null; no envelope. */
+void setEffect(App* app, u32 effect, u32 how, u32* direction, u32* duration, const u32* gain,
+               const u32* parameters, const u32* trigger)
 {
-    return feCore<0x4ea9c0, frontend::simd::angleOfFloatsValue>(app, ts, first, second);
-}
-
-/* Effect `effect`'s parameters set (0x436330, stdcall): `how` (1 played),
- * its direction at [directionAt], its duration at [durationAt], and the
- * stack's words -- its strength's percent's address, its parameters, its
- * button, its envelope -- pushed as the code pushes them.  Whether anything
- * changed (1, else 0, as the game leaves it in eax: 0 for no effect, below
- * 0); nullopt when the game stopped. */
-std::optional<u32> setEffect(App* app, ThreadState& ts, u32 effect, u32 how, u32 directionAt, u32 durationAt,
-                               const std::array<u32, 4>& words)
-{
-    const u32 esp = ts.sp;
-    for (auto word = words.rbegin(); word != words.rend(); ++word)
-    {
-        ts.sp -= 4;
-        put(app, ts.sp, *word);
-    }
-    bool changed = false;
     const u32 number = u32(s32(std::int16_t(effect)));
     if (s32(number) >= 0)
     {
-        const std::optional<bool> done = guest::direct<0x436330, controls::changeEffect>(
-            app, ts, number, how, directionAt, durationAt, words[0], words[1], words[2], words[3]);
-        if (!done)
-        {
-            ts.sp = esp;
-            return std::nullopt;
-        }
-        changed = *done;
+        controls::changeEffect(app, number, how, direction, duration, gain, parameters, trigger, nullptr);
     }
-    ts.sp = esp;
-    return u32(changed ? 1 : 0);
 }
 
 /* Whether controller's name has "Microsoft" in it (strstr): nonzero if so. */
-std::optional<u32> microsoftName(App* app, ThreadState& ts, u32 controller)
+u32 microsoftName(App* app, u32 controller)
 {
-    const u32 found = guest::direct<0x4e0820, watcom::clib::strstr>(
-        app, ts, controller * kControllerBytes + SETTINGS_ADDRESS(devices[0].name), kMicrosoft);
-    if (ts.terminate)
-        return std::nullopt;
+    const u32 found = crt::strstr(
+        app, controller * kControllerBytes + SETTINGS_ADDRESS(devices[0].name), kMicrosoft);
     return found;
 }
 
@@ -361,135 +257,99 @@ bool forceCar(App* app, u32 car)
 namespace
 {
 
-/* 0x4720a0: the engine's rumble stopped, if it plays, and forgotten.
- * Returns eax as the code leaves it: the stop's, else `unchanged`. */
-std::optional<u32> stopEngine(App* app, ThreadState& ts, u32 unchanged)
+/* 0x4720a0: the engine's rumble stopped, if it plays, and forgotten. */
+void stopEngine(App* app)
 {
-    u32 left = unchanged;
     if (at(app, kEnginePlaying) != 0)
     {
-        const auto stopped = guest::direct<0x436230, controls::stopOne>(app, ts, handle(app, at(app, kForceController), kEngineHandle));
-        if (!stopped)
-            return std::nullopt;
-        left = *stopped;
+        controls::stopOne(app, handle(app, at(app, kForceController), kEngineHandle));
     }
     put(app, kEnginePeriod, 0);
     put(app, kEngineMagnitude, 0);
     put(app, kEnginePlaying, 0);
-    return left;
 }
 
-/* 0x4720e0: the steering's spring stopped, if it plays.  eax as stopEngine. */
-std::optional<u32> stopSpring(App* app, ThreadState& ts, u32 unchanged)
+/* 0x4720e0: the steering's spring stopped, if it plays. */
+void stopSpring(App* app)
 {
-    u32 left = unchanged;
     if (at(app, kSpringPlaying) != 0)
     {
-        const auto stopped = guest::direct<0x436230, controls::stopOne>(app, ts, handle(app, at(app, kForceController), kSpringHandle));
-        if (!stopped)
-            return std::nullopt;
-        left = *stopped;
+        controls::stopOne(app, handle(app, at(app, kForceController), kSpringHandle));
     }
     put(app, kSpringPlaying, 0);
-    return left;
 }
 
 /* 0x471240: the engine's rumble and the steering's spring stopped, the gear
- * change's kick, the spring and the next jolt's frame cleared.  eax as
- * stopEngine. */
-std::optional<u32> stopEffects(App* app, ThreadState& ts, u32 unchanged)
+ * change's kick, the spring and the next jolt's frame cleared. */
+void stopEffects(App* app)
 {
     if (at(app, kForceController) == kNoController)
-        return unchanged;
-    const auto engine = stopEngine(app, ts, unchanged);
-    if (!engine)
-        return std::nullopt;
-    const auto spring = stopSpring(app, ts, *engine);
-    if (!spring)
-        return std::nullopt;
+        return;
+    stopEngine(app);
+    stopSpring(app);
     put(app, kSpringPlaying, 0);
     put(app, kNextJolt, 0);
     put(app, kGearKick, 0);
-    return spring;
 }
 
 /* 0x470d10: every force-feedback device's gain set to `gain`, if a race has
- * a force controller.  eax as the code leaves it. */
-std::optional<u32> setGain(App* app, ThreadState& ts, u32 gain)
+ * a force controller. */
+void setGain(App* app, u32 gain)
 {
     if (at(app, kForceController) == kNoController)
-        return gain;
-    if (!guest::direct<0x435df0, controls::gain>(app, ts, kAllDevices, gain))
-        return std::nullopt;
-    return 0;  // the HRESULT it leaves
+        return;
+    controls::gain(app, kAllDevices, gain);
 }
 
 /* 0x470c60: the force controller's gain set to `gain` and, but on a
- * Microsoft device, the engine's rumble started.  eax as the code leaves it. */
-std::optional<u32> startEngine(App* app, ThreadState& ts, u32 gain)
+ * Microsoft device, the engine's rumble started. */
+void startEngine(App* app, u32 gain)
 {
     if (at(app, kForceController) == kNoController)
-        return gain;
-    if (!setGain(app, ts, gain))
-        return std::nullopt;
-    const auto microsoft = microsoftName(app, ts, at(app, kForceController));
-    if (!microsoft || *microsoft != 0)
-        return microsoft;
-    return guest::direct<0x4361e0, controls::startOnce>(app, ts, handle(app, at(app, kForceController), kEngineHandle));
+        return;
+    setGain(app, gain);
+    const u32 microsoft = microsoftName(app, at(app, kForceController));
+    if (microsoft != 0)
+        return;
+    controls::startOnce(app, handle(app, at(app, kForceController), kEngineHandle));
 }
 
 /* 0x470bc0: the engine's rumble set to a steady one -- 5000 for 0x72e4,
  * every axis -- on the force controller, if there is one; a Microsoft
- * device's with its duration too.  Its parameters in its frame. */
-std::optional<u32> steadyEngine(App* app, ThreadState& ts, u32 unchanged)
+ * device's with its duration too. */
+void steadyEngine(App* app)
 {
-    const GuestFrame frame(ts, 5, 0x20);
     const u32 controller = at(app, kForceController);
-    put(app, frame - 8, kForEver);
-    put(app, frame - 4, 0);
+    u32 duration = kForEver;
+    const u32 trigger = 0;
     if (controller == kNoController)
-        return unchanged;
-    put(app, frame - 0x1c, 0);
-    put(app, frame - 0x18, 0);
-    put(app, frame - 0x14, 0x72e4);
-    put(app, frame - 0x20, 0x1388);
-    const auto microsoft = microsoftName(app, ts, controller);
-    if (!microsoft)
-        return std::nullopt;
-    const auto set = setEffect(app, ts, handle(app, at(app, kForceController), kEngineHandle),
-                               *microsoft != 0 ? 3 : kPlay, 0, frame - 8, {0, frame - 0x20, frame - 4, 0});
-    if (!set)
-        return std::nullopt;
-    return *set;
+        return;
+    // Its type's parameters: the magnitude, the offset, the phase, the period.
+    const u32 parameters[4] = {0x1388, 0, 0, 0x72e4};
+    const u32 microsoft = microsoftName(app, controller);
+    setEffect(app, handle(app, at(app, kForceController), kEngineHandle), microsoft != 0 ? 3 : kPlay,
+                     nullptr, &duration, nullptr, parameters, &trigger);
 }
 
 /* 0x470cb0: the engine's rumble unloaded from the force controller, and its
  * parameters set to nothing. */
-std::optional<u32> silenceEngine(App* app, ThreadState& ts, u32 unchanged)
+void silenceEngine(App* app)
 {
-    const GuestFrame frame(ts, 4, 4);
-    put(app, frame - 4, 0xffffffff);
+    const u32 trigger = 0xffffffff;
     const u32 controller = at(app, kForceController);
     if (controller == kNoController)
-        return unchanged;
-    guest::direct<0x436310, controls::unloadOne>(app, ts, handle(app, controller, kEngineHandle));
-    if (ts.terminate)
-        return std::nullopt;
-    const auto set = setEffect(app, ts, handle(app, at(app, kForceController), kEngineHandle), 0, 0, 0,
-                               {0, 0, frame - 4, 0});
-    if (!set)
-        return std::nullopt;
-    return *set;
+        return;
+    controls::unloadOne(app, handle(app, controller, kEngineHandle));
+    setEffect(app, handle(app, at(app, kForceController), kEngineHandle), 0, nullptr, nullptr, nullptr,
+                     nullptr, &trigger);
 }
 
 /* 0x470d30: the force feedback's state cleared -- no force controller, every
  * effect's handle -1 -- then the first controller with force feedback made
  * the force controller, if any has. */
-std::optional<bool> findController(App* app, ThreadState& ts)
+bool findController(App* app)
 {
-    guest::direct<0x4e070c, ea::clearBytes>(app, ts, kForceController, kInputStateBytes);
-    if (ts.terminate)
-        return std::nullopt;
+    ea::clearBytes(app, kForceController, kInputStateBytes);
     put(app, kForceController, kNoController);
     for (u32 controller = 0; controller < kControllerEffects; ++controller)
         for (u32 effect = 0; effect < kEffectsEach; ++effect)
@@ -507,113 +367,90 @@ std::optional<bool> findController(App* app, ThreadState& ts)
 /* 0x470dc0: the force controller found and its four effects created -- the
  * jolt, the engine's rumble, the road's rumble, the steering's spring; a
  * wheel's at 90 degrees -- and its gain set as the controller has it.  Each
- * effect's description in its frame, at -0x5c. */
-std::optional<u32> createEffects(App* app, ThreadState& ts)
+ * effect's description in the one array, made over for the next. */
+bool createEffects(App* app)
 {
-    const GuestFrame frame(ts, 6, 0x5c);
-    const auto found = findController(app, ts);
+    const auto found = findController(app);
     if (!found)
-        return std::nullopt;
-    if (!*found)
-        return 0;
-    const u32 description = frame - 0x5c;
-    const auto create = [&] {
-        return guest::direct<0x435f10, controls::makeEffect>(app, ts, at(app, kForceController), description);
-    };
-    put(app, frame - 0x18, 0);
-    put(app, frame - 0x5c, 0);
-    put(app, frame - 0x1c, 0xffffffff);
-    put(app, frame - 0x58, 0x2710);
-    put(app, frame - 0x28, 0xc8);
-    put(app, frame - 0x24, 0x2710);
-    put(app, frame - 0x20, 2);
+        return true;
+    u32 description[19] = {};  // makeEffect's description of an effect: 0x4c bytes
+    const auto create = [&] { return controls::makeEffect(app, at(app, kForceController), description); };
+    description[17] = 0;
+    description[0] = 0;
+    description[16] = 0xffffffff;
+    description[1] = 0x2710;
+    description[13] = 0xc8;
+    description[14] = 0x2710;
+    description[15] = 2;
     const bool wheel = std::uint8_t(gameSettings(app).deviceAt(at(app, kForceController) * kControllerBytes).kind) & kWheel;
-    put(app, frame - 0x14, wheel ? 0x5a : 0);
+    description[18] = wheel ? 0x5a : 0;
     // The jolt (a constant force).
     auto made = create();
-    if (!made)
-        return std::nullopt;
     // The engine's rumble (type 3).
     u32 controller = at(app, kForceController);
-    put(app, frame - 0x5c, 3);
-    put(app, frame - 0x58, 0x2710);
-    put(app, frame - 0x4c, 0x72e4);
-    put(app, frame - 0x28, kForEver);
-    putHalf(app, controller * 8 + kEffects, u16(*made));
-    put(app, frame - 0x54, 0);
-    put(app, frame - 0x50, 0);
+    description[0] = 3;
+    description[1] = 0x2710;
+    description[4] = 0x72e4;
+    description[13] = kForEver;
+    putHalf(app, controller * 8 + kEffects, u16(made));
+    description[2] = 0;
+    description[3] = 0;
     made = create();
-    if (!made)
-        return std::nullopt;
     // The road's rumble (type 4).
     controller = at(app, kForceController);
-    put(app, frame - 0x5c, 4);
-    put(app, frame - 0x58, 0x7d0);
-    put(app, frame - 0x4c, 0x186a0);
-    put(app, frame - 0x28, kForEver);
-    putHalf(app, controller * 8 + kEffects + 2, u16(*made));
-    put(app, frame - 0x54, 0);
-    put(app, frame - 0x50, 0);
+    description[0] = 4;
+    description[1] = 0x7d0;
+    description[4] = 0x186a0;
+    description[13] = kForEver;
+    putHalf(app, controller * 8 + kEffects + 2, u16(made));
+    description[2] = 0;
+    description[3] = 0;
     made = create();
-    if (!made)
-        return std::nullopt;
     // The steering's spring (type 9).
     controller = at(app, kForceController);
-    put(app, frame - 0x5c, 9);
-    put(app, frame - 0x58, 0);
-    put(app, frame - 0x44, 0);
-    put(app, frame - 0x40, 0);
-    putHalf(app, controller * 8 + kEffects + 4, u16(*made));
+    description[0] = 9;
+    description[1] = 0;
+    description[6] = 0;
+    description[7] = 0;
+    putHalf(app, controller * 8 + kEffects + 4, u16(made));
     for (const u32 local : {0x50u, 0x54u, 0x48u, 0x4cu, 0x38u, 0x3cu, 0x30u, 0x34u})
-        put(app, frame - local, 0x2710);
-    put(app, frame - 0x2c, 0);
+        description[(0x5c - local) / 4] = 0x2710;
+    description[12] = 0;
     made = create();
-    if (!made)
-        return std::nullopt;
     controller = at(app, kForceController);
-    putHalf(app, controller * 8 + kEffects + 6, u16(*made));
-    return setGain(app, ts, gameSettings(app).deviceAt(at(app, kForceController) * kControllerBytes).gain);
+    putHalf(app, controller * 8 + kEffects + 6, u16(made));
+    setGain(app, gameSettings(app).deviceAt(at(app, kForceController) * kControllerBytes).gain);
+    return true;
 }
 
 /* 0x470f40, 0x470f80, 0x470fc0, the same code thrice: every effect of the
- * force controller's stopped, if there is one.  eax as the code leaves it. */
-std::optional<u32> stopAll(App* app, ThreadState& ts, u32 unchanged)
+ * force controller's stopped, if there is one. */
+void stopAll(App* app)
 {
     if (at(app, kForceController) == kNoController)
-        return unchanged;
-    if (!stopEffects(app, ts, unchanged))
-        return std::nullopt;
-    if (!guest::direct<0x436230, controls::stopOne>(app, ts, handle(app, at(app, kForceController), kRoadHandle)))
-        return std::nullopt;
-    if (ts.terminate)
-        return std::nullopt;
-    return guest::direct<0x436230, controls::stopOne>(app, ts, handle(app, at(app, kForceController), kJoltHandle));
+        return;
+    stopEffects(app);
+    controls::stopOne(app, handle(app, at(app, kForceController), kRoadHandle));
+    controls::stopOne(app, handle(app, at(app, kForceController), kJoltHandle));
 }
 
 /* 0x471000, 0x471070: every effect stopped -- or, on a Microsoft device,
- * every device's actuators turned on or off instead (`actuators`). */
-std::optional<u32> stopAllOr(App* app, ThreadState& ts, u32 unchanged, bool actuatorsOn)
+ * every device's actuators turned on or off instead (`actuatorsOn`). */
+void stopAllOr(App* app, bool actuatorsOn)
 {
     const u32 controller = at(app, kForceController);
     if (controller == kNoController)
-        return unchanged;
-    const auto microsoft = microsoftName(app, ts, controller);
-    if (!microsoft)
-        return std::nullopt;
-    if (*microsoft != 0)
+        return;
+    const u32 microsoft = microsoftName(app, controller);
+    if (microsoft != 0)
     {
-        if (!(actuatorsOn ? guest::direct<0x435d20, controls::actuatorsOnFor>(app, ts, kAllDevices)
-                          : guest::direct<0x435d90, controls::actuatorsOffFor>(app, ts, kAllDevices)))
-            return std::nullopt;
-        return 0;  // the HRESULT it leaves
+        actuatorsOn ? controls::actuatorsOnFor(app, kAllDevices)
+                           : controls::actuatorsOffFor(app, kAllDevices);
+        return;
     }
-    if (!stopEffects(app, ts, *microsoft))
-        return std::nullopt;
-    if (!guest::direct<0x436230, controls::stopOne>(app, ts, handle(app, at(app, kForceController), kRoadHandle)))
-        return std::nullopt;
-    if (ts.terminate)
-        return std::nullopt;
-    return guest::direct<0x436230, controls::stopOne>(app, ts, handle(app, at(app, kForceController), kJoltHandle));
+    stopEffects(app);
+    controls::stopOne(app, handle(app, at(app, kForceController), kRoadHandle));
+    controls::stopOne(app, handle(app, at(app, kForceController), kJoltHandle));
 }
 
 /* 0x4710f0: the car the force controller's player drives, to [0x678b54] and
@@ -623,7 +460,7 @@ std::optional<u32> stopAllOr(App* app, ThreadState& ts, u32 unchanged, bool actu
  * port's change (the port's force feedback car change): the scan starts from
  * the player who would have had the pad, not from nobody, so a race driven on
  * keys still gets its car. */
-std::optional<u32> findForceCar(App* app, ThreadState& ts)
+u32 findForceCar(App* app)
 {
     u32 player = kNoPlayer;
     if (at(app, kForceController) != kNoController)
@@ -631,11 +468,9 @@ std::optional<u32> findForceCar(App* app, ThreadState& ts)
         const u32 mode = gameSettings(app).playMode;
         if (mode <= kLastMode)
         {
-            const u32 set = guest::direct<0x4904d0, controls::controlSets>(app, ts, gameSettings(app).playMode);
-            if (ts.terminate)
-                return std::nullopt;
+            const u32 set = controls::playersSets(gameSettings(app).playMode);
             const auto onController = [&](u32 entry) {
-                const u32 control = at(app, entry * 4 + set);
+                const u32 control = settingsAt<u32>(app, entry * 4 + set);
                 return kindOf(control) == kAxisKind && control >> 28 == at(app, kForceController);
             };
             if (mode == kSplitMode)
@@ -661,133 +496,118 @@ std::optional<u32> findForceCar(App* app, ThreadState& ts)
 /* 0x4711e0: a race's forces begun, unless a replay is shown: its car found,
  * no bump nor jump, on the road; the frame's forces (0x471e10) put on the
  * game's timers every 10; the engine's and the spring's effects stopped. */
-std::optional<u32> startForces(App* app, ThreadState& ts, u32 unchanged)
+void startForces(App* app)
 {
     if (at(app, kForceController) == kNoController || gameSettings(app).replayMode != 0)
-        return unchanged;
-    const auto car = findForceCar(app, ts);
-    if (!car)
-        return std::nullopt;
+        return;
+    const u32 car = findForceCar(app);
     const u32 timers = at(app, kTimers);
-    put(app, kForceCar, *car);
+    put(app, kForceCar, car);
     put(app, kBumped, 0);
     put(app, kAirborne, 0);
     put(app, kSurface, 1);
-    const auto added = feCore<0x4be250, frontend::simd::taskListAdd>(app, ts, timers, kRaceForcesFrame, *car, kForcesEvery);
-    if (!added)
-        return std::nullopt;
-    return stopEffects(app, ts, *added);
+    frontend::simcameras::taskListAdd(app, timers, frontend::simcameras::RaceTask::ForcesFrame, car, kForcesEvery);
+    stopEffects(app);
 }
 
 }  // namespace
 
 /* 0x471fb0: every force-feedback device's actuators off, if a race has a
  * force controller. */
-std::optional<u32> actuatorsOff(App* app, ThreadState& ts, u32 unchanged)
+void actuatorsOff(App* app)
 {
     if (at(app, kForceController) == kNoController)
-        return unchanged;
-    if (!guest::direct<0x435d90, controls::actuatorsOffFor>(app, ts, kAllDevices))
-        return std::nullopt;
-    return 0;  // the HRESULT it leaves
+        return;
+    controls::actuatorsOffFor(app, kAllDevices);
 }
 
 namespace
 {
 
-/* carMph's mph, and eax as the code leaves it: the speed's bits, the status
- * word of its compare in ax. */
-struct Mph
-{
-    Float mph;
-    u32 eaxLeft;
-};
-
 /* 0x472110: how fast `car` goes, in mph: its speed (0xb8; 0x4f4 once the
  * race's clock is past its start), made positive, times 2.24. */
-Mph carMph(App* app, ThreadState& ts, u32 car)
+Float carMph(App* app, u32 car)
 {
     const u32 bits = s32(at(app, kClock)) > s32(gameSettings(app).localPlayer) ? at(app, car + kCarSpeedAhead)
                                                                                          : at(app, car + kCarSpeed);
     const u16 status = compare(Float(0.0), fromBits(bits));
     const u32 speed = above(status) ? bits ^ 0x80000000 : bits;  // its sign bit flipped below 0
-    return {fp::mul(fromBits(speed), floatAt(app, kToMph)), withStatus(bits, status)};
+    return fp::mul(fromBits(speed), floatAt(app, kToMph));
 }
 
 /* 0x471650: how far `car` steers, for its spring: its wheel's (0x920), or
  * while it is held (the word at 0x164) the steering scale times 0x4f8 over 8
- * -- by 32500 over the scale, -10000 to 10000 -- to [amountAt], and how much
- * (its size) to [sizeAt], which it returns. */
-std::optional<u32> steering(App* app, ThreadState& ts, u32 car, u32 amountAt, u32 sizeAt)
+ * -- by 32500 over the scale, -10000 to 10000 -- to *amount, and how much
+ * (its size) to *size. */
+void steering(App* app, u32 car, u32* amount, u32* size)
 {
     u32 wheel = at(app, car + kCarWheel);
     if (half(app, car + kCarHeld) != 0)
     {
         Float held = floatAt(app, kSteerScale);
         held = fp::mul(held, floatAt(app, car + kCarSteering));
-        held = fp::mul(held, doubleAt(app, kEighth));
+        held = fp::mul(held, Float(kEighth));
         wheel = bitsOf(held);
     }
-    const Float range = fp::div(floatAt(app, kSteerRange), floatAt(app, kSteerScale));
+    const Float range = fp::div(Float(kSteerRange), floatAt(app, kSteerScale));
     const u32 negated = bitsOf(-fromBits(wheel));
     const Float product = fp::mul(range, fromBits(negated));
-    u32 amount = bitsOf(product);
-    if (above(compare(product, floatAt(app, kTenThousandF))))
-        amount = kPlusTenThousand;
-    else if (below(compare(fromBits(amount), doubleAt(app, kMinusTenThousand))))
-        amount = kMinusTenThousandBits;
-    const auto chopped = chop(app, ts, fromBits(amount));
-    if (!chopped)
-        return std::nullopt;
-    put(app, amountAt, integerOf(*chopped));
-    u32 size = at(app, amountAt);
-    put(app, sizeAt, size);
-    if (s32(size) < 0)
-    {
-        size = 0 - size;
-        put(app, sizeAt, size);
-    }
-    return size;
+    u32 bits = bitsOf(product);
+    if (above(compare(product, Float(kTenThousandF))))
+        bits = kPlusTenThousand;
+    else if (below(compare(fromBits(bits), Float(kMinusTenThousand))))
+        bits = kMinusTenThousandBits;
+    const Float chopped = chop(app, fromBits(bits));
+    *amount = integerOf(chopped);
+    *size = *amount;
+    if (s32(*size) < 0)
+        *size = 0 - *size;
+}
+
+/* A spring's type's parameters, two DICONDITIONs -- each an offset, the
+ * positive and negative coefficients, the positive and negative saturations,
+ * a dead band: x's `offset` and `stiffness` for the four, y's `offsetY` and
+ * `size` for the four, no dead bands. */
+struct Spring
+{
+    u32 words[12];
+};
+
+Spring springOf(u32 offset, u32 stiffness, u32 offsetY, u32 size)
+{
+    return Spring{{offset, stiffness, stiffness, stiffness, stiffness, 0, offsetY, size, size, size, size, 0}};
 }
 
 /* 0x4716e0: the steering's spring of `car` played: centred where it steers,
  * as stiff as it steers far -- its own centre (0x924), or while held (0x164)
  * -0x500's times the spring's scale over 8, by 10000 over the scale; 250 to
  * 10000, a quarter of it while the car is off the ground (0x5c0 above 0) --
- * at the steering's strength.  Its parameters in its frame, at -0x44. */
-std::optional<u32> steeringSpring(App* app, ThreadState& ts, u32 car)
+ * at the steering's strength. */
+void steeringSpring(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 4, 0x44);
-    put(app, frame - 0x14, 0);
-    put(app, frame - 0x10, 0);
-    put(app, frame - 0xc, at(app, car + kCarCentre));
+    u32 amount = 0, size = 0;
+    u32 centre = at(app, car + kCarCentre);
     if (half(app, car + kCarHeld) != 0)
     {
         // A step at a time, as the x87's st(0): the product of two NaNs is the first's.
-        Float centre = -floatAt(app, car + kCarSlide);
-        centre = fp::mul(centre, floatAt(app, kSpringScale));
-        centre = fp::mul(centre, doubleAt(app, kSpringEighth));
-        put(app, frame - 0xc, bitsOf(centre));
+        Float held = -floatAt(app, car + kCarSlide);
+        held = fp::mul(held, floatAt(app, kSpringScale));
+        held = fp::mul(held, Float(kSpringEighth));
+        centre = bitsOf(held);
     }
-    {
-        const CallSlot slot(ts);
-        if (!steering(app, ts, car, frame - 0x14, frame - 0x10))
-            return std::nullopt;
-    }
-    const Float range = floatAt(app, kSpringRange);
+    steering(app, car, &amount, &size);
+    const Float range = Float(kSpringRange);
     const Float scaled = fp::div(range, floatAt(app, kSpringScale));
-    put(app, frame - 4, bitsOf(-floatAt(app, frame - 0xc)));
-    const Float product = fp::mul(scaled, floatAt(app, frame - 4));
-    put(app, frame - 4, bitsOf(product));
+    u32 pull = bitsOf(-fromBits(centre));
+    const Float product = fp::mul(scaled, fromBits(pull));
+    pull = bitsOf(product);
     if (above(compare(product, range)))
-        put(app, frame - 4, kPlusTenThousand);
-    else if (below(compare(floatAt(app, frame - 4), doubleAt(app, kSpringMinus))))
-        put(app, frame - 4, kMinusTenThousandBits);
-    const auto chopped = chop(app, ts, floatAt(app, frame - 4));
-    if (!chopped)
-        return std::nullopt;
-    put(app, frame - 8, integerOf(*chopped));
-    u32 stiffness = at(app, frame - 8);
+        pull = kPlusTenThousand;
+    else if (below(compare(fromBits(pull), Float(kSpringMinus))))
+        pull = kMinusTenThousandBits;
+    const Float chopped = chop(app, fromBits(pull));
+    const u32 offset = integerOf(chopped);
+    u32 stiffness = offset;
     if (s32(stiffness) < 0)
         stiffness = 0 - stiffness;
     if (s32(stiffness) < 0xfa)
@@ -796,67 +616,59 @@ std::optional<u32> steeringSpring(App* app, ThreadState& ts, u32 car)
         stiffness = kTenThousand;
     if (below(compare(Float(0.0), floatAt(app, car + kCarLift))))
         stiffness = u32(s32(stiffness) >> 2);
-    for (const u32 local : {0x40u, 0x3cu, 0x38u, 0x34u})
-        put(app, frame - local, stiffness);
-    put(app, frame - 0x44, at(app, frame - 8));
-    put(app, frame - 0x2c, at(app, frame - 0x14));
-    const u32 size = at(app, frame - 0x10);
-    for (const u32 local : {0x28u, 0x24u, 0x20u, 0x1cu})
-        put(app, frame - local, size);
-    put(app, frame - 0x30, 0);
-    put(app, frame - 0x18, 0);
-    const auto set = setEffect(app, ts, handle(app, at(app, kForceController), kSpringHandle), kPlay, 0, 0,
-                               {SETTINGS_ADDRESS(forceBodyRoll), frame - 0x44, 0, 0});
-    if (!set)
-        return std::nullopt;
+    const Spring spring = springOf(offset, stiffness, amount, size);
+    setEffect(app, handle(app, at(app, kForceController), kSpringHandle), kPlay, nullptr, nullptr,
+                   &gameSettings(app).forceBodyRoll, spring.words, nullptr);
     put(app, kSpringPlaying, 1);
-    return *set;
 }
 
 /* 0x471860: the steering's spring of `car` played as the road pulls it: its
  * centre off by what the car is on (the surface the frame's forces found) and
  * its camber -- the road's tilt while the car is off the ground, a wall's side
  * (0x99c) -- its stiffness 10000 less what the surface takes, less again for
- * the car's state (0x160); at the slide's strength.  Its parameters in its
- * frame, at -0x38. */
-std::optional<u32> slideSpring(App* app, ThreadState& ts, u32 car)
+ * the car's state (0x160); at the slide's strength. */
+void slideSpring(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 6, 0x38);
-    put(app, frame - 4, 0);
-    put(app, frame - 8, 0);
-    {
-        const CallSlot slot(ts);
-        if (!steering(app, ts, car, frame - 8, frame - 4))
-            return std::nullopt;
-    }
+    u32 amount = 0, size = 0;
+    steering(app, car, &amount, &size);
     const u32 surface = at(app, kSurface) - 1;
     u32 stiffness = 0x2710;
     u32 side = 0;
-    // The table at 0x471818, by the surface less 1.
-    static const u32 targets[15] = {0x4718cb, 0x4718a7, 0x471899, 0x4718cb, 0x4718a7, 0x4718b5, 0x4718cb, 0x4718c6,
-                                      0x4718bc, 0x4718cb, 0x4718cb, 0x4718cb, 0x4718a7, 0x4718cb, 0x4718bc};
-    switch (surface <= 0xe ? targets[surface] : 0x4718cb)
+    // What the spring does on each surface (less 1): the game's table of 15.
+    enum class Slide
     {
-    case 0x471899:
+        Plain,
+        Slight,
+        Soft,
+        Firm,
+        Reversed,
+        Fixed,
+    };
+    static const Slide targets[15] = {Slide::Plain, Slide::Soft,  Slide::Slight, Slide::Plain, Slide::Soft,
+                                      Slide::Firm,  Slide::Plain, Slide::Fixed,  Slide::Reversed, Slide::Plain,
+                                      Slide::Plain, Slide::Plain, Slide::Soft,   Slide::Plain, Slide::Reversed};
+    switch (surface <= 0xe ? targets[surface] : Slide::Plain)
+    {
+    case Slide::Slight:
         stiffness -= 0x3e8;
         if (s32(stiffness) < 0)
             stiffness = 0;
         break;
-    case 0x4718a7:
+    case Slide::Soft:
         stiffness -= 0x7d0;
         if (s32(stiffness) < 0)
             stiffness = 0;
         break;
-    case 0x4718b5:
+    case Slide::Firm:
         stiffness = 0x2328;
         break;
-    case 0x4718bc:
+    case Slide::Reversed:
         stiffness = 0 - (stiffness - 0x7d0);
         break;
-    case 0x4718c6:
+    case Slide::Fixed:
         stiffness = 0xffffe2b4;
         break;
-    default:
+    case Slide::Plain:
         break;
     }
     if (at(app, at(app, car + kCarHandling) + kHandlingSoftSpring) != 0)
@@ -882,384 +694,310 @@ std::optional<u32> slideSpring(App* app, ThreadState& ts, u32 car)
         stiffness = kTenThousand;
     else if (s32(stiffness) < kMinusTenThousandInt)
         stiffness = u32(kMinusTenThousandInt);
-    put(app, frame - 0x38, side);
-    for (const u32 local : {0x34u, 0x30u, 0x2cu, 0x28u})
-        put(app, frame - local, stiffness);
-    put(app, frame - 0x20, at(app, frame - 8));
-    const u32 size = at(app, frame - 4);
-    for (const u32 local : {0x1cu, 0x18u, 0x14u, 0x10u})
-        put(app, frame - local, size);
-    put(app, frame - 0x24, 0);
-    put(app, frame - 0xc, 0);
-    const auto set = setEffect(app, ts, handle(app, at(app, kForceController), kSpringHandle), kPlay, 0, 0,
-                               {SETTINGS_ADDRESS(forceRoadGrip), frame - 0x38, 0, 0});
-    if (!set)
-        return std::nullopt;
+    const Spring spring = springOf(side, stiffness, amount, size);
+    setEffect(app, handle(app, at(app, kForceController), kSpringHandle), kPlay, nullptr, nullptr,
+                   &gameSettings(app).forceRoadGrip, spring.words, nullptr);
     put(app, kSpringPlaying, 1);
-    return *set;
 }
 
 /* 0x4719f0: the road's rumble of `car` set by its engine's revs (0x590): its
  * period a million over (revs / 375 + 10), and a half; its magnitude 10
  * doubled each 180 revs past 5000, and 1700 -- 5000 at most -- at the road's
- * strength.  Its parameters in its frame, at -0x1c. */
-std::optional<u32> roadRumble(App* app, ThreadState& ts, u32 car)
+ * strength. */
+void roadRumble(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 5, 0x1c);
     const u32 period = u32(s32(at(app, car + kCarRevs)) / 0x177) + 0xa;
     u32 excess = at(app, car + kCarRevs) - 0x1388;
     if (s32(excess) < 0)
         excess = 0;
     const u32 doublings = u32(s32(excess) / 0xb4);
     const u32 magnitude = (0xau << (doublings & 31)) + 0x6a4;
-    put(app, frame - 0x1c, magnitude);
-    if (magnitude > 0x1388)
-        put(app, frame - 0x1c, 0x1388);
-    put(app, frame - 4, period);
-    const Float wave = fp::div(doubleAt(app, kMillion), Float(s32(at(app, frame - 4))));
-    put(app, frame - 0x18, 0);
-    put(app, frame - 0x14, 0);
+    // Its type's parameters: the magnitude, the offset, the phase, the period.
+    u32 parameters[4] = {magnitude > 0x1388 ? 0x1388 : magnitude, 0, 0, 0};
+    const Float wave = fp::div(Float(kMillion), Float(s32(period)));
     const u32 effect = handle(app, at(app, kForceController), kRoadHandle);
-    const auto chopped = chop(app, ts, fp::add(wave, doubleAt(app, kHalf)));
-    if (!chopped)
-        return std::nullopt;
-    put(app, frame - 0x10, integerOf(*chopped));
-    const auto set = setEffect(app, ts, effect, kPlay, 0, 0, {SETTINGS_ADDRESS(forceEngine), frame - 0x1c, 0, 0});
-    if (!set)
-        return std::nullopt;
-    return *set;
+    const Float chopped = chop(app, fp::add(wave, Float(kHalf)));
+    parameters[3] = integerOf(chopped);
+    setEffect(app, effect, kPlay, nullptr, nullptr, &gameSettings(app).forceEngine, parameters, nullptr);
 }
 
 /* 0x471af0: the engine's rumble of `car` set by its speed: none below 2 mph,
  * else a period and magnitude of its speed's band -- changed by what the car
  * is on, the surface 0x420840 finds (else the car's own, 0x18c; 0x11 against
  * a wall), stopped on some -- played at the engine's strength if they
- * changed.  Its parameters in its frame, at -0x24. */
-std::optional<u32> engineRumble(App* app, ThreadState& ts, u32 car)
+ * changed. */
+void engineRumble(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 6, 0x24);
-    const Mph speed = carMph(app, ts, car);
-    put(app, frame - 4, bitsOf(speed.mph));
-    const u16 slowest = compare(speed.mph, floatAt(app, kSpeeds));
-    u32 left = withStatus(speed.eaxLeft, slowest);
-    if (below(slowest))
-        return stopEngine(app, ts, left);
+    const Float speed = carMph(app, car);
+    const u32 mph = bitsOf(speed);  // as the code stores it
+    if (below(compare(speed, floatAt(app, kSpeeds))))
+    {
+        stopEngine(app);
+        return;
+    }
     // The speed's band: (magnitude, period) below each speed.
     static const u32 bands[13][2] = {
         {0x9c4, 5}, {0xbb8, 6}, {0xdac, 7}, {0xfa0, 8}, {0x1194, 9}, {0x1388, 0xa}, {0x1194, 0xb},
         {0xfa0, 0xc}, {0xfa0, 0xd}, {0xdac, 0xe}, {0xdac, 0xf}, {0xdac, 0x10}, {0xbb8, 0x11}};
     u32 band = 0;
     for (; band < 12; ++band)
-        if (below(compare(floatAt(app, frame - 4), floatAt(app, kSpeeds + 4 + 4 * band))))
+        if (below(compare(fromBits(mph), floatAt(app, kSpeeds + 4 + 4 * band))))
             break;
     u32 magnitude = bands[band][0];
     u32 period = bands[band][1];
-    const u32 under = guest::direct<0x420840, trackdata::groundUnder>(app, ts, s32(at(app, car + kCarSlice)),
+    const u32 under = trackdata::groundUnder(app, s32(at(app, car + kCarSlice)),
                                                                        s32(at(app, car + kCarSide)));
-    if (ts.terminate)
-        return std::nullopt;
     put(app, kSurface, under);
     if (under == 0)
         put(app, kSurface, at(app, car + kCarOwnSurface));
     if (at(app, car + kCarWall) != 0)
         put(app, kSurface, 0x11);
     const u32 surface = at(app, kSurface) - 1;
-    left = surface;
-    // The table at 0x471aa4, by the surface less 1.
-    static const u32 targets[18] = {0x471cbe, 0x471ce1, 0x471cc8, 0x471d32, 0x471cd6, 0x471d32,
-                                      0x471d1d, 0x471cbe, 0x471d28, 0x471cbe, 0x471d32, 0x471d1d,
-                                      0x471cd6, 0x471d2d, 0x471d28, 0x471cea, 0x471d08, 0x471cf3};
+    // What the rumble does on each surface (less 1): the game's table of 18.
+    enum class Rumble
+    {
+        Stop,
+        Mute,
+        Quiet,
+        Rough,
+        Light,
+        Loud,
+        Short,
+        Hard,
+        Kick,
+        Fast,
+    };
+    static const Rumble targets[18] = {Rumble::Stop, Rumble::Light, Rumble::Quiet, Rumble::Mute, Rumble::Rough, Rumble::Mute,
+                                       Rumble::Kick, Rumble::Stop,  Rumble::Fast,  Rumble::Stop, Rumble::Mute,  Rumble::Kick,
+                                       Rumble::Rough, Rumble::Stop, Rumble::Fast,  Rumble::Loud, Rumble::Hard,  Rumble::Short};
     bool play = true;
-    switch (surface <= 0x11 ? targets[surface] : 0x471d2d)
+    switch (surface <= 0x11 ? targets[surface] : Rumble::Stop)
     {
-    case 0x471cbe:
-    case 0x471d2d:
-    {
-        const auto stopped = stopEngine(app, ts, left);
-        if (!stopped)
-            return std::nullopt;
-        left = *stopped;
+    case Rumble::Stop:
+        stopEngine(app);
         play = false;
         break;
-    }
-    case 0x471d32:
+    case Rumble::Mute:
         play = false;
         break;
-    case 0x471cc8:
+    case Rumble::Quiet:
         period -= 2;
         magnitude -= 0x3e8;
         break;
-    case 0x471cd6:
+    case Rumble::Rough:
         period += 4;
         magnitude -= 0x5dc;
         break;
-    case 0x471ce1:
+    case Rumble::Light:
         ++period;
         magnitude -= 0x1f4;
         break;
-    case 0x471cea:
+    case Rumble::Loud:
         ++period;
         magnitude += 0x3e8;
         break;
-    case 0x471cf3:
+    case Rumble::Short:
         period -= 5;
         magnitude -= 0x7d0;
         if (period > 5)
             period = 5;
         break;
-    case 0x471d08:
+    case Rumble::Hard:
         period -= 5;
         magnitude += 0x1770;
         if (period > 0xa)
             period = 0xa;
         break;
-    case 0x471d1d:
+    case Rumble::Kick:
         period -= 5;
         magnitude += 0x7d0;
         break;
-    case 0x471d28:
+    case Rumble::Fast:
         period -= 3;
-        break;
-    default:
         break;
     }
     if (play && !(at(app, kEnginePlaying) != 0 && period == at(app, kEnginePeriod)
                   && magnitude == at(app, kEngineMagnitude)))
     {
         // fild qword: the period with a high dword of 0.
-        put(app, frame - 0xc, period);
-        put(app, frame - 8, 0);
-        const Float wave = fp::div(doubleAt(app, kEngineMillion), Float(nfs::s64(nfs::u64(period))));
-        put(app, frame - 0x24, magnitude);
-        put(app, frame - 0x20, 0);
-        put(app, frame - 0x1c, 0);
+        const Float wave = fp::div(Float(kEngineMillion), Float(nfs::s64(nfs::u64(period))));
+        // Its type's parameters: the magnitude, the offset, the phase, the period.
+        u32 parameters[4] = {magnitude, 0, 0, 0};
         const u32 effect = handle(app, at(app, kForceController), kEngineHandle);
-        const auto chopped = chop(app, ts, fp::add(wave, doubleAt(app, kEngineHalf)));
-        if (!chopped)
-            return std::nullopt;
-        put(app, frame - 0x18, integerOf(*chopped));
-        const auto set = setEffect(app, ts, effect, kPlay, 0, 0, {SETTINGS_ADDRESS(forceRoad), frame - 0x24, 0, 0});
-        if (!set)
-            return std::nullopt;
-        left = *set;
+        const Float chopped = chop(app, fp::add(wave, Float(kEngineHalf)));
+        parameters[3] = integerOf(chopped);
+        setEffect(app, effect, kPlay, nullptr, nullptr, &gameSettings(app).forceRoad, parameters, nullptr);
         put(app, kEnginePlaying, 1);
     }
     put(app, kEngineMagnitude, magnitude);
     put(app, kEnginePeriod, period);
-    return left;
 }
 
-/* 0x471fd0: a jolt played at the jolts' strength, its direction at
- * [angleAt] (degrees), how long at [durationAt], how hard at [hardnessAt]
- * -- unless one played less than an eighth of the last one's length ago.  A
- * wheel's from the side: ahead and behind made left or right as the frame's
- * parity says, else the side it leans to.  Its frame keeps ecx, esi and edi
- * as `held` has them; eax, ebx and edx as the code leaves them. */
-std::optional<u32> jolt(App* app, ThreadState& ts, u32 angleAt, u32 durationAt, u32 hardnessAt)
+/* 0x471fd0: a jolt played at the jolts' strength, its direction at *angle
+ * (degrees), how long at *duration, how hard at *hardness -- unless one
+ * played less than an eighth of the last one's length ago.  A wheel's from
+ * the side: ahead and behind made left or right as the frame's parity says,
+ * else the side it leans to. */
+void jolt(App* app, u32* angle, u32* duration, const u32* hardness)
 {
-    const GuestFrame frame(ts, 4, 0);
     if (gameSettings(app).forceCollision == 0)
-        return angleAt;
+        return;
     const u32 now = at(app, kFrame);
     if (s32(now) < s32(at(app, kNextJolt)))
-        return angleAt;
-    const u32 wait = u32(s32(at(app, durationAt)) >> 3);
+        return;
+    const u32 wait = u32(s32(*duration) >> 3);
     const u32 next = at(app, kFrame) + wait;
     const u32 controller = at(app, kForceController);
     put(app, kNextJolt, next);
     if (std::uint8_t(gameSettings(app).deviceAt(controller * kControllerBytes).kind) & kWheel)
     {
-        const u32 angle = at(app, angleAt);
-        if (angle == 0 || angle == 0x168 || angle == 0xb4)
-            put(app, angleAt, (at(app, kFrame) & 1) != 0 ? 0x5a : 0x10e);
-        else if (s32(angle) > 0 && s32(angle) < 0xb4)
-            put(app, angleAt, 0x5a);
+        const u32 degrees = *angle;
+        if (degrees == 0 || degrees == 0x168 || degrees == 0xb4)
+            *angle = (at(app, kFrame) & 1) != 0 ? 0x5a : 0x10e;
+        else if (s32(degrees) > 0 && s32(degrees) < 0xb4)
+            *angle = 0x5a;
         else
-            put(app, angleAt, 0x10e);
+            *angle = 0x10e;
     }
-    return setEffect(app, ts, handle(app, at(app, kForceController), kJoltHandle), kPlay, angleAt, durationAt,
-                     {SETTINGS_ADDRESS(forceCollision), hardnessAt, 0, 0});
+    setEffect(app, handle(app, at(app, kForceController), kJoltHandle), kPlay, angle, duration,
+                     &gameSettings(app).forceCollision, hardness, nullptr);
 }
 
 }  // namespace
 
-/* 0x471270: the jolt of `car` hit, the blow's vector at the stack's words
- * (three floats) as the car sees it, its strength after them (a float): from
- * the blow's angle round the car (0 to 360 degrees), how long by its strength
- * (400 to 1000), how hard (5000 to 10000).  Its frame holds the vector, the
- * car's orientation transposed and the jolt's numbers. */
-std::optional<u32> crash(App* app, ThreadState& ts, u32 car)
+/* 0x471270: the jolt of `car` hit, the blow's place (three floats' bits) as
+ * the car sees it, its strength (a float's bits): from the blow's angle round
+ * the car (0 to 360 degrees), how long by its strength (400 to 1000), how
+ * hard (5000 to 10000). */
+void crashWith(App* app, u32 car, u32 x, u32 y, u32 z, u32 strength)
 {
-    const GuestFrame frame(ts, 6, 0x64);
-    const u32 blow = frame + 0x1c, strengthAt = frame + 0x28;
-    const u32 vector = frame - 0x28, matrix = frame - 0x64;
     u32 flags = at(app, car + kCarFlags);
     if (!forceCar(app, car))
-        return 0;
+        return;
     flags &= kFlagsKept;
     // The blow less the car's place, turned by the car's orientation's
     // transpose: as the car sees it.
-    guest::direct<0x4e0000, vertices::offsetVectorList<false>>(app, ts, 1, blow, car + kCarPlace, vector);
-    if (ts.terminate)
-        return std::nullopt;
-    if (!feCore<0x4e0110, frontend::simd::transpose>(app, ts, car + kCarOrientation, matrix))
-        return std::nullopt;
-    Float x = fp::mul(floatAt(app, vector), floatAt(app, matrix));
-    Float y = fp::mul(floatAt(app, vector), floatAt(app, matrix + 4));
-    Float z = fp::mul(floatAt(app, vector), floatAt(app, matrix + 8));
+    const u32 blowBits[3] = {x, y, z};
+    float blow[3], vector[3], matrix[9];
+    std::memcpy(blow, blowBits, sizeof blow);
+    vertices::vec::offset<false>(1, blow, &app->getMemory<float>(car + kCarPlace), vector);
+    vertices::vec::transpose(&app->getMemory<float>(car + kCarOrientation), matrix);
+    Float sideways = fp::mul(Float(vector[0]), Float(matrix[0]));
+    Float up = fp::mul(Float(vector[0]), Float(matrix[1]));
+    Float ahead = fp::mul(Float(vector[0]), Float(matrix[2]));
     for (u32 row = 1; row < 3; ++row)
     {
-        const u32 a = vector + 4 * row, m = matrix + 0xc * row;
-        const Float px = fp::mul(floatAt(app, a), floatAt(app, m));
-        const Float py = fp::mul(floatAt(app, a), floatAt(app, m + 4));
-        const Float pz = fp::mul(floatAt(app, a), floatAt(app, m + 8));
-        x = fp::add(x, px);
-        y = fp::add(y, py);
-        z = fp::add(z, pz);
+        const Float px = fp::mul(Float(vector[row]), Float(matrix[3 * row]));
+        const Float py = fp::mul(Float(vector[row]), Float(matrix[3 * row + 1]));
+        const Float pz = fp::mul(Float(vector[row]), Float(matrix[3 * row + 2]));
+        sideways = fp::add(sideways, px);
+        up = fp::add(up, py);
+        ahead = fp::add(ahead, pz);
     }
-    put(app, vector, bitsOf(x));
-    put(app, vector + 4, bitsOf(y));
-    put(app, vector + 8, bitsOf(z));
-    // Its angle: atan2 of -z and x, in half turns, made 0 to 2.
-    const auto angle = atan2Of(app, ts, at(app, vector), bitsOf(-floatAt(app, vector + 8)));
-    if (!angle)
-        return std::nullopt;
-    put(app, frame - 4, bitsOf(*angle));
-    if (above(compare(Float(0.0), floatAt(app, frame - 4))))
-        put(app, frame - 4, bitsOf(fp::add(floatAt(app, frame - 4), doubleAt(app, kTwo))));
-    if (above(compare(Float(0.0), floatAt(app, frame - 4))))
-        put(app, frame - 8, 0);
+    // Its angle: atan2 of -z and x (each stored as a float first), in half turns, made 0 to 2.
+    const Float angle = atan2Of(app, bitsOf(sideways), bitsOf(-Float(float(ahead))));
+    u32 turn = bitsOf(angle);
+    if (above(compare(Float(0.0), fromBits(turn))))
+        turn = bitsOf(fp::add(fromBits(turn), Float(kTwo)));
+    u32 halfTurns;
+    if (above(compare(Float(0.0), fromBits(turn))))
+        halfTurns = 0;
     else
-    {
-        put(app, frame - 0xc,
-            above(compare(floatAt(app, frame - 4), floatAt(app, kTwoF))) ? kTwoBits : at(app, frame - 4));
-        put(app, frame - 8, at(app, frame - 0xc));
-    }
+        halfTurns = above(compare(fromBits(turn), Float(kTwoF))) ? kTwoBits : turn;
     // In degrees, 0 to 360.
-    u32 degrees = integerOf(fp::mul(floatAt(app, frame - 8), floatAt(app, kHalfTurnDegrees)));
-    put(app, frame - 0x14, degrees);
+    u32 degrees = integerOf(fp::mul(fromBits(halfTurns), Float(kHalfTurnDegrees)));
     if (s32(degrees) < 0)
         degrees = 0;
     else if (s32(degrees) > 0x168)
         degrees = 0x168;
     // How long: 70 times the strength, 400 to 1000.
-    const Float longer = fp::mul(floatAt(app, strengthAt), doubleAt(app, kImpactScale));
-    put(app, frame - 0x14, degrees);
+    const Float longer = fp::mul(fromBits(strength), Float(kImpactScale));
     u32 duration = integerOf(longer);
-    put(app, frame - 0x10, duration);
     if (duration < 0x190)
         duration = 0x190;
     else if (duration > 0x3e8)
         duration = 0x3e8;
     // How hard: 1000 times the strength, 5000 to 10000.
-    put(app, frame - 0x10, duration);
-    u32 hardness = integerOf(floatAt(app, strengthAt)) * 1000;
-    put(app, frame - 0x40, hardness);
+    u32 hardness = integerOf(fromBits(strength)) * 1000;
     if (s32(hardness) < 0x1388)
         hardness = 0x1388;
     else if (s32(hardness) > kTenThousand)
         hardness = kTenThousand;
-    put(app, frame - 0x40, hardness);
     // A blow from straight ahead (the car's flag): at 0 degrees.
     if (flags == kFromAhead)
-        put(app, frame - 0x14, 0);
-    const CallSlot slot(ts);
-    const auto played = jolt(app, ts, frame - 0x14, frame - 0x10, frame - 0x40);
-    if (!played)
-        return std::nullopt;
-    return *played;
+        degrees = 0;
+    jolt(app, &degrees, &duration, &hardness);
 }
 
 /* 0x471440: the jolt of `car` bumped, at its speed: from the right (45
  * degrees) for `side` above 0, else the left (315); the faster the shorter
  * (600 less twice the mph, 200 at least) and the harder (7000 and 16 times
  * the mph, 10000 at most); a softer, shorter one for `softness` 0, a softer
- * one for 2.  None at 0 mph.  Its numbers in its frame. */
-std::optional<u32> bump(App* app, ThreadState& ts, u32 car, u32 side, u32 softness)
+ * one for 2.  None at 0 mph. */
+void bump(App* app, u32 car, u32 side, u32 softness)
 {
-    const GuestFrame frame(ts, 3, 0x24);
     if (!forceCar(app, car))
-        return 0;
-    const Mph speed = carMph(app, ts, car);
-    const auto chopped = chop(app, ts, speed.mph);
-    if (!chopped)
-        return std::nullopt;
-    put(app, frame - 4, integerOf(*chopped));
-    const u32 mph = at(app, frame - 4);
+        return;
+    const Float chopped = chop(app, carMph(app, car));
+    const u32 mph = integerOf(chopped);
     if (mph == 0)
-        return speed.eaxLeft;
-    const u32 shorter = 0x258 - (mph + mph);
-    put(app, frame - 8, shorter);
-    if (shorter < 0xc8)
-        put(app, frame - 8, 0xc8);
-    const u32 harder = (at(app, frame - 4) << 4) + 0x1b58;
-    put(app, frame - 0x24, harder);
-    if (s32(harder) > kTenThousand)
-        put(app, frame - 0x24, kTenThousand);
-    put(app, frame - 0xc, s32(side) > 0 ? 0x2d : 0x13b);
+        return;
+    u32 duration = 0x258 - (mph + mph);
+    if (duration < 0xc8)
+        duration = 0xc8;
+    u32 hardness = (mph << 4) + 0x1b58;
+    if (s32(hardness) > kTenThousand)
+        hardness = kTenThousand;
+    u32 direction = s32(side) > 0 ? 0x2d : 0x13b;
     if (softness == 0)
     {
-        put(app, frame - 8, at(app, frame - 8) >> 1);
-        put(app, frame - 0x24, u32(s32(at(app, frame - 0x24)) >> 1));
+        duration = duration >> 1;
+        hardness = u32(s32(hardness) >> 1);
     }
     if (softness == 2)
-        put(app, frame - 0x24, u32(s32(at(app, frame - 0x24)) >> 1));
-    const CallSlot slot(ts);
-    const auto played = jolt(app, ts, frame - 0xc, frame - 8, frame - 0x24);
-    if (!played)
-        return std::nullopt;
-    return *played;
+        hardness = u32(s32(hardness) >> 1);
+    jolt(app, &direction, &duration, &hardness);
 }
 
 /* 0x4714f0: the kick of `car`'s gear changed, its gear at 0x50b against the
  * last one's: into neutral or reverse a short rumble (once its speed ahead,
  * at 0x4f4, is past 1), into a gear a jolt from ahead (from behind shifting
  * down) as long and as hard as its engine's revs (0x590) say.  None below a
- * speed of 0.1, nor for the race's first gear.  Its numbers in its frame. */
-std::optional<u32> gearKick(App* app, ThreadState& ts, u32 car)
+ * speed of 0.1, nor for the race's first gear. */
+void gearKick(App* app, u32 car)
 {
-    const GuestFrame frame(ts, 6, 0x20);
     const u8 lastGear = byte(app, kLastGear);
     if (!forceCar(app, car))
-        return 0;
+        return;
     if (byte(app, kLastGear) == kNoGear)
     {
-        const u8 gear = byte(app, car + kCarGear);
-        putByte(app, kLastGear, gear);
-        return gear;
+        putByte(app, kLastGear, byte(app, car + kCarGear));
+        return;
     }
     const u32 ahead = at(app, car + kCarSpeedAhead);
     if (s32(ahead) < 0x3dcccccd)  // 0.1f's bits
-        return 1;
+        return;
     const u8 gear = byte(app, car + kCarGear);
     putByte(app, kLastGear, gear);
     if (gear < 2)
     {
         if (gear == 1 || s32(ahead) <= 0x3f800000)  // 1.0f's bits
-            return gear;
+            return;
         put(app, kGearKick, 0x20);
-        put(app, frame - 0x1c, 0);
-        put(app, frame - 0x18, 0);
-        put(app, frame - 0x14, 0x9c40);
-        put(app, frame - 0x20, 0x1388);
-        const auto set = setEffect(app, ts, handle(app, at(app, kForceController), kEngineHandle), kPlay, 0, 0,
-                                   {0, frame - 0x20, 0, 0});
-        if (!set)
-            return std::nullopt;
+        // Its type's parameters: the magnitude, the offset, the phase, the period.
+        const u32 parameters[4] = {0x1388, 0, 0, 0x9c40};
+        setEffect(app, handle(app, at(app, kForceController), kEngineHandle), kPlay, nullptr, nullptr,
+                       nullptr, parameters, nullptr);
         put(app, kEnginePlaying, 1);
-        return *set;
+        return;
     }
-    put(app, frame - 8, lastGear > gear ? 0xb5 : 1);
+    u32 direction = lastGear > gear ? 0xb5 : 1;
     const s32 revs = s32(at(app, car + kCarRevs));
     const u32 kick[4][2] = {{0x64, 0x1068}, {0x96, 0x1450}, {0xc8, 0x1838}, {0xfa, 0x1c20}};
     const int step = revs < 0x7d0 ? 0 : revs < 0xbb8 ? 1 : revs < 0xfa0 ? 2 : 3;
-    put(app, frame - 4, kick[step][0]);
-    put(app, frame - 0x20, kick[step][1]);
-    const CallSlot slot(ts);
-    const auto played = jolt(app, ts, frame - 8, frame - 4, frame - 0x20);
-    if (!played)
-        return std::nullopt;
-    return *played;
+    u32 duration = kick[step][0];
+    const u32 hardness = kick[step][1];
+    jolt(app, &direction, &duration, &hardness);
 }
 
 /* 0x471e10: a frame of the race's forces, on the game's timers: none while
@@ -1267,104 +1005,70 @@ std::optional<u32> gearKick(App* app, ThreadState& ts, u32 car)
  * below 0) the engine and the spring stopped, once; while bumped (0x164) a
  * jolt once it is over; then the gear change's kick counted down, the
  * engine's rumble, the steering's or the slide's spring, the road's
- * rumble -- each at its strength.  The jolt's numbers in its frame; what the
- * code holds in its registers as it calls is what its callees' frames keep
- * (`held`).  eax as the code leaves it. */
-std::optional<u32> forcesFrame(App* app, ThreadState& ts)
+ * rumble -- each at its strength. */
+bool forcesFrame(App* app)
 {
-    const GuestFrame frame(ts, 6, 0x20);
     const u32 car = at(app, kForceCar);
-    u32 left = forceCar(app, car) ? 1 : 0;
-    if (left == 0 || car != at(app, kForceCar))
-        return left;
-    const auto stopBoth = [&]() -> std::optional<u32> {
-        const auto engine = stopEngine(app, ts, left);
-        if (!engine)
-            return std::nullopt;
-        return stopSpring(app, ts, *engine);
+    if (!forceCar(app, car) || car != at(app, kForceCar))
+        return true;
+    const auto stopBoth = [&] {
+        stopEngine(app);
+        stopSpring(app);
+        return true;
     };
     if (s32(gameSettings(app).replayMode) > 1 && at(app, kViewMode) != kBothViews)
         return stopBoth();
-    const u16 status = compare(Float(0.0), floatAt(app, car + kCarHeight));
-    left = withStatus(left, status);
-    if (above(status))
+    if (above(compare(Float(0.0), floatAt(app, car + kCarHeight))))
     {
         if (at(app, kAirborne) != 0)
-            return left;
-        const auto stopped = stopBoth();
-        if (!stopped)
-            return std::nullopt;
+            return true;
+        if (!stopBoth())
+            return false;
         put(app, kAirborne, 1);
-        return stopped;
+        return true;
     }
     put(app, kAirborne, 0);
     if (half(app, car + kCarHeld) != 0)
     {
-        const auto stopped = stopBoth();
-        if (!stopped)
-            return std::nullopt;
+        if (!stopBoth())
+            return false;
         put(app, kBumped, 1);
-        return stopped;
+        return true;
     }
     if (at(app, kBumped) != 0)
     {
-        put(app, frame - 0x20, 0x2710);
-        put(app, frame - 8, 0x1f4);
-        put(app, frame - 4, (at(app, kFrame) & 1) != 0 ? 0x2d : 0x13b);
-        std::optional<u32> played;
-        {
-            const CallSlot slot(ts);
-            played = jolt(app, ts, frame - 4, frame - 8, frame - 0x20);
-        }
-        if (!played)
-            return std::nullopt;
-        left = *played;
+        const u32 hardness = 0x2710;
+        u32 duration = 0x1f4;
+        u32 direction = (at(app, kFrame) & 1) != 0 ? 0x2d : 0x13b;
+        jolt(app, &direction, &duration, &hardness);
         put(app, kJoltWait, 2);
         put(app, kBumped, 0);
     }
     const u32 kick = at(app, kGearKick);
-    left = kick;
     if (kick != 0)
     {
         put(app, kGearKick, kick - 1);
         if (kick - 1 == 0)
-        {
-            const auto stopped = stopEngine(app, ts, left);
-            if (!stopped)
-                return std::nullopt;
-            left = *stopped;
-        }
+            stopEngine(app);
     }
-    // Each callee's frame at the depth the call makes.
-    const auto play = [&](std::optional<u32> (*effect)(App*, ThreadState&, u32)) {
-        const CallSlot slot(ts);
-        const auto played = effect(app, ts, car);
-        if (played)
-            left = *played;
-        return played.has_value();
-    };
-    if (at(app, kBumped) == 0 && at(app, kAirborne) == 0 && gameSettings(app).forceRoad != 0 && !play(engineRumble))
-        return std::nullopt;
+    if (at(app, kBumped) == 0 && at(app, kAirborne) == 0 && gameSettings(app).forceRoad != 0)
+        engineRumble(app, car);
     const u32 wait = at(app, kJoltWait);
     if (s32(wait) > 0)
-    {
-        left = wait - 1;
         put(app, kJoltWait, wait - 1);
-    }
     else
     {
         if (gameSettings(app).forceBodyRoll != 0)
         {
-            if (!play(steeringSpring))
-                return std::nullopt;
+            steeringSpring(app, car);
         }
-        else if (gameSettings(app).forceRoadGrip != 0 && !play(slideSpring))
-            return std::nullopt;
+        else if (gameSettings(app).forceRoadGrip != 0)
+            slideSpring(app, car);
         put(app, kJoltWait, 0);
     }
-    if (gameSettings(app).forceEngine != 0 && !play(roadRumble))
-        return std::nullopt;
-    return left;
+    if (gameSettings(app).forceEngine != 0)
+        roadRumble(app, car);
+    return true;
 }
 
 namespace
@@ -1388,48 +1092,36 @@ u32 lengthOf(App* app, u32 from)
  * forces config.dat set handed on; the ones with force feedback counted and
  * their gain set; the records of controllers not found cleared.  Then the
  * force effects made, the device sets made afresh if the controllers
- * changed, and the menus told.  Its frame at the code's depth, for
- * createEffects'. */
-std::optional<u32> loadDevices(App* app, ThreadState& ts)
+ * changed, and the menus told. */
+bool loadDevices(App* app)
 {
-    const GuestFrame frame(ts, 6, 0x14);
     const u32 before = gameSettings(app).deviceCount;
     // (The code has the count config.dat has in edx at the call, which the callee does not read.)
-    const std::optional<u32> found = guest::direct<0x435600, controls::lookForJoysticks>(app, ts);
-    if (!found)
-        return std::nullopt;
-    gameSettings(app).deviceCount = *found;
+    const u32 found = controls::lookForJoysticks(app);
+    gameSettings(app).deviceCount = found;
     gameSettings(app).forceDeviceCount = 0;
-    bool changed = before != *found;
-    if (!guest::direct<0x4e7630, port::stream::runDueTasks>(app, ts, ts.sp - 4, 0u) || ts.terminate)
-        return std::nullopt;
+    bool changed = before != found;
+    port::stream::runDueTasks(app, 0u);
     for (u32 controller = 0; s32(controller) < s32(kControllers); ++controller)
     {
         // DirectInput's record of it, and config.dat's.
-        const auto theirs = guest::direct<0x435690, controls::describe>(app, ts, controller);
-        if (!theirs)
-            return std::nullopt;
-        if (!guest::direct<0x4e7630, port::stream::runDueTasks>(app, ts, ts.sp - 4, 0u) || ts.terminate)
-            return std::nullopt;
-        const u32 record = *theirs;
+        const auto theirs = controls::describe(app, controller);
+        port::stream::runDueTasks(app, 0u);
+        const u32 record = theirs;
         const u32 mine = controller * kControllerBytes + SETTINGS_ADDRESS(devices);
         if (record == 0)
         {
-            guest::direct<0x4e070c, ea::clearBytes>(app, ts, mine, kControllerBytes);
-            if (ts.terminate)
-                return std::nullopt;
+            ea::clearBytes(app, mine, kControllerBytes);
             continue;
         }
         bool same = false;
-        if (at(app, mine) == at(app, record) && at(app, record + kControllerProduct) == at(app, mine + kControllerProduct)
-            && at(app, record + kControllerProduct + 4) == at(app, mine + kControllerProduct + 4)
-            && at(app, record + kControllerAxes) == at(app, mine + kControllerAxes))
+        if (settingsAt<u32>(app, mine) == at(app, record) && at(app, record + kControllerProduct) == settingsAt<u32>(app, mine + kControllerProduct)
+            && at(app, record + kControllerProduct + 4) == settingsAt<u32>(app, mine + kControllerProduct + 4)
+            && at(app, record + kControllerAxes) == settingsAt<u32>(app, mine + kControllerAxes))
         {
             const u32 length = lengthOf(app, record + kControllerName);
-            const u32 compared = guest::direct<0x4eb390, watcom::clib::strncmp>(
-                app, ts, mine + kControllerName, record + kControllerName, length);
-            if (ts.terminate)
-                return std::nullopt;
+            const u32 compared = crt::strncmp(
+                app, mine + kControllerName, record + kControllerName, length);
             same = compared == 0;
         }
         if (!same)
@@ -1437,7 +1129,7 @@ std::optional<u32> loadDevices(App* app, ThreadState& ts)
             // DirectInput's record over config.dat's.
             changed = true;
             for (u32 i = 0; i < kControllerDwords; ++i)
-                put(app, mine + i * 4, at(app, record + i * 4));
+                settingsAt<u32>(app, mine + i * 4) = at(app, record + i * 4);
         }
         else
         {
@@ -1445,14 +1137,13 @@ std::optional<u32> loadDevices(App* app, ThreadState& ts)
             // for, their two handed on where they differ.
             for (u32 axis = 0; s32(axis) < s32(kAxisCount); ++axis)
             {
-                if (((1u << (axis & 31)) & at(app, mine + kControllerAxes)) == 0)
+                if (((1u << (axis & 31)) & settingsAt<u32>(app, mine + kControllerAxes)) == 0)
                     continue;
                 for (u32 force = 0; force < 2; ++force)
                 {
-                    const u32 wanted = at(app, mine + axis * 8 + kAxisForces + force * 4);
-                    if (wanted != at(app, record + axis * 8 + kAxisForces + force * 4)
-                        && !guest::direct<0x435b40, controls::zoneSet>(app, ts, controller, axis, force, wanted))
-                        return std::nullopt;
+                    const u32 wanted = settingsAt<u32>(app, mine + axis * 8 + kAxisForces + force * 4);
+                    if (wanted != at(app, record + axis * 8 + kAxisForces + force * 4))
+                        controls::zoneSet(app, controller, axis, force, wanted);
                 }
             }
         }
@@ -1460,27 +1151,21 @@ std::optional<u32> loadDevices(App* app, ThreadState& ts)
         if (byte(app, record) & kForceFeedback)
         {
             gameSettings(app).forceDeviceCount = gameSettings(app).forceDeviceCount + 1;
-            if (!guest::direct<0x435df0, controls::gain>(app, ts, controller, at(app, mine + kControllerGain)))
-                return std::nullopt;
+            controls::gain(app, controller, settingsAt<u32>(app, mine + kControllerGain));
         }
     }
-    std::optional<u32> left;
     {
-        const CallSlot slot(ts);
-        left = createEffects(app, ts);
+        if (!createEffects(app))
+            return false;
     }
-    if (!left)
-        return std::nullopt;
     if (changed)
     {
-        if (!guest::direct<0x4904f0, controls::defaultSets>(app, ts, 0u))
-            return std::nullopt;
-        left = guest::direct<0x4904f0, controls::defaultSets>(app, ts, 1u);
-        if (!left)
-            return std::nullopt;
+        controls::defaultSets(app, 0u);
+        controls::defaultSets(app, 1u);
     }
-    // The menus told, eax as the code has it, which the call may leave.
-    return feCore<0x43c040, frontend::glue::noteDigitalControls>(app, ts);
+    // The menus told.
+    frontend::glue::noteDigitalControls(app);
+    return true;
 }
 
 namespace
@@ -1488,392 +1173,30 @@ namespace
 
 }  // namespace
 
-nfs::u32 steadyEngineRumble(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 startEngineRumble(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 silenceEngineRumble(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 setForceGain(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 findForceController(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 createForceEffects(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stopForces(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stopForcesAgain(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stopForcesOnceMore(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stopForcesOrActuatorsOn(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stopForcesOrActuatorsOff(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 forcePlayerCar(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 startRaceForces(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stopRaceEffects(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 crashJolt(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 bumpJolt(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 gearChangeKick(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 steeringAmount(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 playSteeringSpring(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 playSlideSpring(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 playRoadRumble(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 playEngineRumble(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 isForceCar(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 raceForcesFrame(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 allActuatorsOff(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 playJolt(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stopEngineRumble(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 stopSteeringSpring(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 carSpeedMph(App* app, ThreadState& ts, nfs::Args& args);
-nfs::u32 loadControllers(App* app, ThreadState& ts, nfs::Args& args);
-
-/* 0x470bc0: steadyEngine. */
-nfs::u32 steadyEngineRumble(App* app, ThreadState& ts, nfs::Args& args)
+/* The typed cores for callers that call them as C++ (native_controls_race.h). */
+void forcesStopped(App* app)
 {
-    if (const auto result = steadyEngine(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
+    stopAll(app);
 }
 
-/* 0x470c60: startEngine at gain eax. */
-nfs::u32 startEngineRumble(App* app, ThreadState& ts, nfs::Args& args)
+void forcesStoppedOrActuatorsOn(App* app)
 {
-    if (const auto result = startEngine(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
+    stopAllOr(app, true);
 }
 
-/* 0x470cb0: silenceEngine. */
-nfs::u32 silenceEngineRumble(App* app, ThreadState& ts, nfs::Args& args)
+void forcesStoppedOrActuatorsOff(App* app)
 {
-    if (const auto result = silenceEngine(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
+    stopAllOr(app, false);
 }
 
-/* 0x470d10: setGain to eax. */
-nfs::u32 setForceGain(App* app, ThreadState& ts, nfs::Args& args)
+void forceCarFound(App* app)
 {
-    if (const auto result = setGain(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
+    findForceCar(app);
 }
 
-/* 0x470d30: findController: 1 if found, else 0. */
-nfs::u32 findForceController(App* app, ThreadState& ts, nfs::Args& args)
+void raceForcesStarted(App* app)
 {
-    const auto found = findController(app, ts);
-    if (found)
-    {
-        args.eax = *found ? 1 : 0;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x470dc0: createEffects. */
-nfs::u32 createForceEffects(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = createEffects(app, ts))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x470f40: the forces stopped (as the race is paused). */
-nfs::u32 stopForces(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = stopAll(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x470f80: the forces stopped, again. */
-nfs::u32 stopForcesAgain(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = stopAll(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x470fc0: the forces stopped, a third time. */
-nfs::u32 stopForcesOnceMore(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = stopAll(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471000: the forces stopped, or a Microsoft device's actuators on. */
-nfs::u32 stopForcesOrActuatorsOn(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = stopAllOr(app, ts, args.eax, true))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471070: the forces stopped, or a Microsoft device's actuators off. */
-nfs::u32 stopForcesOrActuatorsOff(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = stopAllOr(app, ts, args.eax, false))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x4710f0: findForceCar. */
-nfs::u32 forcePlayerCar(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = findForceCar(app, ts))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x4711e0: startForces. */
-nfs::u32 startRaceForces(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = startForces(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471240: stopEffects. */
-nfs::u32 stopRaceEffects(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = stopEffects(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471270: crash of car eax; stdcall's ret 0x10. */
-nfs::u32 crashJolt(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = crash(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4 + 0x10;
-    }
-    return args.eax;
-}
-
-/* 0x471440: bump of car eax, side ebx, softness edx; ebx, ecx and edx as it
- * leaves them. */
-nfs::u32 bumpJolt(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = bump(app, ts, args.eax, args.ebx, args.edx))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x4714f0: gearKick of car eax. */
-nfs::u32 gearChangeKick(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = gearKick(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471650: steering of car eax, to [ebx] and [edx]. */
-nfs::u32 steeringAmount(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = steering(app, ts, args.eax, args.ebx, args.edx))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x4716e0: steeringSpring of car eax. */
-nfs::u32 playSteeringSpring(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = steeringSpring(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471860: slideSpring of car eax. */
-nfs::u32 playSlideSpring(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = slideSpring(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x4719f0: roadRumble of car eax. */
-nfs::u32 playRoadRumble(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = roadRumble(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471af0: engineRumble of car eax. */
-nfs::u32 playEngineRumble(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = engineRumble(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471dc0: forceCar of car eax: 1 if so, else 0. */
-nfs::u32 isForceCar(App* app, ThreadState& ts, nfs::Args& args)
-{
-    args.eax = forceCar(app, args.eax) ? 1 : 0;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x471e10: forcesFrame. */
-nfs::u32 raceForcesFrame(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = forcesFrame(app, ts))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471fb0: actuatorsOff. */
-nfs::u32 allActuatorsOff(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = actuatorsOff(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x471fd0: jolt of the direction at [eax], the duration at [edx], the
- * hardness at [ebx]; ebx and edx as it leaves them. */
-nfs::u32 playJolt(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = jolt(app, ts, args.eax, args.edx, args.ebx))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x4720a0: stopEngine. */
-nfs::u32 stopEngineRumble(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = stopEngine(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x4720e0: stopSpring. */
-nfs::u32 stopSteeringSpring(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = stopSpring(app, ts, args.eax))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* 0x472110: carMph of car eax onto the x87's stack; ax left the status word
- * of its compare. */
-nfs::u32 carSpeedMph(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Mph speed = carMph(app, ts, args.eax);
-    args.floatSet = true;
-    args.floatResult = speed.mph;
-    args.eax = speed.eaxLeft;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x472b60: loadDevices. */
-nfs::u32 loadControllers(App* app, ThreadState& ts, nfs::Args& args)
-{
-    if (const auto result = loadDevices(app, ts))
-    {
-        args.eax = *result;
-        ts.sp += 4;
-    }
-    return args.eax;
-}
-
-/* The typed cores of the thunks above, for callers that call them as C++ (native_controls_race.h). */
-std::optional<u32> forcesStopped(App* app, ThreadState& ts, u32 unchanged)
-{
-    return stopAll(app, ts, unchanged);
-}
-
-std::optional<u32> forcesStoppedOrActuatorsOn(App* app, ThreadState& ts, u32 unchanged)
-{
-    return stopAllOr(app, ts, unchanged, true);
-}
-
-std::optional<u32> forcesStoppedOrActuatorsOff(App* app, ThreadState& ts, u32 unchanged)
-{
-    return stopAllOr(app, ts, unchanged, false);
-}
-
-std::optional<u32> forceCarFound(App* app, ThreadState& ts)
-{
-    return findForceCar(app, ts);
-}
-
-std::optional<u32> raceForcesStarted(App* app, ThreadState& ts, u32 unchanged)
-{
-    return startForces(app, ts, unchanged);
+    startForces(app);
 }
 
 }  // namespace controls

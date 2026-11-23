@@ -1,11 +1,13 @@
 #include "os_time.h"
 
-#include <lib/thread.h>
 #include <lib/timer.h>
 #include <lib/window.h>
 
 #include <SDL3/SDL.h>
+#include <memory>
+#include <mutex>
 #include <time.h>
+#include <unordered_map>
 #ifdef _WIN32
 # define localtime_r(a, b) localtime_s(b, a)
 #else
@@ -19,9 +21,9 @@ namespace os
 namespace time
 {
 
-nfs::u32 ticks(App* app, nfs::ThreadState& ts)
+nfs::u32 ticks(App* app)
 {
-    /* Diagnostic, kept live: this rate-limit trips whenever some guest thread
+    /* Diagnostic, kept live: this rate-limit trips whenever some arena thread
      * asks for the time 500+ times in 200ms, which is what a spin-wait poll
      * loop looks like from here.  Two different capture sessions have now
      * shown this pattern -- once with real disk I/O happening concurrently on
@@ -83,9 +85,10 @@ nfs::u32 ticks(App* app, nfs::ThreadState& ts)
     }
     if (s_throttling)
     {
-        app->unlockContext(ts);
-        nfs::Thread::sleep(1);
-        app->lockContext(ts);
+        app->unlockContext();
+        SDL_Delay(1);
+        app->lockContext();
+        nfs::stopIfAsked();
     }
     return nfs::gameClockMs();
 }
@@ -113,34 +116,64 @@ Date now()
 namespace timers
 {
 
-std::optional<Handle> start(App* app, nfs::ThreadState& ts, nfs::u32 delay, nfs::u32 callback, nfs::u32 user)
+namespace
+{
+
+/* The timers made and not stopped, by the number the game holds (1 on, 0 is none): a timer that
+ * has gone off stays here until the game stops it.  Made from inside a timer's callback (the game
+ * sets the next one there) and stopped by the game's threads, so under s_timersLock. */
+std::mutex s_timersLock;
+std::unordered_map<Handle, std::unique_ptr<nfs::Timer>> s_timers;
+Handle s_lastTimer = 0;
+
+}  // namespace
+
+Handle start(App* app, nfs::u32 delay, nfs::EntryFunction callback, nfs::u32 user)
 {
     /* One shot: Timer::timerCallback returns 0, so SDL fires it once and drops it.  The game sets
      * the next one from inside the callback. */
-    if (ts.terminate)
-        return std::nullopt;
-    const Handle handle = app->allocateResource(new nfs::Timer(delay, app, callback, user));
+    std::unique_ptr<nfs::Timer> timer(new nfs::Timer(delay, app, callback, user));
+    Handle handle;
+    {
+        const std::lock_guard<std::mutex> guard(s_timersLock);
+        handle = ++s_lastTimer;
+        s_timers.emplace(handle, std::move(timer));
+    }
 #ifdef NFS_TRACE_MSG
     /* Rate limited -- the game sets one at ~126 Hz, so the hit counter plus the timestamp is what
      * gives the rate; a screen that stops setting them shows up as the counter going quiet. */
     static unsigned hits = 0;
     if (nfs::eventTraceRateLimit(hits))
-        NFS_MSG_TRACE("timer start  id=%u delay=%ums proc=0x%08x user=0x%08x (arm %u)", unsigned(handle),
-                      unsigned(delay), unsigned(callback), unsigned(user), hits);
+        NFS_MSG_TRACE("timer start  id=%u delay=%ums user=0x%08x (arm %u)", unsigned(handle),
+                      unsigned(delay), unsigned(user), hits);
 #endif
-    if (ts.terminate)
-        return std::nullopt;
     return handle;
 }
 
 void stop(App* app, Handle timer)
 {
-    nfs::Timer* const t = dynamic_cast<nfs::Timer*>(app->getResource(timer));
+    NFS2_USE(app);
+    std::unique_ptr<nfs::Timer> t;
+    {
+        const std::lock_guard<std::mutex> guard(s_timersLock);
+        const auto found = s_timers.find(timer);
+        if (found != s_timers.end())
+        {
+            t = std::move(found->second);
+            s_timers.erase(found);
+        }
+    }
     NFS_MSG_TRACE("timer stop   id=%u found=%d", unsigned(timer), int(t != nullptr));
     if (t)
-    {
         t->cancel();
-        app->freeResource(timer);
+}
+
+void shutdown()
+{
+    std::unordered_map<Handle, std::unique_ptr<nfs::Timer>> timers;
+    {
+        const std::lock_guard<std::mutex> guard(s_timersLock);
+        timers.swap(s_timers);
     }
 }
 

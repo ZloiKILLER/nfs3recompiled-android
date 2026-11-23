@@ -73,10 +73,8 @@
     <string name="orientation_auto">Auto-rotate — both landscape directions</string>
     <string name="orientation_landscape">Fixed landscape</string>
     <string name="orientation_landscape_reverse">Fixed landscape, flipped</string>
-    <string name="fps_30">30 FPS</string>
-    <string name="fps_60">60 FPS</string>
     <string name="fps_cap_label">Frame rate</string>
-    <string name="fps_error">Enter a whole number from 1 to 240</string>
+    <string name="fps_normal">Normal</string>
     <string name="save">Save</string>
     <string name="settings_saved">Settings saved</string>
     <string name="fps_unlimited">Unlimited</string>
@@ -106,4 +104,6 @@
     <string name="logs_mail_subject" translatable="false">NFS3 logs %1$s</string>
     <string name="logs_mail_text" translatable="false">Logs from the phone, attached.\n\nWhat happened:\n</string>
     <string name="developer_email" translatable="false">rendymann0592@gmail.com</string>
+    <string name="game_running_title">Game running</string>
+    <string name="game_running_text">Keeps the race alive while the game is in the background.</string>
 </resources>

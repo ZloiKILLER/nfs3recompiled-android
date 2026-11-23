@@ -1,8 +1,8 @@
 #include "game_settings.h"
 #include "native_controls_devices.h"
 #include "native_ea_memory.h"
-#include "native_guest.h"
-#include "native_watcom.h"
+#include "native_arena.h"
+#include "crt.h"
 
 #include <cstdint>
 #include <optional>
@@ -18,18 +18,13 @@
  * play on one screen, the first's is at 0x6fd240 and the second's after it.
  * The keyboard's defaults, the one player's and the two players' together,
  * are data in the code at 0x490430 and 0x490464 (which the disassembly takes
- * for a function, sub_490430: it is never called).
+ * for a function, 0x490430: it is never called).
  *
- * Each is a typed function under a name of its own, with a thunk under the
- * game's name for the callers still on registers and the calls through a pointer: it leaves
- * the registers as the game's code does.  The sets a function makes on the
- * guest's stack stay there, as deep as the code has them (GuestFrame): the
- * copy into the players' sets (0x4ea4f0, the game's memmove: from eax to edx,
- * ebx bytes) is handed their address, and stays the game's code, called by
- * address: what it leaves in eax, edx and ebx is what the thunks leave,
- * which native_ea_memory.h's moveMemory does not give back; a core calling a
- * core makes room for the return address's slot as
- * the call does. */
+ * Each is a typed function under a name of its own.  The keyboard's sets go
+ * into the players' sets by the game's memmove (0x4ea4f0) from the code's
+ * bytes, where the game's code first copies them into its frame and then
+ * from there.  A known controller's set is the function's own, its words put
+ * into the players' set as that copy puts them. */
 namespace nfs3hp
 {
 namespace controls
@@ -38,12 +33,16 @@ namespace controls
 namespace
 {
 
-using guest::at;
-using guest::put;
+using arena::at;
 using nfs::u32;
 using nfs::u8;
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
+
+/* A word of the settings block by its name (every set here is in it). */
+void put(App* app, u32 name, u32 value)
+{
+    settingsAt<u32>(app, name) = value;
+}
 
 constexpr u32 kSetBytes = 0x34;             // 13 actions
 constexpr u32 kSplitMode = 1;               // the mode two play on one screen in
@@ -52,9 +51,15 @@ constexpr u32 kSplitMode = 1;               // the mode two play on one screen i
 // bit each), whether it has a second axis.
 constexpr u32 kDeviceBytes = 0x88;
 constexpr u32 kJoystick = 2, kGamePad = 4;
-// The keyboard's defaults (in the code's bytes).
-constexpr u32 kKeyboardSingle = 0x490430, kKeyboardSplit = 0x490464;
-constexpr u32 kCopy = 0x4ea4f0;             // memmove: from eax to edx, ebx bytes
+// The keyboard's defaults: one player's set (nfs3.exe 0x490430) and the two players' two sets (0x490464).
+constexpr u32 kKeyboardSingle[13] = {0x00004d04, 0x00004b04, 0x00004804, 0x00005004, 0x20003904, 0x41001e04,
+                                     0x5a002c04, 0x43002e04, 0x48002304, 0x42003004, 0x52001304, 0x53001f04,
+                                     0x4c002604};
+constexpr u32 kKeyboardSplit[26] = {0x00004d04, 0x00004b04, 0x00004804, 0x00005004, 0x00005204, 0x00004904,
+                                    0x00005104, 0x4b002504, 0x4d003204, 0x00004704, 0x00004f04, 0x50001904,
+                                    0x4c002604, 0x47002204, 0x44002004, 0x52001304, 0x46002104, 0x20003904,
+                                    0x41001e04, 0x5a002c04, 0x51001004, 0x57001104, 0x45001204, 0x58002d04,
+                                    0x53001f04, 0x59001504};
 // What of a controller works an action: below its number's four bits.
 constexpr u32 kFirstHigh = 0x80ff01, kFirstLow = 0x7f0001;    // the first axis's halves
 constexpr u32 kSecondLow = 0x17f0001, kSecondHigh = 0x180ff01;  // the second's
@@ -70,31 +75,6 @@ constexpr u32 kSideWinderGamePadName = 0x53bbe0, kGravisGripName = 0x53bc00, kWi
 constexpr u32 kCombatStickName = 0x53bc24, kSideWinderProName = 0x53bc3c, kSideWinderWheelName = 0x53bc58;
 constexpr u32 kSteeringWheelName = 0x53bc84;
 
-/* The guest's stack as a function's code has it: `pushed` bytes of saved
- * registers below esp, then `bytes` of locals, esp left below them; esp as it
- * was when it ends.  Its base is where ebp would point. */
-class GuestFrame
-{
-public:
-    GuestFrame(ThreadState& ts, u32 pushed, u32 bytes) : ts(ts), esp(ts.sp), base(ts.sp - pushed)
-    {
-        ts.sp = base - bytes;
-    }
-    ~GuestFrame() { ts.sp = esp; }
-    u32 operator-(u32 offset) const { return base - offset; }
-
-private:
-    ThreadState& ts;
-    const u32 esp;
-    const u32 base;
-};
-
-/* The registers a function's code pushes and pops again, kept to be put back. */
-struct Kept
-{
-    u32 ebx, ecx, edx, esi, edi, ebp;
-};
-
 const DeviceRecord& device(App* app, u32 controller)
 {
     return gameSettings(app).deviceAt(controller * kDeviceBytes);
@@ -106,11 +86,10 @@ u32 ofController(u32 controller, u32 code)
     return (controller << 28) + code;
 }
 
-/* The game's memmove (0x4ea4f0, ea::moveMemory): `bytes` from `from` to `to`.  False when the
- * game stopped in it. */
-bool copy(App* app, ThreadState& ts, u32 from, u32 to, u32 bytes)
+/* The game's memmove (0x4ea4f0, ea::moveMemory): `bytes` from `from` to `to`. */
+void copy(App* app, u32 from, u32 to, u32 bytes)
 {
-    return guest::direct<0x4ea4f0, ea::moveMemory>(app, ts, to, from, bytes);
+    ea::moveMemory(app, to, from, bytes);
 }
 
 }  // namespace
@@ -122,77 +101,80 @@ u32 playersSets(u32 mode)
     return mode == kSplitMode ? SETTINGS_ADDRESS(controls[1]) : SETTINGS_ADDRESS(controls[0]);
 }
 
+u32 keyboardDefault(u32 i)
+{
+    return i < 13 ? kKeyboardSingle[i] : i < 39 ? kKeyboardSplit[i - 13] : 0;
+}
+
 namespace
 {
 
 /* 0x4905b0: the control set at `set` made the players' in `mode`: in mode 1
  * the first's (`which` 0), the second's (1) or -- two sets at `set` -- both
- * (another); else the one player's.  False when the game stopped. */
-bool makePlayers(App* app, ThreadState& ts, u32 mode, u32 set, u32 which)
+ * (another); else the one player's. */
+void makePlayers(App* app, u32 mode, u32 set, u32 which)
 {
     if (mode != kSplitMode)
-        return copy(app, ts, set, SETTINGS_ADDRESS(controls[0]), kSetBytes);
-    if (which == 0)
-        return copy(app, ts, set, SETTINGS_ADDRESS(controls[1]), kSetBytes);
-    if (which == 1)
-        return copy(app, ts, set, SETTINGS_ADDRESS(controls[2]), kSetBytes);
-    return copy(app, ts, set, SETTINGS_ADDRESS(controls[1]), 2 * kSetBytes);
+        copy(app, set, SETTINGS_ADDRESS(controls[0]), kSetBytes);
+    else if (which == 0)
+        copy(app, set, SETTINGS_ADDRESS(controls[1]), kSetBytes);
+    else if (which == 1)
+        copy(app, set, SETTINGS_ADDRESS(controls[2]), kSetBytes);
+    else
+        copy(app, set, SETTINGS_ADDRESS(controls[1]), 2 * kSetBytes);
+}
+
+/* makePlayers of one set the caller holds: its 13 words into the players'
+ * set in `mode`, in order, as the game's memmove copies them -- in mode 1 the
+ * first's (`which` 0) or the second's (1); else the one player's. */
+void makePlayers(App* app, u32 mode, const u32 (&set)[13], u32 which)
+{
+    const u32 to = mode != kSplitMode ? SETTINGS_ADDRESS(controls[0])
+                   : which == 0      ? SETTINGS_ADDRESS(controls[1])
+                                     : SETTINGS_ADDRESS(controls[2]);
+    for (u32 i = 0; i < 13; ++i)
+        put(app, to + 4 * i, set[i]);
 }
 
 /* 0x490610: whether `controller`'s name has the text at `text` in it (the
- * game's strstr, native watcom::strstr; edx as it leaves it).  Nothing when
- * the game stopped. */
-std::optional<bool> nameHas(App* app, ThreadState& ts, u32 controller, u32 text)
+ * game's strstr, native crt::strstr; edx as it leaves it). */
+bool nameHas(App* app, u32 controller, u32 text)
 {
-    const u32 found = guest::direct<0x4e0820, watcom::clib::strstr>(
-        app, ts, controller * kDeviceBytes + SETTINGS_ADDRESS(devices[0].name), text);
-    if (ts.terminate)
-        return std::nullopt;
+    const u32 found = crt::strstr(
+        app, controller * kDeviceBytes + SETTINGS_ADDRESS(devices[0].name), text);
     return found != 0;
 }
 
 /* 0x490c40: the keyboard's controls in `mode`: in mode 1 the two players'
  * defaults for both when `which` is 2, else the one player's for the second
- * player; else the one player's for the one player.  Both defaults are
- * copied from the code's bytes into the frame first, as the code does. */
-bool keyboardSets(App* app, ThreadState& ts, u32 mode, u32 which)
+ * player; else the one player's for the one player. */
+void keyboardSets(App* app, u32 mode, u32 which)
 {
-    const GuestFrame frame(ts, 0x14, 0x9c);  // ebx, ecx, esi, edi, ebp pushed
-    const u32 single = frame - kSetBytes, split = frame - 0x9c;
-    for (u32 i = 0; i < kSetBytes; i += 4)
-        put(app, single + i, at(app, kKeyboardSingle + i));
-    for (u32 i = 0; i < 2 * kSetBytes; i += 4)
-        put(app, split + i, at(app, kKeyboardSplit + i));
-    const GuestFrame slot(ts, 0, 4);
     if (mode != kSplitMode)
-        return makePlayers(app, ts, mode, single, 0);
-    if (which == 2)
-        return makePlayers(app, ts, mode, split, which);
-    return makePlayers(app, ts, mode, single, mode);
+        makePlayers(app, mode, kKeyboardSingle, 0);
+    else if (which == 2)
+    {
+        for (u32 i = 0; i < 26; ++i)
+            put(app, SETTINGS_ADDRESS(controls[1]) + 4 * i, kKeyboardSplit[i]);
+    }
+    else
+        makePlayers(app, mode, kKeyboardSingle, mode);
 }
 
 /* A known controller's set: the 13 actions' codes (below the device's four
  * bits; kKey as it is), `controller`'s name to have `name` in it, made the
  * players' in `mode` -- the second's in mode 1 for any controller but the
- * first.  The set is made on the guest's stack before the name is looked at,
- * as the code does.  Whether it was that controller; nothing when the game
- * stopped. */
-std::optional<bool> namedSet(App* app, ThreadState& ts, u32 mode, u32 controller, const u32 (&codes)[13], u32 name)
+ * first.  The set is made before the name is looked at, as the code does.
+ * Whether it was that controller. */
+bool namedSet(App* app, u32 mode, u32 controller, const u32 (&codes)[13], u32 name)
 {
-    const GuestFrame frame(ts, 0x10, kSetBytes);  // ebx, ecx, esi, ebp pushed
-    const u32 set = frame - kSetBytes;
+    u32 set[13];
     for (u32 i = 0; i < 13; ++i)
-        put(app, set + 4 * i, codes[i] == kKey ? kKey : ofController(controller, codes[i]));
-    std::optional<bool> named;
-    {
-        const GuestFrame slot(ts, 0, 4);
-        named = nameHas(app, ts, controller, name);
-    }
-    if (!named || !*named)
-        return named;
-    const GuestFrame slot(ts, 0, 4);
-    if (!makePlayers(app, ts, mode, set, controller != 0 ? 1 : 0))
-        return std::nullopt;
+        set[i] = codes[i] == kKey ? kKey : ofController(controller, codes[i]);
+    const bool named = nameHas(app, controller, name);
+    if (!named)
+        return false;
+    makePlayers(app, mode, set, controller != 0 ? 1 : 0);
     return true;
 }
 
@@ -217,26 +199,16 @@ const u32 kSideWinderWheel[13] = {kFirstHigh, kFirstLow, kSecondLow, kSecondHigh
  * without a second -- the hand brake and the view on its first two buttons,
  * as it has them, the set then made the players' again.  Its set is found
  * from the players' by the controller's number, the second player's past the
- * one player's when one plays (as the other kinds' are).  Whether it was one;
- * nothing when the game stopped. */
-std::optional<bool> steeringWheelSet(App* app, ThreadState& ts, u32 mode, u32 controller)
+ * one player's when one plays (as the other kinds' are).  Whether it was one. */
+bool steeringWheelSet(App* app, u32 mode, u32 controller)
 {
-    const GuestFrame frame(ts, 0x14, 0);  // ebx, ecx, esi, edi, ebp pushed
     const u32 sets = playersSets(mode);
-    std::optional<bool> named;
-    {
-        const GuestFrame slot(ts, 0, 4);
-        named = nameHas(app, ts, controller, kSteeringWheelName);
-    }
-    if (!named || !*named)
-        return named;
+    const bool named = nameHas(app, controller, kSteeringWheelName);
+    if (!named)
+        return false;
     const u32 set = sets + controller * kSetBytes;
     const u32 which = controller != 0 ? 1 : 0;
-    {
-        const GuestFrame slot(ts, 0, 4);
-        if (!keyboardSets(app, ts, mode, which))
-            return std::nullopt;
-    }
+    keyboardSets(app, mode, which);
     if (device(app, controller).axisMask != 0)
     {
         put(app, set + kSteerRight, ofController(controller, kFirstHigh));
@@ -249,18 +221,14 @@ std::optional<bool> steeringWheelSet(App* app, ThreadState& ts, u32 mode, u32 co
         put(app, set + kHandBrake, ofController(controller, kButton0));
     if (u8(device(app, controller).buttonMask) & 2)
         put(app, set + kView, ofController(controller, kButton1));
-    const GuestFrame slot(ts, 0, 4);
-    if (!makePlayers(app, ts, mode, set, which))
-        return std::nullopt;
+    makePlayers(app, mode, set, which);
     return true;
 }
 
 /* 0x490640: `controller`'s controls in `mode` if the game knows it by its
- * name, the known ones tried in the code's order: whether it did; nothing
- * when the game stopped. */
-std::optional<bool> knownSet(App* app, ThreadState& ts, u32 mode, u32 controller)
+ * name, the known ones tried in the code's order: whether it did. */
+bool knownSet(App* app, u32 mode, u32 controller)
 {
-    const GuestFrame frame(ts, 0xc, 0);  // ebx, ecx, ebp pushed
     static const struct
     {
         const u32 (*codes)[13];
@@ -271,11 +239,10 @@ std::optional<bool> knownSet(App* app, ThreadState& ts, u32 mode, u32 controller
                  {&kCombatStick, kCombatStickName}};
     for (const auto& k : known)
     {
-        const GuestFrame slot(ts, 0, 4);
-        const std::optional<bool> done = k.codes ? namedSet(app, ts, mode, controller, *k.codes, k.name)
-                                                 : steeringWheelSet(app, ts, mode, controller);
-        if (!done || *done)
-            return done;
+        const bool done = k.codes ? namedSet(app, mode, controller, *k.codes, k.name)
+                                  : steeringWheelSet(app, mode, controller);
+        if (done)
+            return true;
     }
     return false;
 }
@@ -353,17 +320,11 @@ const Kind kOtherKind = {true,
                          0x202,
                          false};
 
-/* The kind's controls of `controller` in `mode`.  False when the game
- * stopped. */
-bool kindSet(App* app, ThreadState& ts, u32 mode, u32 controller, const Kind& kind)
+/* The kind's controls of `controller` in `mode`. */
+void kindSet(App* app, u32 mode, u32 controller, const Kind& kind)
 {
-    const GuestFrame frame(ts, 0x10, 0);  // ebx, ecx, esi, ebp pushed
     const u32 set = playersSets(mode) + controller * kSetBytes;
-    {
-        const GuestFrame slot(ts, 0, 4);
-        if (!keyboardSets(app, ts, mode, controller != 0 ? 1 : 0))
-            return false;
-    }
+    keyboardSets(app, mode, controller != 0 ? 1 : 0);
     if (device(app, controller).axisMask != 0)
     {
         put(app, set + kSteerRight, ofController(controller, kFirstHigh));
@@ -389,9 +350,7 @@ bool kindSet(App* app, ThreadState& ts, u32 mode, u32 controller, const Kind& ki
         if (u8(device(app, controller).buttonMask >> (8 * b.part)) & b.mask)
             put(app, set + b.slot, ofController(controller, b.code));
     }
-    return true;
 }
-
 
 }  // namespace
 
@@ -400,31 +359,25 @@ bool kindSet(App* app, ThreadState& ts, u32 mode, u32 controller, const Kind& ki
  * -- by its name if the game knows it, else by its kind; the keyboard's for
  * a player with none, both players' in mode 1 when the first has none (and
  * then no more).  Whether it stopped at the keyboard's in mode 1 (eax then as
- * the copy left it); nothing when the game stopped. */
-std::optional<bool> startingSets(App* app, ThreadState& ts, u32 mode)
+ * the copy left it). */
+bool startingSets(App* app, u32 mode)
 {
-    const GuestFrame frame(ts, 0x18, 0);  // ebx, ecx, edx, esi, edi, ebp pushed
     const u32 players = mode == kSplitMode ? 2 : 1;
     for (u32 player = 0; player < players; ++player)
     {
-        const GuestFrame slot(ts, 0, 4);
         if (device(app, player).kind != 0)
         {
-            const std::optional<bool> known = knownSet(app, ts, mode, player);
+            const bool known = knownSet(app, mode, player);
             if (!known)
-                return std::nullopt;
-            if (!*known)
             {
                 const u32 kind = device(app, player).kind;
-                if (!kindSet(app, ts, mode, player,
-                             kind == kGamePad ? kGamePadKind : kind == kJoystick ? kJoystickKind : kOtherKind))
-                    return std::nullopt;
+                kindSet(app, mode, player,
+                        kind == kGamePad ? kGamePadKind : kind == kJoystick ? kJoystickKind : kOtherKind);
             }
         }
         else
         {
-            if (!keyboardSets(app, ts, mode, player == 0 ? 2 : 0))
-                return std::nullopt;
+            keyboardSets(app, mode, player == 0 ? 2 : 0);
             if (mode == kSplitMode)
                 return true;
         }
@@ -435,285 +388,7 @@ std::optional<bool> startingSets(App* app, ThreadState& ts, u32 mode)
 namespace
 {
 
-
 }  // namespace
-
-/* 0x4904d0: playersSets for mode eax. */
-nfs::u32 controlsFor(App* app, ThreadState& ts, nfs::Args& args)
-{
-    (void)app;
-    args.eax = playersSets(args.eax);
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4904f0: startingSets for mode eax; eax the players' count, or as the
- * keyboard's copy left it. */
-nfs::u32 defaultControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const u32 mode = args.eax;
-    const std::optional<bool> atKeyboard = startingSets(app, ts, mode);
-    if (!atKeyboard)
-        return args.eax;
-    if (!*atKeyboard)
-        args.eax = mode == kSplitMode ? 2 : 1;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.edx = kept.edx;
-    args.esi = kept.esi;
-    args.edi = kept.edi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4905b0: makePlayers for mode eax, the set at edx, which ebx; eax, edx and
- * ebx as the copy leaves them. */
-nfs::u32 setControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    if (!makePlayers(app, ts, args.eax, args.edx, args.ebx))
-        return args.eax;
-    args.ecx = kept.ecx;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490610: nameHas for controller eax and the text at edx, 1 or 0. */
-nfs::u32 controllerNamed(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const std::optional<bool> named = nameHas(app, ts, args.eax, args.edx);
-    if (!named)
-        return args.eax;
-    args.eax = *named ? 1 : 0;
-    args.ecx = kept.ecx;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490640: knownSet for mode eax and controller edx, 1 or 0. */
-nfs::u32 knownControllerControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const std::optional<bool> known = knownSet(app, ts, args.eax, args.edx);
-    if (!known)
-        return args.eax;
-    args.eax = *known ? 1 : 0;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4906b0: a "Microsoft SideWinder game pad"'s set: steering on its first
- * axis, its buttons. */
-nfs::u32 sideWinderGamePadControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const std::optional<bool> named = namedSet(app, ts, args.eax, args.edx, kSideWinderGamePad, kSideWinderGamePadName);
-    if (!named)
-        return args.eax;
-    args.eax = *named ? 1 : 0;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490770: a "Gravis GrIP"'s. */
-nfs::u32 gravisGripControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const std::optional<bool> named = namedSet(app, ts, args.eax, args.edx, kGravisGrip, kGravisGripName);
-    if (!named)
-        return args.eax;
-    args.eax = *named ? 1 : 0;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490830: a "Logitech WingMan Force"'s. */
-nfs::u32 wingManForceControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const std::optional<bool> named = namedSet(app, ts, args.eax, args.edx, kWingManForce, kWingManForceName);
-    if (!named)
-        return args.eax;
-    args.eax = *named ? 1 : 0;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4908f0: a "CH F-16 Combat Stick"'s. */
-nfs::u32 combatStickControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const std::optional<bool> named = namedSet(app, ts, args.eax, args.edx, kCombatStick, kCombatStickName);
-    if (!named)
-        return args.eax;
-    args.eax = *named ? 1 : 0;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x4909b0: a "Microsoft 3D SideWinder Pro"'s. */
-nfs::u32 sideWinderProControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const std::optional<bool> named = namedSet(app, ts, args.eax, args.edx, kSideWinderPro, kSideWinderProName);
-    if (!named)
-        return args.eax;
-    args.eax = *named ? 1 : 0;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490a70: a "Microsoft SideWinder Force Feedback Wheel"'s. */
-nfs::u32 sideWinderWheelControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const std::optional<bool> named = namedSet(app, ts, args.eax, args.edx, kSideWinderWheel, kSideWinderWheelName);
-    if (!named)
-        return args.eax;
-    args.eax = *named ? 1 : 0;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490b30: steeringWheelSet for mode eax and controller edx, 1 or 0. */
-nfs::u32 steeringWheelControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const std::optional<bool> named = steeringWheelSet(app, ts, args.eax, args.edx);
-    if (!named)
-        return args.eax;
-    args.eax = *named ? 1 : 0;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.edi = kept.edi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490c40: keyboardSets for mode eax, which edx; eax and edx as the copy
- * leaves them. */
-nfs::u32 keyboardControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    if (!keyboardSets(app, ts, args.eax, args.edx))
-        return args.eax;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.edi = kept.edi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490cb0: a game pad's controls, controller edx's in mode eax. */
-nfs::u32 gamePadControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const u32 controller = args.edx;
-    if (!kindSet(app, ts, args.eax, controller, kGamePadKind))
-        return args.eax;
-    const DeviceRecord& d = device(app, controller);
-    if (d.axisMask != 0)
-        args.edx = ofController(controller, kGamePadKind.pedalsOnAxes ? kSecondLow : kFirstHigh);
-    const u8 held = u8(d.buttonMask);
-    args.edx = kGamePadKind.pairInHigh ? (args.edx & 0xffff00ff) | u32(held) << 8 : (args.edx & 0xffffff00) | held;
-    if ((held & kGamePadKind.pairFirst) && (held & kGamePadKind.pairSecond))
-        args.edx = ofController(controller, kGamePadKind.pairCode);
-    const Button& last = kGamePadKind.buttons[kGamePadKind.count - 1];
-    args.eax = u8(d.buttonMask >> (8 * last.part)) & last.mask ? ofController(controller, last.code)
-                                                                : (controller << 4) + controller;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490e30: a joystick's. */
-nfs::u32 joystickControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const u32 controller = args.edx;
-    if (!kindSet(app, ts, args.eax, controller, kJoystickKind))
-        return args.eax;
-    const DeviceRecord& d = device(app, controller);
-    if (d.axisMask != 0)
-        args.edx = ofController(controller, kJoystickKind.pedalsOnAxes ? kSecondLow : kFirstHigh);
-    const u8 held = u8(d.buttonMask);
-    args.edx = kJoystickKind.pairInHigh ? (args.edx & 0xffff00ff) | u32(held) << 8 : (args.edx & 0xffffff00) | held;
-    if ((held & kJoystickKind.pairFirst) && (held & kJoystickKind.pairSecond))
-        args.edx = ofController(controller, kJoystickKind.pairCode);
-    const Button& last = kJoystickKind.buttons[kJoystickKind.count - 1];
-    args.eax = u8(d.buttonMask >> (8 * last.part)) & last.mask ? ofController(controller, last.code)
-                                                                : (controller << 4) + controller;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
-
-/* 0x490fa0: any other controller's. */
-nfs::u32 otherControllerControls(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Kept kept{args.ebx, args.ecx, args.edx, args.esi, args.edi, args.ebp};
-    const u32 controller = args.edx;
-    if (!kindSet(app, ts, args.eax, controller, kOtherKind))
-        return args.eax;
-    const DeviceRecord& d = device(app, controller);
-    if (d.axisMask != 0)
-        args.edx = ofController(controller, kOtherKind.pedalsOnAxes ? kSecondLow : kFirstHigh);
-    const u8 held = u8(d.buttonMask);
-    args.edx = kOtherKind.pairInHigh ? (args.edx & 0xffff00ff) | u32(held) << 8 : (args.edx & 0xffffff00) | held;
-    if ((held & kOtherKind.pairFirst) && (held & kOtherKind.pairSecond))
-        args.edx = ofController(controller, kOtherKind.pairCode);
-    const Button& last = kOtherKind.buttons[kOtherKind.count - 1];
-    args.eax = u8(d.buttonMask >> (8 * last.part)) & last.mask ? ofController(controller, last.code)
-                                                                : (controller << 4) + controller;
-    args.ebx = kept.ebx;
-    args.ecx = kept.ecx;
-    args.esi = kept.esi;
-    args.ebp = kept.ebp;
-    ts.sp += 4;
-    return args.eax;
-}
 
 }  // namespace controls
 }  // namespace nfs3hp

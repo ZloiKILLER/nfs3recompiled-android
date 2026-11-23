@@ -1,5 +1,8 @@
 #include "port_snd_mixer.h"
 #include "port_snd_calls.h"
+#include "native_mix.h"
+
+#include <SDL3/SDL.h>
 
 #include <cstddef>
 #include <cstring>
@@ -13,9 +16,8 @@
  * runs it.  The mixer's start: its tables of functions (the MMX set), its
  * three buffers, its output for the card's format.
  *
- * Each is here as C++ with arguments and a result, and as the entry the game's
- * code calls by its address; the float arithmetic is the code's in double with
- * float stores (the port's x87 is double). */
+ * Each is here as C++ with arguments and a result; the float arithmetic is the
+ * code's in double with float stores (the port's x87 is double). */
 namespace nfs3hp
 {
 namespace port
@@ -32,18 +34,14 @@ struct Bus
 static_assert(sizeof(Bus) == 0x10, "SND's effect bus");
 
 constexpr Records<Bus> kBuses{0xa0a25c};
-constexpr Var<u32> kSetFx{0x9ef654};                // what eacsnd's start calls for the bus
-constexpr Table<u32> kFxFunctions{0x9f6a60};        // the mixer's reverb, its send, its end
+constexpr Var<u32> kSetFx{0x9ef654};                // non-0 once SNDfxinitbus has set the bus type: eacsnd's start applies it
+constexpr Table<u32> kFxFunctions{0x9f6a60};        // non-0 once the reverb's set-up has set: its start, its send, its end
 constexpr Var<uint8_t> kIntegerSend{0x9f6a5b};        // the reverb's send in 16 bits, as the MMX set has it
 constexpr Var<uint8_t> kFrameShift{0x9f6a5a};         // the accumulator's frame shift (0: 16-bit stereo)
 constexpr Var<u32> kOutputFunction{0x9f6b20};
 constexpr Var<uint16_t> kBlockBytes{0x9f6a58};        // a 256-frame block's output, in bytes
-constexpr Var<u32> kClearFunction{0x9f6a5c};        // cdecl (accumulator, dwords)
 constexpr Var<u32> kAccumulator{0x9fbca8}, kDecoded{0x9fbcac}, kResampled{0x9fbcb0};
 constexpr int32_t kChannelCount = 16;
-
-// Where the reverb starts, and what runs it.
-constexpr u32 kReverbStart = 0x5230b8, kReverbSend = 0x5230dc, kReverbEnd = 0x523118;
 
 // The reverb's delay lines and what is kept for them: a line's four words
 // each lie at 4 bytes a line from the base.
@@ -100,11 +98,11 @@ int8_t& sendOf(App* app, int32_t index, int32_t bus)
 /* Voice `index`'s send to bus `bus` at `level` (0..127): the voice's timbre's
  * send times it times the bus's level, over 0x3f01, to the mixer.  The
  * mixer's answer. */
-Result sendVoice(App* app, ThreadState& ts, u32 esp, int32_t index, int32_t bus, int32_t level, int32_t& scaled)
+int32_t sendVoice(App* app, int32_t index, int32_t bus, int32_t level, int32_t& scaled)
 {
     sendOf(app, index, bus) = int8_t(level);
     scaled = idiv(imul(imul(timbreSend(app, index, bus), level), kBuses(app, bus).level), 0x3f01);
-    return voiceSendLevel(app, ts, esp, index, scaled);
+    return voiceSendLevel(app, index, scaled);
 }
 
 }  // namespace
@@ -144,7 +142,7 @@ void startReverb(App* app, int32_t rate)
 /* 0x502ff0's (iSNDwinsetfx): the bus's effect type `type` made the mixer's:
  * none (0), or one of the reverbs (5..120) -- the reverb started at the mixer's
  * rate, its functions the mixer's.  0; an error for another type. */
-Result applyBusEffect(App* app, ThreadState& ts, u32 esp, u32 type)
+int32_t applyBusEffect(App* app, u32 type)
 {
     if (type == 0)
         return 0;
@@ -152,21 +150,21 @@ Result applyBusEffect(App* app, ThreadState& ts, u32 esp, u32 type)
     for (const u32 t : {5u, 10u, 20u, 30u, 40u, 50u, 100u, 110u, 120u})
         known = known || type == t;
     if (!known)
-        return fail(app, ts, esp - 3 * 4, kSetFxError, 0x24, {0x54eb20, type}, type);
+        return fail(app, kSetFxError, 0x24, {0x54eb20, type}, type);
     startReverb(app, int32_t(kMixRate(app)));
-    kFxFunctions.set(app, 0, kReverbStart);
-    kFxFunctions.set(app, 1, kReverbSend);
-    kFxFunctions.set(app, 2, kReverbEnd);
+    kFxFunctions.set(app, 0, 1);
+    kFxFunctions.set(app, 1, 1);
+    kFxFunctions.set(app, 2, 1);
     return 0;
 }
 
 /* 0x5030ac's: bus effect type `type` set where eacsnd's start finds it, and
  * now when the library runs.  0. */
-Result setBusType(App* app, ThreadState& ts, u32 esp, u32 type)
+int32_t setBusType(App* app, u32 type)
 {
-    kSetFx.set(app, 0x502ff0);
-    if (kInited(app) != 0 && !applyBusEffect(app, ts, esp - 4, type))
-        return {};
+    kSetFx.set(app, 1);
+    if (kInited(app) != 0)
+        applyBusEffect(app, type);
     return 0;
 }
 
@@ -176,113 +174,90 @@ Result setBusType(App* app, ThreadState& ts, u32 esp, u32 type)
  * with none); -10 before SNDinit, -8 for no sound.  A level an error let by is
  * the next group voice's too: the code keeps what it computed in the register
  * that held the level. */
-Result setBusSend(App* app, ThreadState& ts, u32 esp, u32 handle, int32_t bus, int32_t level)
+int32_t setBusSend(App* app, u32 handle, int32_t bus, int32_t level)
 {
     if (kInited(app) == 0)
         return kNotStarted;
-    const u32 frame = esp - 4 * 4 - 8;
     if (bus >= 1 || bus < 0)
-        if (!fail(app, ts, frame, kFxLevelError, 0x3a, {0x54eb68, u32(bus)}, 0x3a))
-            return {};
+        fail(app, kFxLevelError, 0x3a, {0x54eb68, u32(bus)}, 0x3a);
     if (level > 0x7f || level < 0)
-        if (!fail(app, ts, frame, kFxLevelError, 0x3d, {0x54eb90, u32(level)}, 0x3d))
-            return {};
-    if (!enterAudio(app, ts, frame - 4))
-        return {};
+        fail(app, kFxLevelError, 0x3d, {0x54eb90, u32(level)}, 0x3d);
+    enterAudio(app);
     const int32_t index = voiceOfHandle(app, handle);
     if (index < 0)
     {
-        if (!leaveAudio(app, ts, frame - 4, u32(index)))
-            return {};
+        leaveAudio(app);
         return kNoSound;
     }
     const uint8_t group = kVoices(app, index).group;
     int32_t scaled;
-    Result sent = 0;
-    u32 eax = u32(index);
+    int32_t sent = 0;
     if (group == 0)
-    {
-        if (!(sent = sendVoice(app, ts, frame - 4, index, bus, level, scaled)))
-            return {};
-        eax = u32(*sent);
-    }
+        sent = sendVoice(app, index, bus, level, scaled);
     else
         for (int32_t i = 0; i < kVoiceCount; ++i)
         {
             const Voice& w = kVoices(app, i);
             if (w.group != group || w.state != 1 || w.handle < 0)
                 continue;
-            if (!(sent = sendVoice(app, ts, frame - 4, i, bus, level, scaled)))
-                return {};
+            sent = sendVoice(app, i, bus, level, scaled);
             level = scaled;
-            eax = u32(*sent);
         }
-    if (!leaveAudio(app, ts, frame - 4, eax))
-        return {};
+    leaveAudio(app);
     return sent;
 }
 
 /* 0x4e9dfc's (SNDfxmasterlevel): bus `bus`'s master level set to `level`
  * (0..127), each voice's send set again with it.  0. */
-Result setBusMaster(App* app, ThreadState& ts, u32 esp, int32_t bus, int32_t level)
+int32_t setBusMaster(App* app, int32_t bus, int32_t level)
 {
-    const u32 frame = esp - 5 * 4;
     if (bus < 0 || bus >= 1)
-        if (!fail(app, ts, frame, kMasterError, 0xc2, {0x54b554, u32(bus)}, u32(bus)))
-            return {};
+        fail(app, kMasterError, 0xc2, {0x54b554, u32(bus)}, u32(bus));
     if (level < 0 || level > 0x7f)
-        if (!fail(app, ts, frame, kMasterError, 0xc8, {0x54b57c, u32(level)}, 0x54b540))
-            return {};
+        fail(app, kMasterError, 0xc8, {0x54b57c, u32(level)}, 0x54b540);
     kBuses(app, bus).level = level;
     // 0x5030c4's: nothing to do for the bus's level (it gives 0).
     for (int32_t i = 0; i < kVoiceCount; ++i)
-        if (!setBusSend(app, ts, frame - 4, u32(kVoices(app, i).handle), bus, sendOf(app, i, bus)))
-            return {};
+        setBusSend(app, u32(kVoices(app, i).handle), bus, sendOf(app, i, bus));
     return 0;
 }
 
 /* 0x4e9c70's (SNDfxinitbus): bus `bus` (0 only) set to effect type `type` with
  * parameters `first` and `second` (-1 for 127), its master level `level` (0
  * for no effect).  What setBusMaster gave. */
-Result initEffectBus(App* app, ThreadState& ts, u32 esp, int32_t bus, u32 type, int32_t first, int32_t second, int32_t level)
+int32_t initEffectBus(App* app, int32_t bus, u32 type, int32_t first, int32_t second, int32_t level)
 {
-    const u32 frame = esp - 3 * 4;
     if (bus < 0 || bus >= 1)
-        if (!fail(app, ts, frame, kInitBusError, 0x52, {0x54b43c, u32(bus)}, 0x54b42c))
-            return {};
+        fail(app, kInitBusError, 0x52, {0x54b43c, u32(bus)}, 0x54b42c);
     if (first == -1)
         first = 0x7f;
     else if (first < 0 || first > 0x7f)
-        if (!fail(app, ts, frame, kInitBusError, 0x5a, {0x54b468, u32(first)}, 0x5a))
-            return {};
+        fail(app, kInitBusError, 0x5a, {0x54b468, u32(first)}, 0x5a);
     if (second == -1)
         second = 0x7f;
     else if (second < 0 || second > 0x7f)
-        if (!fail(app, ts, frame, kInitBusError, 0x62, {0x54b48c, u32(second)}, 0x54b42c))
-            return {};
+        fail(app, kInitBusError, 0x62, {0x54b48c, u32(second)}, 0x54b42c);
     Bus& b = kBuses(app, bus);
     b.type = int32_t(type);
     b.first = first;
     b.second = second;
-    const Result set = setBusType(app, ts, frame - 4, type);
-    if (!set)
-        return {};
+    const int32_t set = setBusType(app, type);
     if (kInited(app) == 0)
     {
-        if (*set < 0 && !fail(app, ts, frame, kInitBusError, 0x7b, {0x54b4f8}, 0x7b))
-            return {};
+        if (set < 0)
+            fail(app, kInitBusError, 0x7b, {0x54b4f8}, 0x7b);
     }
-    else if (*set < 0 && !fail(app, ts, frame, kInitBusError, 0x74, {0x54b4b0}, u32(*set)))
-        return {};
-    return setBusMaster(app, ts, frame - 4, bus, type == 0 ? 0 : level);
+    else if (set < 0)
+        fail(app, kInitBusError, 0x74, {0x54b4b0}, u32(set));
+    return setBusMaster(app, bus, type == 0 ? 0 : level);
 }
 
 /* 0x500008's (iSNDmixreinit): the mixer's output function and its block's
- * bytes for the card's format (the low byte of `eax`: 8, 2, 4, 1 in that order
+ * bytes for the card's format (the low byte of `formats`: 8, 2, 4, 1 in that order
  * of preference).  0; an error for another. */
-Result setMixerOutput(App* app, ThreadState& ts, u32 esp, u32 eax)
+int32_t setMixerOutput(App* app, u32 formats)
 {
-    const u32 format = eax & 0xff;
+    const u32 format = formats & 0xff;
     struct Output
     {
         u32 function;
@@ -299,8 +274,7 @@ Result setMixerOutput(App* app, ThreadState& ts, u32 esp, u32 eax)
         output = {0x9f6b0c, 0x100};
     else
     {
-        if (!fail(app, ts, esp - 3 * 4, kReinitError, 0xbc, {0x54e1a4}, eax))
-            return {};
+        fail(app, kReinitError, 0xbc, {0x54e1a4}, formats);
         return 0;
     }
     kOutputFunction.set(app, app->getMemory<u32>(output.function));
@@ -309,9 +283,9 @@ Result setMixerOutput(App* app, ThreadState& ts, u32 esp, u32 eax)
 }
 
 /* 0x4ffd84's: the mixer's functions, the MMX set (the only one the port has):
- * its volume functions, resamplers, outputs, clear and emms; the send in 16
- * bits and the accumulator's frames unshifted.  The code's eax: the output
- * function. */
+ * its volume functions, resamplers and outputs; the send in 16
+ * bits and the accumulator's frames unshifted.  The code leaves the output
+ * function in its result. */
 u32 pickMixerFunctions(App* app)
 {
     struct Set
@@ -319,25 +293,24 @@ u32 pickMixerFunctions(App* app)
         u32 at, value;
     };
     static const Set sets[] = {
-        {0x9f6adc, 0x51f580}, {0x9f6ae0, 0x51f680}, {0x9f6ae4, 0x51f750}, {0x9f6ae8, 0x51f850},
-        {0x9f6afc, 0x51fc38}, {0x9f6b00, 0x52002c}, {0x9f6b04, 0x5203a0}, {0x9f6aec, 0x51fc38},
-        {0x9f6af0, 0x52002c}, {0x9f6af4, 0x5203a0}, {0x9f6b08, 0x5207e4}, {0x9f6af8, 0x5207e4},
-        {0x9f6b0c, 0x520830}, {0x9f6b10, 0x520870}, {0x9f6b18, 0x520920}, {0x9f6a5c, 0x5209a0},
-        {0x9f6b24, 0x520a00}, {0x9f6b14, 0x520a10}};
+        {0x9f6adc, u32(Mix::SetupMono8Volume)}, {0x9f6ae0, u32(Mix::SetupStereo8Volume)}, {0x9f6ae4, u32(Mix::SetupMonoVolume)}, {0x9f6ae8, u32(Mix::SetupStereoVolume)},
+        {0x9f6afc, u32(Mix::SetupMono8Resampler)}, {0x9f6b00, u32(Mix::SetupStereo8Resampler)}, {0x9f6b04, u32(Mix::SetupMonoResampler)}, {0x9f6aec, u32(Mix::SetupMono8Resampler)},
+        {0x9f6af0, u32(Mix::SetupStereo8Resampler)}, {0x9f6af4, u32(Mix::SetupMonoResampler)}, {0x9f6b08, u32(Mix::SetupStereoResampler)}, {0x9f6af8, u32(Mix::SetupStereoResampler)},
+        {0x9f6b0c, u32(Mix::OutputMono8)}, {0x9f6b10, u32(Mix::OutputStereo8)}, {0x9f6b18, u32(Mix::OutputStereo16)},
+        {0x9f6b14, u32(Mix::OutputMono16)}};
     kIntegerSend.set(app, 1);
     for (const Set& s : sets)
         store(app, s.at, s.value);
     kFrameShift.set(app, 0);
-    return 0x520920;
+    return u32(Mix::OutputStereo16);
 }
 
 /* 0x4fff18's (iSNDmixinit): the mixer started for the card's format `format`,
- * `ended` what it tells of a channel that ended: its tables, its 3 buffers
+ * a channel that ended is told to freeVoice: its tables, its 3 buffers
  * 8-aligned, its functions, its output; its channels free, its accumulator
  * cleared, the effect's start.  0. */
-Result startMixer(App* app, ThreadState& ts, u32 esp, u32 format, u32 ended)
+int32_t startMixer(App* app, u32 format)
 {
-    const u32 frame = esp - 4 * 4;
     pickPcmFirstSetups(app);
     pickPcmSecondSetups(app);
     pickXaSetups(app);
@@ -348,97 +321,15 @@ Result startMixer(App* app, ThreadState& ts, u32 esp, u32 format, u32 ended)
     for (const Var<u32>& buffer : {kAccumulator, kDecoded, kResampled})
         buffer.set(app, (buffer(app) + 7) & ~7u);
     pickMixerFunctions(app);
-    kChannelEnded.set(app, ended);
-    if (!setMixerOutput(app, ts, frame - 4, format))
-        return {};
+    setMixerOutput(app, format);
     for (int32_t i = 0; i < kChannelCount; ++i)
         kChannels(app, i).playing = 0;
     const u32 accumulator = kAccumulator(app);
-    if (!pointerGame(app, ts, esp - 2 * 4, kClearFunction(app), {u32(kChannelCount) * kChannels.stride, 0, 0, accumulator},
-                  {accumulator, 0x200}))
-        return {};
-    // The effect's start takes no argument; eax and edx are what the clearing left in them: the registers
-    // as they are.
-    if (const u32 start = kFxFunctions(app, 0); start != 0)
-    {
-        ts.sp = esp - 2 * 4;
-        if (!guest::pointerCall(app, ts, start, {}).has_value())
-            return {};
-    }
+    mix::accumulatorCleared(app, accumulator, 0x200);
+    // The effect's start, which takes no argument: the reverb's, once its set-up has set it.
+    if (kFxFunctions(app, 0) != 0)
+        startReverbTail(app);
     return 0;
-}
-
-/* The game's entries: each its thunk -- the game's registers and stack in,
- * the result in eax out -- around what it does. */
-
-nfs::u32 reverbLength(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, u32(reverbLineLength(int32_t(e.eax), app->getMemory<float>(e.esp + 4))), 4);
-}
-
-nfs::u32 reverbInit(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    startReverb(app, int32_t(e.eax));
-    return e.back(ts, args, 0);
-}
-
-nfs::u32 iSNDwinsetfx(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, applyBusEffect(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 setBusFx(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, setBusType(app, ts, e.esp, e.edx));
-}
-
-nfs::u32 busLevelSet(App*, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, 0);
-}
-
-nfs::u32 SNDfxlevel(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, setBusSend(app, ts, e.esp, e.eax, int32_t(e.edx), int32_t(e.ebx)));
-}
-
-nfs::u32 SNDfxinitbus(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args,
-             initEffectBus(app, ts, e.esp, int32_t(e.eax), e.ebx, int32_t(e.ecx), int32_t(e.arg(app, 0)), int32_t(e.edx)),
-             4);
-    return args.eax;
-}
-
-nfs::u32 SNDfxmasterlevel(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, setBusMaster(app, ts, e.esp, int32_t(e.eax), int32_t(e.edx)));
-}
-
-nfs::u32 iSNDmixreinit(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, setMixerOutput(app, ts, e.esp, e.eax));
-}
-
-nfs::u32 mixFunctions(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.back(ts, args, pickMixerFunctions(app));
-}
-
-nfs::u32 iSNDmixinit(App* app, ThreadState& ts, nfs::Args& args)
-{
-    const Entry e(ts, args);
-    return e.finish(ts, args, startMixer(app, ts, e.esp, e.eax, e.edx));
 }
 
 }  // namespace port

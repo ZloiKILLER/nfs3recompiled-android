@@ -11,7 +11,7 @@ namespace nfs
 
 class Renderer;
 
-class Surface : public GenericResource
+class Surface
 {
 public:
     Surface(Renderer* renderer, nfs::u32 bufferIndex);

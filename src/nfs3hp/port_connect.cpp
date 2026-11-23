@@ -1,4 +1,7 @@
+#include "menu_handlers.h"
+#include "menu_records.h"
 #include "native_frontend.h"
+#include "port.h"
 #include <nfs3hp.h>
 
 #include "os_net.h"
@@ -17,9 +20,10 @@
  * this phone at.  The items come from menu_data.cpp, without them nothing here
  * does anything.
  *
- * The game's handler of the screen stays as it is, held against its code by the
- * checks; this runs after it, put in its place as the application is built
- * (port_display.cpp does the same).  A text item draws the string its text field
+ * The game's handler of the screen stays as it is; this runs after it, put in its
+ * place in the menus' handlers (menu::replace, menu_handlers.h) as the application
+ * is built (port_display.cpp does the same), and adds its own for the port's
+ * button and the screen's every pass (menu::add).  A text item draws the string its text field
  * points at, so the two values are written over the placeholders the menu file
  * gave them, which is the room they have. */
 namespace nfs3hp
@@ -33,20 +37,21 @@ namespace
 {
 
 using App = nfs::App;
-using ThreadState = nfs::ThreadState;
 using nfs::u32;
 
 constexpr u32 kPortModern = 9803, kPortOriginal = 1030;
-
-// Addresses of the port's own, for the game to call: past anything it has.
-constexpr u32 kPortClicked = 0xbff000, kScreenFrame = 0xbff010;
 
 constexpr std::size_t kPortRoom = 20, kAddressRoom = 15;
 constexpr Uint64 kAddressEveryMs = 2000;
 
 u32 s_portText, s_addressText;  // where the two values are written
-u32 s_gameFrame;                // the screen's own handler for each pass, if any
+u32 s_gameFrame;                // the screen's own handler for each pass (an ID), if any
 Uint64 s_nextAddress;
+
+// The port's own handlers' IDs, and the game's opening of the screen, which this one runs first.
+menu::ButtonClickId s_portClicked{0};
+menu::ScreenFrameId s_screenFrame{0};
+menu::Fn<menu::Kind::ScreenEnter> s_gameEnter;
 
 void writeText(App* app, u32 to, const char* text, std::size_t room)
 {
@@ -98,85 +103,76 @@ void rememberPort(u32 port)
 #endif
 }
 
-u32 findItem(App* app, u32 menu, const char* codelink)
+/* The screen's item with this codelink (the whole of it), 0 without one. */
+u32 findItem(App* app, u32 screen, const char* codelink)
 {
-    const std::int32_t first = app->getMemory<std::int16_t>(menu + fe::menu::kFirstItem);
+    const std::int32_t first = port::record<menu::Screen>(app, screen).firstItem;
     for (std::int32_t i = 0;; ++i)
     {
-        const u32 item = fe::item::kTable + fe::item::kSize * u32(first + i);
-        if (app->getMemory<u32>(item + fe::item::kType) == 0)
+        const u32 item = menu::kItems + menu::kItemSize * u32(first + i);
+        const menu::Item& it = port::record<menu::Item>(app, item);
+        if (it.type == menu::kEnd)
             return 0;
-        const u32 name = app->getMemory<u32>(item + fe::item::kCodelink);
-        if (name != 0 && std::strcmp(&app->getMemory<char>(name), codelink) == 0)
+        if (it.codelink != 0 && std::strcmp(&app->getMemory<char>(it.codelink), codelink) == 0)
             return item;
     }
 }
 
-/* A button's handler, called as the game's are: it takes its return address's
- * slot off the stack.  2: the key is spent. */
-nfs::u32 portClicked(App* app, ThreadState& ts, nfs::Args& args)
+/* The port button's handler: the port switched.  2: the key is spent. */
+u32 portClicked(App* app, u32)
 {
     const u32 port = networkPort() == kPortModern ? kPortOriginal : kPortModern;
     setNetworkPort(port);
     rememberPort(port);
     showPort(app);
-    args.eax = fe::kDialogHandled;
-    ts.sp += 4;
-    return args.eax;
+    return fe::kDialogHandled;
 }
 
 /* Each pass of the menu loop: the address looked at again now and then, the
  * phone may join a network while the screen is up.  0 stays on the screen. */
-nfs::u32 screenFrame(App* app, ThreadState& ts, nfs::Args& args)
+u32 screenFrame(App* app, u32 menu)
 {
     if (SDL_GetTicks() >= s_nextAddress)
         showAddress(app);
     if (s_gameFrame != 0)
     {
-        // The game's own handler in its place: called with what this one was handed, its return slot
-        // this one's (it takes it off, as this one would).
-        const u32 esp = ts.sp;
-        ts.sp = esp + 4;
-        const std::optional<u32> left = guest::pointerCall(app, ts, s_gameFrame, args);
-        ts.sp = esp + 4;
-        args.eax = left.value_or(0);
-        return args.eax;
+        // The game's own handler, which this one took the place of.  None is known: the connect screen's
+        // row of the handler table (0x555c48) has none for each pass.
+        return menu::onFrame(app, s_gameFrame, menu);
     }
-    args.eax = 0;
-    ts.sp += 4;
-    return args.eax;
+    return 0;
 }
 
-nfs::u32 screenEnter(App* app, ThreadState& ts, nfs::Args& args)
+u32 screenEnter(App* app, u32 screen)
 {
-    const u32 menu = args.eax;
-    frontend::connectOnEnter(app, ts, args);
-    const u32 button = findItem(app, menu, "NET_PORT");
-    const u32 port = findItem(app, menu, "NET_PORT_VALUE");
-    const u32 address = findItem(app, menu, "NET_ADDRESS_VALUE");
-    if (button == 0 || port == 0 || address == 0)
-        return args.eax;
-    app->getMemory<u32>(button + fe::item::kOnClick) = kPortClicked;
-    s_portText = app->getMemory<u32>(port + fe::item::kText);
-    s_addressText = app->getMemory<u32>(address + fe::item::kText);
+    const u32 result = s_gameEnter != nullptr ? s_gameEnter(app, screen) : 0;
+    const u32 button = findItem(app, screen, "NET_PORT");
+    const u32 portValue = findItem(app, screen, "NET_PORT_VALUE");
+    const u32 address = findItem(app, screen, "NET_ADDRESS_VALUE");
+    if (button == 0 || portValue == 0 || address == 0)
+        return result;
+    port::record<menu::ButtonItem>(app, button).onClick = s_portClicked;
+    s_portText = port::record<menu::TextItem>(app, portValue).text;
+    s_addressText = port::record<menu::TextItem>(app, address).text;
     showPort(app);
     showAddress(app);
-    const u32 frame = app->getMemory<u32>(menu + fe::menu::kOnFrame);
-    if (frame != kScreenFrame)
+    menu::Screen& s = port::record<menu::Screen>(app, screen);
+    if (s.onFrame != s_screenFrame)
     {
-        s_gameFrame = frame;
-        app->getMemory<u32>(menu + fe::menu::kOnFrame) = kScreenFrame;
+        s_gameFrame = s.onFrame;
+        s.onFrame = s_screenFrame;
     }
-    return args.eax;
+    return result;
 }
 
 }
 
 void installConnectScreen(App* app)
 {
-    app->replaceMethod(0x4405c0, { "<nfs3hp>port::connect::screenEnter", &screenEnter });
-    app->registerMethod(kPortClicked, { "<nfs3hp>port::connect::portClicked", &portClicked });
-    app->registerMethod(kScreenFrame, { "<nfs3hp>port::connect::screenFrame", &screenFrame });
+    (void)app;
+    s_gameEnter = menu::replace(menu::id::connectEnter, &screenEnter);
+    s_portClicked = menu::add<menu::Kind::ButtonClick>("port::connect::portClicked", &portClicked);
+    s_screenFrame = menu::add<menu::Kind::ScreenFrame>("port::connect::screenFrame", &screenFrame);
 }
 
 }

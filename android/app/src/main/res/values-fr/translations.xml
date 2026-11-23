@@ -62,10 +62,8 @@
  <string name="orientation_auto">Rotation auto — les deux sens paysage</string>
  <string name="orientation_landscape">Fixe — paysage</string>
  <string name="orientation_landscape_reverse">Fixe — paysage inversé</string>
- <string name="fps_30">30 FPS</string>
- <string name="fps_60">60 FPS</string>
  <string name="fps_cap_label">Fréquence d\'images</string>
- <string name="fps_error">Saisissez un nombre entier de 1 à 240</string>
+ <string name="fps_normal">Normale</string>
  <string name="save">Enregistrer</string>
  <string name="settings_saved">Réglages enregistrés</string>
 
@@ -73,6 +71,8 @@
  <string name="touch_preview_hint">Essayez les commandes</string>
  <string name="touch_dim_label">Masquer les boutons automatiquement</string>
  <string name="touch_edge_label">Distance aux bords</string>
+ <string name="touch_notch_safe">Zone sûre de l\'encoche</string>
+ <string name="touch_notch_safe_note">Garde les boutons à l\'écart de l\'encoche de la caméra. Désactivé : ils peuvent aller jusqu\'au bord de l\'écran. Prend effet au prochain lancement du jeu.</string>
  <string name="touch_dim_note">Démarre une fois tous les doigts levés. Les commandes masquées répondent immédiatement.</string>
  <string name="editor_drag_title">Faites glisser les commandes</string>
  <string name="editor_resize_hint">Sélectionnez pour redimensionner</string>
@@ -186,4 +186,6 @@
  <string name="force_feedback_gamepad_note">La manette 1 restitue les effets du jeu tels quels. Leur intensité se règle dans le jeu : Options → Controllers → Force Feedback.</string>
  <string name="editor_snap_grid">Aligner sur la grille</string>
  <string name="fps_unlimited">Illimité</string>
+ <string name="game_running_title">Jeu en cours</string>
+ <string name="game_running_text">Garde la course en vie pendant que le jeu est en arrière-plan.</string>
 </resources>

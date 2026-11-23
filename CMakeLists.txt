@@ -17,10 +17,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # options
 option(NFS_TRACE_MSG "Trace the window's events and the game's timers to the log" OFF)
 option(NFS2_ASSERT_TRAP "Make NFS2_ASSERT a hard trap (debugger break) instead of logging and continuing" OFF)
+option(NFS_MEMORY_CHECK "Watch what moved out of the arena: the settings block reached by address, writes where it and the constants were (a diagnostic build)" OFF)
 
 # add compile definitions based on options
 if(NFS2_ASSERT_TRAP)
     add_compile_definitions(NFS2_ASSERT_TRAP)
+endif()
+if(NFS_MEMORY_CHECK)
+    add_compile_definitions(NFS_MEMORY_CHECK)
 endif()
 
 # Warning policy is per target, not global:
