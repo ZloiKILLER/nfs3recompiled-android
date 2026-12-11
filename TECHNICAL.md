@@ -65,13 +65,30 @@ on-screen controls, their layout editor, the key each one sends),
 **Controls → Gamepads** (which pad is which player, Analog or Digital for each,
 the key each button sends), **Controls → Force Feedback** (where the game's
 effects are felt: off, the phone or the gamepad), **Display** (orientation, frame
-rate cap) and **Advanced** (below).
+rate) and **Advanced** (below).
 
 The orientation is the launcher's as well as the game's: **Auto-rotate** is
 `USER_LANDSCAPE`, both landscape directions as long as the system's rotation
 lock lets apps turn, and the two fixed choices pin one direction each
 (`GamePreferences.screenOrientation`). A DeX window takes the shape the player
 gives it.
+
+The frame rate is one of two modes (`NFS_FPS_CAP`, `src/nfs3hp/port_frames.h`).
+**Normal** is the game as it was: the race runs in ticks of 1/64 s, the cars'
+physics on every second one, and draws a frame after the ticks each pass of its
+loop runs, held to 64 a second by the clock. **Unlimited** draws a frame for
+every refresh of the display: the race's ticks stay exactly as they are, and a
+frame drawn between two of them shows the cars and the cameras between the last
+two ticks' places, put into the game's records for the drawing only and taken
+out again at once, so physics, replays and network races are the same in both
+modes. The picture runs a tick (1/64 s) behind the race for it. On Android 11 and
+later the game asks the display for 64 Hz in Normal and for its fastest refresh
+in Unlimited. A frame rate saved by an older version (30, 60) reads as Normal.
+
+While the game runs, a foreground service in its process (`GameKeepAlive`,
+notification "Game running") tells Android the process is in use, so a race
+left in the background is not ended to free memory: the game cannot save a race
+and pick it up again.
 
 There is one build, the release. **Advanced** on the main menu says whether it
 behaves as a debug build: with debug mode off nothing is written to the log -- the Java
@@ -229,7 +246,11 @@ its own split-screen defaults — bound for split screen's second player while
 Gamepad 2 is digital. The game sees keys steering and steers them its own way,
 easing to full lock and back, in a single race, split screen, a network race
 and a replay alike. The launcher rewrites the set as the game starts whenever a
-pad's setting changed. The two players never share a key: the second pad never
+pad's setting changed, and also when the game has remade the sets itself (a
+changed device list, Reset To Defaults): over two pads its own remake puts the
+second pad's axes under player one's keys, the ones the touch controls send, so
+the touch buttons would work player two's camera
+(`ControlProfile.remadeByGame`). The two players never share a key: the second pad never
 sends one of the first player's, so its D-pad's arrows, which steer player one
 whenever player one drives on keys, stay quiet in a race.
 
@@ -239,7 +260,9 @@ way the game's keyboard steering does, easing to full lock and back, while a
 pad's stick stays analog. In the menus a finger is the game's own pointer: a tap
 clicks where it lands, resting still for a quarter of a second presses and
 drags, and a swipe clicks nothing; no controls stay on screen. The layout
-editor shows the controls exactly where the game puts them.
+editor shows the controls exactly where the game puts them. **Notch safe zone**
+(Controls → Touch, on by default) keeps the buttons clear of the camera cutout;
+off, they can go right up to the edge of the screen.
 
 The phone's back button or gesture is Escape, in the menus and in a race; with
 the on-screen keyboard open it closes the keyboard. A real mouse moves the
@@ -687,16 +710,16 @@ from the phone; the rest keep their defaults.
 
 | Variable | Default | Description |
 |---|---|---|
-| `NFS_FPS_CAP` | `30` | Frame rate the renderer paces presents to. The game's logic is tuned for 30 Hz. |
+| `NFS_FPS_CAP` | `64` | The frame rate mode: `64` Normal, a frame for each of the race's 64 ticks a second, kept by the clock; `0` Unlimited, a frame for every refresh of the display, the race drawn between its ticks (`port_frames`). |
 | `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST` | `1.0`, `0`, `1.0` | Applied to the finished frame in the final blit, so menus and movies are covered as well as a race. Where they start; Advanced Graphics moves them from there. |
 | `NFS_ORIENTATION` | unset | `auto` allows both landscape directions as the rotation lock allows; anything else pins one. Must be set before `SDL_Init`. |
 | `NFS_LOG` | on | `0` (debug mode off, the launcher's Advanced screen) writes nothing to the log: log priority critical, and SDL's direct Android logging held back (`android/app/jni/sdl_quiet.h`). With debug mode off the launcher sets none of the diagnostic variables. |
 | `NFS_NET_PORT` | `9803` | TCP port of network races, as the Modern Patch has it; the connection screen offers the original's `1030`. |
-| `NFS_NET_TRACE` | off | `1` (extra `net_trace`) writes a network race into the log: EA's comm library events and packet sends (`[COMM]`), up to 400 datagrams per socket instead of 16 (`[NET]`), and each new indirect call target once per thread after the IPX transport opens (`[CALL]`). For finding where two machines stop on the way into a race. |
+| `NFS_NET_TRACE` | off | `1` (extra `net_trace`) writes a network race into the log: EA's comm library events and packet sends (`[COMM]`), up to 400 datagrams per socket instead of 16 (`[NET]`). For finding where two machines stop on the way into a race. |
 | `NFS_REPLAY_TRACE` | off | `1` (debug mode, Traces: `replay_trace`) every car at every physics step to `logs/trace-*.bin` (see Comparing builds by a replay). |
 | `NFS_AUTO_REPLAY` | off | `1` (debug mode, launch extra `auto_replay`) no movies, and from the first menu straight into the replay in `replay.rp3`. |
 | `NFS_FUNC_LOG` | off | `1` (debug mode, switch `live_counter`) samples which functions run, to `functions.bin` (see Live functions log). |
-| `NFS_AUDIO_RATE` | unset | The output's own sample rate. The game mixes at 22050 Hz and SDL converts to this; a device opened at any other rate is resampled by Android, off its low-latency path. Unset, the device opens at SDL's default. |
+| `NFS_AUDIO_RATE` | unset | The output's own sample rate. The game mixes at 22050 Hz and SDL converts to this; a device opened at any other rate is resampled by Android, off its low-latency path. Unset, the device opens at SDL's default. Some phones' drivers say one rate and play another (48000 said, 44100 played), which puts every sound off pitch: the device's frames taken are measured against the clock as the port starts and in a race, and two 4-second windows in a row agreeing on a rate more than 2% off set the stream to it (`native_sound.cpp`, `rateCheck`). |
 | `NFS_TOUCH_STEER_LEFT` etc. | unset | Keys the touch overlay sends for steering and the pedals, so that endpoint can report them as axes. |
 | `NFS_GAMEPAD1_SOUTH` etc. | built-in defaults | What a pad button sends, as `NFS_GAMEPAD<n>_<BUTTON>`: an SDL key name (`Space`, `Return`), `axis:steer_left`, `axis:steer_right`, `axis:accelerate`, `axis:brake`, or empty for nothing. `_UI` after it is the same button in the menus. `LEFT_TRIGGER` and `RIGHT_TRIGGER` are the triggers read as buttons, empty by default; the launcher gives them the pedals' keys for a pad set to Digital. |
 

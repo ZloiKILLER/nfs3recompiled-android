@@ -372,6 +372,43 @@ public final class ControlProfile
         return null;
     }
 
+    /** Whether the tables are the game's own remake of them over the port's
+     *  two pads rather than a player's: when the game finds the device list
+     *  changed (or Reset To Defaults is chosen) it rebuilds the sets itself
+     *  (sub_4904f0), and over two pads its split screen comes out with the
+     *  second pad's axes under the one player's keys -- player one's keys,
+     *  which the touch overlay sends -- while player one keeps whatever keys
+     *  the split set had (the keypad, from an earlier remake with no pad).
+     *  The touch buttons then work player two's camera and look-behind.  No
+     *  set of ours, and no player, binds the second pad that way. */
+    static boolean remadeByGame(byte[] config)
+    {
+        if (!isSettingsFile(config))
+            return false;
+        ByteBuffer buffer = ByteBuffer.wrap(config).order(ByteOrder.LITTLE_ENDIAN);
+        int[] second = gamepadTable(1, 1);
+        for (int function = STEER_RIGHT; function <= BRAKE; ++function)
+            if (buffer.getInt(TABLES[2] + 4 * function) != second[function])
+                return false;
+        for (int function = HANDBRAKE; function < FUNCTIONS; ++function)
+            if (buffer.getInt(TABLES[2] + 4 * function) != playerKey(0, function).record())
+                return false;
+        return true;
+    }
+
+    static boolean remadeByGame(File dataRoot)
+    {
+        try
+        {
+            File file = settingsFile(dataRoot);
+            return file != null && remadeByGame(Files.readAllBytes(file.toPath()));
+        }
+        catch (IOException unreadable)
+        {
+            return false;
+        }
+    }
+
     static boolean isSettingsFile(byte[] config)
     {
         return config.length == FILE_SIZE
@@ -483,12 +520,16 @@ public final class ControlProfile
     {
         Key[] touchDriving = touchDriving(preferences);
         Installed installed = installed(dataRoot, touchDriving);
-        if (installed == null || installed.kind == Kind.KEYBOARD)
+        // The game's own remake of the sets is not the player's: ours goes back (remadeByGame).
+        boolean remade = installed == null && remadeByGame(dataRoot);
+        if (!remade && (installed == null || installed.kind == Kind.KEYBOARD))
             return installed == null ? null : installed.kind;
         Kind wanted = wantedKind(preferences, padForPlayerOne);
         boolean secondDigital = GamepadButtons.digital(preferences, 1);
-        if (installed.kind == wanted && installed.secondDigital == secondDigital)
+        if (!remade && installed.kind == wanted && installed.secondDigital == secondDigital)
             return wanted;
+        if (remade)
+            AppLog.i("ControlProfile", "the game had remade the control sets itself; the port's set goes back");
         try
         {
             writeToGame(dataRoot, wanted, touchDriving, secondDigital);
@@ -496,7 +537,7 @@ public final class ControlProfile
         catch (IOException couldNotWrite)
         {
             AppLog.w("ControlProfile", "Could not set the controls up for this race", couldNotWrite);
-            return installed.kind;
+            return installed == null ? null : installed.kind;
         }
         return wanted;
     }

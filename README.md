@@ -11,8 +11,8 @@ was rewritten from there into the port's own code. What it asked of Windows
 and DirectX is answered on SDL3 and OpenGL ES, and its 3dfx driver is
 rewritten to draw with OpenGL ES itself. This
 project makes it a phone game: a launcher, touch controls, two
-gamepads with split screen, vibration, widescreen races and
-full-colour textures.
+gamepads with split screen, vibration, widescreen races at up to the
+display's full refresh rate, and full-colour textures.
 
 Network races work: phone with phone over Wi-Fi (IPX or TCP/IP), and phone
 with a PC original game over TCP/IP in both directions (host and client).
