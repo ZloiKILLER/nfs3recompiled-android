@@ -3,7 +3,7 @@
 Need for Speed III: Hot Pursuit, the 1998 PC game, running natively on Android
 phones.
 
-It is not an emulator. The game is C++ that runs on the phone's own processor,
+Not a recompile anymore. The game is C++ that runs on the phone's own processor,
 with no x86 emulated: it started as a static recompilation of the original
 Windows executable
 ([motor-dev/nfs-recompiled](https://github.com/motor-dev/nfs-recompiled)) and
