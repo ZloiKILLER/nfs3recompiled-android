@@ -114,14 +114,14 @@ class SplashActivity : ComponentActivity() {
     private fun checkDataAndProceed() {
         try {
             val root = dataRoot()
-            DataImporter.copyBundledAssets(this, root)
+            DataImporter.removeLeftovers(root)
             if (DataImporter.isUserDataPresent(root)) {
                 DataImporter.copyMissingRender(this, root)
                 startLauncher()
                 return
             }
         } catch (e: IOException) {
-            AppLog.e(TAG, "Failed to copy bundled game files", e)
+            AppLog.e(TAG, "Failed to prepare the game data", e)
             status = getString(R.string.import_failed, e.message)
             return
         }

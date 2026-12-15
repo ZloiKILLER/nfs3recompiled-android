@@ -2028,11 +2028,10 @@ void gameRun(App* app, u32 argc, u32 argv)
         quickRaceSet(app, true);
     // A debugging start (kStartFlags + 1, bit 2) unmasked the x87's exceptions with _control87: the port's
     // arithmetic raises none, so there is nothing to unmask.
-    const u32 opened = frontend::appfiles::installFileRead(app);
+    // The install's paths, and no disc looked for (0x4b6320): the port's install is the data's root
+    // and there is no game disc.
+    frontend::appfiles::installPathsSet(app);
     put(app, kErrorWhere, 0);
-    if (opened == 0)
-        frontend::appwindow::fatalMessage(app, 0u);
-    frontend::appfiles::discCheck(app);
     frontend::gamesession::gameStart(app);
     if (byte(app, kStartFlags) & 0x20)
     {

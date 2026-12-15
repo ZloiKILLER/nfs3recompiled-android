@@ -129,15 +129,6 @@ struct FullPath
 };
 FullPath fullPath(const char* name);
 
-/* The drives the port has: C: a disk, D: the disc. */
-enum class Drive
-{
-    none,
-    disk,
-    disc,
-};
-Drive drive(char letter);
-
 /* The drives' list as the port gives it -- their letters, "CD", one string -- and their bits
  * (1 << n for drive n, 0 A:) as it gives them, 0x6. */
 constexpr const char* kDriveList = "CD";

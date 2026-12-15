@@ -2648,7 +2648,7 @@ int main(int argc, char* argv[])
      * (SDL synthesizes it), so getExeDirectory()'s fallback would resolve to
      * the process cwd, not the app's data.  SDL_GetAndroidExternalStoragePath()
      * is Context.getExternalFilesDir() -- app-private but world-readable, which
-     * is where the first-run import screen (M3) copies fedata/gamedata/drivers
+     * is where the first-run import screen copies fedata/ and gamedata/
      * into.  There is no separate "CD" location on Android: both point here. */
     NFS2_USE(argc);
     NFS2_USE(argv);

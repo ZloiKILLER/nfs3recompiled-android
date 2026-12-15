@@ -144,8 +144,8 @@ public final class DataSetManager
         if (!DataImporter.isUserDataPresent(selected))
             throw new IOException(context.getString(R.string.error_data_set_incomplete));
         DataImporter.copyMissingRender(context, selected);
-        // Older stored sets predate per-set install.win; give each its own fallback.
-        DataImporter.copyMissingInstallWin(context, selected);
+        // Older stored sets hold files the game no longer takes; the set's folder must empty.
+        DataImporter.removeLeftovers(selected);
 
         File parked = null;
         if (!oldId.isEmpty() && DataImporter.isUserDataPresent(root))

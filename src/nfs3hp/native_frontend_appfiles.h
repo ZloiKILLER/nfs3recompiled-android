@@ -54,8 +54,8 @@ u32 npsDevelopMode(App* app);
 u32 npsDllPath(App* app, u32 type);
 // The game's 0x4a59c0: an NPS DLL of a type loaded once; a message box if it cannot be.
 u32 npsEnsureDll(App* app, u32 type);
-// The game's 0x4a6e10: install.win read: its lines into the table at 0x7a2634.
-u32 installFileRead(App* app);
+// The game's 0x4a6e10: the install's paths and language into the table at 0x7a2634, given by the port.
+void installPathsSet(App* app);
 // The game's 0x4f0330: findfirst: the first file, not a folder, a pattern finds, its path at 0x9f0ac9.
 u32 findFirstFile(App* app, u32 pattern);
 // The text's whole state (the game's 0x2e words at 0x5671f4), kept in host memory.
@@ -86,19 +86,10 @@ u32 windowCheckField(App* app,
                        u32 window, u32 value, u32 name, u32 least, u32 most, u32 wanted);
 // The game's 0x4f4a80: a window's description checked, field by field: 1 when all are in their limits.
 u32 windowCheck(App* app, u32 window);
-// The game's 0x4f9390: the current directory joined to a file's name in `path`, as in a buffer of the size
-// given: 0 if it will not fit.
-u32 pathInDirectory(App* app, std::string& path, u32 fileName, u32 size);
 // The game's 0x4fb710: a shift key's lock light set to what is asked, by pressing it: 0 caps, 1 num, 2 scroll.
 u32 lockKeySet(App* app, u32 lock, u32 wanted);
 // The game's 0x4a5080: the game's command line, last word first.
 u32 commandLineRead(App* app, u32 count, u32 words);
-// The game's 0x4b6320: the game's disc looked for, a box and the end if it is run from one or there is none.
-u32 discCheck(App* app);
-// The game's 0x4f9410: whether a drive, 0 for A:, is a CD.
-u32 driveIsCd(App* app, u32 drive);
-// The game's 0x4f93f0: a path's drive, 0 for A:, or -1.
-u32 driveNumberOfPath(App* app, const char* path);
 // The game's 0x4f0cb0: a queue's search: whether a request has this id.
 u32 asyncRequestHasId(App* app, u32 request, u32 id);
 // The game's 0x4f0cc0: nothing found.

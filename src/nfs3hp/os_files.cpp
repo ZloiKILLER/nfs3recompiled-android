@@ -305,19 +305,6 @@ FullPath fullPath(const char* name)
     return FullPath{std::string(kRoot) + name, nfs::u32(sizeof kRoot - 1)};
 }
 
-Drive drive(char letter)
-{
-    switch (letter)
-    {
-    case 'C':
-        return Drive::disk;
-    case 'D':
-        return Drive::disc;
-    default:
-        return Drive::none;
-    }
-}
-
 }  // namespace files
 }  // namespace os
 }  // namespace nfs3hp

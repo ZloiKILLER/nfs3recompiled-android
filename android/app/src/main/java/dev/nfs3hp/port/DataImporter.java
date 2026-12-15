@@ -32,31 +32,19 @@ import java.util.zip.ZipInputStream;
 /**
  * Copies the game's data into the app's private external storage
  * (getExternalFilesDir(null), which is what SDL_GetAndroidExternalStoragePath()
- * returns and what nfs3hp_main.cpp points nfs::File's data/CD directories at).
+ * returns and what nfs3hp_main.cpp points nfs::File's data directory at).
  *
- * Two independent things need to land there before the game can start, and
- * this class checks/copies each separately:
- *
- *  - The user's own CD data (fedata/, gamedata/, optionally drivers/ -- around
- *    430 MB): picked once via the Storage Access Framework and copied from
- *    whatever DocumentsProvider backs the chosen folder.
- *
- *  - install.win, bundled as an APK asset (see tools/make_install_win.py)
- *    and used only when the imported data does not supply its own file: the
- *    game reads it before anything else and reports "files are corrupted"
- *    without it.  The original's executable and DLLs are not needed: the
- *    port is their code, and the game never opens them as files.
+ * The game needs the disc's fedata/ and gamedata/ and nothing else (around
+ * 430 MB): picked once -- a folder, a ZIP or a disc image -- and copied.  The
+ * install's paths and language, which the original read from install.win, the
+ * port gives itself (installPathsSet), and it looks for no game disc.
  */
 final class DataImporter
 {
     private DataImporter() {}
 
-    /** Subfolders copied from the user-picked tree, in the order checked/copied. */
-    private static final String[] USER_DATA_DIRS = { "fedata", "gamedata", "drivers" };
-    /** drivers/ is not read by the game on Android (no software renderer, no Glide
-     * driver DLLs to pick between); it is optional purely to mirror the desktop
-     * working copy. Everything else is required. */
-    private static final boolean[] USER_DATA_REQUIRED = { true, true, false };
+    /** The folders copied from the picked data, in the order checked/copied: all the game takes. */
+    private static final String[] USER_DATA_DIRS = { "fedata", "gamedata" };
 
     /** One representative file per required subfolder: enough to tell "imported"
      * from "not imported" without walking the whole 430 MB tree on every launch.
@@ -68,14 +56,16 @@ final class DataImporter
         "gamedata/tracks/trk000/sky.fsh",
     };
 
-    private static final String INSTALL_WIN = "install.win";
-    private static final String[] BUNDLED_ASSET_FILES = { INSTALL_WIN };
-    private static final String[] USER_DATA_ENTRIES = { "fedata", "gamedata", "drivers", INSTALL_WIN };
-    private static final String ASSET_DIR = "gamefiles";
     /** Retail render resources bundled to complete otherwise partial imports. */
-    private static final String RENDER_ASSET_DIR = ASSET_DIR + "/render/pc";
+    private static final String RENDER_ASSET_DIR = "gamefiles/render/pc";
     private static final String USER_DATA_COMPLETE = ".user-data-complete";
-    private static final String BUNDLED_ASSETS_COMPLETE = ".bundled-assets-complete";
+    /** What older versions put next to the data and the game no longer takes:
+     *  the original's executable and DLLs (the disc check found the first),
+     *  the path table, its completion mark, and the Glide drivers' folder. */
+    private static final String[] LEFTOVERS = {
+        "nfs3.exe", "eacsnd.dll", "voodoo2a.dll", "softtria.dll", "install.win",
+        ".bundled-assets-complete", "drivers",
+    };
 
     static boolean isUserDataPresent(File root)
     {
@@ -117,45 +107,13 @@ final class DataImporter
         return at.isFile();
     }
 
-    static boolean areBundledFilesPresent(File root)
+    /** Deletes what older versions left in a data set's folder (LEFTOVERS): a
+     *  set is moved by its fedata/ and gamedata/ alone, and a folder emptied of
+     *  them is removed. */
+    static void removeLeftovers(File root) throws IOException
     {
-        if (!new File(root, BUNDLED_ASSETS_COMPLETE).isFile())
-            return false;
-        for (String name : BUNDLED_ASSET_FILES)
-        {
-            if (!holdsFile(root, name))
-                return false;
-        }
-        return true;
-    }
-
-    /** Copies the bundled install.win.  Fast enough to run unconditionally on
-     * the UI thread at every launch (it no-ops once the file exists -- see
-     * areBundledFilesPresent()). */
-    static void copyBundledAssets(Context context, File root) throws IOException
-    {
-        if (areBundledFilesPresent(root))
-            return;
-
-        removeCompletionMarker(root, BUNDLED_ASSETS_COMPLETE);
-        copyMissingInstallWin(context, root);
-        writeCompletionMarker(root, BUNDLED_ASSETS_COMPLETE);
-    }
-
-    /** The path table belongs to the data set; never overwrite an existing one. */
-    static void copyMissingInstallWin(Context context, File root) throws IOException
-    {
-        File dst = childIgnoringCase(root, INSTALL_WIN);
-        if (dst.exists())
-        {
-            if (!dst.isFile())
-                throw new IOException("Install path table is not a file: " + dst);
-            return;
-        }
-        try (InputStream in = context.getAssets().open(ASSET_DIR + "/" + INSTALL_WIN))
-        {
-            copyFileAtomically(in, new File(root, INSTALL_WIN + ".part"), dst, null);
-        }
+        for (String name : LEFTOVERS)
+            deleteRecursively(childIgnoringCase(root, name));
     }
 
     interface ProgressListener
@@ -174,8 +132,8 @@ final class DataImporter
         }
     }
 
-    /** Recursively copies fedata/, gamedata/ and (if present) drivers/ out of the
-     * SAF tree the user picked.  Runs entirely on the calling thread -- callers
+    /** Recursively copies fedata/ and gamedata/ out of the SAF tree the user
+     * picked.  Runs entirely on the calling thread -- callers
      * are expected to invoke this from a background thread. */
     static void importFromTree(Context context, Uri treeUri, File destRoot, ProgressListener listener)
         throws IOException
@@ -201,33 +159,13 @@ final class DataImporter
             String name = USER_DATA_DIRS[i];
             DocumentFile src = findChildCaseInsensitive(pickedRoot, name);
             if (src == null || !src.isDirectory())
-            {
-                if (USER_DATA_REQUIRED[i])
-                {
-                    throw new IOException(
-                        strings.getString(R.string.importer_missing_subfolder, name));
-                }
-                continue;
-            }
+                throw new IOException(strings.getString(R.string.importer_missing_subfolder, name));
             sources[i] = src;
             long size = treeSize(resolver, treeUri, src.getUri());
             total = size < 0 || total < 0 ? -1 : total + size;
         }
         for (int i = 0; i < USER_DATA_DIRS.length; ++i)
-            if (sources[i] != null)
-                copyTree(resolver, sources[i], new File(destRoot, USER_DATA_DIRS[i]), listener, bytesCopied, total);
-        DocumentFile install = findChildCaseInsensitive(pickedRoot, INSTALL_WIN);
-        if (install != null && install.isFile())
-        {
-            try (InputStream in = resolver.openInputStream(install.getUri()))
-            {
-                if (in == null)
-                    throw new IOException("Could not open: " + INSTALL_WIN);
-                copyFileAtomically(in, new File(destRoot, INSTALL_WIN + ".part"),
-                    new File(destRoot, INSTALL_WIN), null);
-            }
-        }
-        copyMissingInstallWin(context, destRoot);
+            copyTree(resolver, sources[i], new File(destRoot, USER_DATA_DIRS[i]), listener, bytesCopied, total);
         copyMissingRender(context, destRoot);
         writeImportDefaults(destRoot);
         writeCompletionMarker(destRoot, USER_DATA_COMPLETE);
@@ -363,7 +301,7 @@ final class DataImporter
         }
     }
 
-    /** Imports fedata/, gamedata/ and optional drivers/ from a ZIP. The archive
+    /** Imports fedata/ and gamedata/ from a ZIP. The archive
      * may contain those folders directly or beneath one wrapping directory. */
     static void importFromZip(Context context, Uri zipUri, File destRoot, ProgressListener listener)
         throws IOException
@@ -417,7 +355,6 @@ final class DataImporter
             }
         }
 
-        copyMissingInstallWin(context, destRoot);
         copyMissingRender(context, destRoot);
         writeImportDefaults(destRoot);
         writeCompletionMarker(destRoot, USER_DATA_COMPLETE);
@@ -428,7 +365,7 @@ final class DataImporter
         }
     }
 
-    /** Imports fedata/, gamedata/ and optional drivers/ straight out of a CD
+    /** Imports fedata/ and gamedata/ straight out of a CD
      *  image -- an .iso, or the .bin (.img) of a BIN/CUE pair -- read in place
      *  (DiscImage), the folders found at the disc's root as on the retail disc.
      *  Picking the CUE sheet itself says to pick its BIN: the sheet only names
@@ -461,25 +398,19 @@ final class DataImporter
                     throwIfInterrupted();
                     DiscImage.Entry src = disc.find(disc.root(), USER_DATA_DIRS[i]);
                     if (src == null || !src.directory)
-                    {
-                        if (USER_DATA_REQUIRED[i])
-                            throw new IOException(strings.getString(R.string.importer_image_missing_files));
-                        continue;
-                    }
+                        throw new IOException(strings.getString(R.string.importer_image_missing_files));
                     sources[i] = src;
                     total += discTreeSize(disc, src);
                 }
                 long[] bytesCopied = { 0 };
                 for (int i = 0; i < USER_DATA_DIRS.length; ++i)
-                    if (sources[i] != null)
-                        copyDiscTree(disc, sources[i], new File(destRoot, USER_DATA_DIRS[i]), listener, bytesCopied, total);
+                    copyDiscTree(disc, sources[i], new File(destRoot, USER_DATA_DIRS[i]), listener, bytesCopied, total);
             }
         }
         catch (DiscImage.TruncatedException e)
         {
             throw new IOException(strings.getString(R.string.importer_image_truncated), e);
         }
-        copyMissingInstallWin(context, destRoot);
         copyMissingRender(context, destRoot);
         writeImportDefaults(destRoot);
         writeCompletionMarker(destRoot, USER_DATA_COMPLETE);
@@ -537,19 +468,14 @@ final class DataImporter
             throw new IOException("Could not create directory: " + destRoot);
 
         List<String> moved = new ArrayList<>();
-        File previousInstall = childIgnoringCase(destRoot, INSTALL_WIN);
-        byte[] previousInstallBytes = previousInstall.isFile()
-            ? Files.readAllBytes(previousInstall.toPath()) : null;
         try
         {
-            for (String name : USER_DATA_ENTRIES)
+            for (String name : USER_DATA_DIRS)
             {
                 File source = childIgnoringCase(sourceRoot, name);
                 if (!source.exists())
                     continue;
                 File destination = new File(destRoot, name);
-                if (INSTALL_WIN.equals(name) && previousInstallBytes != null)
-                    Files.delete(previousInstall.toPath());
                 if (destination.exists())
                     throw new IOException("Data-set destination already exists: " + destination);
                 Files.move(source.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
@@ -579,18 +505,13 @@ final class DataImporter
                     // refuse to launch if rollback could not restore a marker.
                 }
             }
-            if (previousInstallBytes != null)
-            {
-                try { Files.write(previousInstall.toPath(), previousInstallBytes); }
-                catch (IOException restoreError) { e.addSuppressed(restoreError); }
-            }
             throw e;
         }
     }
 
     static void deleteUserData(File root) throws IOException
     {
-        for (String name : USER_DATA_ENTRIES)
+        for (String name : USER_DATA_DIRS)
             deleteRecursively(childIgnoringCase(root, name));
         File marker = new File(root, USER_DATA_COMPLETE);
         if (marker.exists() && !marker.delete())
@@ -647,8 +568,7 @@ final class DataImporter
                 break;
         }
         if (dataIndex < 0)
-            return !parts.isEmpty() && INSTALL_WIN.equalsIgnoreCase(parts.get(parts.size() - 1))
-                ? INSTALL_WIN : null;
+            return null;
 
         StringBuilder relative = new StringBuilder(dataDir);
         for (int i = dataIndex + 1; i < parts.size(); ++i)

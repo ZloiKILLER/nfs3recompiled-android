@@ -22,9 +22,9 @@ import org.libsdl.app.SDLSurface;
  * overriding here.
  *
  * Only ever started by LauncherActivity, once DataImporter confirms the game
- * data and install.win are both present under
- * getExternalFilesDir(null) -- see src/nfs3hp/nfs3hp_main.cpp, which reads
- * SDL_GetAndroidExternalStoragePath() for both the data and "CD" directory.
+ * data (fedata/ and gamedata/) is present under getExternalFilesDir(null) --
+ * see src/nfs3hp/nfs3hp_main.cpp, which reads SDL_GetAndroidExternalStoragePath()
+ * for the data directory.
  *
  * Diagnostics: Android does not pass adb-shell environment variables down to
  * an app process, but Java and the native code it loads share one process

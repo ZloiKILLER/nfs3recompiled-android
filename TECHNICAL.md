@@ -23,11 +23,11 @@ a CD image works. Copy both folders somewhere writable and clear the read-only
 attribute, or the game cannot write its settings and saves. That folder is what
 you import in the launcher.
 
-`install.win`, the table of data paths the game reads before anything else,
-comes from the installer rather than the disc. The APK carries a copy at
-`android/app/src/main/assets/gamefiles/install.win`, and the launcher puts it
-next to the imported data. `tools/make_install_win.py` regenerates it and
-documents the format, reverse-engineered from the executable.
+Nothing else is needed. The original read its data paths from `install.win`,
+which its installer wrote, and refused to start without the disc in the drive.
+The port gives the paths itself (`installPathsSet`, the game's 0x4a6e10: the
+40-line table at 0x7a2634, the language the first of the six whose
+`gamedata/audio/speech/` folder the data has) and looks for no disc.
 
 ## Playing on a phone
 

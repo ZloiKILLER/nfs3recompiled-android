@@ -45,6 +45,8 @@
 #include <type_traits>
 #include <utility>
 #include <cstddef>
+#include <cstdio>
+#include <vector>
 
 /* What sat among the C runtime in the rough map, decompiled, most of it the game's
  * and EA's own libraries:
@@ -577,7 +579,7 @@ u32 frontend::appfiles::carDataRead(App* app, u32 record, u32 text, u32 length, 
 }
 
 /* ---------------------------------------------------------------------------
- * Windows' side of things: the exception's name, NPS's DLLs, the install file, the disc
+ * Windows' side of things: the exception's name, NPS's DLLs, the install's paths
  * ------------------------------------------------------------------------- */
 
 namespace
@@ -601,22 +603,6 @@ void appendText(Arena& arena, u32 to, const char* added, u32 count)
             break;
     }
     arena.setByte(at, 0);
-}
-
-/* A line of text cut at the first of this character. */
-void cutAt(char* line, char cut)
-{
-    for (char* at = line;; ++at)
-    {
-        const char c = *at;
-        if (c == cut)
-        {
-            *at = 0;
-            return;
-        }
-        if (c == 0)
-            return;
-    }
 }
 
 }
@@ -676,46 +662,90 @@ u32 frontend::appfiles::npsEnsureDll(App* app, u32 type)
     return 0;
 }
 
-/* 0x4a6e10: install.win read: its lines into the table at 0x7a2634, and the first of them taken
- * for one of the six languages. */
-u32 frontend::appfiles::installFileRead(App* app)
+namespace
+{
+
+/* The game's language: the first of its six (English first) whose speech folder,
+ * gamedata\audio\speech\<language>\, the imported data has -- a disc carries the texts of all six
+ * but the speech of its own edition only.  English when there is none. */
+u32 speechLanguage(nfs::App* app)
 {
     Arena arena(app);
-    constexpr u32 kLines = 0x7a2634, kLinesBytes = 0x1400, kLineLength = 0x7f, kLineStride = 7;
-    constexpr u32 kFileName = 0x53dc40, kReadMode = 0x53dc3c;
-    constexpr u32 kLanguageNames = 0x55fd24, kLanguage = 0x7a3a50, kLanguageCount = 6;
-    // The line fgets reads into, kept from line to line: the fgets at the end of the file reads
-    // nothing and leaves the last line there, which goes in once more.
-    char line[0x80] = {};
+    constexpr u32 kLanguageNames = 0x55fd24, kLanguageCount = 6;
+    std::vector<std::string> folders;
+    os::files::Found found;
+    if (const auto search = os::files::findFirst(app, "gamedata\\audio\\speech\\*", found))
+    {
+        do
+        {
+            if (found.directory)
+                folders.push_back(found.name);
+        } while (os::files::findNext(app, *search, found));
+        os::files::findClose(*search);
+    }
+    for (u32 language = 0; language < kLanguageCount; ++language)
+    {
+        const char* name = arena::text(app, arena.dword(kLanguageNames + 4 * language));
+        for (const std::string& folder : folders)
+            if (SDL_strcasecmp(folder.c_str(), name) == 0)
+                return language;
+    }
+    return 0;
+}
+
+}
+
+/* 0x4a6e10: the install's paths, the table at 0x7a2634 its 40 lines of 128 bytes, and its
+ * language.  The original read them from install.win, which its installer wrote; the port has
+ * the one install there is -- fedata\ and gamedata\ in the data's root -- and gives them itself.
+ * Line 0 is the language; the others the folders the game puts a file's name after, as found by
+ * watching every file the game opens.  A line the game never takes holds its own marker,
+ * SLOTnn\, so a use of it shows in the log as a file not found in that folder.  The original's
+ * reader stored its last line once more, as line 40 just past the table (fgets at the file's
+ * end left it in place): so does this. */
+void frontend::appfiles::installPathsSet(App* app)
+{
+    Arena arena(app);
+    constexpr u32 kLines = 0x7a2634, kLinesBytes = 0x1400, kLineStride = 7, kLineCount = 40;
+    constexpr u32 kLanguageNames = 0x55fd24, kLanguage = 0x7a3a50;
+    const u32 language = speechLanguage(app);
+    const std::string languageName = arena::text(app, arena.dword(kLanguageNames + 4 * language));
+    const auto line = [&](u32 slot) -> std::string {
+        switch (slot)
+        {
+        case 0: return languageName;
+        case 2: return ".\\";
+        case 3: return "gamedata\\tracks\\";
+        case 5: return "gamedata\\carmodel\\";
+        case 6: return "gamedata\\render\\pc\\";
+        case 7: return "gamedata\\dashhud\\";
+        case 8: return "gamedata\\audio\\pc\\";
+        case 9: return "gamedata\\audio\\sfx\\";
+        case 10: return "gamedata\\audio\\speech\\" + languageName + "\\";
+        case 15: return "fedata\\art\\";
+        case 16: return "fedata\\text\\";
+        case 17: return "fedata\\text\\";
+        case 18: return "fedata\\save\\";
+        case 19: return "fedata\\stats\\";
+        case 20: return "fedata\\config\\";
+        case 21: return "fedata\\stats\\carspecs\\";
+        case 22: return "fedata\\art\\slides\\";
+        case 23: return "fedata\\art\\track\\";
+        case 24: return "fedata\\art\\showcase\\";
+        case 25: return "fedata\\movies\\";
+        default:
+        {
+            char marker[16];
+            std::snprintf(marker, sizeof marker, "SLOT%02u\\", unsigned(slot));
+            return marker;
+        }
+        }
+    };
     crt::memset(arena.app(), kLines, 0, kLinesBytes);
-    const u32 file = crt::fopen(arena.app(), kFileName, kReadMode);
-    if (file == 0)
-        return 0;
-    u32 count = 0;
-    while (crt::feof(app, file) == 0)
-    {
-        crt::host::fgets(app, line, kLineLength, file);
-        cutAt(line, '\n');
-        cutAt(line, '\r');
-        if (line[0] == 0)
-            continue;
-        arena::putText(app, kLines + (count << kLineStride), line);
-        ++count;
-    }
-    crt::fclose(arena.app(), file);
-    u32 language = 0;
-    for (; language < kLanguageCount; ++language)
-    {
-        const u32 name = arena.dword(kLanguageNames + 4 * language);
-        if (crt::strncmp(arena.app(), name, kLines, arena.length(name)) == 0)
-            break;
-    }
-    if (language == kLanguageCount)
-    {
-        appwindow::fatalMessage(app, 0);
-    }
+    for (u32 slot = 0; slot < kLineCount; ++slot)
+        arena::putText(app, kLines + (slot << kLineStride), line(slot).c_str());
+    arena::putText(app, kLines + (kLineCount << kLineStride), line(kLineCount - 1).c_str());
     arena.setDword(kLanguage, language);
-    return 1;
 }
 
 /* 0x4f0330: findfirst: the first file, not a folder, a pattern finds, its path at 0x9f0ac9.  The
@@ -861,19 +891,6 @@ u32 frontend::appfiles::windowCheck(App* app, u32 window)
     all &= check(arena.dword(window + 0x10), 0x54d0b0, 0, kLargest, 0);
     all &= check(arena.dword(window + 0x18), 0x54d0b8, 0, kLargest, 0);
     return all;
-}
-
-/* 0x4f9390: the current directory joined to a file's name in a buffer of the size given -- here
- * `path` -- 0 if it will not fit (the directory alone in it then). */
-u32 frontend::appfiles::pathInDirectory(App* app, std::string& path, u32 fileName, u32 size)
-{
-    Arena arena(app);
-    ea::host::currentDirectory(app, path);
-    const u32 room = size - arena.length(fileName) - 1;
-    if (u32(path.size()) > room)
-        return 0;
-    path += arena::text(app, fileName);
-    return 1;
 }
 
 namespace
@@ -1062,65 +1079,6 @@ u32 frontend::appfiles::commandLineRead(App* app, u32 count, u32 words)
         return 0;
     }
     return 1;
-}
-
-/* 0x4b6320: the game's disc looked for, a box and the end if it is run from one or there is none. */
-u32 frontend::appfiles::discCheck(App* app)
-{
-    Arena arena(app);
-    constexpr u32 kInstallName = 0x53fe30, kTitle = 0x53fe3c, kLanguage = 0x7a3a50;
-    // The disc check's path pattern (nfs3.exe 0x4b5688) and its two sets of texts, a language's each
-    // (arena addresses of the texts; nfs3.exe 0x4b5694, 0x4b56ac).
-    static constexpr char kPathPattern[11] = { 'C', ':', 'N', 'F', 'S', '3', '.', 'E', 'X', 'E', 0 };
-    static constexpr u32 kRunFromDiscTexts[6] = { 0x53f95c, 0x53f9a4, 0x53f9fc, 0x53fa54, 0x53faa0, 0x53faec };
-    static constexpr u32 kNoDiscTexts[6] = { 0x53fb38, 0x53fb84, 0x53fbdc, 0x53fc38, 0x53fc90, 0x53fce8 };
-    constexpr u32 kDrives = 0x1a;
-    // A box and the end of the game.  The texts, a language's each, as
-    // the code copies the six of them to its frame first: the language is one of the six
-    // (installFileRead ends the game with any other).
-    const auto refuse = [&](const u32* texts) -> u32 {
-        const u32 text = texts[arena.dword(kLanguage)];
-        os::messageBox(arena::text(app, text), arena::text(app, kTitle), os::Box::plain);
-        crt::exit(arena.app(), 0);
-    };
-    char pattern[11];
-    std::memcpy(pattern, kPathPattern, sizeof pattern);
-    // The game's own path: the current directory and the install file's name.
-    std::string ownPath;
-    pathInDirectory(app, ownPath, kInstallName, 0x100);
-    const u32 ownDrive = driveNumberOfPath(app, ownPath.c_str());
-    const u32 ownIsCd = driveIsCd(app, ownDrive);
-    if (ownIsCd != 0)
-        refuse(kRunFromDiscTexts);
-    // The game's code hands it what came back before in eax, which it does not read.
-    if (const u32 remote = gamesession::installIsRemote(app); remote != 0)
-        return remote;
-    for (u32 drive = 0; drive < kDrives; ++drive)
-    {
-        if (driveIsCd(app, drive) == 0)
-            continue;
-        pattern[0] = char(std::uint8_t('A' + drive));
-        if (const u32 found = host::findFirstFile(app, pattern); found != 0)
-            return found;
-    }
-    return refuse(kNoDiscTexts);
-}
-
-/* 0x4f9410: whether a drive, 0 for A:, is a CD. */
-u32 frontend::appfiles::driveIsCd(App* app, u32 drive)
-{
-    Arena arena(app);
-    constexpr u32 kRootA = 0x54d930;  // "A:\\", its letter made the drive's
-    const char letter = char(std::uint8_t(arena.byte(kRootA) + drive));
-    return os::files::drive(letter) == os::files::Drive::disc ? 1 : 0;
-}
-
-/* 0x4f93f0: a path's drive, 0 for A:, or -1. */
-u32 frontend::appfiles::driveNumberOfPath(App* app, const char* path)
-{
-    if (path[1] != ':')
-        return 0xffffffffu;
-    return crt::toupper(app, std::uint8_t(path[0])) - 'A';
 }
 
 /* ---------------------------------------------------------------------------
