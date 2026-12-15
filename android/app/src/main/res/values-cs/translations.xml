@@ -33,6 +33,12 @@
  <string name="display_settings">Obraz</string>
  <string name="back_to_launcher">Zpět</string>
  <string name="switch_data">Aktivovat</string>
+ <string name="data_rename_title">Přejmenovat sadu dat</string>
+ <string name="data_rename_label">Název</string>
+ <string name="data_rename_empty">Název nesmí být prázdný.</string>
+ <string name="saves_of_set">Uložené hry aktivních dat: %1$s</string>
+ <string name="data_sets_hint">Hra používá aktivní data. Každá sada má vlastní uložené hry, rekordy, nastavení a poslední záznam.</string>
+ <string name="data_game_running">Nejdřív zavřete hru: běží z aktivních dat.</string>
  <string name="data_change">Změnit…</string>
  <string name="delete">Smazat</string>
  <string name="import_folder">Importovat složku…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Vyber pro změnu velikosti</string>
  <string name="saves_title">Uložené hry</string>
  <string name="saves_hint">Exportuj aktivní profil do ZIPu, nebo nějaký importuj. Import před nahrazením vytvoří místní zálohu.</string>
+ <string name="saves_contents">V archivu: uložené turnaje, vyřazovací závody, duchové a záznamy, rekordy a nastavení aut obou hráčů.</string>
+ <string name="saves_game_running">Nejdřív zavřete hru: zapsala by své rekordy a nastavení přes importované.</string>
  <string name="import_saves">Importovat uložené hry…</string>
  <string name="export_saves">Exportovat uložené hry…</string>
  <string name="saves_not_found">V aktivní datové sadě nebyly nalezeny žádné uložené hry.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Ovládání se nepodařilo zapsat: %1$s</string>
  <string name="gamepads_keyboard_note">Hra je nastavená na vlastní klávesnicové ovládání (Výchozí ve hře). Gamepady v závodech na rozdělené obrazovce nic nedělají, dokud nestisknete Gamepad ZAPNUTO.</string>
  <string name="pref_touch_enabled">Používat dotykové ovládání</string>
+ <string name="touch_enabled_game_running">Vypnout jde jen při zavřené hře.</string>
  <string name="controls_help">Nápověda: rozdělená obrazovka</string>
  <string name="controls_help_title">Rozdělená obrazovka se dvěma gamepady</string>
  <string name="help_split_setup"><b>1. Nastavte gamepady (jednou)</b>\nPřipojte k telefonu oba gamepady. V Ovládání → Gamepady stiskněte Přiřadit u gamepadu 1 a stiskněte libovolné tlačítko na ovladači prvního hráče, pak totéž udělejte pro gamepad 2. Funguje i Automaticky: ovladače se berou v pořadí připojení. V Tlačítka zvolíte, co které tlačítko dělá.</string>

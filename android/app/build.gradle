@@ -23,9 +23,9 @@ android {
          * API 21 on, as SDL3 itself does. */
         minSdk = 26
         targetSdk = 36
-        // Kept in step with versionName so the two can never disagree: 0.81 -> 81.
-        versionCode = 81
-        versionName = "0.81"
+        // Kept in step with versionName so the two can never disagree: 0.82 -> 82.
+        versionCode = 82
+        versionName = "0.82"
         testInstrumentationRunner "dev.nfs3hp.port.TouchOverlayInstrumentation"
         // Both packed in one APK; the installer takes the device's first ABI it
         // finds here, so a 64-bit Android always gets arm64-v8a and only a 32-bit

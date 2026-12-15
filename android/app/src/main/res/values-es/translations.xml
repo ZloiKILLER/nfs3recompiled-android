@@ -33,6 +33,12 @@
  <string name="display_settings">Pantalla</string>
  <string name="back_to_launcher">Atrás</string>
  <string name="switch_data">Activar</string>
+ <string name="data_rename_title">Renombrar conjunto de datos</string>
+ <string name="data_rename_label">Nombre</string>
+ <string name="data_rename_empty">El nombre no puede estar vacío.</string>
+ <string name="saves_of_set">Partidas de los datos activos: %1$s</string>
+ <string name="data_sets_hint">El juego usa los datos activos. Cada conjunto de datos guarda sus partidas, récords, ajustes y última repetición.</string>
+ <string name="data_game_running">Cierra primero el juego: está usando los datos activos.</string>
  <string name="data_change">Cambiar…</string>
  <string name="delete">Eliminar</string>
  <string name="import_folder">Importar carpeta…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Selecciona para cambiar el tamaño</string>
  <string name="saves_title">Partidas guardadas</string>
  <string name="saves_hint">Exporta el perfil activo a un ZIP, o importa uno. La importación crea una copia local antes de sustituir las partidas existentes.</string>
+ <string name="saves_contents">En el archivo: torneos, eliminatorias, fantasmas y repeticiones guardados, los récords y el reglaje de los coches de ambos jugadores.</string>
+ <string name="saves_game_running">Cierra primero el juego: escribiría sus récords y ajustes encima de los importados.</string>
  <string name="import_saves">Importar partidas…</string>
  <string name="export_saves">Exportar partidas…</string>
  <string name="saves_not_found">No se han encontrado partidas en el conjunto de datos activo.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">No se pudieron escribir los controles: %1$s</string>
  <string name="gamepads_keyboard_note">El juego está puesto en su propio control por teclado (Predeterminado del juego). Los mandos no hacen nada en las carreras a pantalla dividida hasta que pulses Mando ACTIVADO.</string>
  <string name="pref_touch_enabled">Usar controles táctiles</string>
+ <string name="touch_enabled_game_running">Solo se puede desactivar con el juego cerrado.</string>
  <string name="controls_help">Ayuda: pantalla dividida</string>
  <string name="controls_help_title">Pantalla dividida con dos mandos</string>
  <string name="help_split_setup"><b>1. Configura los mandos (una vez)</b>\nConecta los dos mandos al teléfono. En Controles → Mandos pulsa Asignar en el mando 1 y pulsa cualquier botón del mando del jugador 1; luego haz lo mismo con el mando 2. Automático también sirve: los mandos se toman en el orden en que se conectan. En Botones eliges qué hace cada botón.</string>

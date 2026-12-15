@@ -47,6 +47,8 @@ void installMenuData();
 void installDisplaySliders(nfs::App* app);
 // port_connect.cpp: the TCP/IP port and this phone's address on the connection screen.
 void installConnectScreen(nfs::App* app);
+// port_controls_menu.cpp: Touchscreen on the Controllers screens, Vibration on Force Feedback.
+void installControlsButtons(nfs::App* app);
 
 /* The MAD player runs on the game thread. Android's UI thread only requests
  * that its normal cleanup path run at the next frame boundary. */
@@ -2753,6 +2755,7 @@ int main(int argc, char* argv[])
         nfs3hp::constantsMoved(&app);
         nfs3hp::installDisplaySliders(&app);
         nfs3hp::installConnectScreen(&app);
+        nfs3hp::installControlsButtons(&app);
 
         /* Car detail is chosen by distance alone -- there is no per-car role
          * anywhere in the selection.  The table at 0x55fdf4 holds four floats

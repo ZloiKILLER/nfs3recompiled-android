@@ -33,6 +33,12 @@
  <string name="display_settings">Дисплей</string>
  <string name="back_to_launcher">Назад</string>
  <string name="switch_data">Сделать активным</string>
+ <string name="data_rename_title">Переименовать набор</string>
+ <string name="data_rename_label">Название</string>
+ <string name="data_rename_empty">Название не может быть пустым.</string>
+ <string name="saves_of_set">Сейвы активных данных: %1$s</string>
+ <string name="data_sets_hint">Игра запускает активные данные. У каждого набора свои сейвы, рекорды, настройки и последний повтор.</string>
+ <string name="data_game_running">Сначала закройте игру: она работает с активными данными.</string>
  <string name="data_change">Изменить…</string>
  <string name="delete">Удалить</string>
  <string name="import_folder">Импорт папки…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Выберите, чтобы изменить размер</string>
  <string name="saves_title">Сохранения игры</string>
  <string name="saves_hint">Экспортируйте активный профиль в ZIP или импортируйте его. При импорте создаётся локальная резервная копия перед заменой сохранений.</string>
+ <string name="saves_contents">В архиве: сохранённые турниры, нокауты, призраки и повторы, рекорды и настройки машин обоих игроков.</string>
+ <string name="saves_game_running">Сначала закройте игру: она запишет свои рекорды и настройки поверх импортированных.</string>
  <string name="import_saves">Импорт сохранений…</string>
  <string name="export_saves">Экспорт сохранений…</string>
  <string name="saves_not_found">В активном наборе данных сохранений не найдено.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Не удалось записать управление: %1$s</string>
  <string name="gamepads_keyboard_note">Игра настроена на собственное клавиатурное управление («По умолчанию в игре»). В гонках на разделённом экране геймпады ничего не делают, пока вы не нажмёте «Геймпад ВКЛ».</string>
  <string name="pref_touch_enabled">Использовать сенсорное управление</string>
+ <string name="touch_enabled_game_running">Выключить можно только при закрытой игре.</string>
  <string name="controls_help">Справка: сплитскрин</string>
  <string name="controls_help_title">Сплитскрин на двух геймпадах</string>
  <string name="help_split_setup"><b>1. Настройте геймпады (один раз)</b>\nПодключите оба геймпада к телефону. В «Управление → Геймпады» нажмите «Назначить» у «Геймпада 1» и нажмите любую кнопку на пэде первого игрока, затем то же самое для «Геймпада 2». Можно и «Автоматически»: пэды берутся в порядке подключения. В «Кнопки» выбирается, что делает каждая кнопка.</string>

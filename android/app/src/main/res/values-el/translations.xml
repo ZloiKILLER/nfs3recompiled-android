@@ -33,6 +33,12 @@
  <string name="display_settings">Οθόνη</string>
  <string name="back_to_launcher">Πίσω</string>
  <string name="switch_data">Ενεργοποίηση</string>
+ <string name="data_rename_title">Μετονομασία συνόλου δεδομένων</string>
+ <string name="data_rename_label">Όνομα</string>
+ <string name="data_rename_empty">Το όνομα δεν μπορεί να είναι κενό.</string>
+ <string name="saves_of_set">Αποθηκεύσεις των ενεργών δεδομένων: %1$s</string>
+ <string name="data_sets_hint">Το παιχνίδι χρησιμοποιεί τα ενεργά δεδομένα. Κάθε σύνολο έχει δικές του αποθηκεύσεις, ρεκόρ, ρυθμίσεις και τελευταία επανάληψη.</string>
+ <string name="data_game_running">Κλείστε πρώτα το παιχνίδι: τρέχει με τα ενεργά δεδομένα.</string>
  <string name="data_change">Αλλαγή…</string>
  <string name="delete">Διαγραφή</string>
  <string name="import_folder">Εισαγωγή φακέλου…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Διάλεξε για αλλαγή μεγέθους</string>
  <string name="saves_title">Αποθηκευμένα παιχνίδια</string>
  <string name="saves_hint">Εξήγαγε το ενεργό προφίλ σε ZIP ή εισήγαγε ένα. Η εισαγωγή δημιουργεί τοπικό αντίγραφο πριν αντικαταστήσει τα υπάρχοντα αποθηκευμένα.</string>
+ <string name="saves_contents">Στο αρχείο: αποθηκευμένα τουρνουά, νοκ-άουτ, φαντάσματα και επαναλήψεις, τα ρεκόρ και οι ρυθμίσεις των αυτοκινήτων και των δύο παικτών.</string>
+ <string name="saves_game_running">Κλείστε πρώτα το παιχνίδι: θα έγραφε τα δικά του ρεκόρ και ρυθμίσεις πάνω στα εισαγόμενα.</string>
  <string name="import_saves">Εισαγωγή αποθηκευμένων…</string>
  <string name="export_saves">Εξαγωγή αποθηκευμένων…</string>
  <string name="saves_not_found">Δεν βρέθηκαν αποθηκευμένα στο ενεργό σύνολο δεδομένων.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Δεν ήταν δυνατή η εγγραφή του χειρισμού: %1$s</string>
  <string name="gamepads_keyboard_note">Το παιχνίδι είναι ρυθμισμένο στον δικό του χειρισμό με πληκτρολόγιο (Προεπιλογή παιχνιδιού). Τα χειριστήρια δεν κάνουν τίποτα σε αγώνες διαιρεμένης οθόνης μέχρι να πατήσεις Χειριστήριο ΕΝΕΡΓΟ.</string>
  <string name="pref_touch_enabled">Χρήση χειρισμού με αφή</string>
+ <string name="touch_enabled_game_running">Απενεργοποιείται μόνο όταν το παιχνίδι είναι κλειστό.</string>
  <string name="controls_help">Βοήθεια: διαιρεμένη οθόνη</string>
  <string name="controls_help_title">Διαιρεμένη οθόνη με δύο χειριστήρια</string>
  <string name="help_split_setup"><b>1. Ρύθμισε τα χειριστήρια (μία φορά)</b>\nΣύνδεσε και τα δύο χειριστήρια στο τηλέφωνο. Στο Χειρισμός → Χειριστήρια πάτα Αντιστοίχιση στο χειριστήριο 1 και πάτα οποιοδήποτε κουμπί στο χειριστήριο του παίκτη 1, και μετά κάνε το ίδιο για το χειριστήριο 2. Λειτουργεί και το Αυτόματα: τα χειριστήρια παίρνονται με τη σειρά σύνδεσης. Στα Κουμπιά επιλέγεις τι κάνει κάθε κουμπί.</string>

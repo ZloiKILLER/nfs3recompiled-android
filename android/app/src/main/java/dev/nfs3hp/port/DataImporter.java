@@ -45,6 +45,9 @@ final class DataImporter
 
     /** The folders copied from the picked data, in the order checked/copied: all the game takes. */
     private static final String[] USER_DATA_DIRS = { "fedata", "gamedata" };
+    /* The last ghost and replay the game keeps beside its folders: they are the
+     * set's own -- its cars, its tracks -- so they move with it. */
+    private static final String[] USER_DATA_FILES = { "ghost.gst", "replay.rp3" };
 
     /** One representative file per required subfolder: enough to tell "imported"
      * from "not imported" without walking the whole 430 MB tree on every launch.
@@ -481,6 +484,20 @@ final class DataImporter
                 Files.move(source.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
                 moved.add(name);
             }
+            for (String name : USER_DATA_FILES)
+            {
+                File source = childIgnoringCase(sourceRoot, name);
+                if (!source.isFile())
+                    continue;
+                /* One already there was left by no set (the root's before any
+                 * set was active): the set's own takes its place. */
+                File destination = childIgnoringCase(destRoot, name);
+                if (destination.exists() && !destination.delete())
+                    throw new IOException("Could not replace: " + destination);
+                destination = new File(destRoot, name);
+                Files.move(source.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
+                moved.add(name);
+            }
             File sourceMarker = new File(sourceRoot, USER_DATA_COMPLETE);
             File destinationMarker = new File(destRoot, USER_DATA_COMPLETE);
             Files.move(sourceMarker.toPath(), destinationMarker.toPath(), StandardCopyOption.ATOMIC_MOVE);
@@ -512,6 +529,8 @@ final class DataImporter
     static void deleteUserData(File root) throws IOException
     {
         for (String name : USER_DATA_DIRS)
+            deleteRecursively(childIgnoringCase(root, name));
+        for (String name : USER_DATA_FILES)
             deleteRecursively(childIgnoringCase(root, name));
         File marker = new File(root, USER_DATA_COMPLETE);
         if (marker.exists() && !marker.delete())

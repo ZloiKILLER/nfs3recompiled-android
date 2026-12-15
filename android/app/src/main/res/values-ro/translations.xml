@@ -33,6 +33,12 @@
  <string name="display_settings">Afișaj</string>
  <string name="back_to_launcher">Înapoi</string>
  <string name="switch_data">Activează</string>
+ <string name="data_rename_title">Redenumește setul de date</string>
+ <string name="data_rename_label">Nume</string>
+ <string name="data_rename_empty">Numele nu poate fi gol.</string>
+ <string name="saves_of_set">Salvările datelor active: %1$s</string>
+ <string name="data_sets_hint">Jocul folosește datele active. Fiecare set are propriile salvări, recorduri, setări și ultima reluare.</string>
+ <string name="data_game_running">Închideți întâi jocul: rulează cu datele active.</string>
  <string name="data_change">Schimbă…</string>
  <string name="delete">Șterge</string>
  <string name="import_folder">Importă folder…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Alege pentru redimensionare</string>
  <string name="saves_title">Salvări</string>
  <string name="saves_hint">Exportă profilul activ într-un ZIP sau importă unul. Importul creează o copie locală înainte de a înlocui salvările existente.</string>
+ <string name="saves_contents">În arhivă: turnee, eliminatorii, fantome și reluări salvate, recordurile și reglajele mașinilor ambilor jucători.</string>
+ <string name="saves_game_running">Închideți întâi jocul: și-ar scrie recordurile și setările peste cele importate.</string>
  <string name="import_saves">Importă salvări…</string>
  <string name="export_saves">Exportă salvări…</string>
  <string name="saves_not_found">Nu s-au găsit salvări în setul de date activ.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Comenzile nu au putut fi scrise: %1$s</string>
  <string name="gamepads_keyboard_note">Jocul este setat pe propriile comenzi de tastatură (Implicit în joc). Gamepadurile nu fac nimic în cursele pe ecran împărțit până nu apeși Gamepad ACTIV.</string>
  <string name="pref_touch_enabled">Folosește comenzile tactile</string>
+ <string name="touch_enabled_game_running">Se poate dezactiva doar când jocul este închis.</string>
  <string name="controls_help">Ajutor: ecran împărțit</string>
  <string name="controls_help_title">Ecran împărțit cu două gamepaduri</string>
  <string name="help_split_setup"><b>1. Configurează gamepadurile (o dată)</b>\nConectează ambele gamepaduri la telefon. În Comenzi → Gamepaduri apasă Atribuie la gamepadul 1 și apasă orice buton de pe gamepadul jucătorului 1, apoi fă la fel pentru gamepadul 2. Merge și Automat: gamepadurile sunt luate în ordinea conectării. În Butoane alegi ce face fiecare buton.</string>

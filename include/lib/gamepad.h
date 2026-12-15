@@ -217,6 +217,10 @@ public:
      * that fades, on the large motor, and the car sliding, on the small one --
      * each motor the stronger of them and the game's force feedback. */
     static void raceRumble(nfs::u32 slot, float impact, float slip);
+    /* Whether the pads play force feedback at all, as the player chooses it in
+     * the game's Force Feedback screens (port_controls_menu.cpp); NFS_PAD_RUMBLE
+     * says it at the start. */
+    static void setRumbleOn(bool on);
 private:
     /* Which physical joystick backs this slot is resolved on every read, not
      * captured here: SDL's device order shifts as pads come and go, and a

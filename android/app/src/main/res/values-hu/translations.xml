@@ -33,6 +33,12 @@
  <string name="display_settings">Kijelző</string>
  <string name="back_to_launcher">Vissza</string>
  <string name="switch_data">Aktiválás</string>
+ <string name="data_rename_title">Adatkészlet átnevezése</string>
+ <string name="data_rename_label">Név</string>
+ <string name="data_rename_empty">A név nem lehet üres.</string>
+ <string name="saves_of_set">Az aktív adatok mentései: %1$s</string>
+ <string name="data_sets_hint">A játék az aktív adatokat használja. Minden adatkészletnek saját mentései, rekordjai, beállításai és utolsó visszajátszása van.</string>
+ <string name="data_game_running">Előbb zárja be a játékot: az aktív adatokkal fut.</string>
  <string name="data_change">Módosítás…</string>
  <string name="delete">Törlés</string>
  <string name="import_folder">Mappa importálása…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Válassz az átméretezéshez</string>
  <string name="saves_title">Mentések</string>
  <string name="saves_hint">Exportáld az aktív profilt ZIP-be, vagy importálj egyet. Az importálás a meglévő mentések felülírása előtt helyi biztonsági másolatot készít.</string>
+ <string name="saves_contents">Az archívumban: mentett bajnokságok, kieséses versenyek, szellemek és visszajátszások, a rekordok és mindkét játékos autóbeállításai.</string>
+ <string name="saves_game_running">Előbb zárja be a játékot: felülírná az importált rekordokat és beállításokat a sajátjaival.</string>
  <string name="import_saves">Mentések importálása…</string>
  <string name="export_saves">Mentések exportálása…</string>
  <string name="saves_not_found">Az aktív adatkészletben nem található mentés.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">A vezérlést nem sikerült beírni: %1$s</string>
  <string name="gamepads_keyboard_note">A játék a saját billentyűzetes vezérlésére van állítva (Játék alapértelmezése). A kontrollerek osztott képernyős versenyben addig nem csinálnak semmit, amíg meg nem nyomod a Kontroller BE gombot.</string>
  <string name="pref_touch_enabled">Érintővezérlés használata</string>
+ <string name="touch_enabled_game_running">Csak bezárt játék mellett kapcsolható ki.</string>
  <string name="controls_help">Súgó: osztott képernyő</string>
  <string name="controls_help_title">Osztott képernyő két kontrollerrel</string>
  <string name="help_split_setup"><b>1. A kontrollerek beállítása (egyszer)</b>\nCsatlakoztasd mindkét kontrollert a telefonhoz. A Vezérlés → Kontrollerek alatt nyomd meg az 1. kontroller Hozzárendelés gombját, majd bármelyik gombot az 1. játékos kontrollerén, aztán tedd ugyanezt a 2. kontrollerrel. Az Automatikus is működik: a kontrollereket a csatlakozás sorrendjében veszi. A Gombok alatt választhatod ki, mit csináljon az egyes gomb.</string>

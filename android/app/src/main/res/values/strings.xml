@@ -29,6 +29,12 @@
     <string name="back_to_launcher">Back</string>
 
     <string name="switch_data">Make active</string>
+    <string name="data_rename_title">Rename data set</string>
+    <string name="data_rename_label">Name</string>
+    <string name="data_rename_empty">The name cannot be empty.</string>
+    <string name="saves_of_set">Saves of the active data: %1$s</string>
+    <string name="data_sets_hint">The game plays the active data. Each data set keeps its own saves, records, settings and last replay.</string>
+    <string name="data_game_running">Close the game first: it is playing from the active data.</string>
     <string name="data_change">Change…</string>
     <string name="delete">Delete</string>
     <string name="import_folder">Import folder...</string>
@@ -38,6 +44,8 @@
     <string name="import_complete">Data import complete</string>
     <string name="saves_title">Game saves</string>
     <string name="saves_hint">Export the active profile to a ZIP, or import one. Import creates a local backup before replacing existing saves.</string>
+    <string name="saves_contents">In the archive: saved tournaments, knockouts, ghosts and replays, the records, and both players\' car tuning.</string>
+    <string name="saves_game_running">Close the game first: it would write its records and settings back over the imported ones.</string>
     <string name="import_saves">Import saves...</string>
     <string name="export_saves">Export saves...</string>
     <string name="saves_not_found">No saves were found in the active data set.</string>

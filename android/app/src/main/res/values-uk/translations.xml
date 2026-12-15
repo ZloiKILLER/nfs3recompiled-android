@@ -32,6 +32,12 @@
  <string name="display_settings">Дисплей</string>
  <string name="back_to_launcher">Назад</string>
  <string name="switch_data">Зробити активним</string>
+ <string name="data_rename_title">Перейменувати набір</string>
+ <string name="data_rename_label">Назва</string>
+ <string name="data_rename_empty">Назва не може бути порожньою.</string>
+ <string name="saves_of_set">Збереження активних даних: %1$s</string>
+ <string name="data_sets_hint">Гра запускає активні дані. Кожен набір має свої збереження, рекорди, налаштування й останній повтор.</string>
+ <string name="data_game_running">Спершу закрийте гру: вона працює з активними даними.</string>
  <string name="data_change">Змінити…</string>
  <string name="delete">Видалити</string>
  <string name="import_folder">Імпорт папки…</string>
@@ -77,6 +83,8 @@
  <string name="editor_resize_hint">Виберіть, щоб змінити розмір</string>
  <string name="saves_title">Збереження гри</string>
  <string name="saves_hint">Експортуйте активний профіль у ZIP або імпортуйте його. Під час імпорту створюється локальна резервна копія перед заміною збережень.</string>
+ <string name="saves_contents">В архіві: збережені турніри, нокаути, привиди й повтори, рекорди та налаштування машин обох гравців.</string>
+ <string name="saves_game_running">Спершу закрийте гру: вона запише свої рекорди й налаштування поверх імпортованих.</string>
  <string name="import_saves">Імпорт збережень…</string>
  <string name="export_saves">Експорт збережень…</string>
  <string name="saves_not_found">В активному наборі даних збережень не знайдено.</string>
@@ -163,6 +171,7 @@
  <string name="controls_write_failed">Не вдалося записати керування: %1$s</string>
  <string name="gamepads_keyboard_note">Гра налаштована на власне клавіатурне керування («Стандартне в грі»). У гонках на розділеному екрані геймпади нічого не роблять, доки ви не натиснете «Геймпад УВІМК».</string>
  <string name="pref_touch_enabled">Використовувати сенсорне керування</string>
+ <string name="touch_enabled_game_running">Вимкнути можна лише при закритій грі.</string>
  <string name="controls_help">Довідка: розділений екран</string>
  <string name="controls_help_title">Розділений екран на двох геймпадах</string>
  <string name="help_split_setup"><b>1. Налаштуйте геймпади (один раз)</b>\nПідключіть обидва геймпади до телефона. У «Керування → Геймпади» натисніть «Призначити» біля «Геймпада 1» і натисніть будь-яку кнопку на педі першого гравця, потім те саме для «Геймпада 2». Можна й «Автоматично»: педи беруться в порядку підключення. У «Кнопки» вибирається, що робить кожна кнопка.</string>

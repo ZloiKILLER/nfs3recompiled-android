@@ -33,6 +33,12 @@
  <string name="display_settings">Schermo</string>
  <string name="back_to_launcher">Indietro</string>
  <string name="switch_data">Attiva</string>
+ <string name="data_rename_title">Rinomina set di dati</string>
+ <string name="data_rename_label">Nome</string>
+ <string name="data_rename_empty">Il nome non può essere vuoto.</string>
+ <string name="saves_of_set">Salvataggi dei dati attivi: %1$s</string>
+ <string name="data_sets_hint">Il gioco usa i dati attivi. Ogni set di dati ha i propri salvataggi, record, impostazioni e ultimo replay.</string>
+ <string name="data_game_running">Chiudi prima il gioco: sta usando i dati attivi.</string>
  <string name="data_change">Cambia…</string>
  <string name="delete">Elimina</string>
  <string name="import_folder">Importa cartella…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Seleziona per ridimensionare</string>
  <string name="saves_title">Salvataggi</string>
  <string name="saves_hint">Esporta il profilo attivo in uno ZIP, oppure importane uno. L\'importazione crea una copia locale prima di sostituire i salvataggi esistenti.</string>
+ <string name="saves_contents">Nell\'archivio: tornei, eliminazioni, fantasmi e replay salvati, i record e la messa a punto delle auto di entrambi i giocatori.</string>
+ <string name="saves_game_running">Chiudi prima il gioco: riscriverebbe i suoi record e le sue impostazioni sopra quelli importati.</string>
  <string name="import_saves">Importa salvataggi…</string>
  <string name="export_saves">Esporta salvataggi…</string>
  <string name="saves_not_found">Nessun salvataggio trovato nel set di dati attivo.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Impossibile scrivere i comandi: %1$s</string>
  <string name="gamepads_keyboard_note">Il gioco è impostato sui propri comandi da tastiera (Predefinito del gioco). I gamepad non fanno nulla nelle gare a schermo diviso finché non premi Gamepad ATTIVO.</string>
  <string name="pref_touch_enabled">Usa i comandi touch</string>
+ <string name="touch_enabled_game_running">Si può disattivare solo a gioco chiuso.</string>
  <string name="controls_help">Aiuto: schermo diviso</string>
  <string name="controls_help_title">Schermo diviso con due gamepad</string>
  <string name="help_split_setup"><b>1. Configura i gamepad (una volta)</b>\nCollega entrambi i gamepad al telefono. In Comandi → Gamepad premi Assegna sotto il gamepad 1 e premi un tasto qualsiasi sul pad del giocatore 1, poi fai lo stesso per il gamepad 2. Funziona anche Automatico: i pad vengono presi nell\'ordine in cui si collegano. In Tasti scegli cosa fa ogni tasto.</string>

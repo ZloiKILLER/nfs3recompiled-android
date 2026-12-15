@@ -1338,6 +1338,13 @@ constexpr std::uint8_t kNoRoadGrip = 0x10;
 
 // A slider laid out in a race's pause screen: its x, and its title's place (SliderItem::titleX, titleY).
 constexpr std::uint16_t kPauseForceSliderX = 0x140;
+/* Port: the sliders one under another with no gaps, under the Vibration button
+ * (menu_data.cpp) -- the game left rows 1 and 5 empty (0, 2, 3, 4, 6, 7).  The
+ * front end's in rows 1 to 6, the button in row 0; the pause menu's from y 115,
+ * a row's 35 apart, the button over them at y 80.  At the user's word, 2026-12-16. */
+constexpr std::uint16_t kForceFirstRow = 1;
+constexpr std::uint16_t kPauseForceFirstY = 115;
+constexpr std::uint16_t kPauseForceRowStep = 35;
 constexpr std::uint16_t kPauseSliderLength = 0x40;
 constexpr std::uint8_t kStrengthBrightness = 0x7f;
 constexpr float kStrengthToBrightness = 128.0f;   // at 0x538ca4
@@ -1376,12 +1383,12 @@ nfs::u32 frontend::options::onForceEnter(App* app, u32 menu)
         menu::SliderMovedId moved;
     };
     const Slider sliders[] = {
-        { 0, &gameSettings(arena).devices[0].gain, menu::id::forceStrengthMoved },
-        { 2, &gameSettings(arena).forceRoad, menu::id::forceRoadEffectsMoved },
-        { 3, &gameSettings(arena).forceCollision, menu::id::forceCollisionMoved },
-        { 4, &gameSettings(arena).forceEngine, menu::id::forceEngineMoved },
-        { 6, &gameSettings(arena).forceBodyRoll, menu::id::forceBodyRollMoved },
-        { 7, &gameSettings(arena).forceRoadGrip, menu::id::forceRoadGripMoved },
+        { kForceFirstRow + 0, &gameSettings(arena).devices[0].gain, menu::id::forceStrengthMoved },
+        { kForceFirstRow + 1, &gameSettings(arena).forceRoad, menu::id::forceRoadEffectsMoved },
+        { kForceFirstRow + 2, &gameSettings(arena).forceCollision, menu::id::forceCollisionMoved },
+        { kForceFirstRow + 3, &gameSettings(arena).forceEngine, menu::id::forceEngineMoved },
+        { kForceFirstRow + 4, &gameSettings(arena).forceBodyRoll, menu::id::forceBodyRollMoved },
+        { kForceFirstRow + 5, &gameSettings(arena).forceRoadGrip, menu::id::forceRoadGripMoved },
     };
     FloatMath x87(arena);
     for (std::uint32_t i = 0; i < std::size(sliders); ++i)
@@ -1394,7 +1401,7 @@ nfs::u32 frontend::options::onForceEnter(App* app, u32 menu)
         menu::SliderItem& forceSlider = sliderAt(app, slider);
         if (inRace(arena))
         {
-            const std::uint16_t y = arena.word(kRowY + 4 * s.row);
+            const std::uint16_t y = std::uint16_t(kPauseForceFirstY + kPauseForceRowStep * i);
             forceSlider.ownPlace = 0;
             forceSlider.row = std::int16_t(s.row);
             forceSlider.x = std::int16_t(kPauseForceSliderX);

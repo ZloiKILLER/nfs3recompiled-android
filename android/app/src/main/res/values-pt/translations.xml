@@ -33,6 +33,12 @@
  <string name="display_settings">Ecrã</string>
  <string name="back_to_launcher">Voltar</string>
  <string name="switch_data">Tornar ativo</string>
+ <string name="data_rename_title">Renomear conjunto de dados</string>
+ <string name="data_rename_label">Nome</string>
+ <string name="data_rename_empty">O nome não pode ficar vazio.</string>
+ <string name="saves_of_set">Saves dos dados ativos: %1$s</string>
+ <string name="data_sets_hint">O jogo usa os dados ativos. Cada conjunto de dados tem seus saves, recordes, configurações e último replay.</string>
+ <string name="data_game_running">Feche o jogo primeiro: ele está usando os dados ativos.</string>
  <string name="data_change">Alterar…</string>
  <string name="delete">Eliminar</string>
  <string name="import_folder">Importar pasta…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Seleciona para redimensionar</string>
  <string name="saves_title">Jogos guardados</string>
  <string name="saves_hint">Exporta o perfil ativo para um ZIP, ou importa um. A importação cria uma cópia local antes de substituir os jogos guardados.</string>
+ <string name="saves_contents">No arquivo: torneios, eliminatórias, fantasmas e replays salvos, os recordes e o ajuste dos carros dos dois jogadores.</string>
+ <string name="saves_game_running">Feche o jogo primeiro: ele gravaria seus recordes e configurações por cima dos importados.</string>
  <string name="import_saves">Importar jogos guardados…</string>
  <string name="export_saves">Exportar jogos guardados…</string>
  <string name="saves_not_found">Não foram encontrados jogos guardados no conjunto de dados ativo.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Não foi possível escrever os controlos: %1$s</string>
  <string name="gamepads_keyboard_note">O jogo está definido para os seus próprios controlos de teclado (Predefinição do jogo). Os comandos não fazem nada em corridas de ecrã dividido até premires Comando LIGADO.</string>
  <string name="pref_touch_enabled">Usar controlos táteis</string>
+ <string name="touch_enabled_game_running">Só pode ser desativado com o jogo fechado.</string>
  <string name="controls_help">Ajuda: ecrã dividido</string>
  <string name="controls_help_title">Ecrã dividido com dois comandos</string>
  <string name="help_split_setup"><b>1. Configurar os comandos (uma vez)</b>\nLiga os dois comandos ao telemóvel. Em Comandos → Comandos de jogo prime Atribuir no comando 1 e prime qualquer botão no comando do jogador 1; depois faz o mesmo para o comando 2. Automático também funciona: os comandos são usados pela ordem em que se ligam. Em Botões escolhes o que faz cada botão.</string>

@@ -15,8 +15,10 @@ import java.util.zip.*;
  *  Named tournaments, knockouts, ghosts and replays live in FEDATA/SAVE, but
  *  the most recent ghost and replay are kept as single files in the data root
  *  instead -- those two are what the game's "Last Replay" and last-ghost slots
- *  open -- and the settings live in FEDATA/CONFIG.  All of them travel in one
- *  archive, laid out exactly as they sit on disk. */
+ *  open.  The records (FEDATA/STATS/RECORDS.DAT) and the two players' car
+ *  tuning (FEDATA/STATS/CARSPECS/PLAYER1.SPC, PLAYER2.SPC) are progress too
+ *  and always go with them; the settings live in FEDATA/CONFIG.  All of them
+ *  travel in one archive, laid out exactly as they sit on disk. */
 final class SaveGameManager {
     private SaveGameManager() {}
 
@@ -25,7 +27,12 @@ final class SaveGameManager {
     private static final String SETTINGS_NAME = "config.dat";
     private static final String SETTINGS_ENTRY = "fedata/config/" + SETTINGS_NAME;
     /** Subdirectories of the staging area, one per destination. */
-    private static final String STAGED_SAVES = "save", STAGED_LOOSE = "loose";
+    private static final String STAGED_SAVES = "save", STAGED_LOOSE = "loose", STAGED_STATS = "stats";
+    /** The game's own files under fedata/stats that the player's play writes:
+     *  the records and each player's car tuning.  Only these: the folder's
+     *  other contents come with the game data. */
+    private static final String STATS = "stats";
+    private static final String[] STATS_FILES = {"records.dat","carspecs/player1.spc","carspecs/player2.spc"};
 
     static int exportZip(Context context,Uri uri,File dataRoot)throws IOException {
         return exportZip(context,uri,dataRoot,false);
@@ -51,6 +58,11 @@ final class SaveGameManager {
             for(String name:LOOSE_SAVES){
                 File loose=findChild(dataRoot,name);
                 if(loose!=null&&loose.isFile())writeFile(zip,loose,name,count);
+            }
+            File fedata=findChild(dataRoot,"fedata");
+            if(fedata!=null)for(String name:STATS_FILES){
+                File stats=resolve(fedata,STATS+"/"+name);
+                if(stats.isFile())writeFile(zip,stats,"fedata/"+STATS+"/"+name,count);
             }
             if(withSettings){
                 File settings=settingsFile(dataRoot);
@@ -134,6 +146,24 @@ final class SaveGameManager {
                                StandardCopyOption.ATOMIC_MOVE);
                 Files.move(file.toPath(),destination.toPath(),StandardCopyOption.ATOMIC_MOVE);
             }
+
+            /* The records and the car tuning, the same way, each to where it
+             * already is on disk -- whatever the letters' case -- and backed
+             * up under stats/ in the same folder. */
+            for(String name:STATS_FILES){
+                File file=new File(temporary,STAGED_STATS+File.separatorChar+name.replace('/',File.separatorChar));
+                if(!file.isFile())continue;
+                File destination=resolve(fedata,STATS+"/"+name);
+                File parent=destination.getParentFile();
+                if(parent!=null&&!parent.isDirectory()&&!parent.mkdirs())throw new IOException("Could not create "+parent);
+                if(destination.exists()){
+                    File saved=new File(backupFolder(dataRoot,backup),STAGED_STATS+File.separatorChar+name.replace('/',File.separatorChar));
+                    File savedParent=saved.getParentFile();
+                    if(savedParent!=null&&!savedParent.isDirectory()&&!savedParent.mkdirs())throw new IOException("Could not create "+savedParent);
+                    Files.move(destination.toPath(),saved.toPath(),StandardCopyOption.ATOMIC_MOVE);
+                }
+                Files.move(file.toPath(),destination.toPath(),StandardCopyOption.ATOMIC_MOVE);
+            }
             return backup[0]==null?"":backup[0].getName();
         } finally { DataImporter.deleteRecursively(temporary); }
     }
@@ -173,6 +203,16 @@ final class SaveGameManager {
         if(save==null&&create){save=new File(fedata,"save");if(!save.mkdirs())throw new IOException("Could not create save directory");}
         return save;
     }
+    /** A path under `base`, each step matched whatever its case where it exists
+     *  and named as given where it does not. */
+    private static File resolve(File base,String relative){
+        File current=base;
+        for(String step:relative.split("/")){
+            File existing=current.isDirectory()?findChild(current,step):null;
+            current=existing!=null?existing:new File(current,step);
+        }
+        return current;
+    }
     private static File findChild(File parent,String name){File exact=new File(parent,name);if(exact.exists())return exact;File[] files=parent.listFiles();if(files!=null)for(File f:files)if(f.getName().equalsIgnoreCase(name))return f;return null;}
     private static void writeTree(ZipOutputStream zip,File dir,String prefix,int[] count)throws IOException {File[] files=dir.listFiles();if(files==null)throw new IOException("Could not list "+dir);for(File f:files){String name=prefix+f.getName();if(f.isDirectory())writeTree(zip,f,name+"/",count);else{zip.putNextEntry(new ZipEntry(name));try(InputStream in=new BufferedInputStream(new FileInputStream(f))){copy(in,zip);}zip.closeEntry();count[0]++;}}}
     private static void copy(InputStream in,OutputStream out)throws IOException{byte[] buffer=new byte[64*1024];int n;while((n=in.read(buffer))>=0){if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();out.write(buffer,0,n);}}
@@ -190,11 +230,11 @@ final class SaveGameManager {
 
     /* The security boundary.  An entry becomes a path inside the staging area
      * or nothing at all: absolute paths, "..", embedded NUL and any name that
-     * is not one of the three accepted shapes are refused or skipped, so an
-     * archive can never reach a file outside the save set.  A single file has
-     * to sit at exactly the depth it does on disk -- one segment in the root,
-     * or fedata/config/config.dat -- so "ghost.gst" cannot arrive disguised as
-     * something nested. */
+     * is not one of the accepted shapes are refused or skipped, so an archive
+     * can never reach a file outside the save set.  A single file has to sit at
+     * exactly the depth it does on disk -- one segment in the root,
+     * fedata/config/config.dat, or one of STATS_FILES under fedata/stats -- so
+     * "ghost.gst" cannot arrive disguised as something nested. */
     private static String stagedPath(String name,boolean withSettings)throws IOException {
         String normalized=name.replace('\\','/');
         if(normalized.startsWith("/")||normalized.indexOf('\0')>=0)throw new IOException("Unsafe ZIP entry: "+name);
@@ -209,6 +249,14 @@ final class SaveGameManager {
             for(int i=save+1;i<p.length;i++)
                 if(!p[i].isEmpty()&&!".".equals(p[i]))out.append(File.separatorChar).append(p[i]);
             return out.length()>STAGED_SAVES.length()?out.toString():null;
+        }
+        if(p.length>=3&&"fedata".equalsIgnoreCase(p[0])&&STATS.equalsIgnoreCase(p[1])){
+            StringBuilder rest=new StringBuilder();
+            for(int i=2;i<p.length;i++){if(i>2)rest.append('/');rest.append(p[i]);}
+            for(String known:STATS_FILES)
+                if(known.equalsIgnoreCase(rest.toString()))
+                    return STAGED_STATS+File.separatorChar+known.replace('/',File.separatorChar);
+            return null;
         }
         if(p.length==1)for(String known:LOOSE_SAVES)
             if(known.equalsIgnoreCase(p[0]))return STAGED_LOOSE+File.separatorChar+known;

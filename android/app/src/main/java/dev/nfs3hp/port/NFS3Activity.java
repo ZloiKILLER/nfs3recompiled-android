@@ -45,6 +45,7 @@ public class NFS3Activity extends SDLActivity
      * touch mouse (GamePreferences.TOUCH_ENABLED).  Read once in onCreate --
      * only the launcher changes it. */
     private boolean touchEnabled = true;
+    private boolean touchSettingsOpen;
     /* A finger works the game's pointer as a touchpad rather than putting it
      * where it lands (GamePreferences.TOUCH_POINTER).  Read once, likewise. */
     private boolean touchpadPointer;
@@ -350,6 +351,12 @@ public class NFS3Activity extends SDLActivity
         super.onResume();
         if(haptics!=null)haptics.resume();
         attachTouchControls();
+        if(touchSettingsOpen){
+            touchSettingsOpen=false;
+            // The settings were written in the launcher's process: read again here.
+            GamePreferences.get(this);
+            if(touchControlsOverlay!=null)touchControlsOverlay.refreshSettings();
+        }
     }
 
     @Override
@@ -680,6 +687,34 @@ public class NFS3Activity extends SDLActivity
 
     /** JNI entry point: the TCP/IP port chosen on the connection screen
      *  (port_connect.cpp).  Written at once, as this process ends with the game. */
+    /** The Controllers screens' Touchscreen button (port_controls_menu.cpp): the
+     *  launcher's touch settings over the game, by themselves; Back there comes
+     *  back here, and onResume reads what was changed. */
+    public void openTouchSettings() {
+        runOnUiThread(()->{
+            touchSettingsOpen=true;
+            startActivity(new android.content.Intent(this,LauncherActivity.class)
+                .putExtra(LauncherActivity.EXTRA_TOUCH_ONLY,true));
+        });
+    }
+
+    /** Where the game's effects are felt, for the Force Feedback screens'
+     *  Vibration button (port_controls_menu.cpp): the launcher's setting. */
+    public String forceFeedbackOutput() {
+        return GamePreferences.forceFeedback(GamePreferences.get(this));
+    }
+
+    /** The Vibration button pressed: the launcher's setting changed, as its
+     *  Force Feedback screen would, and kept at once for it to read; the phone
+     *  stops what it was playing when it is no longer the output. */
+    public void onForceFeedbackChosen(String output) {
+        SharedPreferences preferences=GamePreferences.get(this);
+        GamePreferences.setForceFeedback(preferences,output);
+        preferences.edit().commit();
+        if(!GamePreferences.FORCE_FEEDBACK_PHONE.equals(output))
+            runOnUiThread(()->{if(haptics!=null)haptics.stop();});
+    }
+
     public void onNetworkPortChosen(int port) {
         GamePreferences.get(this).edit().putInt(GamePreferences.NETWORK_PORT, port).commit();
     }

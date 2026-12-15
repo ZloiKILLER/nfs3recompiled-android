@@ -41,5 +41,6 @@
  <string name="importer_image_missing_files">The disc image has no fedata/gamedata folders</string>
  <string name="importer_image_truncated">The disc image ends early: the file was not copied whole</string>
  <string name="pref_touch_enabled">Use touch controls</string>
+ <string name="touch_enabled_game_running">Can be turned off only while the game is closed.</string>
  <string name="editor_snap_grid">Snap to grid</string>
 </resources>

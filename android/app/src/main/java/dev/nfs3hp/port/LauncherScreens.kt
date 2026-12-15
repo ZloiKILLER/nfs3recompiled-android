@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,7 +42,21 @@ import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -91,6 +106,7 @@ fun LauncherScreens(a: LauncherActivity) {
         label = "screen",
     ) { screen -> Screen(a, screen) }
     a.dialog?.let { DialogFor(a, it) }
+    a.renaming?.let { RenameDialog(a, it) }
 }
 
 /* How far in a screen is: the first screen, the menus off it, the screens
@@ -149,7 +165,8 @@ private fun DialogFor(a: LauncherActivity, d: LauncherActivity.Dialog) {
         },
         title = { Text(d.title, color = GameColors.Gold, fontWeight = FontWeight.Black) },
         text = {
-            Text(d.message, color = GameColors.Silver, modifier = Modifier.verticalScroll(rememberScrollState()))
+            val messageScroll = rememberScrollState()
+            Text(d.message, color = GameColors.Silver, modifier = Modifier.scrollBar(messageScroll).verticalScroll(messageScroll))
         },
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
     )
@@ -225,7 +242,8 @@ private fun MainScreen(a: LauncherActivity) {
             corner(AUTHOR, modifier, androidx.compose.ui.text.style.TextAlign.Start)
         }
         if (narrow) {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val scroll = rememberScrollState()
+            Column(Modifier.fillMaxSize().scrollBar(scroll).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 card(Modifier.fillMaxWidth())
                 menu(Modifier.fillMaxWidth())
                 Row(Modifier.fillMaxWidth().padding(top = 8.dp)) {
@@ -464,7 +482,7 @@ private fun GameDataScreen(a: LauncherActivity) {
                 Spacer(Modifier.width(12.dp))
                 MenuButton(
                     stringResource(R.string.data_change),
-                    onClick = { a.go(LauncherActivity.Screen.DataSets) },
+                    onClick = { a.openDataSets(LauncherActivity.Screen.GameData) },
                     enabled = !a.busy && a.dataSets.isNotEmpty(),
                     height = 44.dp,
                 )
@@ -482,28 +500,134 @@ private fun GameDataScreen(a: LauncherActivity) {
     }
 }
 
-/* Every data set on the device: make one the game's, or delete one. */
+/* Every data set on the device: make one the game's, or delete one.  The
+ * rows keep their places; the active one is framed in gold, and the frame and
+ * its mark move to the next one as it is switched to, the row working while
+ * its folders move. */
 @Composable
 private fun DataSetsScreen(a: LauncherActivity) {
-    ScreenFrame(stringResource(R.string.game_data_title), onBack = { a.go(LauncherActivity.Screen.GameData) }) {
+    val working = a.dataSetWorking
+    ScreenFrame(stringResource(R.string.game_data_title), onBack = { a.go(a.dataSetsFrom) }) {
+        Hint(stringResource(R.string.data_sets_hint), Modifier.widthIn(max = 640.dp))
         a.dataSets.forEach { set ->
-            Panel(Modifier.widthIn(max = 640.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        set.name,
-                        Modifier.weight(1f),
-                        color = if (set.active) GameColors.Gold else GameColors.Silver,
-                        fontWeight = if (set.active) FontWeight.Bold else FontWeight.Normal,
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    if (set.active)
-                        Text(stringResource(R.string.data_set_active_suffix).trim().trim('(', ')'),
-                            color = GameColors.Gold, style = MaterialTheme.typography.labelLarge)
-                    else
-                        MenuButton(stringResource(R.string.switch_data), { a.switchDataSet(set) }, height = 40.dp)
-                    QuietButton(stringResource(R.string.delete), { a.confirmDelete(set) })
+            key(set.id) {
+                val state = when {
+                    working == set.id -> DataSetRow.Working
+                    set.active -> DataSetRow.Active
+                    else -> DataSetRow.Idle
+                }
+                val frame by animateColorAsState(
+                    if (state == DataSetRow.Active) GameColors.Gold else GameColors.Gold.copy(alpha = 0f),
+                    tween(300), label = "frame")
+                val name by animateColorAsState(
+                    if (state == DataSetRow.Active) GameColors.Gold else GameColors.Silver, tween(300), label = "name")
+                Panel(Modifier.widthIn(max = 640.dp).border(2.dp, frame, RoundedCornerShape(20.dp))) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                set.name,
+                                Modifier.weight(1f, fill = false),
+                                color = name,
+                                fontWeight = if (state == DataSetRow.Active) FontWeight.Bold else FontWeight.Normal,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            IconButton({ a.renaming = set }, enabled = working != set.id) {
+                                Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.data_rename_title),
+                                    tint = GameColors.MenuBlue, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                        AnimatedContent(
+                            targetState = state,
+                            transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(160)) },
+                            label = "mark",
+                        ) { shown ->
+                            when (shown) {
+                                DataSetRow.Working -> Box(Modifier.height(40.dp), contentAlignment = Alignment.Center) {
+                                    CircularProgressIndicator(Modifier.size(24.dp), color = GameColors.Gold, strokeWidth = 3.dp)
+                                }
+                                DataSetRow.Active -> Box(Modifier.height(40.dp), contentAlignment = Alignment.Center) {
+                                    Text(stringResource(R.string.data_set_active_suffix).trim().trim('(', ')'),
+                                        color = GameColors.Gold, style = MaterialTheme.typography.labelLarge)
+                                }
+                                DataSetRow.Idle -> MenuButton(stringResource(R.string.switch_data), { a.switchDataSet(set) },
+                                    enabled = working == null && !a.busy, height = 40.dp)
+                            }
+                        }
+                        QuietButton(stringResource(R.string.delete), { a.confirmDelete(set) }, enabled = working == null && !a.busy)
+                    }
                 }
             }
+        }
+    }
+}
+
+private enum class DataSetRow { Idle, Working, Active }
+
+/* The set's name in a field, chosen whole so typing replaces it; OK with
+ * nothing in it is held back. */
+@Composable
+private fun RenameDialog(a: LauncherActivity, set: DataSetManager.DataSet) {
+    var field by remember(set.id) {
+        mutableStateOf(TextFieldValue(set.name, TextRange(0, set.name.length)))
+    }
+    val focus = remember { FocusRequester() }
+    val close = { a.renaming = null }
+    val confirm = {
+        if (field.text.isNotBlank()) {
+            a.renameDataSet(set, field.text)
+            close()
+        }
+    }
+    AlertDialog(
+        onDismissRequest = close,
+        confirmButton = {
+            TextButton(onClick = confirm, enabled = field.text.isNotBlank()) {
+                Text(stringResource(android.R.string.ok), color = GameColors.Gold, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = close) { Text(stringResource(android.R.string.cancel), color = GameColors.MenuBlue) }
+        },
+        title = { Text(stringResource(R.string.data_rename_title), color = GameColors.Gold, fontWeight = FontWeight.Black) },
+        text = {
+            OutlinedTextField(
+                value = field,
+                onValueChange = { if (it.text.length <= DataSetManager.MAX_NAME) field = it },
+                singleLine = true,
+                label = { Text(stringResource(R.string.data_rename_label)) },
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { confirm() }),
+                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            )
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    )
+    LaunchedEffect(set.id) { focus.requestFocus() }
+}
+
+/* Which data set a screen works on: its name in gold within the line, and
+ * Change to pick another.  Nothing when no set is active. */
+@Composable
+private fun ActiveSetLine(a: LauncherActivity, line: String) {
+    val active = a.activeSet ?: return
+    Panel(Modifier.widthIn(max = 640.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val at = line.indexOf(active.name)
+            Text(
+                buildAnnotatedString {
+                    append(line)
+                    if (at >= 0)
+                        addStyle(SpanStyle(color = GameColors.Gold, fontWeight = FontWeight.Bold), at, at + active.name.length)
+                },
+                Modifier.weight(1f),
+                color = GameColors.Silver,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Spacer(Modifier.width(12.dp))
+            MenuButton(stringResource(R.string.data_change), { a.openDataSets(LauncherActivity.Screen.Saves) },
+                enabled = !a.busy && a.dataSets.isNotEmpty(), height = 44.dp)
         }
     }
 }
@@ -514,7 +638,9 @@ private fun SavesScreen(a: LauncherActivity) {
     var withSettings by remember { mutableStateOf(preferences.getBoolean(GamePreferences.SAVES_INCLUDE_SETTINGS, false)) }
     val available = !a.busy && a.activeSet != null
     ScreenFrame(stringResource(R.string.saves_title), onBack = { a.go(LauncherActivity.Screen.Data) }, backEnabled = !a.busy) {
+        ActiveSetLine(a, stringResource(R.string.saves_of_set, a.activeSet?.name ?: ""))
         Hint(stringResource(R.string.saves_hint), Modifier.widthIn(max = 640.dp))
+        Hint(stringResource(R.string.saves_contents), Modifier.widthIn(max = 640.dp))
         Panel(Modifier.widthIn(max = 640.dp)) {
             SwitchRow(stringResource(R.string.saves_include_settings), withSettings, { on ->
                 withSettings = on
@@ -593,7 +719,8 @@ private fun ControlsScreen(a: LauncherActivity) {
 private fun ForceFeedbackScreen(a: LauncherActivity) {
     val preferences = remember { GamePreferences.get(a) }
     val outputs = GamePreferences.FORCE_FEEDBACK_OUTPUTS
-    var output by remember {
+    // Read again each time the launcher comes back: the game's Vibration button changes it too.
+    var output by remember(a.resumes) {
         mutableIntStateOf(GamePreferences.indexOf(outputs, GamePreferences.forceFeedback(preferences)))
     }
     ScreenFrame(stringResource(R.string.controls_force_feedback), onBack = { a.go(LauncherActivity.Screen.Controls) }) {
@@ -624,7 +751,7 @@ private fun ForceFeedbackScreen(a: LauncherActivity) {
 private fun TouchScreen(a: LauncherActivity) {
     val preferences = remember { GamePreferences.get(a) }
     fun refresh() = a.touchPreview?.refreshSettings()
-    ScreenFrame(stringResource(R.string.touch_settings), onBack = { a.go(LauncherActivity.Screen.Controls) }, scroll = false) {
+    ScreenFrame(stringResource(R.string.touch_settings), onBack = { a.leaveTouch() }, scroll = false) {
         TwoPanes(
             secondWidth = 300.dp,
             first = { modifier, narrow ->
@@ -656,12 +783,17 @@ private fun TouchScreen(a: LauncherActivity) {
                 }
             },
             second = { modifier, narrow ->
+                val scroll = rememberScrollState()
                 Column(
-                    if (narrow) modifier else modifier.verticalScroll(rememberScrollState()),
+                    if (narrow) modifier else modifier.scrollBar(scroll).verticalScroll(scroll),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    // Turned off only with the game closed: in a game it would leave no way to play by touch.
+                    val gameRunning = remember { GameProcess.running(a) }
                     BooleanSetting(preferences, GamePreferences.TOUCH_ENABLED, true,
-                        stringResource(R.string.pref_touch_enabled), null) { refresh() }
+                        stringResource(R.string.pref_touch_enabled),
+                        if (gameRunning) stringResource(R.string.touch_enabled_game_running) else null,
+                        enabled = !gameRunning) { refresh() }
                     Label(stringResource(R.string.touch_layout_label))
                     val layouts = arrayOf(GamePreferences.TOUCH_LAYOUT_STANDARD, GamePreferences.TOUCH_LAYOUT_MIRRORED)
                     var layout by remember {
@@ -717,8 +849,9 @@ private fun TwoPanes(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val bounded = constraints.hasBoundedHeight
         if (maxWidth < NARROW) {
+            val scroll = rememberScrollState()
             Column(
-                if (scrollNarrow && bounded) Modifier.fillMaxSize().verticalScroll(rememberScrollState()) else Modifier.fillMaxWidth(),
+                if (scrollNarrow && bounded) Modifier.fillMaxSize().scrollBar(scroll).verticalScroll(scroll) else Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 first(Modifier.fillMaxWidth(), true)
@@ -744,6 +877,7 @@ private fun BooleanSetting(
     default: Boolean,
     text: String,
     note: String?,
+    enabled: Boolean = true,
     changed: () -> Unit,
 ) {
     var on by remember { mutableStateOf(preferences.getBoolean(key, default)) }
@@ -751,7 +885,7 @@ private fun BooleanSetting(
         on = value
         preferences.edit().putBoolean(key, value).apply()
         changed()
-    }, note)
+    }, note, enabled)
 }
 
 @Composable

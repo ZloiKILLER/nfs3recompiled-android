@@ -33,6 +33,12 @@
  <string name="display_settings">Affichage</string>
  <string name="back_to_launcher">Retour</string>
  <string name="switch_data">Activer</string>
+ <string name="data_rename_title">Renommer le jeu de données</string>
+ <string name="data_rename_label">Nom</string>
+ <string name="data_rename_empty">Le nom ne peut pas être vide.</string>
+ <string name="saves_of_set">Sauvegardes des données actives : %1$s</string>
+ <string name="data_sets_hint">Le jeu utilise les données actives. Chaque jeu de données garde ses sauvegardes, records, réglages et dernier replay.</string>
+ <string name="data_game_running">Fermez d\'abord le jeu : il tourne sur les données actives.</string>
  <string name="data_change">Changer…</string>
  <string name="delete">Supprimer</string>
  <string name="import_folder">Importer un dossier…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Sélectionnez pour redimensionner</string>
  <string name="saves_title">Sauvegardes</string>
  <string name="saves_hint">Exportez le profil actif dans un ZIP, ou importez-en un. L\'import crée une sauvegarde locale avant de remplacer les sauvegardes existantes.</string>
+ <string name="saves_contents">Dans l\'archive : tournois, éliminatoires, fantômes et replays sauvegardés, les records et les réglages des voitures des deux joueurs.</string>
+ <string name="saves_game_running">Fermez d\'abord le jeu : il réécrirait ses records et ses réglages par-dessus ceux importés.</string>
  <string name="import_saves">Importer des sauvegardes…</string>
  <string name="export_saves">Exporter les sauvegardes…</string>
  <string name="saves_not_found">Aucune sauvegarde dans le jeu de données actif.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Impossible d\'écrire les commandes : %1$s</string>
  <string name="gamepads_keyboard_note">Le jeu est réglé sur ses propres commandes clavier (Défaut du jeu). Les manettes ne font rien dans les courses en écran partagé tant que vous n\'appuyez pas sur Manette ACTIVE.</string>
  <string name="pref_touch_enabled">Utiliser les commandes tactiles</string>
+ <string name="touch_enabled_game_running">Ne peut être désactivé que lorsque le jeu est fermé.</string>
  <string name="controls_help">Aide : écran partagé</string>
  <string name="controls_help_title">Écran partagé avec deux manettes</string>
  <string name="help_split_setup"><b>1. Configurer les manettes (une fois)</b>\nConnectez les deux manettes au téléphone. Dans Commandes → Manettes, appuyez sur Attribuer sous la manette 1 puis sur n\'importe quel bouton de la manette du joueur 1, et faites de même pour la manette 2. Automatique fonctionne aussi : les manettes sont prises dans l\'ordre de connexion. Boutons permet de choisir ce que fait chaque bouton.</string>

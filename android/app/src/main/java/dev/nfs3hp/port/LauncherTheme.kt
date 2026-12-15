@@ -1,5 +1,27 @@
 package dev.nfs3hp.port
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import androidx.compose.foundation.ScrollState
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import android.provider.Settings
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.platform.LocalContext
+import kotlin.math.PI
+import kotlin.math.sin
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -138,23 +160,90 @@ fun GameTheme(content: @Composable () -> Unit) {
             val scale = if (shortSide > 0f && shortSide < DESIGN_SHORT_SIDE_DP) shortSide / DESIGN_SHORT_SIDE_DP else 1f
             val density = Density(system.density * scale, minOf(system.fontScale, MAX_FONT_SCALE))
             CompositionLocalProvider(LocalDensity provides density) {
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0f to GameColors.Royal,
-                                0.5f to GameColors.Deep,
-                                1f to GameColors.Night,
-                            )
-                        )
-                ) {
+                Box(Modifier.fillMaxSize().movingBackground()) {
                     content()
                 }
             }
         }
     }
 }
+
+/* The background: royal blue at the top to night at the bottom, the deep blue
+ * between them slowly rising and falling -- from a quarter of the way down to
+ * three quarters and back, once in about eight seconds.  Read in the draw
+ * phase only, so it redraws the background and recomposes nothing.  With the
+ * system's animations off it stands still at the middle; Android draws no
+ * frames for it while the launcher is out of sight. */
+@Composable
+private fun Modifier.movingBackground(): Modifier {
+    val context = LocalContext.current
+    val moving = remember {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+    }
+    if (!moving)
+        return background(backgroundBrush(0.5f))
+    val phase by rememberInfiniteTransition(label = "background").animateFloat(
+        initialValue = 0f,
+        targetValue = (2 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(tween(BACKGROUND_CYCLE_MS, easing = LinearEasing), RepeatMode.Restart),
+        label = "phase",
+    )
+    return drawBehind { drawRect(backgroundBrush(0.5f + 0.25f * sin(phase))) }
+}
+
+private fun backgroundBrush(middle: Float): Brush = Brush.verticalGradient(
+    0f to GameColors.Royal,
+    middle to GameColors.Deep,
+    1f to GameColors.Night,
+)
+
+/* One rise and fall of the deep blue. */
+private const val BACKGROUND_CYCLE_MS = 7854
+
+/** A list that scrolls shows where it is: a thin bar just right of it, in the
+ *  frame's margin, its length the part of the list in view.  As in today's
+ *  apps it is there for the first seconds after the screen opens and while the
+ *  list is being moved, and fades a moment after it stops.  Put before the
+ *  verticalScroll of the same state, so it is drawn in the list's window and
+ *  outside its clip; read in the draw phase only, so the fading recomposes
+ *  nothing.  Nothing is drawn while everything fits. */
+@Composable
+fun Modifier.scrollBar(state: ScrollState): Modifier {
+    val shown = remember { Animatable(1f) }
+    LaunchedEffect(state) {
+        var opening = true
+        snapshotFlow { state.isScrollInProgress }.collectLatest { moving ->
+            if (moving) {
+                opening = false
+                shown.animateTo(1f, tween(SCROLL_BAR_IN_MS))
+            } else {
+                delay(if (opening) SCROLL_BAR_FIRST_MS else SCROLL_BAR_LINGER_MS)
+                opening = false
+                shown.animateTo(0f, tween(SCROLL_BAR_OUT_MS))
+            }
+        }
+    }
+    return drawWithContent {
+        drawContent()
+        val alpha = shown.value
+        val hidden = state.maxValue.toFloat()
+        if (alpha <= 0f || hidden <= 0f || hidden == Float.POSITIVE_INFINITY) return@drawWithContent
+        val width = 4.dp.toPx()
+        val track = size.height
+        val length = (track * track / (track + hidden)).coerceAtLeast(32.dp.toPx()).coerceAtMost(track)
+        val top = (track - length) * (state.value / hidden)
+        val x = size.width + 6.dp.toPx()
+        drawRoundRect(GameColors.PillEdge.copy(alpha = 0.35f * alpha), Offset(x, 0f), Size(width, track), CornerRadius(width / 2))
+        drawRoundRect(GameColors.MenuBlue.copy(alpha = 0.75f * alpha), Offset(x, top), Size(width, length), CornerRadius(width / 2))
+    }
+}
+
+/* How long the scroll bar stays as a screen opens and after the list stops,
+ * and how fast it comes and goes. */
+private const val SCROLL_BAR_FIRST_MS = 3000L
+private const val SCROLL_BAR_LINGER_MS = 1000L
+private const val SCROLL_BAR_IN_MS = 150
+private const val SCROLL_BAR_OUT_MS = 400
 
 /** The frame every screen but the first sits in: back, a gold title in heavy
  *  capitals set a little close, as the game letters its screens, an optional
@@ -193,8 +282,9 @@ fun ScreenFrame(
         }
         Spacer(Modifier.size(8.dp))
         val body = Modifier.fillMaxWidth().weight(1f)
+        val scrolled = rememberScrollState()
         Column(
-            if (scroll) body.verticalScroll(rememberScrollState()) else body,
+            if (scroll) body.scrollBar(scrolled).verticalScroll(scrolled) else body,
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             content()
@@ -295,12 +385,13 @@ fun Label(text: String, modifier: Modifier = Modifier) {
 
 /** A setting that is on or off: the whole row is the switch. */
 @Composable
-fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit, note: String? = null) {
+fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit, note: String? = null, enabled: Boolean = true) {
     Column {
         Row(
             Modifier
                 .fillMaxWidth()
-                .toggleable(value = checked, role = Role.Switch, onValueChange = onChange)
+                .alpha(if (enabled) 1f else 0.45f)
+                .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
                 .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

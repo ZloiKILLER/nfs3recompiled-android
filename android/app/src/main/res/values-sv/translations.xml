@@ -33,6 +33,12 @@
  <string name="display_settings">Skärm</string>
  <string name="back_to_launcher">Tillbaka</string>
  <string name="switch_data">Aktivera</string>
+ <string name="data_rename_title">Byt namn på datauppsättning</string>
+ <string name="data_rename_label">Namn</string>
+ <string name="data_rename_empty">Namnet får inte vara tomt.</string>
+ <string name="saves_of_set">Sparningar för aktiva data: %1$s</string>
+ <string name="data_sets_hint">Spelet använder aktiva data. Varje datauppsättning har egna sparningar, rekord, inställningar och senaste repris.</string>
+ <string name="data_game_running">Stäng spelet först: det kör från aktiva data.</string>
  <string name="data_change">Ändra…</string>
  <string name="delete">Ta bort</string>
  <string name="import_folder">Importera mapp…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Välj för att ändra storlek</string>
  <string name="saves_title">Sparade spel</string>
  <string name="saves_hint">Exportera den aktiva profilen till en ZIP, eller importera en. Importen gör en lokal säkerhetskopia innan befintliga sparfiler ersätts.</string>
+ <string name="saves_contents">I arkivet: sparade turneringar, knockouts, spöken och repriser, rekorden och båda spelarnas bilinställningar.</string>
+ <string name="saves_game_running">Stäng spelet först: det skulle skriva sina rekord och inställningar över de importerade.</string>
  <string name="import_saves">Importera sparfiler…</string>
  <string name="export_saves">Exportera sparfiler…</string>
  <string name="saves_not_found">Inga sparfiler hittades i den aktiva datauppsättningen.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Det gick inte att skriva styrningen: %1$s</string>
  <string name="gamepads_keyboard_note">Spelet är inställt på sin egen tangentbordsstyrning (Spelets standard). Handkontrollerna gör ingenting i lopp med delad skärm förrän du trycker på Handkontroll PÅ.</string>
  <string name="pref_touch_enabled">Använd pekkontroller</string>
+ <string name="touch_enabled_game_running">Kan bara stängas av när spelet är stängt.</string>
  <string name="controls_help">Hjälp: delad skärm</string>
  <string name="controls_help_title">Delad skärm med två handkontroller</string>
  <string name="help_split_setup"><b>1. Ställ in handkontrollerna (en gång)</b>\nAnslut båda handkontrollerna till telefonen. Tryck under Kontroller → Handkontroller på Tilldela vid handkontroll 1 och tryck på valfri knapp på spelare 1:s kontroll, gör sedan samma sak för handkontroll 2. Automatiskt fungerar också: kontrollerna tas i den ordning de ansluts. Under Knappar väljer du vad varje knapp gör.</string>

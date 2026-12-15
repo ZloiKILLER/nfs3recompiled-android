@@ -2,6 +2,7 @@
 #include <SDL3/SDL.h>
 #include <cctype>
 #include <cstddef>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -36,10 +37,28 @@
  *
  * MENUS/CONNECT.MNU, how the game is connected: IPX named for what it is here,
  * and under TCP/IP's button the TCP/IP port and this phone's address, in the
- * rows of the hidden modem and serial; port_connect.cpp fills them in. */
+ * rows of the hidden modem and serial; port_connect.cpp fills them in.
+ *
+ * MENUS/CONTROL1.MNU and PSCNTL1.MNU, the Controllers screens of the front end
+ * and of the pause menu: a Touchscreen button over Dead Zone, made from Dead
+ * Zone's own section -- the front end's in the empty row above it, the pause
+ * menu's a button's height higher -- without the screen it leads to;
+ * port_controls_menu.cpp gives it its handler.
+ *
+ * MENUS/FORCE.MNU and PSFORCE.MNU, the Force Feedback screens: a Vibration
+ * button under the sliders, where the effects are felt -- the launcher's
+ * choice, the same three -- named in its own text, which port_controls_menu.cpp
+ * writes over the longest of them.  Done's section made into it: the front
+ * end's in its table's row 0, the first, in the style of a screen's buttons;
+ * the pause menu's over Stick Volume, where the sliders' names start; the
+ * sliders go a row down and close up under it (native_frontend_options.cpp). */
 
 namespace nfs3hp
 {
+
+/* The Vibration button's text as the menu file has it: the longest it ever
+ * says, the room port_controls_menu.cpp writes into. */
+extern const char kVibrationPlaceholder[] = "Vibration: Gamepad";
 
 namespace
 {
@@ -421,6 +440,94 @@ std::string fixConnectMenu(const std::string& original)
     return joinLines(joinSections(out), endOfLine(original));
 }
 
+/* The CD's CONTROL1.MNU or PSCNTL1.MNU with the Touchscreen button: Dead Zone's
+ * section again, its row `row` (front end) or its y moved by `raise` (pause
+ * menu); empty when Dead Zone is not where it should be. */
+std::string addTouchButton(const std::string& original, int row, int raise)
+{
+    bool made = false;
+    std::vector<Section> out;
+    for (const Section& section : splitSections(splitLines(original)))
+    {
+        if (!made && valueOf(section, "codelink") == "ctrl1_deadzone")
+        {
+            Section touch;
+            for (const std::string& line : section)
+                if (lower(line).rfind("nextmenu=", 0) != 0)
+                    touch.push_back(line);
+            made = setValue(touch, "codelink", "CTRL1_TOUCH") && setValue(touch, "text", "Touchscreen...");
+            if (made && row >= 0)
+                made = setValue(touch, "ypos", std::to_string(row));
+            if (made && raise != 0)
+            {
+                const std::string y = valueOf(touch, "y");
+                made = !y.empty() && setValue(touch, "y", std::to_string(std::atoi(y.c_str()) - raise));
+            }
+            if (!made)
+                return std::string();
+            out.push_back(touch);
+        }
+        out.push_back(section);
+    }
+    if (!made)
+        return std::string();
+    return joinLines(joinSections(out), endOfLine(original));
+}
+
+// Dead Zone stands in row 2 of the front end's table, row 1 is empty; the pause menu's buttons are 26 apart.
+std::string fixControls(const std::string& original) { return addTouchButton(original, 1, 0); }
+std::string fixPauseControls(const std::string& original) { return addTouchButton(original, -1, 26); }
+
+/* The CD's FORCE.MNU or PSFORCE.MNU with the Vibration button: Done's section,
+ * restyled `style` (none: kept) and placed in row `row` (front end) or at
+ * (x, y) aligned `align` (pause menu); empty when Done is not found. */
+std::string addVibrationButton(const std::string& original, const char* style, int row, int x, int y, int align)
+{
+    /* The front end's plates under the sliders' names (image sbut), one for
+     * each slider: put in its row, rows 1 to 6, at the row's x and y
+     * (0x559c6c, 0x559c94), as ADVGRPH.MNU's are.  The CD's six stood where
+     * the game's rows were not, one of them under the button's row and one
+     * under none. */
+    struct Plate { int x, y; };
+    constexpr Plate kPlates[6] = { { 5, 173 }, { 2, 208 }, { 1, 243 }, { 4, 278 }, { 9, 313 }, { 16, 348 } };
+    int plates = row < 0 ? 6 : 0;  // the pause menu has none
+    bool made = false;
+    std::vector<Section> out;
+    for (const Section& section : splitSections(splitLines(original)))
+    {
+        out.push_back(section);
+        if (plates < 6 && valueOf(section, "image") == "sbut")
+        {
+            if (!setValue(out.back(), "x", std::to_string(kPlates[plates].x))
+                || !setValue(out.back(), "y", std::to_string(kPlates[plates].y)))
+                return std::string();
+            ++plates;
+        }
+        if (made || valueOf(section, "codelink") != "escape done")
+            continue;
+        Section button = section;
+        made = setValue(button, "codelink", "FF_OUTPUT") && setValue(button, "text", kVibrationPlaceholder);
+        if (made && style)
+            made = setValue(button, "buttontype", style);
+        if (made && row >= 0)
+            made = setValue(button, "ypos", std::to_string(row));
+        if (made && row < 0)
+            made = setValue(button, "x", std::to_string(x)) && setValue(button, "y", std::to_string(y))
+                && setValue(button, "align", std::to_string(align));
+        if (!made)
+            return std::string();
+        out.push_back(button);
+    }
+    if (!made || plates != 6)
+        return std::string();
+    return joinLines(joinSections(out), endOfLine(original));
+}
+
+// First of the list: row 0 of the front end's table, the sliders under it (native_frontend_options.cpp); the
+// pause menu's names stand at x 64, the sliders from y 115.
+std::string fixForce(const std::string& original) { return addVibrationButton(original, "tab", 0, 0, 0, 0); }
+std::string fixPauseForce(const std::string& original) { return addVibrationButton(original, nullptr, -1, 64, 80, 0); }
+
 std::string cacheDirectory()
 {
 #ifdef __ANDROID__
@@ -469,7 +576,7 @@ std::string portMenu(const std::string& path, const char* name, std::string (*fi
 
 std::string menuData(const std::string& path)
 {
-    static MadeMenu split, setup, advanced, pause, connect;
+    static MadeMenu split, setup, advanced, pause, connect, controls, pauseControls, force, pauseForce;
     if (endsWith(path, "/fedata/menus/mainsplt.mnu"))
         return portMenu(path, "MAINSPLT.MNU", fixSplitMenu, split);
     if (endsWith(path, "/fedata/menus/setup.mnu"))
@@ -480,6 +587,14 @@ std::string menuData(const std::string& path)
         return portMenu(path, "PSGRAPH.MNU", fixPauseGraphics, pause);
     if (endsWith(path, "/fedata/menus/connect.mnu"))
         return portMenu(path, "CONNECT.MNU", fixConnectMenu, connect);
+    if (endsWith(path, "/fedata/menus/control1.mnu"))
+        return portMenu(path, "CONTROL1.MNU", fixControls, controls);
+    if (endsWith(path, "/fedata/menus/pscntl1.mnu"))
+        return portMenu(path, "PSCNTL1.MNU", fixPauseControls, pauseControls);
+    if (endsWith(path, "/fedata/menus/force.mnu"))
+        return portMenu(path, "FORCE.MNU", fixForce, force);
+    if (endsWith(path, "/fedata/menus/psforce.mnu"))
+        return portMenu(path, "PSFORCE.MNU", fixPauseForce, pauseForce);
     return std::string();
 }
 

@@ -79,11 +79,9 @@ public final class DataSetManager
                 result.add(new DataSet(id, names.optString(id, id), active,
                     context.getString(R.string.data_set_active_suffix)));
         }
-        result.sort((a, b) -> {
-            if (a.active != b.active)
-                return a.active ? -1 : 1;
-            return a.name.compareToIgnoreCase(b.name);
-        });
+        /* By name only: switching sets changes which one is marked, never
+         * where each stands, so the list does not jump under the finger. */
+        result.sort((a, b) -> a.name.compareToIgnoreCase(b.name));
         return result;
     }
 
@@ -206,12 +204,15 @@ public final class DataSetManager
         if (!DataImporter.isUserDataPresent(root) || !activeId().isEmpty())
             return;
         JSONObject names = readNames();
-        // Seed stays English: the id becomes a directory name and must not
-        // depend on the launcher language.
-        String id = uniqueId("Imported data");
+        /* Named after what the first start imported, as later imports are;
+         * without that name the seed stays English: the id becomes a
+         * directory name and must not depend on the launcher language. */
+        String source = preferences.getString(GamePreferences.FIRST_DATA_SET_NAME, "");
+        String name = cleanDisplayName(source, context.getString(R.string.data_set_name_default));
+        String id = uniqueId(source.trim().isEmpty() ? "Imported data" : name);
         try
         {
-            names.put(id, context.getString(R.string.data_set_name_default));
+            names.put(id, name);
         }
         catch (JSONException e)
         {
@@ -220,8 +221,34 @@ public final class DataSetManager
         preferences.edit()
             .putString(GamePreferences.DATA_SET_NAMES, names.toString())
             .putString(GamePreferences.ACTIVE_DATA_SET_ID, id)
+            .remove(GamePreferences.FIRST_DATA_SET_NAME)
             .apply();
     }
+
+    /** A new name for a set; its folder keeps the id it was imported with. */
+    void rename(String id, String requestedName) throws IOException
+    {
+        String name = requestedName == null ? "" : requestedName.trim();
+        if (name.isEmpty())
+            throw new IOException(context.getString(R.string.data_rename_empty));
+        if (name.length() > MAX_NAME)
+            name = name.substring(0, MAX_NAME).trim();
+        JSONObject names = readNames();
+        if (!names.has(id))
+            throw new IOException(context.getString(R.string.error_data_set_incomplete));
+        try
+        {
+            names.put(id, name);
+        }
+        catch (JSONException e)
+        {
+            throw new IOException("Could not save data-set name", e);
+        }
+        writeNames(names);
+    }
+
+    /** The longest name a set is given: what still fits a row. */
+    static final int MAX_NAME = 60;
 
     private String activeId()
     {

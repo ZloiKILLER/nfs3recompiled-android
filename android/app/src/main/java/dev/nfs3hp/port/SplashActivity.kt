@@ -197,6 +197,15 @@ class SplashActivity : ComponentActivity() {
                         status = LauncherActivity.importStatus(this, importPercent, currentPath)
                     }
                 }
+                /* The set this makes is named after what it came from, as the
+                 * launcher's imports are (DataSetManager.registerExistingActiveData). */
+                val launcherKind = when (kind) {
+                    REQUEST_PICK_ZIP -> LauncherActivity.REQUEST_PICK_ZIP
+                    REQUEST_PICK_IMAGE -> LauncherActivity.REQUEST_PICK_IMAGE
+                    else -> LauncherActivity.REQUEST_PICK_FOLDER
+                }
+                GamePreferences.get(this).edit().putString(GamePreferences.FIRST_DATA_SET_NAME,
+                    LauncherActivity.sourceName(this, uri, launcherKind)).commit()
                 when (kind) {
                     REQUEST_PICK_ZIP -> DataImporter.importFromZip(applicationContext, uri, root, progress)
                     REQUEST_PICK_IMAGE -> DataImporter.importFromDiscImage(applicationContext, uri, root, progress)

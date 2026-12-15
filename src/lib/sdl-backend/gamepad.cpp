@@ -199,13 +199,21 @@ struct Sent
 };
 Sent s_sent[Gamepad::kSlotCount];
 
+/* -1 until it is first asked: then NFS_PAD_RUMBLE's, until the player changes it. */
+std::atomic<int> s_rumbleOn{-1};
+
 bool padRumbleOn()
 {
-    static const bool on = []() {
+    int on = s_rumbleOn.load(std::memory_order_relaxed);
+    if (on < 0)
+    {
         const char* value = SDL_getenv("NFS_PAD_RUMBLE");
-        return !value || *value != '0';
-    }();
-    return on;
+        on = !value || *value != '0' ? 1 : 0;
+        int unknown = -1;
+        if (!s_rumbleOn.compare_exchange_strong(unknown, on))
+            on = unknown;
+    }
+    return on != 0;
 }
 
 float motorStep(float level)
@@ -248,6 +256,12 @@ void pushRumble()
         }
     }
 }
+}
+
+void Gamepad::setRumbleOn(bool on)
+{
+    // Off: the next frame's push sends the motors 0, which stops them.
+    s_rumbleOn.store(on ? 1 : 0, std::memory_order_relaxed);
 }
 
 void Gamepad::raceRumble(nfs::u32 slot, float impact, float slip)

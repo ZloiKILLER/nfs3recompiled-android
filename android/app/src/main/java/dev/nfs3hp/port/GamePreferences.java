@@ -35,6 +35,9 @@ final class GamePreferences
     static final String UI_LANGUAGE = "ui_language";
     static final String UI_LANGUAGE_SYSTEM = "system";
     static final String DATA_SET_NAMES = "data_set_names";
+    /* The name of what the first start imported -- the folder, the ZIP, the
+     * image -- left by SplashActivity for DataSetManager to name that set by. */
+    static final String FIRST_DATA_SET_NAME = "first_data_set_name";
     static final String ORIENTATION = "screen_orientation";
     static final String FPS_CAP = "fps_cap";
     /* The frame rate modes kept under FPS_CAP: Normal, a frame for each of the race's 64 ticks a

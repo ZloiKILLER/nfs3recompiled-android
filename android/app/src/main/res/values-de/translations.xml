@@ -35,6 +35,12 @@
  <string name="display_settings">Anzeige</string>
  <string name="back_to_launcher">Zurück</string>
  <string name="switch_data">Aktivieren</string>
+ <string name="data_rename_title">Datensatz umbenennen</string>
+ <string name="data_rename_label">Name</string>
+ <string name="data_rename_empty">Der Name darf nicht leer sein.</string>
+ <string name="saves_of_set">Spielstände der aktiven Daten: %1$s</string>
+ <string name="data_sets_hint">Das Spiel nutzt die aktiven Daten. Jeder Datensatz hat eigene Spielstände, Rekorde, Einstellungen und letzte Wiederholung.</string>
+ <string name="data_game_running">Erst das Spiel schließen: es läuft mit den aktiven Daten.</string>
  <string name="data_change">Ändern…</string>
  <string name="delete">Löschen</string>
  <string name="import_folder">Ordner importieren…</string>
@@ -80,6 +86,8 @@
  <string name="editor_resize_hint">Auswählen zum Ändern der Größe</string>
  <string name="saves_title">Spielstände</string>
  <string name="saves_hint">Exportiere das aktive Profil in ein ZIP oder importiere eines. Beim Import wird vor dem Ersetzen eine lokale Sicherung angelegt.</string>
+ <string name="saves_contents">Im Archiv: gespeicherte Turniere, Knockouts, Geister und Wiederholungen, die Rekorde und das Fahrzeug-Tuning beider Spieler.</string>
+ <string name="saves_game_running">Erst das Spiel schließen: es schreibt sonst seine Rekorde und Einstellungen über die importierten.</string>
  <string name="import_saves">Spielstände importieren…</string>
  <string name="export_saves">Spielstände exportieren…</string>
  <string name="saves_not_found">Im aktiven Datensatz wurden keine Spielstände gefunden.</string>
@@ -166,6 +174,7 @@
  <string name="controls_write_failed">Die Steuerung konnte nicht geschrieben werden: %1$s</string>
  <string name="gamepads_keyboard_note">Das Spiel ist auf seine eigene Tastatursteuerung eingestellt (Spielstandard). Die Gamepads tun in Splitscreen-Rennen nichts, bis du Gamepad AN drückst.</string>
  <string name="pref_touch_enabled">Touch-Steuerung verwenden</string>
+ <string name="touch_enabled_game_running">Lässt sich nur bei geschlossenem Spiel ausschalten.</string>
  <string name="controls_help">Hilfe: Splitscreen</string>
  <string name="controls_help_title">Splitscreen mit zwei Gamepads</string>
  <string name="help_split_setup"><b>1. Gamepads einrichten (einmalig)</b>\nVerbinde beide Gamepads mit dem Telefon. Tippe unter Steuerung → Gamepads bei Gamepad 1 auf Zuweisen und drücke eine beliebige Taste auf dem Pad von Spieler 1, danach dasselbe für Gamepad 2. Automatisch geht auch: Die Pads werden in der Reihenfolge übernommen, in der sie verbunden wurden. Unter Tasten legst du fest, was jede Taste tut.</string>

@@ -33,6 +33,12 @@
  <string name="display_settings">Zaslon</string>
  <string name="back_to_launcher">Natrag</string>
  <string name="switch_data">Aktiviraj</string>
+ <string name="data_rename_title">Preimenuj skup podataka</string>
+ <string name="data_rename_label">Naziv</string>
+ <string name="data_rename_empty">Naziv ne smije biti prazan.</string>
+ <string name="saves_of_set">Spremljene igre aktivnih podataka: %1$s</string>
+ <string name="data_sets_hint">Igra koristi aktivne podatke. Svaki skup ima svoje spremljene igre, rekorde, postavke i zadnju snimku.</string>
+ <string name="data_game_running">Najprije zatvorite igru: radi s aktivnim podacima.</string>
  <string name="data_change">Promijeni…</string>
  <string name="delete">Izbriši</string>
  <string name="import_folder">Uvezi mapu…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Odaberi za promjenu veličine</string>
  <string name="saves_title">Spremljene igre</string>
  <string name="saves_hint">Izvezi aktivni profil u ZIP ili uvezi postojeći. Uvoz stvara lokalnu sigurnosnu kopiju prije zamjene postojećih spremljenih igara.</string>
+ <string name="saves_contents">U arhivi: spremljeni turniri, eliminacije, duhovi i snimke, rekordi te podešenost automobila obaju igrača.</string>
+ <string name="saves_game_running">Najprije zatvorite igru: zapisala bi svoje rekorde i postavke preko uvezenih.</string>
  <string name="import_saves">Uvezi spremljene igre…</string>
  <string name="export_saves">Izvezi spremljene igre…</string>
  <string name="saves_not_found">U aktivnom skupu podataka nema spremljenih igara.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Upravljanje nije moguće zapisati: %1$s</string>
  <string name="gamepads_keyboard_note">Igra je postavljena na vlastito upravljanje tipkovnicom (Zadano u igri). Kontroleri u utrkama na podijeljenom zaslonu ne rade ništa dok ne pritisneš Kontroler UKLJUČEN.</string>
  <string name="pref_touch_enabled">Koristi upravljanje dodirom</string>
+ <string name="touch_enabled_game_running">Može se isključiti samo dok je igra zatvorena.</string>
  <string name="controls_help">Pomoć: podijeljeni zaslon</string>
  <string name="controls_help_title">Podijeljeni zaslon s dva kontrolera</string>
  <string name="help_split_setup"><b>1. Postavi kontrolere (jednom)</b>\nSpoji oba kontrolera s telefonom. U Upravljanje → Kontroleri pritisni Dodijeli kod kontrolera 1 i pritisni bilo koju tipku na kontroleru igrača 1, zatim isto učini za kontroler 2. Radi i Automatski: kontroleri se uzimaju redoslijedom spajanja. U Tipke biraš što radi svaka tipka.</string>

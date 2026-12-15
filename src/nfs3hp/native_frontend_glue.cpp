@@ -17,6 +17,7 @@
 #include "port_text.h"
 #include "native_graphics.h"
 #include <lib/app.h>
+#include <lib/file.h>
 
 #include <cstdint>
 #include <string>
@@ -172,8 +173,41 @@ void glue::sliderSetColour(App* app, u32 slider, u32 second, u32 first)
     s.alpha = u8(second);
 }
 
+/* Whether the file at `path` holds a picture of a movie: a MAD chunk (MADk,
+ * MADm or MADe) among its first chunks, each a tag and its length, the header
+ * counted in it, as the stream reads them.  The port's: copies of the game
+ * with the movies cut out keep each movie's name as an empty or dummy file,
+ * which showmad (0x495bc0) opens and then ends the game over, "no MAD chunks
+ * found".  Their install.win pointed the movies' folder at the disc, where
+ * the game found none and played none; the port's paths (installPathsSet)
+ * find the dummies. */
+bool holdsMovie(const std::string& path)
+{
+    nfs::File file(path.c_str(), nfs::File::Mode::read, nfs::File::Disposition::openExisting);
+    if (!file)
+        return false;
+    const u32 size = file.size();
+    u32 where = 0;
+    for (int chunk = 0; chunk < 64 && size >= 8 && where <= size - 8; ++chunk)
+    {
+        u8 header[8];
+        u32 got = 0;
+        if (file.seek(0, nfs::s32(where)) != where || !file.read(header, 8, &got) || got != 8)
+            return false;
+        if (header[0] == 'M' && header[1] == 'A' && header[2] == 'D'
+            && (header[3] == 'k' || header[3] == 'm' || header[3] == 'e'))
+            return true;
+        const u32 length = u32(header[4]) | u32(header[5]) << 8 | u32(header[6]) << 16 | u32(header[7]) << 24;
+        if (length < 8 || length > size - where)
+            return false;
+        where += length;
+    }
+    return false;
+}
+
 /* 0x4960e0: movie `movie` played from the movies' folder (0x7a32b4), when
- * movies are on and the file is there (0x4e0e60): the keys flushed
+ * movies are on and the file is there (0x4e0e60) -- and, the port's, holds a
+ * movie (holdsMovie): the keys flushed
  * (0x4f0240), the buffers cleared, the music's stream ended; the movie
  * (0x495bc0) at the movies' best quality; the buffers cleared again, the keys
  * flushed, the music's stream made again.  1. */
@@ -185,7 +219,7 @@ nfs::u32 glue::playMovie(App* app, u32 movie)
         const std::string folder = arena::text(app, kMovieFolder);
         const std::string name = folder + arena::text(app, movie);
         const bool there = ea::host::fileThere(app, name.c_str());
-        if (there)
+        if (there && holdsMovie(name))
         {
             ea::menuKeysFlushed(app);
             graphics::clearedTwice(app);

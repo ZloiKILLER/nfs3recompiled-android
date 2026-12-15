@@ -55,6 +55,14 @@ the disc has no `config.dat` yet — the game makes it the first time it runs �
 and gets the same at that first start. From then on the file is the player's,
 and the game's own Heads Up Display screen rearranges it.
 
+**Data → Saves** exports the active data set's progress to a ZIP and imports
+one (`SaveGameManager.java`): `fedata/save` (tournaments, knockouts, ghosts and
+replays), the last ghost and replay in the data's root (`ghost.gst`,
+`replay.rp3`), the records (`fedata/stats/records.dat`) and both players' car
+tuning (`fedata/stats/carspecs/player1.spc`, `player2.spc`), with `config.dat` on
+request. An import backs up what it replaces in `.save-backups/<time>` and waits
+for the game to be closed, since the game writes those files back from memory.
+
 A race also starts sooner than the original's: the game used to copy the whole
 of the track it was about to play, 7 to 14 MB, into a file of its own and play
 from the copy. That was for a 1998 CD drive; here the track is played where it
@@ -66,6 +74,12 @@ on-screen controls, their layout editor, the key each one sends),
 the key each button sends), **Controls → Force Feedback** (where the game's
 effects are felt: off, the phone or the gamepad), **Display** (orientation, frame
 rate) and **Advanced** (below).
+
+The game's two Controllers screens have a **Touchscreen** button above Dead
+Zone that opens the launcher's Touch screen over the game; Back returns to it
+with the new layout in place. Turning the touch controls off is refused there
+while the game runs. Long lists in the launcher show a scroll bar for a few
+seconds when they open and while they move.
 
 The orientation is the launcher's as well as the game's: **Auto-rotate** is
 `USER_LANDSCAPE`, both landscape directions as long as the system's rotation
@@ -298,6 +312,13 @@ finish. The phone plays jolts, the engine by its
 revs, and how hard the car corners (`GameHaptics`, Java). How strong a pad
 plays is set in the game's own Force Feedback menu.
 
+The game's two Force Feedback screens, in the front end and in a race's pause
+menu, have the same choice as their first item: a **Vibration** button that
+steps through Off, Phone and Gamepad and writes the launcher's preference, so
+both always show the same value (`src/nfs3hp/port_controls_menu.cpp`; the
+button is added to `FORCE.MNU` and `PSFORCE.MNU` by `menu_data.cpp`). The
+sliders follow it in one column, with none of the original's empty rows.
+
 A pad also vibrates from the race itself (`src/nfs3hp/port_rumble.cpp`), the
 way the PS3/Vita port of the Modern Patch
 ([Buyukcaglar/NFS3](https://github.com/Buyukcaglar/NFS3), MIT) does it. The
@@ -471,6 +492,11 @@ decoded at their best quality, though the display mode the port gives the movie
 player still has it skip the in-between (MADe) frames. A movie still drops a frame
 that is late against its sound; that is keeping them together, not the processor's
 speed.
+
+A movie file with no picture in it — copies of the game with the movies cut
+out keep each one's name as an empty or dummy file — is skipped as a missing
+one is, where showmad would have ended the game with "no MAD chunks found"
+(`holdsMovie`, `src/nfs3hp/native_frontend_glue.cpp`).
 
 Also gone: the software renderers' code (driver slot 0, their polygon drawers and
 quad subdivision, their blend tables; the polygons sorted by depth buckets stay,

@@ -33,6 +33,12 @@
  <string name="display_settings">Дисплей</string>
  <string name="back_to_launcher">Артқа</string>
  <string name="switch_data">Белсенді ету</string>
+ <string name="data_rename_title">Жинақтың атын өзгерту</string>
+ <string name="data_rename_label">Атауы</string>
+ <string name="data_rename_empty">Атауы бос болмауы керек.</string>
+ <string name="saves_of_set">Белсенді деректердің сақтаулары: %1$s</string>
+ <string name="data_sets_hint">Ойын белсенді деректерді іске қосады. Әр жинақтың өз сақтаулары, рекордтары, баптаулары және соңғы қайталауы бар.</string>
+ <string name="data_game_running">Алдымен ойынды жабыңыз: ол белсенді деректермен жұмыс істеп тұр.</string>
  <string name="data_change">Өзгерту…</string>
  <string name="delete">Жою</string>
  <string name="import_folder">Қалтаны импорттау…</string>
@@ -78,6 +84,8 @@
  <string name="editor_resize_hint">Өлшемін өзгерту үшін таңдаңыз</string>
  <string name="saves_title">Ойын сақтамалары</string>
  <string name="saves_hint">Белсенді профильді ZIP файлына экспорттаңыз немесе импорттаңыз. Импорт кезінде бар сақтамалар ауыстырылмас бұрын жергілікті сақтық көшірме жасалады.</string>
+ <string name="saves_contents">Мұрағатта: сақталған турнирлер, нокауттар, елестер мен қайталаулар, рекордтар және екі ойыншының көлік баптаулары.</string>
+ <string name="saves_game_running">Алдымен ойынды жабыңыз: ол өз рекордтары мен баптауларын импортталғандардың үстінен жазады.</string>
  <string name="import_saves">Сақтамаларды импорттау…</string>
  <string name="export_saves">Сақтамаларды экспорттау…</string>
  <string name="saves_not_found">Белсенді деректер жиынында сақтамалар табылмады.</string>
@@ -164,6 +172,7 @@
  <string name="controls_write_failed">Басқаруды жазу мүмкін болмады: %1$s</string>
  <string name="gamepads_keyboard_note">Ойын өзінің пернетақталық басқаруына бапталған («Ойындағы әдепкі»). «Геймпад ҚОСУЛЫ» басылғанға дейін геймпадтар бөлінген экрандағы жарыстарда ештеңе істемейді.</string>
  <string name="pref_touch_enabled">Сенсорлық басқаруды қолдану</string>
+ <string name="touch_enabled_game_running">Тек ойын жабық кезде өшіруге болады.</string>
  <string name="controls_help">Анықтама: бөлінген экран</string>
  <string name="controls_help_title">Екі геймпадпен бөлінген экран</string>
  <string name="help_split_setup"><b>1. Геймпадтарды баптау (бір рет)</b>\nЕкі геймпадты да телефонға қосыңыз. «Басқару → Геймпадтар» бөлімінде «Геймпад 1» астындағы «Тағайындау» түймесін басып, 1-ойыншының геймпадындағы кез келген түймені басыңыз, содан кейін «Геймпад 2» үшін де солай жасаңыз. «Автоматты» да жұмыс істейді: геймпадтар қосылу ретімен алынады. «Түймелер» бөлімінде әр түйменің не істейтінін таңдайсыз.</string>

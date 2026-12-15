@@ -59,6 +59,17 @@ class LauncherActivity : ComponentActivity() {
 
     var screen by mutableStateOf(Screen.Main)
         private set
+
+    /** Opened by the game's Touchscreen button (NFS3Activity.openTouchSettings):
+     *  the touch settings alone, over the game; leaving them goes back to it. */
+    var touchOnly = false
+        private set
+
+    /** Counts the times the launcher came to the front: a screen showing what
+     *  the game may have changed meanwhile reads it again then. */
+    var resumes by mutableIntStateOf(0)
+        private set
+
     /** Which pad's buttons the GamepadButtons screen shows. */
     var buttonsSlot by mutableIntStateOf(0)
         private set
@@ -80,6 +91,12 @@ class LauncherActivity : ComponentActivity() {
         private set
     var activeSet by mutableStateOf<DataSetManager.DataSet?>(null)
         private set
+    /** The set being switched to or deleted while its folders move: the Data
+     *  sets screen shows that row working and holds the others still. */
+    var dataSetWorking by mutableStateOf<String?>(null)
+        private set
+    /** The set whose name is being edited, while the rename dialog is up. */
+    var renaming by mutableStateOf<DataSetManager.DataSet?>(null)
     var dialog by mutableStateOf<Dialog?>(null)
     /** A release newer than this build that the player has not skipped
      *  (AppUpdater): the main screen offers it. */
@@ -129,6 +146,7 @@ class LauncherActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         hideStatusBar(this)
         autoReplayPending = savedInstanceState == null && intent.getBooleanExtra("auto_replay", false)
+        touchOnly = intent.getBooleanExtra(EXTRA_TOUCH_ONLY, false)
         val preferences = GamePreferences.get(this)
         // Removed in 0.75: fixed/editable positions supersede this global offset.
         preferences.edit().remove("touch_raise_controls").apply()
@@ -145,6 +163,11 @@ class LauncherActivity : ComponentActivity() {
         }
         debugMode = DebugOptions.enabled(this)
         refreshDataSets()
+        if (touchOnly) {
+            if (savedInstanceState == null) go(Screen.Touch)
+            showScreens()
+            return
+        }
         showScreens()
         if (savedInstanceState == null)
             AppUpdater.clearDownloads(this)
@@ -321,6 +344,20 @@ class LauncherActivity : ComponentActivity() {
         screen = next
     }
 
+    /** Back from the touch settings: to Controls, or opened by the game, back to it. */
+    fun leaveTouch() {
+        if (touchOnly) finish() else go(Screen.Controls)
+    }
+
+    /** Where the Data sets screen's back leads: the screen that opened it. */
+    var dataSetsFrom by mutableStateOf(Screen.GameData)
+        private set
+
+    fun openDataSets(from: Screen) {
+        dataSetsFrom = from
+        go(Screen.DataSets)
+    }
+
     fun openGamepadButtons(slot: Int) {
         buttonsSlot = slot
         go(Screen.GamepadButtons)
@@ -393,9 +430,27 @@ class LauncherActivity : ComponentActivity() {
         false
     }
 
+    /* The game plays from the active set's folders, and writes its settings,
+     * records and saves into them as it leaves: they are not moved from under
+     * it. */
+    private fun gameHoldsData(): Boolean {
+        if (!GameProcess.running(this)) return false
+        Toast.makeText(this, R.string.data_game_running, Toast.LENGTH_LONG).show()
+        return true
+    }
+
     fun switchDataSet(set: DataSetManager.DataSet) {
+        if (busy || dataSetWorking != null || gameHoldsData()) return
+        dataSetOperation(set, { manager -> manager.activate(set.id) }) {
+            Toast.makeText(this, getString(R.string.active_data_set, set.name), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Only the name the launcher shows: the set's folder, and so the game,
+     *  do not change, and a running game is no bar. */
+    fun renameDataSet(set: DataSetManager.DataSet, name: String) {
         try {
-            dataSetManager?.activate(set.id)
+            dataSetManager?.rename(set.id, name)
             refreshDataSets()
         } catch (e: IOException) {
             showDataError(e)
@@ -403,19 +458,36 @@ class LauncherActivity : ComponentActivity() {
     }
 
     fun confirmDelete(set: DataSetManager.DataSet) {
+        if (busy || dataSetWorking != null) return
+        if (set.active && gameHoldsData()) return
         dialog = Dialog(
             getString(R.string.delete_data_title),
             getString(R.string.delete_data_message, set.name),
             getString(R.string.delete),
-            {
-                try {
-                    dataSetManager?.delete(set.id)
-                    refreshDataSets()
-                } catch (e: IOException) {
-                    showDataError(e)
-                }
-            },
+            { dataSetOperation(set, { manager -> manager.delete(set.id) }) {} },
         )
+    }
+
+    /* Moving a set's folders is renames, but a first switch also copies the
+     * render files in and a delete walks hundreds of megabytes: off the main
+     * thread, the row marked as working until it is done. */
+    private fun dataSetOperation(set: DataSetManager.DataSet, work: (DataSetManager) -> Unit, done: () -> Unit) {
+        val manager = dataSetManager ?: return
+        dataSetWorking = set.id
+        Thread({
+            var failure: IOException? = null
+            try {
+                work(manager)
+            } catch (e: IOException) {
+                failure = e
+            }
+            runOnUiThread {
+                dataSetWorking = null
+                if (isDestroyed) return@runOnUiThread
+                refreshDataSets()
+                if (failure != null) showDataError(failure) else done()
+            }
+        }, "nfs3-data-set").start()
     }
 
     private fun showDataError(e: Exception) {
@@ -451,6 +523,12 @@ class LauncherActivity : ComponentActivity() {
 
     fun launchSaveImport() {
         if (busy) return
+        /* The game keeps its records, car tuning and settings in memory and
+         * writes them back, which would quietly undo the import. */
+        if (GameProcess.running(this)) {
+            Toast.makeText(this, R.string.saves_game_running, Toast.LENGTH_LONG).show()
+            return
+        }
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("application/zip").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         startActivityForResult(intent, REQUEST_IMPORT_SAVES)
@@ -556,15 +634,14 @@ class LauncherActivity : ComponentActivity() {
                 } catch (e: SecurityException) {
                     AppLog.w(TAG, "Could not persist folder permission", e)
                 }
-                val name = DocumentFile.fromTreeUri(this, uri)?.name ?: getString(R.string.data_set_name_folder)
-                startImport(name) { temporary ->
+                startImport(sourceName(this, uri, REQUEST_PICK_FOLDER)) { temporary ->
                     DataImporter.importFromTree(applicationContext, uri, temporary, progressListener())
                 }
             }
-            REQUEST_PICK_ZIP -> startImport(displayName(uri)) { temporary ->
+            REQUEST_PICK_ZIP -> startImport(sourceName(this, uri, REQUEST_PICK_ZIP)) { temporary ->
                 DataImporter.importFromZip(applicationContext, uri, temporary, progressListener())
             }
-            REQUEST_PICK_IMAGE -> startImport(displayName(uri, getString(R.string.data_set_name_image))) { temporary ->
+            REQUEST_PICK_IMAGE -> startImport(sourceName(this, uri, REQUEST_PICK_IMAGE)) { temporary ->
                 DataImporter.importFromDiscImage(applicationContext, uri, temporary, progressListener())
             }
             REQUEST_IMPORT_SAVES -> {
@@ -601,18 +678,6 @@ class LauncherActivity : ComponentActivity() {
                 else getString(R.string.launcher_import_complete, backup)
             }
         }
-    }
-
-    private fun displayName(uri: Uri, fallback: String = getString(R.string.data_set_name_zip)): String {
-        try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst())
-                    return cursor.getString(0)
-            }
-        } catch (e: Exception) {
-            AppLog.w(TAG, "Could not read document display name", e)
-        }
-        return fallback
     }
 
     private fun begin() {
@@ -711,6 +776,7 @@ class LauncherActivity : ComponentActivity() {
         }
         // What the game wrote while it was in front is read back here.
         GamePreferences.get(this)
+        resumes++
         if (autoReplayPending) {
             autoReplayPending = false
             startGame()
@@ -718,7 +784,7 @@ class LauncherActivity : ComponentActivity() {
     }
 
     fun startGame() {
-        if (dataSetManager?.active() == null)
+        if (dataSetManager?.active() == null || dataSetWorking != null)
             return
         /* Game data imported before the cop's map came as a minimap gets it
          * now, once -- while the game is not running to save over it. */
@@ -774,7 +840,8 @@ class LauncherActivity : ComponentActivity() {
             }
             Screen.Editor -> closeEditor()
             Screen.TouchKeys -> go(Screen.Touch)
-            Screen.Touch, Screen.Gamepads, Screen.ForceFeedback -> go(Screen.Controls)
+            Screen.Touch -> leaveTouch()
+            Screen.Gamepads, Screen.ForceFeedback -> go(Screen.Controls)
             // Split screen help and a pad's buttons both open from the Gamepads screen.
             Screen.GamepadButtons, Screen.ControlsHelp -> go(Screen.Gamepads)
             // The Data screens are a level deeper than the rest.
@@ -797,13 +864,31 @@ class LauncherActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "NFS3Launcher"
-        private const val REQUEST_PICK_FOLDER = 10
-        private const val REQUEST_PICK_ZIP = 11
+        const val EXTRA_TOUCH_ONLY = "touch_only"
+        const val REQUEST_PICK_FOLDER = 10
+        const val REQUEST_PICK_ZIP = 11
         private const val REQUEST_IMPORT_SAVES = 12
         private const val REQUEST_EXPORT_SAVES = 13
         private const val REQUEST_IMPORT_LAUNCHER = 14
         private const val REQUEST_EXPORT_LAUNCHER = 15
-        private const val REQUEST_PICK_IMAGE = 16
+        const val REQUEST_PICK_IMAGE = 16
+
+        /** What a picked folder, ZIP or image is called, to name its data set
+         *  by: the folder's or the file's name, or a word for its kind. */
+        fun sourceName(context: Context, uri: Uri, kind: Int): String {
+            if (kind == REQUEST_PICK_FOLDER)
+                return DocumentFile.fromTreeUri(context, uri)?.name ?: context.getString(R.string.data_set_name_folder)
+            val fallback = context.getString(if (kind == REQUEST_PICK_IMAGE) R.string.data_set_name_image else R.string.data_set_name_zip)
+            try {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst())
+                        return cursor.getString(0) ?: fallback
+                }
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Could not read document display name", e)
+            }
+            return fallback
+        }
         private const val REQUEST_EXPORT_LOGS = 17
 
         /** Full screen, as the theme asks, said to the window as well: with the
