@@ -75,6 +75,14 @@ final class GamePreferences
      * the system file picker returns, which used to blank the box and make a
      * working export look like it had ignored the choice. */
     static final String SAVES_INCLUDE_SETTINGS = "saves_include_settings";
+    /* The launcher's updates (AppUpdater): whether it asks GitHub at its start,
+     * when it last asked, GitHub's last answer and that answer's ETag, and the
+     * version the player chose to skip. */
+    static final String UPDATE_CHECK_AT_START = "update_check_at_start";
+    static final String UPDATE_CHECKED_AT = "update_checked_at";
+    static final String UPDATE_RELEASE = "update_release";
+    static final String UPDATE_ETAG = "update_etag";
+    static final String UPDATE_SKIPPED = "update_skipped";
     /* The phone's vibration as 0.76 and before kept it, a switch of its own
      * under Controls -> Touch; read now only to carry that choice over to
      * FORCE_FEEDBACK, and still taken from a settings file exported then. */

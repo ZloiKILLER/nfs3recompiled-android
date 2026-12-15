@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Χωρίς όριο</string>
  <string name="game_running_title">Το παιχνίδι τρέχει</string>
  <string name="game_running_text">Κρατά τον αγώνα ενεργό όσο το παιχνίδι είναι στο παρασκήνιο.</string>
+ <string name="update_section">Ενημερώσεις</string>
+ <string name="update_available">Κυκλοφόρησε η έκδοση %1$s (έχετε την %2$s)</string>
+ <string name="update_title">Τι νέο έχει η %1$s</string>
+ <string name="update_whats_new">Τι νέο</string>
+ <string name="update_download">Λήψη</string>
+ <string name="update_skip">Παράλειψη</string>
+ <string name="update_no_notes">Δεν υπάρχουν σημειώσεις για αυτή την έκδοση.</string>
+ <string name="update_failed">Η ενημέρωση απέτυχε: %1$s</string>
+ <string name="update_wrong_file">Το αρχείο δεν είναι ενημέρωση αυτής της εφαρμογής</string>
+ <string name="update_game_running">Κλείστε πρώτα το παιχνίδι και μετά ενημερώστε.</string>
+ <string name="update_permission_title">Επιτρέψτε την εγκατάσταση ενημερώσεων</string>
+ <string name="update_permission_message">Το Android ρωτά μία φορά αν ο εκκινητής μπορεί να εγκαθιστά εφαρμογές. Επιτρέψτε το για το NFS3 στην επόμενη οθόνη και επιστρέψτε: η ενημέρωση συνεχίζεται. Τα δεδομένα του παιχνιδιού και οι αποθηκεύσεις μένουν στη θέση τους.</string>
+ <string name="update_permission_open">Άνοιγμα ρυθμίσεων</string>
+ <string name="update_version">Έκδοση %1$s</string>
+ <string name="update_check_at_start">Έλεγχος ενημερώσεων κατά την εκκίνηση</string>
+ <string name="update_check_note">Μία φορά την ημέρα, από τις εκδόσεις του έργου στο GitHub.</string>
+ <string name="update_check_now">Έλεγχος τώρα</string>
+ <string name="update_checking">Έλεγχος για ενημερώσεις…</string>
+ <string name="update_check_failed">Δεν ήταν δυνατός ο έλεγχος ενημερώσεων: %1$s</string>
+ <string name="update_none">Έχετε την τελευταία έκδοση.</string>
 </resources>

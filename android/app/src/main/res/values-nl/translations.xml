@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Onbeperkt</string>
  <string name="game_running_title">Spel actief</string>
  <string name="game_running_text">Houdt de race in leven terwijl het spel op de achtergrond staat.</string>
+ <string name="update_section">Updates</string>
+ <string name="update_available">Versie %1$s is uit (je hebt %2$s)</string>
+ <string name="update_title">Nieuw in %1$s</string>
+ <string name="update_whats_new">Wat is er nieuw</string>
+ <string name="update_download">Downloaden</string>
+ <string name="update_skip">Overslaan</string>
+ <string name="update_no_notes">Geen notities bij deze versie.</string>
+ <string name="update_failed">Update mislukt: %1$s</string>
+ <string name="update_wrong_file">Het bestand is geen update van deze app</string>
+ <string name="update_game_running">Sluit eerst het spel en update dan.</string>
+ <string name="update_permission_title">Installeren van updates toestaan</string>
+ <string name="update_permission_message">Android vraagt één keer of de launcher apps mag installeren. Sta het toe voor NFS3 op het volgende scherm en kom terug: de update gaat door. Je speldata en opslagen blijven waar ze zijn.</string>
+ <string name="update_permission_open">Instellingen openen</string>
+ <string name="update_version">Versie %1$s</string>
+ <string name="update_check_at_start">Bij start op updates controleren</string>
+ <string name="update_check_note">Eén keer per dag, uit de releases van het project op GitHub.</string>
+ <string name="update_check_now">Nu controleren</string>
+ <string name="update_checking">Zoeken naar updates…</string>
+ <string name="update_check_failed">Kon niet op updates controleren: %1$s</string>
+ <string name="update_none">Dit is de nieuwste versie.</string>
 </resources>

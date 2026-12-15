@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Illimité</string>
  <string name="game_running_title">Jeu en cours</string>
  <string name="game_running_text">Garde la course en vie pendant que le jeu est en arrière-plan.</string>
+ <string name="update_section">Mises à jour</string>
+ <string name="update_available">La version %1$s est sortie (vous avez la %2$s)</string>
+ <string name="update_title">Nouveautés de la %1$s</string>
+ <string name="update_whats_new">Nouveautés</string>
+ <string name="update_download">Télécharger</string>
+ <string name="update_skip">Ignorer</string>
+ <string name="update_no_notes">Aucune note pour cette version.</string>
+ <string name="update_failed">Échec de la mise à jour : %1$s</string>
+ <string name="update_wrong_file">Le fichier n\'est pas une mise à jour de cette application</string>
+ <string name="update_game_running">Fermez d\'abord le jeu, puis mettez à jour.</string>
+ <string name="update_permission_title">Autoriser l\'installation des mises à jour</string>
+ <string name="update_permission_message">Android demande une seule fois si le lanceur peut installer des applications. Autorisez-le pour NFS3 sur l\'écran suivant et revenez : la mise à jour continue. Vos données de jeu et sauvegardes restent en place.</string>
+ <string name="update_permission_open">Ouvrir les paramètres</string>
+ <string name="update_version">Version %1$s</string>
+ <string name="update_check_at_start">Rechercher les mises à jour au démarrage</string>
+ <string name="update_check_note">Une fois par jour, depuis les versions du projet sur GitHub.</string>
+ <string name="update_check_now">Vérifier maintenant</string>
+ <string name="update_checking">Recherche de mises à jour…</string>
+ <string name="update_check_failed">Impossible de vérifier les mises à jour : %1$s</string>
+ <string name="update_none">Vous avez la dernière version.</string>
 </resources>

@@ -10,6 +10,7 @@ import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
@@ -80,11 +81,26 @@ class LauncherActivity : ComponentActivity() {
     var activeSet by mutableStateOf<DataSetManager.DataSet?>(null)
         private set
     var dialog by mutableStateOf<Dialog?>(null)
+    /** A release newer than this build that the player has not skipped
+     *  (AppUpdater): the main screen offers it. */
+    var update by mutableStateOf<AppUpdater.Release?>(null)
+        private set
+    /** Its download: -1 when none runs, else how far, 0 to 100. */
+    var updatePercent by mutableIntStateOf(-1)
+        private set
+    /* Its APK, downloaded and checked, while the install waits for Android's
+     * leave to install. */
+    private var updateFile: File? = null
 
     /* The press that answered a waiting slot is swallowed on its way back up
      * as well: otherwise its key-up would click whatever had focus. */
     private var swallowKeyUp = KeyEvent.KEYCODE_UNKNOWN
     private var worker: Thread? = null
+    private var updateWorker: Thread? = null
+    private var updateCheck: Thread? = null
+    /* Sent to Android's settings for leave to install: the install goes on
+     * when the player comes back with it. */
+    private var awaitingInstallLeave = false
     private var dataSetManager: DataSetManager? = null
     /** The overlay drawn on the Touch screen or in the editor, while one is. */
     var touchPreview: TouchControlsOverlay? = null
@@ -130,6 +146,135 @@ class LauncherActivity : ComponentActivity() {
         debugMode = DebugOptions.enabled(this)
         refreshDataSets()
         showScreens()
+        if (savedInstanceState == null)
+            AppUpdater.clearDownloads(this)
+        showUpdate(AppUpdater.known(this))
+        if (AppUpdater.checkDue(this))
+            checkForUpdate(false)
+    }
+
+    /** Asks GitHub for a newer release, in the background.  `manual`, from the
+     *  Advanced screen's Updates: says what it found, and offers even a version
+     *  skipped before. */
+    fun checkForUpdate(manual: Boolean) {
+        if (updateCheck != null) return
+        if (manual) status = getString(R.string.update_checking)
+        val thread = Thread({
+            var release: AppUpdater.Release? = null
+            var failure: IOException? = null
+            try {
+                release = AppUpdater.check(this)
+            } catch (e: IOException) {
+                failure = e
+            }
+            runOnUiThread {
+                updateCheck = null
+                if (isDestroyed) return@runOnUiThread
+                if (failure != null) {
+                    AppLog.w(TAG, "Update check failed", failure)
+                    if (manual) status = getString(R.string.update_check_failed, failure.message)
+                    return@runOnUiThread
+                }
+                if (manual) {
+                    if (release != null)
+                        GamePreferences.get(this).edit().remove(GamePreferences.UPDATE_SKIPPED).apply()
+                    status = if (release == null) getString(R.string.update_none)
+                        else getString(R.string.update_available, release.version, AppUpdater.installedVersion(this))
+                }
+                showUpdate(release)
+            }
+        }, "nfs3-update-check")
+        updateCheck = thread
+        thread.start()
+    }
+
+    private fun showUpdate(release: AppUpdater.Release?) {
+        val skipped = GamePreferences.get(this).getString(GamePreferences.UPDATE_SKIPPED, "")
+        update = if (release != null && release.version != skipped) release else null
+    }
+
+    /** The release is not offered again; a later one is. */
+    fun skipUpdate() {
+        val release = update ?: return
+        GamePreferences.get(this).edit().putString(GamePreferences.UPDATE_SKIPPED, release.version).apply()
+        update = null
+    }
+
+    /** The release's notes, and Download under them. */
+    fun showUpdateNotes() {
+        val release = update ?: return
+        val notes = AppUpdater.plainNotes(release.notes).ifEmpty { getString(R.string.update_no_notes) }
+        dialog = Dialog(getString(R.string.update_title, release.version), notes,
+            getString(R.string.update_download), { downloadUpdate() })
+    }
+
+    fun downloadUpdate() {
+        val release = update ?: return
+        if (updateWorker != null) return
+        if (GameProcess.running(this)) {
+            Toast.makeText(this, R.string.update_game_running, Toast.LENGTH_LONG).show()
+            return
+        }
+        updatePercent = 0
+        val thread = Thread({
+            val running = Thread.currentThread()
+            try {
+                val apk = AppUpdater.download(this, release) { done, total ->
+                    val percent = if (total > 0) (done * 100 / total).toInt() else 0
+                    runOnUiThread { if (updateWorker === running) updatePercent = percent }
+                }
+                AppUpdater.verify(this, apk)
+                runOnUiThread {
+                    if (updateWorker !== running || isDestroyed) return@runOnUiThread
+                    updateWorker = null
+                    updatePercent = -1
+                    installUpdate(apk)
+                }
+            } catch (e: IOException) {
+                if (running.isInterrupted) return@Thread
+                AppLog.w(TAG, "Update download failed", e)
+                runOnUiThread {
+                    if (updateWorker !== running || isDestroyed) return@runOnUiThread
+                    updateWorker = null
+                    updatePercent = -1
+                    Toast.makeText(this, getString(R.string.update_failed, e.message), Toast.LENGTH_LONG).show()
+                }
+            }
+        }, "nfs3-update-download")
+        updateWorker = thread
+        thread.start()
+    }
+
+    fun cancelUpdateDownload() {
+        val running = updateWorker
+        updateWorker = null
+        running?.interrupt()
+        updatePercent = -1
+    }
+
+    /* Hands the checked APK to Android's installer, once Android allows the
+     * launcher to install: the first time it asks the player for that. */
+    private fun installUpdate(apk: File) {
+        updateFile = apk
+        if (!AppUpdater.mayInstall(this)) {
+            dialog = Dialog(getString(R.string.update_permission_title), getString(R.string.update_permission_message),
+                getString(R.string.update_permission_open), {
+                    awaitingInstallLeave = true
+                    try {
+                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                    } catch (e: ActivityNotFoundException) {
+                        awaitingInstallLeave = false
+                        Toast.makeText(this, getString(R.string.update_failed, e.message), Toast.LENGTH_LONG).show()
+                    }
+                })
+            return
+        }
+        try {
+            AppUpdater.install(this, apk)
+        } catch (e: IOException) {
+            AppLog.w(TAG, "Update install failed", e)
+            Toast.makeText(this, getString(R.string.update_failed, e.message), Toast.LENGTH_LONG).show()
+        }
     }
 
     fun launcherOrientation(): Int = orientationFor(this)
@@ -559,6 +704,11 @@ class LauncherActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val waiting = updateFile
+        if (awaitingInstallLeave && waiting != null && AppUpdater.mayInstall(this)) {
+            awaitingInstallLeave = false
+            installUpdate(waiting)
+        }
         // What the game wrote while it was in front is read back here.
         GamePreferences.get(this)
         if (autoReplayPending) {
@@ -639,6 +789,8 @@ class LauncherActivity : ComponentActivity() {
         val running = worker
         worker = null
         running?.interrupt()
+        cancelUpdateDownload()
+        updateCheck = null
         releasePreview()
         super.onDestroy()
     }

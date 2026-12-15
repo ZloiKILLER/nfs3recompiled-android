@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -20,11 +21,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,6 +45,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,6 +66,7 @@ import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -178,19 +183,21 @@ private fun MainScreen(a: LauncherActivity) {
             ) {
                 GameTitle()
                 /* Room enough that the name sits high and Play low, each
-                 * with the card's space about it. */
-                Spacer(Modifier.height(40.dp))
+                 * with the card's space about it -- less while an update is
+                 * offered under Play. */
+                Spacer(Modifier.height(if (a.update != null) 20.dp else 40.dp))
                 GoldButton(
                     stringResource(R.string.play),
                     onClick = { a.startGame() },
                     enabled = active != null,
                     modifier = Modifier.fillMaxWidth(),
-                    height = 72.dp,
+                    height = if (a.update != null) 56.dp else 72.dp,
                 )
                 if (active == null) {
                     Spacer(Modifier.height(8.dp))
                     Hint(stringResource(R.string.no_active_data_set))
                 }
+                UpdateOffer(a)
             }
         }
         val menu = @Composable { each: Modifier ->
@@ -270,6 +277,74 @@ private fun MainScreen(a: LauncherActivity) {
                 }
             }
         }
+    }
+}
+
+/* A newer release under Play: what it is, its notes, Download and Skip; while
+ * it downloads, how far and Cancel.  Nothing when there is none. */
+@Composable
+private fun UpdateOffer(a: LauncherActivity) {
+    val release = a.update ?: return
+    Spacer(Modifier.height(8.dp))
+    Text(
+        stringResource(R.string.update_available, release.version, AppUpdater.installedVersion(a)),
+        color = GameColors.Gold,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Spacer(Modifier.height(6.dp))
+    if (a.updatePercent >= 0) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            LinearProgressIndicator(
+                progress = { a.updatePercent / 100f },
+                modifier = Modifier.weight(1f),
+                color = GameColors.Gold,
+                trackColor = GameColors.Pill,
+            )
+            Hint("${a.updatePercent}%")
+            SmallPill(stringResource(android.R.string.cancel), { a.cancelUpdateDownload() })
+        }
+    } else {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SmallPill(stringResource(R.string.update_whats_new), { a.showUpdateNotes() }, Modifier.weight(1f))
+            SmallPill(stringResource(R.string.update_download), { a.downloadUpdate() }, Modifier.weight(1f))
+            SmallPill(stringResource(R.string.update_skip), { a.skipUpdate() }, Modifier.weight(1f))
+        }
+    }
+}
+
+/* The launcher's updates on the Advanced screen: this build's version, the
+ * check at the launcher's start, and a check now that says what it found. */
+@Composable
+private fun UpdatesPanel(a: LauncherActivity, modifier: Modifier) {
+    val preferences = remember { GamePreferences.get(a) }
+    var atStart by remember { mutableStateOf(preferences.getBoolean(GamePreferences.UPDATE_CHECK_AT_START, true)) }
+    Panel(modifier) {
+        Label(stringResource(R.string.update_section))
+        Hint(stringResource(R.string.update_version, AppUpdater.installedVersion(a)))
+        SwitchRow(stringResource(R.string.update_check_at_start), atStart, { on ->
+            atStart = on
+            preferences.edit().putBoolean(GamePreferences.UPDATE_CHECK_AT_START, on).apply()
+        }, note = stringResource(R.string.update_check_note))
+        MenuButton(stringResource(R.string.update_check_now), { a.checkForUpdate(true) }, Modifier.fillMaxWidth())
+        if (a.status.isNotEmpty())
+            Hint(a.status, color = GameColors.Gold)
+    }
+}
+
+/* A rimmed pill lower than QuietButton: the card under Play has room for one
+ * short row. */
+@Composable
+private fun SmallPill(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    OutlinedButton(
+        onClick = onClick,
+        modifier = modifier.heightIn(min = 36.dp),
+        shape = RoundedCornerShape(50),
+        border = BorderStroke(1.dp, GameColors.PillEdge),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(text, color = GameColors.MenuBlue, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -1013,6 +1088,7 @@ private fun AdvancedScreen(a: LauncherActivity) {
     var generation by remember { mutableIntStateOf(0) }
     val width = Modifier.widthIn(max = 720.dp).fillMaxWidth()
     ScreenFrame(stringResource(R.string.advanced_title), onBack = { a.go(LauncherActivity.Screen.Main) }) {
+        UpdatesPanel(a, width)
         Panel(width) {
             SwitchRow(stringResource(R.string.debug_mode), a.debugMode, { on ->
                 preferences.edit().putBoolean(DebugOptions.ENABLED, on).apply()

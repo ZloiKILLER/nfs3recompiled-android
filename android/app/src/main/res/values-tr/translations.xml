@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Sınırsız</string>
  <string name="game_running_title">Oyun çalışıyor</string>
  <string name="game_running_text">Oyun arka plandayken yarışı canlı tutar.</string>
+ <string name="update_section">Güncellemeler</string>
+ <string name="update_available">%1$s sürümü çıktı (sizdeki %2$s)</string>
+ <string name="update_title">%1$s sürümündeki yenilikler</string>
+ <string name="update_whats_new">Yenilikler</string>
+ <string name="update_download">İndir</string>
+ <string name="update_skip">Atla</string>
+ <string name="update_no_notes">Bu sürüm için not yok.</string>
+ <string name="update_failed">Güncelleme başarısız: %1$s</string>
+ <string name="update_wrong_file">İndirilen dosya bu uygulamanın güncellemesi değil</string>
+ <string name="update_game_running">Önce oyunu kapatın, sonra güncelleyin.</string>
+ <string name="update_permission_title">Güncelleme yüklemeye izin verin</string>
+ <string name="update_permission_message">Android, başlatıcının uygulama yükleyip yükleyemeyeceğini bir kez sorar. Sonraki ekranda NFS3 için izin verin ve geri dönün: güncelleme devam eder. Oyun verileriniz ve kayıtlarınız yerinde kalır.</string>
+ <string name="update_permission_open">Ayarları aç</string>
+ <string name="update_version">Sürüm %1$s</string>
+ <string name="update_check_at_start">Başlangıçta güncellemeleri denetle</string>
+ <string name="update_check_note">Günde bir kez, projenin GitHub sürümlerinden.</string>
+ <string name="update_check_now">Şimdi denetle</string>
+ <string name="update_checking">Güncellemeler denetleniyor…</string>
+ <string name="update_check_failed">Güncellemeler denetlenemedi: %1$s</string>
+ <string name="update_none">En son sürümü kullanıyorsunuz.</string>
 </resources>

@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Bez omezení</string>
  <string name="game_running_title">Hra běží</string>
  <string name="game_running_text">Udržuje závod naživu, když je hra na pozadí.</string>
+ <string name="update_section">Aktualizace</string>
+ <string name="update_available">Vyšla verze %1$s (máte %2$s)</string>
+ <string name="update_title">Novinky ve verzi %1$s</string>
+ <string name="update_whats_new">Co je nového</string>
+ <string name="update_download">Stáhnout</string>
+ <string name="update_skip">Přeskočit</string>
+ <string name="update_no_notes">Toto vydání nemá poznámky.</string>
+ <string name="update_failed">Aktualizace selhala: %1$s</string>
+ <string name="update_wrong_file">Stažený soubor není aktualizací této aplikace</string>
+ <string name="update_game_running">Nejdřív zavřete hru, pak aktualizujte.</string>
+ <string name="update_permission_title">Povolte instalaci aktualizací</string>
+ <string name="update_permission_message">Android se jednou zeptá, zda launcher smí instalovat aplikace. Povolte to pro NFS3 na další obrazovce a vraťte se: aktualizace bude pokračovat. Herní data a uložené pozice zůstanou na místě.</string>
+ <string name="update_permission_open">Otevřít nastavení</string>
+ <string name="update_version">Verze %1$s</string>
+ <string name="update_check_at_start">Kontrolovat aktualizace při spuštění</string>
+ <string name="update_check_note">Jednou denně, z vydání projektu na GitHubu.</string>
+ <string name="update_check_now">Zkontrolovat teď</string>
+ <string name="update_checking">Kontrola aktualizací…</string>
+ <string name="update_check_failed">Aktualizace se nepodařilo zkontrolovat: %1$s</string>
+ <string name="update_none">Máte nejnovější verzi.</string>
 </resources>

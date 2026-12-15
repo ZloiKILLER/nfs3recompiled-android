@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Obegränsat</string>
  <string name="game_running_title">Spelet körs</string>
  <string name="game_running_text">Håller loppet vid liv medan spelet är i bakgrunden.</string>
+ <string name="update_section">Uppdateringar</string>
+ <string name="update_available">Version %1$s finns (du har %2$s)</string>
+ <string name="update_title">Nytt i %1$s</string>
+ <string name="update_whats_new">Nyheter</string>
+ <string name="update_download">Ladda ner</string>
+ <string name="update_skip">Hoppa över</string>
+ <string name="update_no_notes">Inga anteckningar för den här versionen.</string>
+ <string name="update_failed">Uppdateringen misslyckades: %1$s</string>
+ <string name="update_wrong_file">Filen är ingen uppdatering av den här appen</string>
+ <string name="update_game_running">Stäng spelet först och uppdatera sedan.</string>
+ <string name="update_permission_title">Tillåt installation av uppdateringar</string>
+ <string name="update_permission_message">Android frågar en gång om startprogrammet får installera appar. Tillåt det för NFS3 på nästa skärm och kom tillbaka: uppdateringen fortsätter. Speldata och sparningar stannar där de är.</string>
+ <string name="update_permission_open">Öppna inställningar</string>
+ <string name="update_version">Version %1$s</string>
+ <string name="update_check_at_start">Sök efter uppdateringar vid start</string>
+ <string name="update_check_note">En gång om dagen, från projektets releaser på GitHub.</string>
+ <string name="update_check_now">Sök nu</string>
+ <string name="update_checking">Söker efter uppdateringar…</string>
+ <string name="update_check_failed">Kunde inte söka efter uppdateringar: %1$s</string>
+ <string name="update_none">Det här är den senaste versionen.</string>
 </resources>

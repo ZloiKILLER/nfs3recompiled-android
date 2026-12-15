@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Без ограничения</string>
  <string name="game_running_title">Игра запущена</string>
  <string name="game_running_text">Сохраняет гонку, пока игра свёрнута.</string>
+ <string name="update_section">Обновления</string>
+ <string name="update_available">Вышла версия %1$s (у вас %2$s)</string>
+ <string name="update_title">Что нового в %1$s</string>
+ <string name="update_whats_new">Что нового</string>
+ <string name="update_download">Скачать</string>
+ <string name="update_skip">Пропустить</string>
+ <string name="update_no_notes">У этого выпуска нет описания.</string>
+ <string name="update_failed">Обновление не удалось: %1$s</string>
+ <string name="update_wrong_file">Скачанный файл — не обновление этого приложения</string>
+ <string name="update_game_running">Сначала закройте игру, потом обновляйте.</string>
+ <string name="update_permission_title">Разрешите установку обновлений</string>
+ <string name="update_permission_message">Android один раз спросит, можно ли лаунчеру устанавливать приложения. Разрешите это для NFS3 на следующем экране и вернитесь — обновление продолжится. Игровые данные и сохранения останутся на месте.</string>
+ <string name="update_permission_open">Открыть настройки</string>
+ <string name="update_version">Версия %1$s</string>
+ <string name="update_check_at_start">Проверять обновления при запуске</string>
+ <string name="update_check_note">Раз в день, по выпускам проекта на GitHub.</string>
+ <string name="update_check_now">Проверить сейчас</string>
+ <string name="update_checking">Проверка обновлений…</string>
+ <string name="update_check_failed">Не удалось проверить обновления: %1$s</string>
+ <string name="update_none">У вас последняя версия.</string>
 </resources>

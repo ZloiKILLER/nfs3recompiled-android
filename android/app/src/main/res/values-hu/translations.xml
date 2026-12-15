@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Korlátlan</string>
  <string name="game_running_title">A játék fut</string>
  <string name="game_running_text">Életben tartja a versenyt, amíg a játék a háttérben van.</string>
+ <string name="update_section">Frissítések</string>
+ <string name="update_available">Megjelent a(z) %1$s verzió (önnél: %2$s)</string>
+ <string name="update_title">Újdonságok: %1$s</string>
+ <string name="update_whats_new">Újdonságok</string>
+ <string name="update_download">Letöltés</string>
+ <string name="update_skip">Kihagyás</string>
+ <string name="update_no_notes">Ehhez a kiadáshoz nincs leírás.</string>
+ <string name="update_failed">A frissítés sikertelen: %1$s</string>
+ <string name="update_wrong_file">A letöltött fájl nem ennek az alkalmazásnak a frissítése</string>
+ <string name="update_game_running">Előbb zárja be a játékot, aztán frissítsen.</string>
+ <string name="update_permission_title">Frissítések telepítésének engedélyezése</string>
+ <string name="update_permission_message">Az Android egyszer megkérdezi, telepíthet-e alkalmazásokat az indító. Engedélyezze az NFS3-nak a következő képernyőn, majd lépjen vissza: a frissítés folytatódik. A játékadatok és mentések a helyükön maradnak.</string>
+ <string name="update_permission_open">Beállítások megnyitása</string>
+ <string name="update_version">Verzió: %1$s</string>
+ <string name="update_check_at_start">Frissítések keresése indításkor</string>
+ <string name="update_check_note">Naponta egyszer, a projekt GitHub-kiadásaiból.</string>
+ <string name="update_check_now">Keresés most</string>
+ <string name="update_checking">Frissítések keresése…</string>
+ <string name="update_check_failed">Nem sikerült frissítést keresni: %1$s</string>
+ <string name="update_none">Ez a legújabb verzió.</string>
 </resources>

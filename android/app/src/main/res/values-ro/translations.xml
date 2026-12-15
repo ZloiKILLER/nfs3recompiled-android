@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Nelimitat</string>
  <string name="game_running_title">Jocul rulează</string>
  <string name="game_running_text">Păstrează cursa activă cât timp jocul este în fundal.</string>
+ <string name="update_section">Actualizări</string>
+ <string name="update_available">A apărut versiunea %1$s (aveți %2$s)</string>
+ <string name="update_title">Noutăți în %1$s</string>
+ <string name="update_whats_new">Noutăți</string>
+ <string name="update_download">Descarcă</string>
+ <string name="update_skip">Omite</string>
+ <string name="update_no_notes">Această versiune nu are note.</string>
+ <string name="update_failed">Actualizarea a eșuat: %1$s</string>
+ <string name="update_wrong_file">Fișierul descărcat nu este o actualizare a acestei aplicații</string>
+ <string name="update_game_running">Închideți întâi jocul, apoi actualizați.</string>
+ <string name="update_permission_title">Permiteți instalarea actualizărilor</string>
+ <string name="update_permission_message">Android întreabă o dată dacă lansatorul poate instala aplicații. Permiteți-l pentru NFS3 pe ecranul următor și reveniți: actualizarea continuă. Datele jocului și salvările rămân unde sunt.</string>
+ <string name="update_permission_open">Deschide setările</string>
+ <string name="update_version">Versiunea %1$s</string>
+ <string name="update_check_at_start">Caută actualizări la pornire</string>
+ <string name="update_check_note">O dată pe zi, din versiunile proiectului pe GitHub.</string>
+ <string name="update_check_now">Verifică acum</string>
+ <string name="update_checking">Se caută actualizări…</string>
+ <string name="update_check_failed">Nu s-au putut căuta actualizări: %1$s</string>
+ <string name="update_none">Aveți cea mai nouă versiune.</string>
 </resources>

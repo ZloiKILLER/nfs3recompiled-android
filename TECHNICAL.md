@@ -90,6 +90,19 @@ notification "Game running") tells Android the process is in use, so a race
 left in the background is not ended to free memory: the game cannot save a race
 and pick it up again.
 
+The launcher updates itself from this repository's releases (`AppUpdater.java`).
+Once a day at its start -- **Advanced → Updates** turns that off and has a
+check now -- it asks GitHub's API for the latest release, with the last answer's
+ETag. A release is newer when its tag, `vX.YY`, is a larger number than the
+installed version; then a line under **Play** offers it: its notes, Download,
+Skip. The APK is downloaded into the app's cache and checked before Android's
+installer gets it: this package, signed by the same key, a larger version code,
+the size GitHub gave. Android asks the player once to allow the launcher to install
+apps, and the player confirms the install; the data and the saves stay where they
+are. The download is deleted at the launcher's next start. So a release is a tag
+`vX.YY`, not a pre-release, with one `.apk` among its files and a version code
+larger than the last.
+
 There is one build, the release. **Advanced** on the main menu says whether it
 behaves as a debug build: with debug mode off nothing is written to the log -- the Java
 side through `AppLog`/`SDLLog`, the native side through `NFS_LOG=0` (log

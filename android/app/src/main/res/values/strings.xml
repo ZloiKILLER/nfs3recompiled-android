@@ -106,4 +106,24 @@
     <string name="developer_email" translatable="false">rendymann0592@gmail.com</string>
     <string name="game_running_title">Game running</string>
     <string name="game_running_text">Keeps the race alive while the game is in the background.</string>
+    <string name="update_section">Updates</string>
+    <string name="update_available">Version %1$s is out (you have %2$s)</string>
+    <string name="update_title">What\'s new in %1$s</string>
+    <string name="update_whats_new">What\'s new</string>
+    <string name="update_download">Download</string>
+    <string name="update_skip">Skip</string>
+    <string name="update_no_notes">No notes for this release.</string>
+    <string name="update_failed">Update failed: %1$s</string>
+    <string name="update_wrong_file">The download is not this app\'s update</string>
+    <string name="update_game_running">Close the game first, then update.</string>
+    <string name="update_permission_title">Allow installing updates</string>
+    <string name="update_permission_message">Android asks once whether the launcher may install apps. Allow it for NFS3 on the next screen and come back: the update goes on. Your game data and saves stay where they are.</string>
+    <string name="update_permission_open">Open settings</string>
+    <string name="update_version">Version %1$s</string>
+    <string name="update_check_at_start">Check for updates at start</string>
+    <string name="update_check_note">Once a day, from the project\'s releases on GitHub.</string>
+    <string name="update_check_now">Check now</string>
+    <string name="update_checking">Checking for updates…</string>
+    <string name="update_check_failed">Could not check for updates: %1$s</string>
+    <string name="update_none">This is the latest version.</string>
 </resources>

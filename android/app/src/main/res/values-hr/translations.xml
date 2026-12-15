@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Bez ograničenja</string>
  <string name="game_running_title">Igra je pokrenuta</string>
  <string name="game_running_text">Čuva utrku dok je igra u pozadini.</string>
+ <string name="update_section">Ažuriranja</string>
+ <string name="update_available">Izašla je verzija %1$s (imate %2$s)</string>
+ <string name="update_title">Novo u %1$s</string>
+ <string name="update_whats_new">Što je novo</string>
+ <string name="update_download">Preuzmi</string>
+ <string name="update_skip">Preskoči</string>
+ <string name="update_no_notes">Ovo izdanje nema bilješki.</string>
+ <string name="update_failed">Ažuriranje nije uspjelo: %1$s</string>
+ <string name="update_wrong_file">Preuzeta datoteka nije ažuriranje ove aplikacije</string>
+ <string name="update_game_running">Najprije zatvorite igru, zatim ažurirajte.</string>
+ <string name="update_permission_title">Dopustite instalaciju ažuriranja</string>
+ <string name="update_permission_message">Android jednom pita smije li pokretač instalirati aplikacije. Dopustite to za NFS3 na sljedećem zaslonu i vratite se: ažuriranje se nastavlja. Podaci igre i spremljene igre ostaju gdje jesu.</string>
+ <string name="update_permission_open">Otvori postavke</string>
+ <string name="update_version">Verzija %1$s</string>
+ <string name="update_check_at_start">Provjeri ažuriranja pri pokretanju</string>
+ <string name="update_check_note">Jednom dnevno, iz izdanja projekta na GitHubu.</string>
+ <string name="update_check_now">Provjeri sada</string>
+ <string name="update_checking">Provjera ažuriranja…</string>
+ <string name="update_check_failed">Provjera ažuriranja nije uspjela: %1$s</string>
+ <string name="update_none">Imate najnoviju verziju.</string>
 </resources>

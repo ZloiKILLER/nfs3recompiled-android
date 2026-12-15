@@ -188,4 +188,24 @@
  <string name="fps_unlimited">Bez limitu</string>
  <string name="game_running_title">Gra działa</string>
  <string name="game_running_text">Utrzymuje wyścig, gdy gra jest w tle.</string>
+ <string name="update_section">Aktualizacje</string>
+ <string name="update_available">Wyszła wersja %1$s (masz %2$s)</string>
+ <string name="update_title">Nowości w %1$s</string>
+ <string name="update_whats_new">Co nowego</string>
+ <string name="update_download">Pobierz</string>
+ <string name="update_skip">Pomiń</string>
+ <string name="update_no_notes">Brak opisu tego wydania.</string>
+ <string name="update_failed">Aktualizacja nie powiodła się: %1$s</string>
+ <string name="update_wrong_file">Pobrany plik nie jest aktualizacją tej aplikacji</string>
+ <string name="update_game_running">Najpierw zamknij grę, potem aktualizuj.</string>
+ <string name="update_permission_title">Zezwól na instalowanie aktualizacji</string>
+ <string name="update_permission_message">Android raz zapyta, czy launcher może instalować aplikacje. Zezwól na to dla NFS3 na następnym ekranie i wróć: aktualizacja będzie kontynuowana. Dane gry i zapisy zostaną na miejscu.</string>
+ <string name="update_permission_open">Otwórz ustawienia</string>
+ <string name="update_version">Wersja %1$s</string>
+ <string name="update_check_at_start">Sprawdzaj aktualizacje przy starcie</string>
+ <string name="update_check_note">Raz dziennie, z wydań projektu na GitHubie.</string>
+ <string name="update_check_now">Sprawdź teraz</string>
+ <string name="update_checking">Sprawdzanie aktualizacji…</string>
+ <string name="update_check_failed">Nie udało się sprawdzić aktualizacji: %1$s</string>
+ <string name="update_none">Masz najnowszą wersję.</string>
 </resources>
