@@ -52,6 +52,12 @@ typedef struct MadDecoder
      * version stops the block instead).  Bit 1: a coefficient past the end
      * of the scan, which stayed inside the block and is reproduced. */
     int32_t  overflow;
+
+    /* Not in the original either: where the frame's chunk ends (set by the
+     * player before mad_begin_frame; NULL for no end).  The bit reader takes
+     * zeros past it, so a chunk cut short or a broken bitstream cannot read
+     * on through memory that is not the movie's. */
+    const uint8_t *end;
 } MadDecoder;
 
 /* sub_4f30d0: build the code tables and the clamp table (done once). */

@@ -1,8 +1,10 @@
 #include <lib/file.h>
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -25,6 +27,12 @@
  * (0x452f80) would find it by SETUP_NfsWebSite and make it open the web
  * site again; the code passes over a button it does not find.
  *
+ * MENUS/GRAPHICS.MNU and PSGRAPH.MNU, the Graphics screens of the front end
+ * and of the pause menu: no Car Chrome and no Car Shading, which follow
+ * Special Effects instead (GameSettings::carChromeAndShading), at the user's
+ * word, 2026-12-16; the items under them close up, the front end's two rows
+ * up, the pause menu's two buttons' heights.
+ *
  * MENUS/ADVGRPH.MNU and PSGRAPH.MNU, the graphics reached from the front end
  * and from the pause menu: no Perspective, which picks a rasteriser this port
  * does not have -- OpenGL interpolates perspective-correct by construction, so
@@ -43,7 +51,19 @@
  * and of the pause menu: a Touchscreen button over Dead Zone, made from Dead
  * Zone's own section -- the front end's in the empty row above it, the pause
  * menu's a button's height higher -- without the screen it leads to;
- * port_controls_menu.cpp gives it its handler.
+ * port_controls_menu.cpp gives it its handler.  The front end's has no
+ * Function Keys button, and the buttons under it close up: the function keys
+ * open from Predefined Keys (the user's word, 2026-12-16).
+ *
+ * MENUS/HARDKEYS.MNU, Predefined Keys: no Alt+P, the screen capture, which the
+ * port does not have; in its row under Keypad Minus a Function Keys button to
+ * the screen of the function keys, Controllers' own button for it.
+ *
+ * MENUS/HARDKEYS.MNU and FUNKEYS.MNU: the keys' names, each a plate (image
+ * sbut) with a text on it, which the game holds still as the screens open
+ * (0x559c68), made buttons of Controllers' kind in the same rows, which slide
+ * in and out with the screen; port_buttons.cpp keeps the pointer and the keys
+ * off them by their codelink, "label".
  *
  * MENUS/FORCE.MNU and PSFORCE.MNU, the Force Feedback screens: a Vibration
  * button under the sliders, where the effects are felt -- the launcher's
@@ -208,8 +228,13 @@ bool makeAdjustmentSlider(Section& slider, const AdjustmentSlider& made)
         && setValue(slider, "snap", made.step) && setValue(slider, "r0_step", made.step);
 }
 
+/* View Angle's button and list under the name players know it by (the port's
+ * View Angle change, nfs3hp_main.cpp's viewAngleFor). */
+constexpr const char* kFieldOfView = "Field of View";
+
 /* The CD's ADVGRPH.MNU with Perspective out, what stands above it a row up and
- * the sliders in the rows below; empty when it is not laid out as expected. */
+ * the sliders in the rows below, View Angle named Field of View; empty when it
+ * is not laid out as expected. */
 std::string fixAdvancedGraphics(const std::string& original)
 {
     /* The rows the sliders stand in, and where the plate under a slider's name
@@ -238,6 +263,8 @@ std::string fixAdvancedGraphics(const std::string& original)
             if (row.size() != 1 || row[0] < '1' || row[0] > '4')
                 return std::string();
             setValue(kept, "ypos", std::string(1, char(row[0] - 1)));
+            if (list == "viewangle")
+                setValue(kept, "text", kFieldOfView);
             ++moved;
         }
         else if (codelink == "sfx_intensity")
@@ -276,30 +303,133 @@ std::string fixAdvancedGraphics(const std::string& original)
     return joinLines(joinSections(out), endOfLine(original));
 }
 
+/* Whether a section is Car Chrome's or Car Shading's, a button or its list. */
+bool carLooksItem(const Section& section)
+{
+    const std::string list = valueOf(section, "listname");
+    return list == "carchrome" || list == "carlight";
+}
+
+/* How far an item moves up when the items at `removed` are taken out: a
+ * place for each of them above it. */
+int placesAbove(const std::vector<int>& removed, int at)
+{
+    int places = 0;
+    for (int place : removed)
+        if (place < at)
+            ++places;
+    return places;
+}
+
+/* The CD's GRAPHICS.MNU without Car Chrome and Car Shading, and what stood
+ * under them as many rows up as were taken out above it -- discs lay the
+ * screen out differently (one has Wide Screen in row 1, one a mirror and the
+ * view distance at its end); the port's Render Scale (screen_shapes.h) under
+ * Screen Size, a button and its list as Screen Size's, in row 1, and what is
+ * under it a row down; empty when it is not laid out as expected. */
+std::string fixGraphics(const std::string& original)
+{
+    const std::vector<Section> sections = splitSections(splitLines(original));
+    std::vector<int> removed;  // the rows taken out
+    int removedSections = 0;
+    for (const Section& section : sections)
+        if (carLooksItem(section))
+        {
+            const std::string row = valueOf(section, "ypos");
+            if (row.empty())
+                return std::string();
+            const int at = std::atoi(row.c_str());
+            if (std::find(removed.begin(), removed.end(), at) == removed.end())
+                removed.push_back(at);
+            ++removedSections;
+        }
+    // A button and its list for each of the two, in rows of their own.
+    if (removedSections != 4 || removed.size() != 2)
+        return std::string();
+    std::vector<Section> out;
+    int scale = 0;  // Render Scale's button and list made
+    for (const Section& section : sections)
+    {
+        if (carLooksItem(section))
+            continue;
+        out.push_back(section);
+        const std::string row = valueOf(section, "ypos");
+        if (row.empty())
+            continue;
+        const int at = std::atoi(row.c_str());
+        if (std::find(removed.begin(), removed.end(), at) != removed.end())
+            return std::string();
+        // Row 0 is Screen Size's and the title's and the bottom buttons' (each its own); the rest a row down.
+        const int place = at - placesAbove(removed, at);
+        if (place > 0 && !setValue(out.back(), "ypos", std::to_string(place + 1)))
+            return std::string();
+        if (valueOf(section, "listname") == "winsize")
+        {
+            Section made = section;
+            if (place != 0 || !setValue(made, "listname", "renderscale") || !setValue(made, "text", "Render Scale")
+                || !setValue(made, "ypos", "1"))
+                return std::string();
+            out.push_back(made);
+            ++scale;
+        }
+    }
+    if (scale != 2)
+        return std::string();
+    return joinLines(joinSections(out), endOfLine(original));
+}
+
 /* The CD's PSGRAPH.MNU with Perspective out and Alpha Intensity, under its own
- * name, in its place; empty when it is not laid out as expected. */
+ * name, in its place, and without Car Chrome and Car Shading: the buttons
+ * under each of the three taken out a button's height up, and Alpha Intensity
+ * with them; View Angle named Field of View; empty when it is not laid out as
+ * expected. */
 std::string fixPauseGraphics(const std::string& original)
 {
-    constexpr int kAlphaY = 320;
-    bool perspective = false, slider = false;
-    std::vector<Section> out;
-    for (const Section& section : splitSections(splitLines(original)))
+    constexpr int kStep = 20;  // the buttons' rows
+    const std::vector<Section> sections = splitSections(splitLines(original));
+    std::vector<int> removed;  // the y of each button taken out
+    int perspectiveY = -1;
+    for (const Section& section : sections)
     {
-        const std::string codelink = valueOf(section, "codelink");
-        if (codelink == "graph_persp")
+        const bool perspective = valueOf(section, "codelink") == "graph_persp";
+        if (perspective || carLooksItem(section))
         {
-            perspective = true;
+            const std::string y = valueOf(section, "y");
+            if (y.empty())
+                return std::string();
+            removed.push_back(std::atoi(y.c_str()));
+            if (perspective)
+                perspectiveY = removed.back();
+        }
+    }
+    if (perspectiveY < 0 || removed.size() != 3)
+        return std::string();
+    bool slider = false;
+    std::vector<Section> out;
+    for (const Section& section : sections)
+    {
+        if (valueOf(section, "codelink") == "graph_persp" || carLooksItem(section))
+            continue;
+        out.push_back(section);
+        if (valueOf(section, "codelink") == "sfx_intensity")
+        {
+            // In Perspective's row, where the buttons above it have closed up to.
+            const int y = perspectiveY - kStep * placesAbove(removed, perspectiveY);
+            if (!setValue(out.back(), "y", std::to_string(y)) || !setValue(out.back(), "texty", std::to_string(y)))
+                return std::string();
+            slider = true;
             continue;
         }
-        out.push_back(section);
-        if (codelink != "sfx_intensity")
+        if (valueOf(section, "buttontype") != "blist")
             continue;
-        if (!setValue(out.back(), "y", std::to_string(kAlphaY))
-            || !setValue(out.back(), "texty", std::to_string(kAlphaY)))
-            return std::string();
-        slider = true;
+        if (valueOf(section, "listname") == "viewangle")
+            setValue(out.back(), "text", kFieldOfView);
+        const int y = std::atoi(valueOf(section, "y").c_str());
+        if (const int up = placesAbove(removed, y))
+            if (!setValue(out.back(), "y", std::to_string(y - kStep * up)))
+                return std::string();
     }
-    if (!perspective || !slider)
+    if (!slider)
         return std::string();
     return joinLines(joinSections(out), endOfLine(original));
 }
@@ -474,8 +604,40 @@ std::string addTouchButton(const std::string& original, int row, int raise)
     return joinLines(joinSections(out), endOfLine(original));
 }
 
+/* The front end's CONTROL1.MNU without its Function Keys button, the items under
+ * it a row up; empty when it is not laid out as expected. */
+std::string withoutFunctionKeys(const std::string& original)
+{
+    if (original.empty())
+        return original;
+    const std::vector<Section> sections = splitSections(splitLines(original));
+    int removed = -1;
+    for (const Section& section : sections)
+        if (valueOf(section, "nextmenu") == "funkeys")
+        {
+            const std::string row = valueOf(section, "ypos");
+            if (removed >= 0 || row.empty() || std::atoi(row.c_str()) <= 0)
+                return std::string();
+            removed = std::atoi(row.c_str());
+        }
+    if (removed < 0)
+        return std::string();
+    std::vector<Section> out;
+    for (const Section& section : sections)
+    {
+        if (valueOf(section, "nextmenu") == "funkeys")
+            continue;
+        out.push_back(section);
+        const std::string row = valueOf(section, "ypos");
+        const int at = row.empty() ? 0 : std::atoi(row.c_str());
+        if (at > removed && !setValue(out.back(), "ypos", std::to_string(at - 1)))
+            return std::string();
+    }
+    return joinLines(joinSections(out), endOfLine(original));
+}
+
 // Dead Zone stands in row 2 of the front end's table, row 1 is empty; the pause menu's buttons are 26 apart.
-std::string fixControls(const std::string& original) { return addTouchButton(original, 1, 0); }
+std::string fixControls(const std::string& original) { return withoutFunctionKeys(addTouchButton(original, 1, 0)); }
 std::string fixPauseControls(const std::string& original) { return addTouchButton(original, -1, 26); }
 
 /* The CD's FORCE.MNU or PSFORCE.MNU with the Vibration button: Done's section,
@@ -522,6 +684,95 @@ std::string addVibrationButton(const std::string& original, const char* style, i
         return std::string();
     return joinLines(joinSections(out), endOfLine(original));
 }
+
+/* The CD's HARDKEYS.MNU without Alt+P -- its key, its plate (the one at the key's
+ * height) and what it does -- and in its row, the fifth (row 4 of the front end's
+ * table, where the keys' rows stand), a Function Keys button in the style of
+ * Controllers' own; empty when it is not laid out as expected. */
+/* The value of `key` in the section as the file spells it; empty without it. */
+std::string spelledValueOf(const Section& section, const std::string& key)
+{
+    const std::string prefix = key + "=";
+    for (const std::string& line : section)
+        if (lower(line).rfind(prefix, 0) == 0)
+            return line.substr(prefix.size());
+    return std::string();
+}
+
+/* The keys' names of Predefined Keys or Function Keys made label buttons: each
+ * plate and the name on it out, a button of the tab style with the name in the
+ * row of the table (0x559c6c, 0x559c94) at the name's height -- rows 0 to 7,
+ * F1 the ninth, as the screens' code places the keys' descriptions; empty when
+ * a name is not in a row or the plates are not as many. */
+std::string keyNamesAsButtons(const std::string& original)
+{
+    static const int kRowHeights[] = { 138, 173, 208, 243, 278, 313, 348, 383, 103 };
+    std::vector<Section> out;
+    std::vector<Section> names;
+    int plates = 0;
+    for (const Section& section : splitSections(splitLines(original)))
+    {
+        if (valueOf(section, "image") == "sbut")
+        {
+            ++plates;
+            continue;
+        }
+        if (!section.empty() && lower(section[0]) == "[text]" && valueOf(section, "color") == "1"
+            && valueOf(section, "codelink").empty())
+        {
+            const int y = std::atoi(valueOf(section, "y").c_str());
+            int row = -1;
+            for (int i = 0; i < int(std::size(kRowHeights)); ++i)
+                if (kRowHeights[i] == y)
+                    row = i;
+            if (row < 0)
+                return std::string();
+            names.push_back({ "[button]", "x=0", "y=0", "priority=11", "codelink=label", "postonly=0",
+                              "mainonly=0", "EnableForDemo=0", "EnableForE3Demo=0", "",
+                              "text=" + spelledValueOf(section, "text"), "buttontype=tab", "value=0", "listpos=0",
+                              "listoff=0", "listx=0", "listy=0", "ypos=" + std::to_string(row), "align=0", "",
+                              "" });
+            continue;
+        }
+        out.push_back(section);
+    }
+    if (names.empty() || int(names.size()) != plates)
+        return std::string();
+    out.insert(out.end(), names.begin(), names.end());
+    return joinLines(joinSections(out), endOfLine(original));
+}
+
+std::string fixHardKeys(const std::string& original)
+{
+    const std::vector<Section> sections = splitSections(splitLines(original));
+    std::string keyY;
+    for (const Section& section : sections)
+        if (valueOf(section, "text") == "kmenuhardkeysaltp001")
+            keyY = valueOf(section, "y");
+    if (keyY.empty())
+        return std::string();
+    int taken = 0;
+    std::vector<Section> out;
+    for (const Section& section : sections)
+    {
+        if (valueOf(section, "text") == "kmenuhardkeysaltp001" || valueOf(section, "codelink") == "funtxt_7"
+            || (valueOf(section, "image") == "sbut" && valueOf(section, "y") == keyY))
+        {
+            ++taken;
+            continue;
+        }
+        out.push_back(section);
+    }
+    if (taken != 3)
+        return std::string();
+    // CONTROL1.MNU's Function Keys button, without its codelink, which nothing reads.
+    out.push_back({ "[button]", "x=0", "y=0", "priority=11", "postonly=0", "mainonly=0", "EnableForDemo=0",
+                    "EnableForE3Demo=0", "", "text=kMenuCONTROL1Function001", "nextmenu=funkeys", "buttontype=tab",
+                    "value=0", "listpos=0", "listoff=0", "listx=0", "listy=0", "ypos=4", "align=0", "", "" });
+    return keyNamesAsButtons(joinLines(joinSections(out), endOfLine(original)));
+}
+
+std::string fixFunctionKeys(const std::string& original) { return keyNamesAsButtons(original); }
 
 // First of the list: row 0 of the front end's table, the sliders under it (native_frontend_options.cpp); the
 // pause menu's names stand at x 64, the sliders from y 115.
@@ -576,11 +827,14 @@ std::string portMenu(const std::string& path, const char* name, std::string (*fi
 
 std::string menuData(const std::string& path)
 {
-    static MadeMenu split, setup, advanced, pause, connect, controls, pauseControls, force, pauseForce;
+    static MadeMenu split, setup, graphics, advanced, pause, connect, controls, pauseControls, force, pauseForce,
+        hardKeys, functionKeys;
     if (endsWith(path, "/fedata/menus/mainsplt.mnu"))
         return portMenu(path, "MAINSPLT.MNU", fixSplitMenu, split);
     if (endsWith(path, "/fedata/menus/setup.mnu"))
         return portMenu(path, "SETUP.MNU", fixSetupMenu, setup);
+    if (endsWith(path, "/fedata/menus/graphics.mnu"))
+        return portMenu(path, "GRAPHICS.MNU", fixGraphics, graphics);
     if (endsWith(path, "/fedata/menus/advgrph.mnu"))
         return portMenu(path, "ADVGRPH.MNU", fixAdvancedGraphics, advanced);
     if (endsWith(path, "/fedata/menus/psgraph.mnu"))
@@ -589,6 +843,10 @@ std::string menuData(const std::string& path)
         return portMenu(path, "CONNECT.MNU", fixConnectMenu, connect);
     if (endsWith(path, "/fedata/menus/control1.mnu"))
         return portMenu(path, "CONTROL1.MNU", fixControls, controls);
+    if (endsWith(path, "/fedata/menus/hardkeys.mnu"))
+        return portMenu(path, "HARDKEYS.MNU", fixHardKeys, hardKeys);
+    if (endsWith(path, "/fedata/menus/funkeys.mnu"))
+        return portMenu(path, "FUNKEYS.MNU", fixFunctionKeys, functionKeys);
     if (endsWith(path, "/fedata/menus/pscntl1.mnu"))
         return portMenu(path, "PSCNTL1.MNU", fixPauseControls, pauseControls);
     if (endsWith(path, "/fedata/menus/force.mnu"))

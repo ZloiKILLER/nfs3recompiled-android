@@ -1,4 +1,5 @@
 #include "game_settings.h"
+#include "screen_shapes.h"
 #include "native_load_cardb.h"
 #include "native_render.h"
 #include "native_load_saves.h"
@@ -116,6 +117,9 @@ T& item(App* app, u32 at)
 /* ---- The game's variables ---- */
 
 constexpr Records<ListRow> kLists{menu::kLists};
+/* The port's own lists after the game's (Render Scale, screen_shapes.h): numbered from here, their
+ * rows in the port's memory. */
+constexpr int32_t kPortListFirst = 0x1000;
 // The HUD's art, hud.fsh, the language's name of it, kept loaded and by name.
 constexpr u32 kHud = 0x539004;
 constexpr u32 kLanguageHuds[] = {0x53900c, 0x539018, 0x539024, 0x539030, 0x53903c};
@@ -143,6 +147,7 @@ constexpr Table<int16_t> kPlaceX{0x559c6c, 4}, kPlaceY{0x559c94, 4};
 constexpr Var<int32_t> kScreenMode{0x66296c};
 // The buttons' styles (0x40 bytes each): name, x, y, shapes' names, colours.
 constexpr u32 kStyles = 0x559fe4;
+constexpr u32 kLabelAlpha = 95;   // the port's labels' plates: the key names' files' fadelevel
 // The strings the code compares.
 constexpr u32 kGlow = 0x53a954, kLicence = 0x53a95c, kMainEffects = 0x53a964, kTextEffects = 0x53a970;
 constexpr u32 kNfsLogo = 0x53a97c, kTrackImage = 0x53a984, kThreeButtons = 0x53a990, kTwoButtons = 0x53a998;
@@ -404,8 +409,18 @@ void bouncersDrawn(Caller& call)
 
 /* ---- The lists ---- */
 
+/* List `i` of listNumber's: the game's, or one of the port's. */
+ListRow listRow(App* app, int32_t i)
+{
+    if (i >= kPortListFirst)
+        return record<ListRow>(app, renderScaleListRow() + u32(i - kPortListFirst) * sizeof(ListRow));
+    return kLists(app, i);
+}
+
 /* The lists' table looked through for name `name` up to an entry whose name
- * it is or the end (a name 0): that entry's number. */
+ * it is or the end (a name 0): that entry's number.  The port's: past the
+ * game's end, its own rows, numbered from kPortListFirst; none of them, the
+ * game's end. */
 int32_t listNumber(App* app, u32 name)
 {
     Caller call{app};
@@ -418,8 +433,19 @@ int32_t listNumber(App* app, u32 name)
         u32 compared;
         call.get<crt::strcmp>(compared, name, entry);
         if (compared == 0)
-            break;
+            return i;
     }
+    if (renderScaleListRow() != 0)
+        for (int32_t j = 0;; ++j)
+        {
+            const u32 entry = listRow(app, kPortListFirst + j).name;
+            if (entry == 0)
+                break;
+            u32 compared;
+            call.get<crt::strcmp>(compared, name, entry);
+            if (compared == 0)
+                return kPortListFirst + j;
+        }
     return i;
 }
 
@@ -429,7 +455,7 @@ int32_t coloursOf(App* app, u32 name)
     if (name == 0)
         return 0;
     const int32_t i = listNumber(app, name);
-    const ListRow& l = kLists(app, i);
+    const ListRow l = listRow(app, i);
     return l.name != 0 ? int32_t(l.colours) : 0;
 }
 
@@ -439,7 +465,7 @@ int32_t allowedOf(App* app, u32 name)
     if (name == 0)
         return 0;
     const int32_t i = listNumber(app, name);
-    const ListRow& l = kLists(app, i);
+    const ListRow l = listRow(app, i);
     return l.name != 0 ? int32_t(l.allowed) : 0;
 }
 
@@ -451,7 +477,7 @@ int32_t linesOf(App* app, u32 name, u32& chosenAt)
     if (name == 0)
         return 0;
     const int32_t i = listNumber(app, name);
-    const ListRow l = kLists(app, i);
+    const ListRow l = listRow(app, i);
     if (l.name != 0)
     {
         chosenAt = l.chosen;
@@ -1899,8 +1925,16 @@ int32_t buttonDrawn(App* app, u32 at, u32 lit)
             if (compared == 0)
                 left -= 5;
         }
+        // The port's labels (menu_data.cpp's key names) see-through, as the plates they stand for were
+        // (their files' fadelevel=95): not a button that can be pressed.
         if (kOverRace(app) == 0 && item<ButtonItem>(app, at).shape != 0)
-            call.plain<shapes::host::drawShape>(u32(wide(item<ButtonItem>(app, at).shape)), u32(left), u32(wide(y)));
+        {
+            if ((item<ButtonItem>(app, at).flags & menu::kNotChosen) != 0)
+                call.plain<shapes::host::drawArt>(u32(wide(item<ButtonItem>(app, at).shape)), u32(left), u32(wide(y)),
+                                                  (kLabelAlpha << 24) + 0xffffff);
+            else
+                call.plain<shapes::host::drawShape>(u32(wide(item<ButtonItem>(app, at).shape)), u32(left), u32(wide(y)));
+        }
     }
     // A network race's start: the host's when every machine is ready, the
     // others' ready or not with their marks.
@@ -1951,7 +1985,11 @@ int32_t buttonDrawn(App* app, u32 at, u32 lit)
             {
                 call.plain<text::keepTextScaleOf>();
                 call.dimmedBy(0x3f19999a);
+                // The port's: in the middle of its bar (drawn above, y - 1 to y + [0x53a9d8]) on a narrow screen.
+                const int32_t barBottom = chopped<int32_t>(fp::add(Float(wide(y)), Float(floatAt(app, 0x53a9d8))));
+                text::host::textCentredIn(wide(y) - 1, barBottom - (wide(y) - 1));
                 call.textDrawn(text, u32(wide(x)), u32(wide(y)), kMenuFont, 0, colour);
+                text::host::textCentredIn(0, 0);
                 call.plain<text::restoreTextScaleOf>();
             }
         }
@@ -1961,7 +1999,12 @@ int32_t buttonDrawn(App* app, u32 at, u32 lit)
             if (!hidden)
             {
                 const u32 s4 = u32(wide(item<ButtonItem>(app, at).style)) << 6;
+                // The port's: over a race, in the middle of the button on a narrow screen.
+                if (kOverRace(app) != 0)
+                    text::host::textCentredIn(wide(item<ButtonItem>(app, at).boxTop),
+                                              wide(item<ButtonItem>(app, at).boxHeight));
                 call.textDrawn(text, u32(wide(x) + styleWord(app, s4, 0x55a008)), u32(wide(y) + styleWord(app, s4, 0x55a00c)), kMenuFont, word(app, s4 + 0x55a010), colour);
+                text::host::textCentredIn(0, 0);
             }
         }
     }
@@ -2248,6 +2291,10 @@ int32_t buttonShowing(App* app, u32 at)
         if (kScreenMode(app) != 9 && c.slide == 0)
             c.slide = int16_t(y - 0x46);
     }
+    // The port's: a button named "label" (menu_data.cpp's key names) is drawn and slides in as the others,
+    // but the pointer and the keys pass it by, as they pass the images and texts.
+    if (c.codelink != 0 && menus::host::codelinkNames(app, hostText(app, c.codelink), "label"))
+        c.flags = uint8_t(c.flags | menu::kNotChosen);
     const u32 codelink = item<ButtonItem>(app, at).codelink;
     if (codelink == 0 || kNetworkRace(app) == 0 || kNetworkHost(app) != 0)
         return int32_t(codelink);

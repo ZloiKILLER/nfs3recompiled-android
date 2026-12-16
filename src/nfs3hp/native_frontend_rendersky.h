@@ -61,9 +61,10 @@ void curvePoints(u32 count, const float* in, float* out);
 u32 bandVertices(App* app, u32 count, u32 view, u32 points, u32 vertices, u32 codes,
                    u32 colour);
 // The game's 0x479500: a ring's two curves of nine points from view `view`, at the float `height`, the upper
-// `upperLength` on, the turn to `turn`.
+// `upperLength` on, the turn to `turn`; with `ring` (the port's wide sky change) on the circle rather than a
+// line.
 u32 ringPoints(App* app, u32 view, u32 height, u32 upperLength, u32 turn, u32 upperCurve,
-                 u32 lowerCurve);
+                 u32 lowerCurve, bool ring);
 // The game's 0x479680: the ring of the sky's gradient from view `view`.
 u32 skyGradientRing(App* app, u32 view);
 // The game's 0x479860: `colour` with the fog's share of its colour, on a driver without a depth bias.

@@ -48,7 +48,8 @@ on yet.
 3. Play.
 
 An import leaves the game ready for a phone: the gamepad control set (see
-Controls), View Distance at Full, races at 1280x720 and a HUD arranged for a
+Controls), View Distance at Full, races at Screen Size Auto and Render Scale
+1.00 (the screen's own shape and resolution) and a HUD arranged for a
 phone — the standings and the maps in the corners rather than under your thumbs
 — are written into its `config.dat` once, as the last step. Data straight off
 the disc has no `config.dat` yet — the game makes it the first time it runs —
@@ -78,7 +79,12 @@ rate) and **Advanced** (below).
 The game's two Controllers screens have a **Touchscreen** button above Dead
 Zone that opens the launcher's Touch screen over the game; Back returns to it
 with the new layout in place. Turning the touch controls off is refused there
-while the game runs. Long lists in the launcher show a scroll bar for a few
+while the game runs. The front end's Controllers screen has no Function Keys
+button any more: the function keys open from a button under Keypad Minus on
+Predefined Keys, where the game's Alt+P (a screen capture) is gone, along with
+the capture itself. The key names on both key screens slide in and out with the
+screen as Controllers' buttons do, still see-through and never selected (buttons
+with the codelink `label`, `menu_data.cpp`). Long lists in the launcher show a scroll bar for a few
 seconds when they open and while they move.
 
 The orientation is the launcher's as well as the game's: **Auto-rotate** is
@@ -222,6 +228,31 @@ reached through `FileProvider` (`res/xml/log_paths.xml`). *Clear logs* deletes
 the files and runs `logcat -c`, which the system may refuse; it will not run
 while the game is, since the game has the files open.
 
+Debug mode also keeps its log in that folder, since some phones (Xiaomi's
+HyperOS among them) keep an app's own lines out of the system log: a report
+from one came back with no line of the game in it, nor of its death.
+- `game.log`: every line the game and SDL write, with the time and the thread,
+  each written out at once (`src/nfs3hp/port_log_file.cpp`). It is begun anew
+  at every start; the last run's stays as `game-previous.log`.
+- `game-java.log` and `launcher.log`: the Java side's lines (`AppLog.java`),
+  the game's process and the launcher's. The game's file is begun anew the
+  same way; the launcher's is begun anew past 4 MB.
+- `crash.txt`: a record for each death, added and never begun anew.
+  - A signal (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGTRAP, SIGSYS): the
+    version, libmain.so's build id, the thread, the fault address, pc and lr,
+    and two backtraces, by the frame pointers (each word read through
+    `process_vm_readv`, so a broken chain cannot fault again) and by the
+    unwinder. Every address is given as library + offset; the offsets in
+    libmain.so are turned into functions and lines with the unstripped library
+    of the same build, the one whose build id matches
+    (`android/app/build/intermediates/merged_native_libs/release/`, which the
+    next build replaces). The handler puts the previous one back first, then
+    lets the signal through to it, so the system's tombstone is written as
+    before.
+  - A C++ exception nothing caught (`std::terminate`): its type and text.
+  - A Java exception nothing caught: in the Java log of that process, with its
+    stack.
+
 The menus carry one button of the port's, the keyboard in the top-right corner:
 a finger works them as a pointer, and the system's own back is the game's
 Escape. The button is there for typing the game takes with no box on the
@@ -284,7 +315,13 @@ whenever player one drives on keys, stay quiet in a race.
 On screen, the game decides which controls are up. In a race: two steering
 buttons, the pedals and the rest, and the steering buttons turn the wheel the
 way the game's keyboard steering does, easing to full lock and back, while a
-pad's stick stays analog. In the menus a finger is the game's own pointer: a tap
+pad's stick stays analog. The port switches the player's steering flag between
+the two in the middle of a race (`steeringTick`, `src/nfs3hp/nfs3hp_main.cpp`),
+which the game kept from the start, so a replay records it beside each tick's
+controls -- bit 0 of the buttons' byte, which no action is bound to -- and plays
+it back tick by tick (`replayCarTask`, `src/nfs3hp/native_frontend_raceloop.cpp`):
+a race steered by touch and then by a pad replays as it was driven. A replay
+recorded before 0.83 has nothing there and plays analog. In the menus a finger is the game's own pointer: a tap
 clicks where it lands, resting still for a quarter of a second presses and
 drags, and a swipe clicks nothing; no controls stay on screen. The layout
 editor shows the controls exactly where the game puts them. **Notch safe zone**
@@ -339,30 +376,46 @@ a button press.
 
 ### Widescreen races
 
-Options → Graphics → Screen Size offers 1280x720, 1600x900, 1920x1080 and
-Dynamic Fullscreen beside the original 4:3 modes, and the choice survives a
-restart. Dynamic Fullscreen fits the race to the screen it runs on, whatever
-its shape -- 16:9, 20:9, a tablet's 16:10 -- with no bars: its height is the
-screen's up to 1080 and its width the screen's proportion of it, worked out
-again as each race opens its mode, so a foldable opened or shut between races
-gets its new shape at the next one (during a race the picture keeps its shape
-between bars). Its size is in the Voodoo2 driver's mode table's last entry
-under a resolution id of the port's own; the settings keep a marker for it
-rather than a width (`src/nfs3hp/dynamic_fullscreen.h`), and a fresh import
-starts with it. A race then
+Options → Graphics → Screen Size offers shapes rather than sizes: Auto (the
+screen's own shape, whatever it is -- 16:9, 20:9, a tablet's 16:10, a foldable
+open or shut), 1:1, 5:4, 4:3, 3:2, 16:10, 16:9, 18:9, 19.5:9, 20:9 and 21:9. Render Scale
+under it draws the race at 1.00, 0.75 or 0.50 of the screen's own resolution.
+The race's size is the largest rectangle of the shape the screen holds, times
+the scale, never narrower than 1:1; a shape other than the screen's stands
+between black bars. There is no 1080 cap any more: at 1.00 a race is drawn at
+the screen's full resolution. The size is worked out again as each race opens
+its mode, so a foldable opened or shut between races gets its new shape at the
+next one (during a race the picture keeps its shape between bars). Each shape
+is one of the Voodoo2 driver's mode-table entries its card never opened, under
+a resolution id of the port's own, and only these are listed; the settings
+keep a mark of the shape and the scale in place of a width
+(`src/nfs3hp/screen_shapes.h`). A fresh import starts at Auto, 1.00; a fixed
+size saved by an older version comes back as 4:3, or as 16:9 if it was wider
+than 1024. Render Scale is a list of the port's own, added after the game's
+lists, in the front-end Graphics screen only (the pause menu has no Screen
+Size). On a closed list (cascade), a finger on the value right of the arrow
+counts as being on the arrow, because the arrows of the rows stand on a curve
+and the row above was often nearer. A race then
 opens the view sideways instead of stretching it: the vertical angle stays what
 the game draws and the horizontal one widens with the screen, in every view —
-chase and in-car, the mirror, both halves of split screen. The menus stay 4:3;
+chase and in-car, the mirror, both halves of split screen. On a shape narrower
+than 4:3 (1:1, 5:4, a foldable's inner screen) it is the other way about: the
+sides show what 4:3 shows and the vertical angle opens, more sky and road
+(Vert+), the replay's zoom cameras included. The menus stay 4:3;
 only the race switches mode, and its loading screen is shown at 4:3 in the
-middle, between black bars.
+middle, between black bars (above and below on a narrow screen). The pause
+screens' text, sized by the width there, is lowered to its row and set in the
+middle of its button.
 
 The HUD keeps the proportions it was drawn with: frames, text and the points on
 the map are sized as on the 4:3 screen that fits, and the gauges drawn as
-pictures keep their shape. The layout saved in `config.dat` is never touched, so
+pictures keep their shape (on a narrow screen they are made lower instead of
+narrower). The layout saved in `config.dat` is never touched, so
 a 4:3 mode looks exactly as it did. The HUD editor frames each element by what
 it draws, so a line of text can stand next to a gauge or at the edge of the
 screen. The in-car cabin fills the width at its own proportions, centred, with a
-little of the roof and the dashboard's lower edge cut off.
+little of the roof and the dashboard's lower edge cut off; on a screen narrower
+than 4:3 it fills the height and a little of either side is cut off.
 
 View Distance at Full draws the whole track out to the far distance in every
 mode, split screen and night included, as the Modern Patch does; the other
@@ -424,6 +477,18 @@ lightning, the cars' lights and the headlights' light. The original cut all of
 that down for the mirror (a reach of 100 against 500, the far track model, cars
 at 0.6 of their size, a flat sky). There is no menu option (`nfs3hp_main.cpp`,
 `mirrorFollowsMain`, `mirrorAsMain`).
+
+### Ferrari and Mercedes
+
+The game marks every car whose maker is Ferrari or Mercedes (flag 0x20 of its
+record, from the `.FEC`'s maker text) and keeps them out of Hot Pursuit -- out
+of the player's cars and, with the player in a police car, out of the
+opponents' -- and shows no sparkle or puff of smoke round them as they are put
+back on the road. The port lifts both: they race in Hot Pursuit, and the
+sparkle shows for every car (`native_load_cardb.cpp`'s `selectable`,
+`port_loop.cpp`'s race settings, `native_racestart.cpp`'s `respawnEffectsOf`).
+They have no police radio lines of their own (`IPSPCH*.VIV`), so the radio
+describes them with the general ones, as it does the El Niño.
 
 ### Network races
 
@@ -497,6 +562,33 @@ A movie file with no picture in it — copies of the game with the movies cut
 out keep each one's name as an empty or dummy file — is skipped as a missing
 one is, where showmad would have ended the game with "no MAD chunks found"
 (`holdsMovie`, `src/nfs3hp/native_frontend_glue.cpp`).
+
+A movie the player cannot play is given up; the game goes on, and debug mode's
+log says why ("[MAD] movie skipped: ..."). The original went on with each of
+these cases, into memory that was not the movie's, or waited for ever
+(`decomp/mad/src/mad_player.c`, `mad_decoder.c`):
+- a first frame whose picture is not 16 to 1024 pixels a side, or whose width is
+  not whole 16-pixel macroblocks, or whose frame time is not above 0;
+- no memory for the stream or the frames (no memory for the sound: the movie
+  plays without it);
+- a video chunk too short for its header: skipped;
+- a bitstream that runs past its chunk: the decoder reads zeros there;
+- a chunk length shorter than a chunk's header or longer than the stream's ring
+  (1 MB), or past the file's end: the file is taken to end there.
+
+The player is the original's, every decision kept; what it calls is the port's
+(`native_movie.cpp`). The file is read straight from the data, chunk by chunk as
+the player asks for more, the chunks tagged "SC" to the sound and the rest to the
+picture, as the game's stream sorted them. The game read it through EA's
+asynchronous file system, on a thread whose turn depends on how the port's
+threads hand the context over -- different from phone to phone; on some phones
+the stream ended with none of a good file's chunks ("no MAD chunks found"). The
+sound (stereo EA XA ADPCM, 22050 Hz, in every movie of the game) is decoded as
+the game's mixer decodes it (`0x52d250`) at the level it plays it at (the master
+volume), onto an SDL stream of its own on the game's sound device; what has
+played is the player's clock. Debug mode's log says what each movie read and
+played: the file's size, the chunks to each side, how the reading ended, the
+sound's format and frames, and why a movie was not played.
 
 Also gone: the software renderers' code (driver slot 0, their polygon drawers and
 quad subdivision, their blend tables; the polygons sorted by depth buckets stay,
@@ -625,8 +717,8 @@ pictures are checked by eye on a phone.
   records come from voodoo2a's own heap. It draws as voodoo2a did: Glide's
   triangles, its lines as four triangles, trilinear mipmapping's two passes.
   The port's own features are in it: the 4:3 fit of the loading screen, the
-  dialog emblem's narrowing, the widescreen and Dynamic Fullscreen
-  resolutions, full-colour textures. softtria, the software renderer, is not
+  dialog emblem's narrowing, the Screen Size shapes and Render Scale
+  resolution, full-colour textures. softtria, the software renderer, is not
   built; the file stays among the bundled ones, which the game's integrity
   check looks for.
 - The drawing: vertices turned and projected, clipping, the track's and
@@ -637,8 +729,7 @@ pictures are checked by eye on a phone.
   the 2D pictures' textures while a race loads (`native_render.cpp`); and what
   drives the driver -- render states, the frame, the window, screen modes and
   the Screen Size list, the textures, the menus' art, the polygon lists'
-  drawers, the loading screen and bar, the screen capture
-  (`native_graphics.cpp`). In a race these are about three quarters of the
+  drawers, the loading screen and bar (`native_graphics.cpp`). In a race these are about three quarters of the
   game thread's time.
 - The sound: eacsnd, the driver, puts what the game mixes straight onto an SDL
   audio stream (`native_sound.cpp`, the rest of its exports
@@ -690,8 +781,9 @@ pictures are checked by eye on a phone.
   (`native_load_carmodels.cpp`), replays, records and `config.dat`
   (`native_load_saves.cpp`).
 - The movies (`native_movie.cpp`): EA's MAD player, decoder and display,
-  decompiled to C in `decomp/mad`; each frame goes to the screen in full
-  colour, scaled on the GPU.
+  decompiled to C in `decomp/mad`, the file read and the sound played by the
+  port's own code; each frame goes to the screen in full colour, scaled on the
+  GPU.
 - The menus: the 57 screens of the handler table at `0x555c48` and what they
   call (`native_frontend_*.cpp`, each with its header and named for what it
   holds: `menuscreens`, `rendersky`, `netsession`...), and under them the

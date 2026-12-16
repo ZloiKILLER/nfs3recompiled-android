@@ -138,7 +138,6 @@ constexpr u32 kKeyHud0 = 0xc, kKeyHud1 = 0xd, kKeyMapPanes = 0xe, kKeyZoom0 = 0x
 constexpr u32 kKeySwapVolumes = 0x12, kKeyMute = 0x14, kKeyLookBack = 0x15, kKeySettleCamera = 0x16;
 constexpr u32 kKeyLookBack2 = 0x17, kKeySettleCamera2 = 0x18;
 constexpr u32 kScanEnter = 0x1c, kScanF1 = 0x3b, kScanF2 = 0x3c, kScanF3 = 0x3d, kScanF4 = 0x3e;
-constexpr u32 kScanAlt = 0x38, kScanP = 0x19;
 constexpr u32 kFlushAll = 0x1b;             // what the keys' flush (0x451940) is always handed here
 
 /* Another thread's turn with the game, where the game's code offers it. */
@@ -253,8 +252,9 @@ void mouseStep(Arena& arena)
     frontend::hudrecords::rebuildView(arena.app(), half);
 }
 
-/* One input frame's keys (0x4c4f13 to 0x4c5276).  `captureRequested` is set by the capture key. */
-void frameKeys(Arena& arena, bool& captureRequested)
+/* One input frame's keys (0x4c4f13 to 0x4c5276); the game's Alt+P, a picture of the screen, is not
+ * the port's. */
+void frameKeys(Arena& arena)
 {
     if (s32(gameSettings(arena).playMode) < 2)
     {
@@ -333,15 +333,6 @@ void frameKeys(Arena& arena, bool& captureRequested)
         if (gameSettings(arena).playMode == 1)
             arena.setDword(kLookBack + 4, functionKey(arena, kKeyLookBack2, 0));
         mouseStep(arena);
-    }
-
-    // Alt+P: a picture of the screen at the end of the pass, for a game that is not
-    // a network's or that is a replay.
-    if (s32(gameSettings(arena).playMode) < 2 || s32(gameSettings(arena).replayMode) > 1)
-    {
-        if (frontend::eadisplay::keyStateByte(arena.app(), kScanAlt) != 0
-            && frontend::eadisplay::keyStateByte(arena.app(), kScanP) != 0)
-            captureRequested = true;
     }
 }
 
@@ -550,7 +541,6 @@ void frontend::racemain::runRaceLoop(App* app)
     Arena arena(app);
     port::frames::forget();
     u32 lastTicks = arena.dword(kTicks) + 10000;
-    bool captureRequested = false;
     runSystemTasks(arena);
     u32 lastDue = 0;
     // It does not come back.
@@ -590,7 +580,7 @@ void frontend::racemain::runRaceLoop(App* app)
             safepoint(app);
             if (s32(arena.dword(kInputFrame)) < s32(arena.dword(kNextKeysFrame)) || arena.dword(kLeaving) != 0)
                 break;
-            frameKeys(arena, captureRequested);
+            frameKeys(arena);
             arena.setDword(kNextKeysFrame, arena.dword(kNextKeysFrame) + 1);
         }
 
@@ -604,16 +594,8 @@ void frontend::racemain::runRaceLoop(App* app)
 
         if (arena.dword(kSkipDraw) == 0)
         {
-            if (captureRequested)
-            {
-                graphics::screenCaptured(arena.app());
-                captureRequested = false;
-            }
-            else
-            {
-                const port::frames::Between between(app, arena.dword(kPaused) != 0);
-                frontend::raceloop::pauseDraw(app, arena.dword(kPaused));
-            }
+            const port::frames::Between between(app, arena.dword(kPaused) != 0);
+            frontend::raceloop::pauseDraw(app, arena.dword(kPaused));
         }
         if (gameSettings(arena).playMode == 4 && s32(gameSettings(arena).replayMode) <= 1 && gameSettings(arena).localPlayer == 0)
         {

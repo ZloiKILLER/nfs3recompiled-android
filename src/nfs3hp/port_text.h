@@ -113,6 +113,10 @@ int32_t menuTextDrawn(App* app, const char* text, int32_t x, int32_t y, u32 font
 int32_t textDrawnAt(App* app, const char* text, int32_t x, int32_t y);
 // fontsDrawn's: both fonts' queued quads drawn.
 int32_t fontsDrawn(App* app);
+// The port's: the texts a race's pause screen draws on a screen narrower than 4:3 stand in the middle of
+// the rows `top` to `top` + `height` of the menus' 480 (a button's box), not at their own y, until it is
+// called again with a height of 0.
+void textCentredIn(int32_t top, int32_t height);
 // The 3D card's font's text measured, measured with its overhang, drawn (textMeasured's ...).  An empty host
 // string's last character, which the code reads before the text, is 0.
 Width textMeasured(App* app, const char* text);

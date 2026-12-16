@@ -1,4 +1,5 @@
 #include "port_text.h"
+#include "screen_shapes.h"
 #include "port.h"
 #include "port_draw2d.h"
 #include "port_sound_effects.h"
@@ -148,7 +149,6 @@ constexpr u32 kEnter = 0xd, kEscape = 0x1b;
 // The menus' help line (port_loop.cpp's), cleared as a key comes (0x449a60).
 constexpr Var<u32> kHelpNeedsMove{0x559238}, kHelpLastX{0x55923c}, kHelpLastY{0x559240};
 constexpr Var<u32> kHelpItem{0x559244}, kHelpText{0x55924c};
-constexpr int32_t kAltScanCode = 0x38, kPScanCode = 0x19;
 
 u32 word(App* app, u32 at)
 {
@@ -267,7 +267,7 @@ int32_t onMenuY(App* app, int32_t y)
 /* 0x4d17b0's: the text of a number past the language's lines: a display
  * mode's name (0x7a8 to 0x7bc), a car's (0x7bd to 0x7ee: its name, or "police
  * car" or "car" for one the game knows only so), a controller's (0x855 to
- * 0x865), else "". */
+ * 0x865), a Render Scale line's (the port's, from 0x880), else "". */
 int32_t nameText(App* app, int32_t number, u32 handed)
 {
     u32 r;
@@ -293,6 +293,9 @@ int32_t nameText(App* app, int32_t number, u32 handed)
         r = frontend::text::controllerName(app, u32(number - 0x855));
         return int32_t(r);
     }
+    // The port's: Render Scale's lines (screen_shapes.h).
+    if (const u32 scale = renderScaleLine(app, u32(number)))
+        return int32_t(scale);
     return int32_t(kNoText);
 }
 
@@ -338,6 +341,40 @@ int32_t loadedLanguageText(App* app, int32_t language)
     return host::loadedLanguageText(app, language);
 }
 
+/* The language's text with Audio's 3D setup renamed: the file calls it "D3D/EAX"
+ * in every language, and the port's is the head model in headphones
+ * (port_snd_binaural.h).  The text is a table of offsets from the block's
+ * start, the strings after it; the longer name goes on the end of a block one
+ * name longer, its line pointed there, the loaded one given back.  The block
+ * stays as it came where the file has no such line or no memory is left. */
+static u32 renamed3dSetup(App* app, u32 texts, const char* name)
+{
+    static const char kOld[] = "D3D/EAX";
+    static const char kNew[] = "EAX 3D Surround";
+    if (texts == 0)
+        return texts;
+    const u32 size = ea::askedSize(app, texts);
+    const u32 table = word(app, texts);
+    if (table < 4 || table > size || (table & 3) != 0)
+        return texts;
+    const char* base = &app->getMemory<char>(texts);
+    for (u32 entry = 0; entry < table; entry += 4)
+    {
+        const u32 offset = word(app, texts + entry);
+        if (offset < table || offset + sizeof kOld > size || std::memcmp(base + offset, kOld, sizeof kOld) != 0)
+            continue;
+        const u32 grown = ea::host::reserved(app, name, size + u32(sizeof kNew), 0);
+        if (grown == 0)
+            return texts;
+        std::memcpy(&app->getMemory<char>(grown), base, size);
+        std::memcpy(&app->getMemory<char>(grown + size), kNew, sizeof kNew);
+        setWord(app, grown + entry, size);
+        ea::purgeBlock(app, texts);
+        return grown;
+    }
+    return texts;
+}
+
 int32_t host::loadedLanguageText(App* app, int32_t language)
 {
     if (language > 6)
@@ -350,7 +387,7 @@ int32_t host::loadedLanguageText(App* app, int32_t language)
     // The file's name ("%s%s": the game's folder, text.eng ...), made as sprintf makes it.
     const u32 file = kLanguageFiles(app, language);
     const std::string name = crt::host::format(app, kTwoStrings, arena::Words{kGameFolder, file});
-    const u32 loaded = ea::host::loadWhole(app, name.c_str(), u32(0));
+    const u32 loaded = renamed3dSetup(app, ea::host::loadWhole(app, name.c_str(), u32(0)), name.c_str());
     const u32 r = loaded;
     kLanguageTexts.set(app, r);
     return int32_t(r);
@@ -739,6 +776,43 @@ int32_t textWidthOf(App* app, Bytes text, u32 font)
     return draw2d::host::screenText(app, reinterpret_cast<const char*>(text), 0, 0, 1);
 }
 
+/* The port's: how far a pause screen's text goes down on a screen narrower
+ * than 4:3.  Its size follows the width there (the HUD's 4:3 that fits, the
+ * port's HUD scale change) while the screen's 480 rows stretch over the whole
+ * height, so a line comes out lower than its row and would sit at the top of
+ * its button: it goes down by half of what it lacks, a capital's height times
+ * the stretch over the 4:3 one, less one.  0 on any other screen. */
+int32_t narrowTextDrop(App* app)
+{
+    const Rectangle view = screenViewport(app);
+    if (view.width <= 0 || view.width * 3 >= view.height * 4)
+        return 0;
+    const float stretch = float(view.height) * 4.0f / (float(view.width) * 3.0f);
+    return int32_t(float(characterHeightOf(app, 'A')) * (stretch - 1.0f) * 0.5f + 0.5f);
+}
+
+/* textCentredIn's box (menus' rows), the height 0 for none; the row of the first text drawn in it (a
+ * shadow a row lower keeps its row's difference). */
+int32_t s_centredTop = 0, s_centredHeight = 0, s_centredRow = 0;
+bool s_centredRowSeen = false;
+
+/* Where a pause screen's text at menu row `y` stands on the screen: at the row, lowered on a
+ * narrow screen -- or, a box given (textCentredIn), a capital's middle at the box's. */
+int32_t pauseTextTop(App* app, int32_t y)
+{
+    const int32_t drop = narrowTextDrop(app);
+    if (drop == 0 || s_centredHeight <= 0)
+        return onScreenY(app, y) + drop;
+    if (!s_centredRowSeen)
+    {
+        s_centredRow = y;
+        s_centredRowSeen = true;
+    }
+    const int32_t middle = (onScreenY(app, s_centredTop) + onScreenY(app, s_centredTop + s_centredHeight)) / 2;
+    return middle - characterDropOf(app, 'A') - characterHeightOf(app, 'A') / 2 + onScreenY(app, y)
+         - onScreenY(app, s_centredRow);
+}
+
 /* 0x451590's: text `text` at x, y of the menus' screen: by the 3D card's
  * font at its place on the screen's own in a race's pause screens, the fonts
  * drawn at once -- by the 2D screens' otherwise. */
@@ -746,7 +820,7 @@ int32_t textAtOf(App* app, Bytes text, int32_t x, int32_t y)
 {
     if (kInRace(app) != 0)
     {
-        drawnText(app, text, onScreenX(app, x), onScreenY(app, y));
+        drawnText(app, text, onScreenX(app, x), pauseTextTop(app, y));
         return host::fontsDrawn(app);
     }
     return draw2d::host::screenText(app, reinterpret_cast<const char*>(text), x, y, 0);
@@ -993,20 +1067,6 @@ u32 keyOf(u32 scanCode)
     }
 }
 
-/* 0x451810's: Alt+P down: the screen captured. */
-int32_t capturedKeys(App* app)
-{
-    u32 r;
-    r = frontend::eadisplay::keyStateByte(app, u32(kAltScanCode));
-    if (r == 0)
-        return int32_t(r);
-    r = frontend::eadisplay::keyStateByte(app, u32(kPScanCode));
-    if (r == 0)
-        return int32_t(r);
-    r = frontend::menuawards::menuCaptureScreen(app);
-    return int32_t(r);
-}
-
 /* 0x49c000's: the mouse as a menu key: a button clicked Enter (the left) or
  * nothing (another), the click taken; the wheel up and down. */
 int32_t mouseKey(App* app)
@@ -1054,7 +1114,7 @@ int32_t menuKeyOf(App* app, u32 repeating)
 
 int32_t host::menuKey(App* app, u32 repeating)
 {
-    capturedKeys(app);
+    // The game's Alt+P first (0x451810), a picture of the screen: not the port's.
     const int32_t mouse = mouseKey(app);
     u32 keyWord = u32(mouse);  // the key and its scan code in the high half
     kKeyFromMouse.set(app, 1);
@@ -1247,6 +1307,13 @@ Width textDrawn(App* app, const char* text, int32_t x, int32_t y)
 Width characterDrawn(App* app, Character ch)
 {
     return drawnCharacter(app, ch);
+}
+
+void textCentredIn(int32_t top, int32_t height)
+{
+    s_centredTop = top;
+    s_centredHeight = height;
+    s_centredRowSeen = false;
 }
 
 void dimmed(App* app, u32& shade)

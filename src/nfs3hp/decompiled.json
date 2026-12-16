@@ -492,22 +492,6 @@
   ]
  },
  {
-  "address": "0x4c4490",
-  "name": "captureScreen",
-  "namespace": "graphics",
-  "globals": [
-   "0x6fd3b0",
-   "0x5600f8",
-   "0x6fd3a0",
-   "0x7cdae0",
-   "0x7cdae4",
-   "0x7cdae8"
-  ],
-  "values": [
-   "0x2"
-  ]
- },
- {
   "address": "0x4c5c00",
   "name": "showWaitMessage",
   "namespace": "graphics",

@@ -1,4 +1,5 @@
 #include "port_snd_mixer.h"
+#include "port_snd_binaural.h"
 #include "native_mix.h"
 #include "port_snd_stream_calls.h"
 
@@ -269,6 +270,23 @@ struct Mixer
             source += 2;
             target += 4;
         }
+    }
+
+    /* A channel's block added: by the head model where its voice is placed for it
+     * (port_snd_binaural.h) and its source is mono, else at its volume as the
+     * game's mixer adds it. */
+    void addChannel(u32 ch, i32 count, u32 source, u32 target)
+    {
+        const u32 function = r32(ch + 0xdc0);
+        const int32_t index = int32_t((ch - kChannelsAt) / kChannelBytes);
+        const bool mono = function == u32(Mix::AddMono) || function == u32(Mix::Add8Mono);
+        if (mono && binaural::centered(index) && binaural::placing(app))
+        {
+            binaural::added(app, index, s8(ch + 1), s8(ch + 2), function == u32(Mix::Add8Mono), count, source,
+                            target);
+            return;
+        }
+        add(function, ch + 0xd90, count, source, target);
     }
 
     void add(u32 function, u32 state, i32 count, u32 source, u32 target)
@@ -1317,7 +1335,7 @@ struct Mixer
                 return done;
             const u32 block = resample(r32(ch + 0xdb8), ch + 0xd64, 1, r32(kDecoded) + 0x10, r32(kResampled));
             const u32 target = r32(kAccumulator) + ((done << (r8(kShift) & 31)) << 2);
-            add(r32(ch + 0xdc0), ch + 0xd90, 1, block, target);
+            addChannel(ch, 1, block, target);
             afterChannel(ch, 1, block, done);
             ++done;
         }
@@ -1373,7 +1391,10 @@ struct Mixer
         {
             const u32 ch = channel(i);
             if (r8(ch) == 0)
+            {
+                binaural::idle(int32_t(i));
                 continue;
+            }
             const u32 ramped = ramp(ch, frames);
             const u32 rest = frames - ramped;
             if (rest == 0)
@@ -1386,7 +1407,7 @@ struct Mixer
                 continue;
             const u32 source = resample(r32(ch + 0xdb8), ch + 0xd64, rest, r32(kDecoded) + 0x10, r32(kResampled));
             const u32 into = r32(kAccumulator) + ((ramped << (r8(kShift) & 31)) << 2);
-            add(r32(ch + 0xdc0), ch + 0xd90, i32(rest), source, into);
+            addChannel(ch, i32(rest), source, into);
             afterChannel(ch, rest, source, ramped);
         }
         const u32 accumulator = r32(kAccumulator);

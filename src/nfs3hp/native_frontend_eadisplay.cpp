@@ -72,8 +72,9 @@ nfs::u32 directKept(nfs::App* app, Words... words)
  *   udff               a file or a block of memory read a word at a time (0x4dc0e0,
  *                      0x4dc1b0, 0x4dc1e0);
  *   a file's size      0x4e4360, 0x4e43a0;
- *   drawing surfaces   the bitmap drawn into (0x4ead90, 0x4eada0), and it saved as
- *                      a TGA, the screenshot, by a debug key too (0x4eaeb0 to 0x4eb160);
+ *   drawing surfaces   the bitmap drawn into (0x4ead90, 0x4eada0); not it read back
+ *                      and saved as a TGA, the screenshots' (0x4eaeb0 to 0x4eb160),
+ *                      which the port has not;
  *   DirectDraw         what the library would create a display with, reached from
  *                      0x507b10 and 0x507bc0 (0x4eb430 to 0x4ec1a0).
  *
@@ -1986,9 +1987,7 @@ constexpr u32 kDisplay = 0x9f38d0;       // the display's record
 constexpr u32 kDrawTarget = 0x564ff4;    // the bitmap being drawn into, 14 words
 constexpr u32 kScreenBitmap = 0x565048;
 constexpr u32 kStandInBitmap = 0x5643f0;
-constexpr u32 kDrawLeft = 0x565000, kDrawTop = 0x565004, kDrawRight = 0x565008, kDrawBottom = 0x56500c;
 constexpr u32 kDrawBits = 0x565010;
-constexpr u32 kDrawHeight = 0x564ffc;
 constexpr u32 kDrawCallback = 0x567dcc;  // not 0 once the driver's screen lock (appwindow::graphicsPalette) is in place
 
 void copyWords(Arena& g, u32 to, u32 from, u32 words)
@@ -2051,145 +2050,6 @@ nfs::u32 frontend::eadisplay::bitmapDrawInto(App* app, u32 bitmap)
 {
     Arena g(app);
     return drawInto(g, bitmap);
-}
-
-/* 0x4eaeb0: pixels read off what is drawn into, at their width: eax, edx the left and
- * top, ebx, ecx the size, the stack's where to. */
-nfs::u32 frontend::eadisplay::bitmapReadPixels(App* app, u32 left, u32 y, u32 width, u32 rows, u32 out)
-{
-    Arena g(app);
-    const u32 bits = (u32(g.byte(kDrawBits)) + 7) & ~u32(7);
-    const u32 right = left + width;
-    for (--rows; rows != u32(-1); --rows, ++y)
-    {
-        for (u32 x = left; std::int32_t(x) < std::int32_t(right); ++x)
-        {
-            const u32 pixel = eashapes::readPixel(app, x, y);
-            if (bits == 8)
-            {
-                g.setByte(out, std::uint8_t(pixel));
-                ++out;
-            }
-            else if (bits == 0x10)
-            {
-                g.setWord(out, std::uint16_t(pixel));
-                out += 2;
-            }
-            else if (bits == 0x18)
-            {
-                g.setWord(out, std::uint16_t(pixel));
-                g.setByte(out + 2, std::uint8_t(pixel >> 16));
-                out += 3;
-            }
-            else if (bits == 0x20)
-            {
-                g.setDword(out, pixel);
-                out += 4;
-            }
-        }
-    }
-    return right;
-}
-
-/* 0x4eaf60: the size of a TGA of what is drawn into. */
-nfs::u32 frontend::eadisplay::bitmapTgaSize(App* app)
-{
-    Arena g(app);
-    const u32 bits = (u32(g.byte(kDrawBits)) + 7) & ~u32(7);
-    const u32 width = g.dword(kDrawRight) - g.dword(kDrawLeft);
-    const u32 height = g.dword(kDrawBottom) - g.dword(kDrawTop);
-    const u32 pixelBits = width * height * bits;
-    // A signed division by 8, towards zero.
-    const u32 rounded = pixelBits + (std::int32_t(pixelBits) < 0 ? 7 : 0);
-    u32 size = u32(s32(rounded) >> 3) + 0x12;
-    if (bits == 8)
-        size += 0x300;
-    return size;
-}
-
-/* 0x4eafc0: a TGA of what is drawn into, at eax: its header, its palette, its pixels. */
-nfs::u32 frontend::eadisplay::bitmapWriteTga(App* app, u32 tga)
-{
-    Arena g(app);
-    std::uint8_t palette[0x300] = {};
-    const u32 width = g.dword(kDrawRight) - g.dword(kDrawLeft);
-    const u32 height = g.dword(kDrawBottom) - g.dword(kDrawTop);
-    const u32 bits = (u32(g.byte(kDrawBits)) + 7) & ~u32(7);
-    const bool paletted = bits == 8;
-    g.setByte(tga, 0);
-    g.setByte(tga + 1, paletted ? 1 : 0);
-    g.setWord(tga + 3, 0);
-    g.setByte(tga + 2, paletted ? 1 : 2);
-    g.setWord(tga + 5, paletted ? 0x100 : 0);
-    g.setByte(tga + 0x11, 0x20);
-    g.setByte(tga + 7, paletted ? 0x18 : 0);
-    g.setWord(tga + 8, g.word(kDrawLeft));
-    g.setByte(tga + 0x10, std::uint8_t(bits));
-    g.setWord(tga + 0xa, std::uint16_t(g.word(kDrawHeight) - g.word(kDrawBottom)));
-    g.setWord(tga + 0xc, std::uint16_t(width));
-    g.setWord(tga + 0xe, std::uint16_t(height));
-    u32 out = tga + 0x12;
-    if (paletted)
-    {
-        appwindow::paletteGet(app, 0u, 0x100u, palette);
-        for (u32 i = 0; i < 0x300; i += 3)
-        {
-            g.setByte(out, palette[i + 2]);
-            g.setByte(out + 1, palette[i + 1]);
-            g.setByte(out + 2, palette[i]);
-            out += 3;
-        }
-    }
-    const u32 top = g.dword(kDrawTop);
-    u32 result = bitmapReadPixels(app, g.dword(kDrawLeft), top,
-                                                             g.dword(kDrawRight) - g.dword(kDrawLeft),
-                                                             g.dword(kDrawBottom) - top, out);
-    if (g.byte(kDrawBits) == 0x10)
-        result = renderformats::row565To1555(app, out, out, width * height);
-    return result;
-}
-
-namespace
-{
-
-/* 0x4eb160's, the TGA saved by `save` (savefileadr) of its buffer and size. */
-template <typename Save>
-u32 tgaSaved(nfs::App* app, Save save)
-{
-    Arena g(app);
-    // The window's two descriptions, in the arena: appfiles::windowRestore hands the first on to the game's bitmap lock.
-    const arena::Locals savedRecord(app, 0x70);
-    const u32 saved = savedRecord.address();
-    const u32 size = frontend::eadisplay::bitmapTgaSize(app);
-    const u32 buffer = ea::defaultReserved(app, size);
-    if (buffer == 0)
-        return 0;
-    frontend::eadisplay::bitmapWriteTga(app, buffer);
-    frontend::appfiles::windowSave(app, saved);
-    frontend::eadisplay::bitmapDrawToScreen(app);
-    const u32 result = save(buffer, size);
-    frontend::appfiles::windowRestore(app, saved);
-    ea::defaultPurged(app, buffer);
-    return result;
-}
-
-}  // namespace
-
-/* 0x4eb160: what is drawn into saved as a TGA to the file named in eax; the file's
- * save's answer, 0 without the memory for it (tgaSaved). */
-nfs::u32 frontend::eadisplay::bitmapSaveTga(App* app, u32 name)
-{
-    return tgaSaved(app, [&](u32 buffer, u32 size) {
-        return load::blockSaved(app, name, buffer, size);
-    });
-}
-
-/* The same to the file named by a host string, savefileadr's host version called. */
-nfs::u32 frontend::eadisplay::host::bitmapSaveTga(App* app, const char* name)
-{
-    return tgaSaved(app, [&](u32 buffer, u32 size) {
-        return load::host::blockSaved(app, name, buffer, size);
-    });
 }
 
 /* 0x4eb1c0: a key's state, by its number. */

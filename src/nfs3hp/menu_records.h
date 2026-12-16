@@ -100,6 +100,7 @@ constexpr std::int16_t kNoItem = 100;  // Screen::selected: none
 constexpr std::uint8_t kGreyed = 0x01;      // greyed out: not usable
 constexpr std::uint8_t kNoKeys = 0x04;      // the fields': not taking keys
 // The flags byte (+0x05).
+constexpr std::uint8_t kNotChosen = 0x01;   // never selected, never under the pointer: a label (the port's)
 constexpr std::uint8_t kHasKeys = 0x04;     // the keys to itself: an open list, a field typed into, a slider held
 constexpr std::uint8_t kInRaceToo = 0x08;   // shown in the pause screens too
 constexpr std::uint8_t kHidden = 0x10;      // hidden ("hidethis")

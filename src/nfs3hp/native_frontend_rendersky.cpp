@@ -13,6 +13,7 @@
 #include "port_sound_calls.h"
 #include "port_text.h"
 #include <nfs3hp.h>
+#include <cmath>
 #include <cstring>
 
 /* The race's sky and what stands with it, decompiled:
@@ -270,6 +271,38 @@ void fillListMark(Arena& arena, u32 record, u32 last)
 constexpr u32 kPointBytes = 0xc;
 constexpr u32 kRingPointCount = 9;
 constexpr u32 kRingSegments = 8;
+
+/* Port (the wide sky change): the sky's bands on a ring round the view at View Distance
+ * Full.  The gradient, the haze and the clouds are not rings in the game but a flat band
+ * across the view: eight of the sixteen segments, each 2 pi r / 16 long at the sky's
+ * radius r, four either side of straight ahead, slid by the fraction of a segment the
+ * view's turn stands at.  A flat band is all at one depth, so it is narrower than the
+ * world it stands for (four segments meant for 90 degrees cover 57.5), one edge is sure to
+ * be covered only out to atan(3 pi / 8), about 50 degrees, and it moves across the screen
+ * at one speed as the view turns while the world at the sides moves faster (by sec^2 of
+ * the angle: 3.6 times at a 20:9 view's edge).  On a 4:3 screen that passed; on a wider one
+ * the sky and the haze ended at the sides a segment at a time, and the horizon -- Empire
+ * City's skyline above all -- slid against the track behind it.  On the ring each of the
+ * nine points stands at its own angle, a sixteenth of a turn apart, and the bands lie and
+ * move as the world does; a quad that reaches within a degree of the view's sides is left
+ * out (its corner behind the eye), so the ring covers 66 degrees either side at least.
+ * Below Full the game's flat band. */
+bool skyRing(nfs::App* app)
+{
+    return gameSettings(app).viewDistance == 0;
+}
+
+/* Whether the ring's quad `i` (of kRingSegments, the turn at `turn` in the game's memory) is
+ * in front of the eye: both its edges within kRingReach segments of straight ahead. */
+constexpr float kRingReach = 89.0f / 22.5f;
+
+bool ringQuadInFront(nfs::App* app, nfs::u32 turn, nfs::u32 i)
+{
+    const float sixteenths = app->getMemory<float>(turn) * 16.0f;
+    const float part = sixteenths - std::trunc(sixteenths);
+    const float first = float(i) - 4.0f - part;
+    return first >= -kRingReach && first + 1.0f <= kRingReach;
+}
 
 constexpr u32 kSkyWind = 0x55d2cc, kSkyCentre = 0x55d2b4, kSkyUp = 0x55d2c0, kSkyRadius = 0x55d1c8, kSkyTurn = 0x55d1cc;
 constexpr u32 kSkyBottom = 0x55d164, kSkyMiddle = 0x55d168, kSkySpread = 0x55d16c, kSkyTop = 0x55d170, kSkyTopSpread = 0x55d174;
@@ -630,8 +663,11 @@ nfs::u32 rendersky::bandVertices(App* app, u32 count, u32 view, u32 points, u32 
 /* 0x479500: a ring's two curves of nine points, from the view eax: the band's points
  * (0x479160) taken back four of its steps and on by the fraction of a sixteenth the turn
  * stands at, the lower curve to the last argument, the upper to the one before.
- * The stack: its height, its upper's length, the turn, then the curves. */
-nfs::u32 rendersky::ringPoints(App* app, u32 view, u32 height, u32 upperLength, u32 turn, u32 upperCurve, u32 lowerCurve)
+ * The stack: its height, its upper's length, the turn, then the curves.  With `ring` (the
+ * port's wide sky change, skyRing) the nine stand on the circle instead, at the same
+ * steps of a sixteenth of a turn. */
+nfs::u32 rendersky::ringPoints(App* app, u32 view, u32 height, u32 upperLength, u32 turn, u32 upperCurve, u32 lowerCurve,
+                               bool ring)
 {
     constexpr u32 kSixteen = 0x53b2d4;
     constexpr u32 kFourBits = 0x40800000;
@@ -648,6 +684,34 @@ nfs::u32 rendersky::ringPoints(App* app, u32 view, u32 height, u32 upperLength, 
     if (made == 0)
         return made;
     offset<false>(1, side, band, across);
+    if (ring)
+    {
+        /* The band's point is straight ahead at the radius, raised; its side point a
+         * segment's length across.  Point k at the angle (k - 4 - part) sixteenths of a
+         * turn: the rise, then the radius ahead by its cosine and across by its sine; the
+         * upper curve the band's height above it. */
+        const Float sixteenths = fp::mul(fld(arena, turn), fld(arena, kSixteen));
+        const float part = float(fp::sub(Float(float(sixteenths)), FloatMath::integer(math.truncated(sixteenths))));
+        const float ahead[3] = { band[0], band[1] - rise, band[2] };
+        constexpr float kPerSegment = 6.28318531f / 16.0f;
+        // The side point is a segment's arc along; across, the radius long.
+        const float sideways[3] = { (side[0] - band[0]) / kPerSegment, (side[1] - band[1]) / kPerSegment,
+                                    (side[2] - band[2]) / kPerSegment };
+        const float up[3] = { upper[0] - band[0], upper[1] - band[1], upper[2] - band[2] };
+        float* const lowerOut = vertices::vec::floats(app, lowerCurve);
+        float* const upperOut = vertices::vec::floats(app, upperCurve);
+        for (u32 k = 0; k < kRingPointCount; ++k)
+        {
+            const float angle = (float(k) - 4.0f - part) * kPerSegment;
+            const float c = std::cos(angle), s = std::sin(angle);
+            for (int a = 0; a < 3; ++a)
+            {
+                lowerOut[k * 3 + a] = c * ahead[a] + s * sideways[a] + (a == 1 ? rise : 0.0f);
+                upperOut[k * 3 + a] = lowerOut[k * 3 + a] + up[a];
+            }
+        }
+        return u32(1);
+    }
     scaleBy(1, across, floatOf(kFourBits), moved);
     offset<false>(1, band, moved, band);
     offset<false>(1, upper, moved, upper);
@@ -674,25 +738,29 @@ nfs::u32 rendersky::ringPoints(App* app, u32 view, u32 height, u32 upperLength, 
  * running to the two tables' colours, turned over for the far half of a two-sided sky. */
 nfs::u32 rendersky::skyGradientRing(App* app, u32 view)
 {
-    constexpr u32 kFrameBase = 0x2ea;
     constexpr u32 kSixteen = 0x53b2d8;
+    constexpr u32 P = kRingPointCount;
     Arena arena(app);
-    const fe::Locals frame(arena, 0x384);
+    // The game's frame, its parts in an order of the port's.
+    const fe::Locals frame(arena, 2 * P * kVertexBytes + 2 * P * kPointBytes + 2 * P * 4 + 8);
     FloatMath math(arena);
-    const u32 frameBase = arena.locals() + kFrameBase;
-    const u32 turn = frameBase + 0x76, slot = frameBase + 0x7a;
-    const u32 upperCurve = frameBase - 0xaa, lowerCurve = frameBase - 0x3e;
-    const u32 lower = frameBase - 0x1ca, upper = frameBase - 0x2ea;
+    const bool ring = skyRing(app);
+    const u32 upper = arena.locals(), lower = upper + P * kVertexBytes;
+    const u32 upperCurve = lower + P * kVertexBytes, lowerCurve = upperCurve + P * kPointBytes;
+    const u32 upperCodes = lowerCurve + P * kPointBytes, lowerCodes = upperCodes + P * 4;
+    const u32 turn = lowerCodes + P * 4, slot = turn + 4;
     const float length = float(fp::sub(fld(arena, kSkyMiddle), fld(arena, kSkySpread)));
     const float height = float(fp::add(fld(arena, kSkyBottom), fld(arena, kSkySpread)));
-    if (ringPoints(app, view, bitsOf(height), bitsOf(length), turn, upperCurve, lowerCurve) == 0)
+    if (ringPoints(app, view, bitsOf(height), bitsOf(length), turn, upperCurve, lowerCurve, ring) == 0)
         return u32(0);
     const std::int32_t start = math.truncated(fp::mul(fld(arena, turn), fld(arena, kSixteen)));
-    bandVertices(app, kRingPointCount, view, lowerCurve, lower, frameBase + 0x52, 0xffffffff);
-    bandVertices(app, kRingPointCount, view, upperCurve, upper, frameBase + 0x2e, 0xffffffff);
+    bandVertices(app, kRingPointCount, view, lowerCurve, lower, lowerCodes, 0xffffffff);
+    bandVertices(app, kRingPointCount, view, upperCurve, upper, upperCodes, 0xffffffff);
     u32 left = 0;  // what eax is left with: the last record made, or the list's 0
     for (u32 i = 0; i < kRingSegments; ++i)
     {
+        if (ring && !ringQuadInFront(app, turn, i))
+            continue;
         left = frontend::rendercars::openListTake(app, slot, kPolygonBytes);
         if (left == 0)
             continue;
@@ -739,26 +807,30 @@ nfs::u32 rendersky::foggedColour(App* app, u32 colour)
  * 0x55d1c4 and 0x55d1c0. */
 nfs::u32 rendersky::skyHazeRing(App* app, u32 view)
 {
-    constexpr u32 kFrameBase = 0x2f2;
     constexpr u32 kSixteen = 0x53b2e8, kHazeLow = 0x55d1c4, kHazeHigh = 0x55d1c0;
+    constexpr u32 P = kRingPointCount;
     Arena arena(app);
-    const fe::Locals frame(arena, 0x38c);
+    // The game's frame, its parts in an order of the port's.
+    const fe::Locals frame(arena, 2 * P * kVertexBytes + 2 * P * kPointBytes + 2 * P * 4 + 8);
     FloatMath math(arena);
-    const u32 frameBase = arena.locals() + kFrameBase;
-    const u32 turn = frameBase + 0x72, slot = frameBase + 0x6e;
-    const u32 upperCurve = frameBase - 0xb2, lowerCurve = frameBase - 0x46;
-    const u32 lower = frameBase - 0x1d2, upper = frameBase - 0x2f2;
+    const bool ring = skyRing(app);
+    const u32 upper = arena.locals(), lower = upper + P * kVertexBytes;
+    const u32 upperCurve = lower + P * kVertexBytes, lowerCurve = upperCurve + P * kPointBytes;
+    const u32 upperCodes = lowerCurve + P * kPointBytes, lowerCodes = upperCodes + P * 4;
+    const u32 turn = lowerCodes + P * 4, slot = turn + 4;
     if (ringPoints(app, view, arena.dword(kSkyBottom), arena.dword(kSkySpread), turn,
-                                            upperCurve, lowerCurve) == 0)
+                                            upperCurve, lowerCurve, ring) == 0)
         return u32(0);
     const std::int32_t start = math.truncated(fp::mul(fld(arena, turn), fld(arena, kSixteen)));
     const u32 low = foggedColour(app, arena.dword(kHazeLow));
     const u32 high = foggedColour(app, arena.dword(kHazeHigh));
-    bandVertices(app, kRingPointCount, view, lowerCurve, lower, frameBase + 0x4a, 0xffffffff);
-    bandVertices(app, kRingPointCount, view, upperCurve, upper, frameBase + 0x26, 0xffffffff);
+    bandVertices(app, kRingPointCount, view, lowerCurve, lower, lowerCodes, 0xffffffff);
+    bandVertices(app, kRingPointCount, view, upperCurve, upper, upperCodes, 0xffffffff);
     u32 left = 0;  // what eax is left with: the last record made, or the list's 0
     for (u32 i = 0; i < kRingSegments; ++i)
     {
+        if (ring && !ringQuadInFront(app, turn, i))
+            continue;
         left = frontend::rendercars::openListTake(app, slot, kPolygonBytes);
         if (left == 0)
             continue;
@@ -781,24 +853,27 @@ nfs::u32 rendersky::skyHazeRing(App* app, u32 view)
  * four of its corners are off one side of the screen. */
 nfs::u32 rendersky::skyCloudRing(App* app, u32 view)
 {
-    constexpr u32 kFrameBase = 0x536;
     constexpr u32 kWhite = 0xffffffff;  // the cloud ring's colour (nfs3.exe 0x478310)
     constexpr u32 kSixteen = 0x53b2ec;
     constexpr u32 kWind = 0x7001e8, kCloudTextures = 0x6ff95c;
     constexpr u32 kHundredth = 0x3c23d70a;
     Arena arena(app);
-    const fe::Locals frame(arena, 0x5d0);
+    constexpr u32 P = kRingPointCount;
+    // The game's frame, its parts in an order of the port's.
+    const fe::Locals frame(arena, 3 * P * kVertexBytes + 4 * P * kPointBytes + 2 * kPointBytes + 3 * P * 4 + 8);
     FloatMath math(arena);
-    const u32 frameBase = arena.locals() + kFrameBase;
+    const bool ring = skyRing(app);
     const u32 colour = kWhite;
-    const u32 turn = frameBase + 0x66, slot = frameBase + 0x5e;
-    const u32 bottom = frameBase - 0xfe, top = frameBase - 0x1d6, middle = frameBase - 0x92, above = frameBase - 0x16a;
-    const u32 difference = frameBase + 0x46, scaled = frameBase + 0x52;
-    const u32 topVertices = frameBase - 0x2f6, middleVertices = frameBase - 0x416, aboveVertices = frameBase - 0x536;
-    const u32 topCodes = frameBase - 2, middleCodes = frameBase + 0x22, aboveCodes = frameBase - 0x26;
+    const u32 aboveVertices = arena.locals(), middleVertices = aboveVertices + P * kVertexBytes;
+    const u32 topVertices = middleVertices + P * kVertexBytes;
+    const u32 top = topVertices + P * kVertexBytes, above = top + P * kPointBytes;
+    const u32 bottom = above + P * kPointBytes, middle = bottom + P * kPointBytes;
+    const u32 difference = middle + P * kPointBytes, scaled = difference + kPointBytes;
+    const u32 topCodes = scaled + kPointBytes, middleCodes = topCodes + P * 4, aboveCodes = middleCodes + P * 4;
+    const u32 turn = aboveCodes + P * 4, slot = turn + 4;
     const float length = float(fp::sub(fld(arena, kSkyTop), fld(arena, kSkyTopSpread)));
     const float height = float(fp::add(fld(arena, kSkyTopSpread), fld(arena, kSkyBottom)));
-    if (ringPoints(app, view, bitsOf(height), bitsOf(length), turn, bottom, top) == 0)
+    if (ringPoints(app, view, bitsOf(height), bitsOf(length), turn, bottom, top, ring) == 0)
         return u32(0);
     const u32 start = u32(math.truncated(fp::mul(fld(arena, turn), fld(arena, kSixteen))));
     for (u32 i = 0; i < kRingSegments; ++i)
@@ -820,6 +895,8 @@ nfs::u32 rendersky::skyCloudRing(App* app, u32 view)
     u32 left = 0;
     for (u32 i = 0; i < kRingSegments; ++i)
     {
+        if (ring && !ringQuadInFront(app, turn, i))
+            continue;
         const u32 firstCode = arena.dword(topCodes + 4 * i);
         left = firstCode;
         if ((arena.dword(topCodes + 4 * (i + 1)) & firstCode & arena.dword(middleCodes + 4 * i) & arena.dword(aboveCodes + 4 * i)) != 0)

@@ -132,9 +132,11 @@ nfs::ThrashRenderer* s_renderer = nullptr;
 SwapObserver s_swapObserver = nullptr;
 std::vector<GrVertex>* s_trace = nullptr;
 u32 s_dynamicWidth = 1920, s_dynamicHeight = 1080;  // kResolutionDynamic's, until it is set
-/* fitFourThree: x becomes s_fitOffset + x * s_fitScale for everything drawn;
- * squeezeToLeft: each triangle narrowed by s_squeezeScale. */
+/* fitFourThree: x becomes s_fitOffset + x * s_fitScale for everything drawn,
+ * and y s_fitOffsetY + y * s_fitScaleY; squeezeToLeft: each triangle narrowed
+ * by s_squeezeScale, or on a narrow picture made lower by s_squeezeScaleY. */
 float s_fitScale = 1.0f, s_fitOffset = 0.0f, s_squeezeScale = 1.0f;
+float s_fitScaleY = 1.0f, s_fitOffsetY = 0.0f, s_squeezeScaleY = 1.0f;
 /* The clip window as THRASH_clip last set it, put back after clearPicture. */
 u32 s_clipWindow[4];
 bool s_clipWindowSet = false;
@@ -154,21 +156,6 @@ void openPicture(App* app, u32 window, u32 resolution)
     {
         width = kGlideSizes[resolution].width;
         height = kGlideSizes[resolution].height;
-    }
-    else if (resolution == kResolution1280x720)
-    {
-        width = 1280;
-        height = 720;
-    }
-    else if (resolution == kResolution1600x900)
-    {
-        width = 1600;
-        height = 900;
-    }
-    else if (resolution == kResolution1920x1080)
-    {
-        width = 1920;
-        height = 1080;
     }
     else if (resolution == kResolutionDynamic)
     {
@@ -275,24 +262,48 @@ namespace driver
 
 void fitFourThree(bool on)
 {
-    s_fitScale = 1.0f;
-    s_fitOffset = 0.0f;
+    s_fitScale = s_fitScaleY = 1.0f;
+    s_fitOffset = s_fitOffsetY = 0.0f;
     if (!on || !s_screen)
         return;
     const float width = float(s_screen->getWidth()), height = float(s_screen->getHeight());
-    if (height <= 0 || width * 3 <= height * 4)
+    if (height <= 0 || width <= 0)
         return;
-    s_fitScale = height * 4 / (width * 3);
-    s_fitOffset = (width - height * 4 / 3) / 2;
+    if (width * 3 > height * 4)
+    {
+        s_fitScale = height * 4 / (width * 3);
+        s_fitOffset = (width - height * 4 / 3) / 2;
+    }
+    else if (width * 3 < height * 4)
+    {
+        // Narrower than 4:3 (1:1, 5:4): the 4:3 rectangle between bars above and below.
+        s_fitScaleY = width * 3 / (height * 4);
+        s_fitOffsetY = (height - width * 3 / 4) / 2;
+    }
 }
 
 /* Each triangle narrowed by the 4:3 factor towards its own leftmost corner, so
  * a picture laid out for 640x480 and stretched over a wide one -- the NFS
  * emblem of a dialog box -- keeps its shape where it stands.  Both triangles
- * of a quad hold one of its left corners, so the quad narrows as one. */
+ * of a quad hold one of its left corners, so the quad narrows as one.  On a
+ * picture narrower than 4:3 each is made lower instead, towards its own top
+ * corner, by as much as the picture is taller than 4:3. */
 void squeezeToLeft(bool on)
 {
     s_squeezeScale = on ? fourThreeFactor() : 1.0f;
+    s_squeezeScaleY = 1.0f;
+    if (on && s_screen)
+    {
+        const float width = float(s_screen->getWidth()), height = float(s_screen->getHeight());
+        if (width > 0 && width * 3 < height * 4)
+            s_squeezeScaleY = width * 3 / (height * 4);
+    }
+}
+
+void fogProjection(float centreX, float centreY, float scaleX, float scaleY)
+{
+    if (s_renderer)
+        s_renderer->setFogProjection(centreX, centreY, scaleX, scaleY);
 }
 
 float fourThreeFactor()
@@ -306,12 +317,13 @@ float fourThreeFactor()
 namespace
 {
 
-/* A batch slot's x fitted to the 4:3 rectangle, while fitFourThree is on. */
+/* A batch slot fitted to the 4:3 rectangle, while fitFourThree is on. */
 void fit(nfs::ThrashVertex& v)
 {
-    if (s_fitScale == 1.0f && s_fitOffset == 0.0f)
-        return;
-    v.x = s_fitOffset + v.x * s_fitScale;
+    if (s_fitScale != 1.0f || s_fitOffset != 0.0f)
+        v.x = s_fitOffset + v.x * s_fitScale;
+    if (s_fitScaleY != 1.0f || s_fitOffsetY != 0.0f)
+        v.y = s_fitOffsetY + v.y * s_fitScaleY;
 }
 
 /* A triangle in the batch narrowed, then fitted. */
@@ -322,6 +334,12 @@ void place(nfs::ThrashVertex* out)
         const float left = std::min(std::min(out[0].x, out[1].x), out[2].x);
         for (int i = 0; i < 3; ++i)
             out[i].x = left + (out[i].x - left) * s_squeezeScale;
+    }
+    if (s_squeezeScaleY != 1.0f)
+    {
+        const float top = std::min(std::min(out[0].y, out[1].y), out[2].y);
+        for (int i = 0; i < 3; ++i)
+            out[i].y = top + (out[i].y - top) * s_squeezeScaleY;
     }
     for (int i = 0; i < 3; ++i)
         fit(out[i]);
@@ -921,13 +939,17 @@ namespace
 
 /* ---- The window ---- */
 
-/* grSstQueryHardware as the port's Glide answered it: one Voodoo2, 16 MB of
- * frame buffer, revision 222, one texture unit of 16 MB, revision 1. */
+/* grSstQueryHardware as the port's Glide answered it: one Voodoo2, 64 MB of
+ * frame buffer, revision 222, one texture unit of 16 MB, revision 1.  The
+ * frame buffer is the port's size (a Voodoo2 had 4): measureModes gives a mode
+ * as many colour buffers as fit in it, and the game lists only a mode with two,
+ * which a shape at a tablet's resolution has only from about 40 MB up
+ * (screen_shapes.h).  Nothing else reads it. */
 void queryHardware(App* app)
 {
     put(app, kHardware, 1);
     put(app, kHardware + 4, 3);  // GR_SSTTYPE_Voodoo2
-    put(app, kHardware + 8, 16);
+    put(app, kHardware + 8, 64);
     put(app, kHardware + 0xc, 222);
     put(app, kHardware + 0x10, 1);
     put(app, kHardware + 0x14, 0);
@@ -1550,22 +1572,10 @@ u32 unlockWindow(App* app, u32 lock)
     return 1;
 }
 
-/* THRASH_readrect(x, y, width, height, to) and THRASH_writerect(x, y, width,
- * height, pixels): the buffer drawn into read back, or 565 pixels written
- * into it, the game's lock hook told around -- 0, from the port's Glide, which
- * did neither. */
-u32 readRect(App* app, u32 x, u32 y, u32 width, u32 height, u32 pixels)
-{
-    NFS2_USE(x);
-    NFS2_USE(y);
-    NFS2_USE(width);
-    NFS2_USE(height);
-    NFS2_USE(pixels);
-    lockHook(app, 1);
-    lockHook(app, 0);
-    return 0;
-}
-
+/* THRASH_writerect(x, y, width, height, pixels): 565 pixels written into the
+ * buffer drawn into, the game's lock hook told around -- 0, from the port's
+ * Glide, which did not.  (THRASH_readrect went with the screen capture, its one
+ * caller.) */
 u32 writeRect(App* app, u32 x, u32 y, u32 width, u32 height, u32 pixels)
 {
     NFS2_USE(x);

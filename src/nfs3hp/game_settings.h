@@ -263,6 +263,12 @@ struct GameSettings
     RaceEntry entries[0x10];
     nfs::u32 gridSlots[0x11];  // an entry's place on the grid
 
+    /* Car Chrome (useLights: the body's reflection) and Car Shading
+     * (useSpecular: the sun's light on it) as the port has them: on unless
+     * Special Effects is Off.  The two items are gone from both Graphics menus
+     * (menu_data.cpp), at the user's word, 2026-12-16; what config.dat keeps
+     * for them is not read, so a player's old choice cannot go against it. */
+    bool carChromeAndShading() const { return effectsLevel != 2; }
     /* A table's record by the byte offset a native has in a register: what
      * index * size computes, wrapped as the game's address arithmetic wraps. */
     HudRecord& hudAt(nfs::u32 byteOffset) { return *reinterpret_cast<HudRecord*>(reinterpret_cast<char*>(hud) + nfs::s32(byteOffset)); }

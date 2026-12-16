@@ -64,33 +64,38 @@ void shutdown();
  * window is open. */
 bool screenRect(int& x, int& y, int& w, int& h, int& pictureWidth, int& pictureHeight);
 
-/* 4:3 in the middle of a wider picture: while on, everything the game draws is
- * squeezed sideways into the 4:3 rectangle centred on the picture, as it would
+/* 4:3 in the middle of a picture of another shape: while on, everything the
+ * game draws is squeezed into the 4:3 rectangle centred on the picture --
+ * sideways on a wider one, from top to bottom on a narrower one -- as it would
  * have been drawn on a 4:3 screen.  For a screen the game only knows how to
- * stretch.  No effect on a picture no wider than 4:3. */
+ * stretch.  No effect on a 4:3 picture. */
 void fitFourThree(bool on);
 
 /* While on, every triangle is narrowed by the same factor towards its own left
- * corner: a picture of its own, like a dialog's emblem, keeps its shape on a
- * wide screen while everything around it stays as the game stretched it. */
+ * corner (on a picture narrower than 4:3, made lower towards its own top one):
+ * a picture of its own, like a dialog's emblem, keeps its shape on a wide or a
+ * narrow screen while everything around it stays as the game stretched it. */
 void squeezeToLeft(bool on);
 
 /* How much narrower a 4:3 picture of the screen's height is than the screen: 1 for a screen no wider than
  * 4:3.  What squeezeToLeft narrows by. */
 float fourThreeFactor();
 
+/* The port's wide fog change: the view's projection (centre and scales, the game's [0x5600a4],
+ * [0x5600a8], [0x56009c], [0x5600a0]) for the fog of what is drawn next -- looked up by the distance
+ * from the eye rather than by depth -- or, with scales of 0, the game's depth fog. */
+void fogProjection(float centreX, float centreY, float scaleX, float scaleY);
+
 /* The whole picture black, whatever clip window the game has set: the bars
  * beside a 4:3 rectangle, before it is drawn. */
 void clearPicture(App* app);
 
-/* Screen resolutions the Voodoo2 never had: the ids the game layer puts in the
+/* A screen resolution the Voodoo2 never had: the id the game layer puts in the
  * driver's mode table, beside Glide's GR_RESOLUTION_* ids, and
- * THRASH_setvideomode opens.  Above every one of Glide 2's and 3's. */
-constexpr u32 kResolution1280x720 = 0x80;
-constexpr u32 kResolution1600x900 = 0x81;
-constexpr u32 kResolution1920x1080 = 0x82;
-/* Dynamic Fullscreen: a size the game layer works out from the screen it runs
- * on and sets (setDynamicResolution) before the window opens. */
+ * THRASH_setvideomode opens, above every one of Glide 2's and 3's.  The size
+ * is the one the game layer works out from the screen it runs on, for the
+ * shape and the Render Scale chosen (screen_shapes.h), and sets
+ * (setDynamicResolution) before the window opens. */
 constexpr u32 kResolutionDynamic = 0x83;
 void setDynamicResolution(u32 width, u32 height);
 
@@ -169,7 +174,6 @@ u32 init(App* app);
 u32 is(App* app);
 u32 lockWindow(App* app);
 void pageFlip(App* app);
-u32 readRect(App* app, u32 x, u32 y, u32 width, u32 height, u32 pixels);
 u32 restore(App* app);
 u32 selectDisplay(App* app, u32 board);
 u32 setState(App* app, u32 state, u32 value);

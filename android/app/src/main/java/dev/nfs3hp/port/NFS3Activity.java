@@ -84,6 +84,7 @@ public class NFS3Activity extends SDLActivity
          * first, before anything here has a line to write. */
         boolean debug = DebugOptions.enabled(preferences, getIntent());
         AppLog.setEnabled(debug);
+        AppLog.useFile(this, "game-java.log", true);
         haptics=new GameHaptics(this);
         touchEnabled = preferences.getBoolean(GamePreferences.TOUCH_ENABLED, true);
         touchpadPointer = GamePreferences.TOUCH_POINTER_TOUCHPAD.equals(
@@ -215,6 +216,15 @@ public class NFS3Activity extends SDLActivity
         }
         // The native side's log and SDL's (nfs3hp_main.cpp, sdl_quiet.h).
         setEnv("NFS_LOG", debug ? "1" : "0");
+        // Named in debug mode's crash records (port_log_file.cpp).
+        try
+        {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            setEnv("NFS_VERSION", info.versionName + " (" + info.versionCode + ")");
+        }
+        catch (Exception ignored)
+        {
+        }
         if (debug)
         {
             for (DebugOptions.Option[] group : DebugOptions.ALL)
@@ -242,6 +252,9 @@ public class NFS3Activity extends SDLActivity
         pushGamepadSlots();
         ((InputManager) getSystemService(Context.INPUT_SERVICE))
             .registerInputDeviceListener(gamepadListener, null);
+        // Called at once with the outputs there are, then on every change.
+        if (audio != null)
+            audio.registerAudioDeviceCallback(audioOutputs, null);
     }
 
     /* Whether the game is up, for its own process.  The launcher runs in
@@ -262,6 +275,9 @@ public class NFS3Activity extends SDLActivity
         GameKeepAlive.stop(this);
         ((InputManager) getSystemService(Context.INPUT_SERVICE))
             .unregisterInputDeviceListener(gamepadListener);
+        android.media.AudioManager audio = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audio != null)
+            audio.unregisterAudioDeviceCallback(audioOutputs);
         if (multicastLock != null && multicastLock.isHeld())
             multicastLock.release();
         super.onDestroy();
@@ -301,6 +317,78 @@ public class NFS3Activity extends SDLActivity
         @Override public void onInputDeviceRemoved(int deviceId) { pushGamepadSlots(); }
         @Override public void onInputDeviceChanged(int deviceId) { pushGamepadSlots(); }
     };
+
+    /* The game's 3D setup is heard through a model of the head only in
+     * headphones (port_snd_binaural.h); on the phone's speaker it pans as it
+     * always did.  Told again whenever an output comes or goes. */
+    private final android.media.AudioDeviceCallback audioOutputs = new android.media.AudioDeviceCallback()
+    {
+        @Override public void onAudioDevicesAdded(android.media.AudioDeviceInfo[] added) { pushHeadphones(); }
+        @Override public void onAudioDevicesRemoved(android.media.AudioDeviceInfo[] removed) { pushHeadphones(); }
+    };
+
+    private Boolean headphonesTold;
+
+    private void pushHeadphones()
+    {
+        android.media.AudioManager audio = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audio == null)
+            return;
+        boolean on = headphonesOut(audio);
+        if (headphonesTold != null && headphonesTold == on)
+            return;
+        headphonesTold = on;
+        AppLog.i(TAG, "sound: " + (on ? "headphones out, 3D by the head model" : "no headphones, 3D panned"));
+        try
+        {
+            nativeSetHeadphones(on);
+        }
+        catch (UnsatisfiedLinkError notLoaded)
+        {
+            // SDLActivity could not load the game library, and says so itself.
+        }
+    }
+
+    private static boolean headphonesType(int type)
+    {
+        return type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+            || type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET
+            || type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
+            || type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            || type == 23 /* TYPE_HEARING_AID, API 28 */
+            || type == 26 /* TYPE_BLE_HEADSET, API 31 */;
+    }
+
+    /* Whether the game's sound goes to headphones: where Android routes it, on
+     * Android 13 and later; before that, whether any are connected -- media go
+     * to them whenever they are. */
+    private static boolean headphonesOut(android.media.AudioManager audio)
+    {
+        if (android.os.Build.VERSION.SDK_INT >= 33)
+        {
+            try
+            {
+                android.media.AudioAttributes game = new android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_GAME).build();
+                java.util.List<android.media.AudioDeviceInfo> route = audio.getAudioDevicesForAttributes(game);
+                if (route != null && !route.isEmpty())
+                {
+                    for (android.media.AudioDeviceInfo device : route)
+                        if (headphonesType(device.getType()))
+                            return true;
+                    return false;
+                }
+            }
+            catch (RuntimeException unknown)
+            {
+                // Fall back to what is connected.
+            }
+        }
+        for (android.media.AudioDeviceInfo device : audio.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS))
+            if (headphonesType(device.getType()))
+                return true;
+        return false;
+    }
 
     /* Which way the window has to lie.  SDL asks Android for it once the game's
      * window exists, from that window's size and SDL_HINT_ORIENTATIONS, and the
@@ -812,6 +900,7 @@ public class NFS3Activity extends SDLActivity
     private static native void nativeToggleKeyboard();
     private static native boolean nativeKeyboardActive();
     private static native void nativeSetGamepadSlots(String first, String second);
+    private static native void nativeSetHeadphones(boolean on);
 
     /* Whether sound can be going out over Bluetooth: Android sends media there
      * whenever such an output is connected. */

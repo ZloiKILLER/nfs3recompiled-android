@@ -932,18 +932,13 @@ u32 makerFlag(App* app, u32 car)
 namespace
 {
 
-/* 0x43a4f0's: whether the car can be chosen: not a Ferrari or Mercedes in
- * Hot Pursuit, not a police car; a car of flag 0x40 of the game's own, not
- * flag 4 nor a bonus car, can; else only the player's own car (and in a split
- * screen the second's).  1 or 0. */
+/* 0x43a4f0's: whether the car can be chosen: not a police car; a car of flag
+ * 0x40 of the game's own, not flag 4 nor a bonus car, can; else only the
+ * player's own car (and in a split screen the second's).  1 or 0.  The code
+ * also refuses a Ferrari or a Mercedes in Hot Pursuit (their licence's cut);
+ * the port lets them race there. */
 u32 selectable(App* app, u32 car)
 {
-    if (gameSettings(app).raceType == 3)
-    {
-        const auto maker = flagsOf(app, car, kMaker);
-        if (maker != 0)
-            return 0;
-    }
     const auto police = policeAt(app, car);
     if (police != 0)
         return 0;

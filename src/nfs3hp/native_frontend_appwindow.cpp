@@ -388,6 +388,12 @@ nfs::u32 frontend::appwindow::streamParse(App* app, u32 s)
         const u32 length = arena.dword(chunk + 4);
         if ((length & stream::kChannelMask) != 0)
             return 0;
+        /* The port's: a length no chunk can have -- shorter than its own
+         * header, which this loop would take for ever without moving on, or
+         * longer than the ring, which would wait for ever for room -- ends the
+         * file here, as a broken or cut file must. */
+        if (length < 8 || length > arena.dword(s + stream::kRingEnd) - arena.dword(s + stream::kRing) - 8)
+            return 1;
         if (chunk + length > arena.dword(s + stream::kWritten))
             return 0;
         const u32 number = streamClassify(app, s, chunk);
@@ -2479,16 +2485,6 @@ nfs::u32 frontend::appwindow::thrashDescription(App* app, u32 buffer)
     return 0;
 }
 
-/* 0x4b6520: the desktop folder (Explorer's "Shell Folders", "Desktop"), where a screen capture goes: the port
- * has none, so the buffer is left empty (and no capture is saved there). */
-nfs::u32 frontend::appwindow::desktopSetting(App* app)
-{
-    Arena arena(app);
-    constexpr u32 kBuffer = 0x7a3ae0;
-    crt::memset(arena.app(), kBuffer, 0, 0x100);
-    return kBuffer;
-}
-
 /* 0x4b6590: what DirectX there is: ddraw.dll's interfaces asked for one by one: 0 none, 1, 3
  * or 5.  The code asks the system's version first, for none older than NT 5: the port's is newer
  * (it has always told NT 5.1).  The port's display (os_video.h) is all the game asks of
@@ -2730,25 +2726,6 @@ void frontend::appwindow::paletteSet(App* app, u32 first, u32 count, u32 from)
     Arena arena(app);
     renderformats::rowRgb24ToArgb(app, from, first * 4 + kPalette, count);
     paletteToSurface(app, kWindow, first, count);
-}
-
-/* 0x503ec0: palette entries as bytes red green blue. */
-nfs::u32 frontend::appwindow::paletteGet(App* app, u32 first, u32 count, std::uint8_t* to)
-{
-    Arena arena(app);
-    u32 from = first * 4 + kPalette;
-    if (s32(count) <= 0)
-        return first << 2;
-    for (u32 i = 0; s32(i) < s32(count); ++i)
-    {
-        safepoint(app);
-        to[0] = arena.byte(from + 2);
-        to[1] = arena.byte(from + 1);
-        to[2] = arena.byte(from);
-        from += 4;
-        to += 3;
-    }
-    return from;
 }
 
 namespace

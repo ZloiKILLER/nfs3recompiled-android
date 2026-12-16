@@ -53,8 +53,6 @@ u32 eaSetLoadHook(App* app);
 u32 videoBuffersStart(App* app, u32 count);
 // The game's 0x517d70: key 0x17: the display's flag flipped and the mode set again.
 u32 debugKeyDisplayFlag(App* app);
-// The game's 0x517da0: key 0x16: the screen saved as snap.tga, and a banner that says so.
-u32 debugKeyScreenshot(App* app);
 // The game's 0x517de0: the debug keys bound, Ctrl+Escape set to leave.
 u32 debugKeysBind(App* app);
 // The game's 0x524930: what is on the screen copied into the bitmap.
@@ -63,8 +61,6 @@ u32 debugBoxCopyScreen(App* app, u32 bitmap, u32 x, u32 y);
 u32 debugBoxPutBack(App* app, u32 bitmap, u32 x, u32 y);
 // The game's 0x524970: a box of text, what it covers kept and put back; the answer.
 u32 debugBoxAsk(App* app, u32 text, u32 x, u32 y, u32 width, u32 height, u32 mask);
-// The game's 0x524c30: a line of text along the foot of the screen for a time.
-u32 debugBanner(App* app, u32 text, u32 time);
 // The game's 0x524d90: key 0x10: pause, the box in the middle of the screen until a key.
 u32 debugKeyPause(App* app);
 // The game's 0x524dd0: key 4: the memory viewer's first way in.

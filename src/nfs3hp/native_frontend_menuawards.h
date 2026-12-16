@@ -78,8 +78,6 @@ void textFit(App* app, u32 text, u32 most, u32 font);
 // The game's 0x452120: a copy of a text, fitted to a width, drawn.
 void textDrawFitted(App* app, u32 text, u32 x, u32 y, u32 font, u32 align, u32 colour,
                      u32 most);
-// The game's 0x452410: the screen's picture taken.
-u32 menuCaptureScreen(App* app);
 // The game's 0x452420: a key against a code: 1 when the code is done; ebx left at the next letter.
 u32 cheatAdvance(App* app, u32 key, u32 progress, u32 code);
 // The game's 0x4524e0: a key typed on any screen: "GO" and a track, and the codes.

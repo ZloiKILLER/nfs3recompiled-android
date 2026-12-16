@@ -74,10 +74,11 @@ nfs::u32 frontend::tracks::locationEnter(App* app, u32 menu)
     return 0;
 }
 
-/* 0x4487d0, location's every pass: the developer's recorder. */
+/* 0x4487d0, location's every pass: the game's developer recorder (0x426b00), the track's turn saved as
+ * pictures, which the port has not. */
 nfs::u32 frontend::tracks::locationFrame(App* app)
 {
-    frontend::cars::recordTrack(app);
+    static_cast<void>(app);
     return 0;
 }
 

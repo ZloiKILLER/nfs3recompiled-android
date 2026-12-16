@@ -275,6 +275,7 @@ ThrashRenderer::ThrashRenderer(Renderer* renderer)
 {
     m_fogColor[0] = m_fogColor[1] = m_fogColor[2] = 0.f;
     m_fogTables.assign(1, std::array<float, 64>());
+    m_fogViews.assign(1, std::array<float, 4>());
     glthread::post(m_renderer, [this]() { initGl(); });
     glthread::finish();
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] native THRASH renderer: a texture of OpenGL's for each of the game's");
@@ -489,8 +490,24 @@ static void finishDraw(ThrashDraw& draw)
             }
         }
         if ((f.flags & ThrashRenderer::kFogged) && f.fogTable < draw.fogTables.size())
+        {
+            const std::array<float, 4>* view =
+                f.fogView != 0 && f.fogView < draw.fogViews.size() ? &draw.fogViews[f.fogView] : nullptr;
             for (int i = 0; i < 3; ++i)
-                out[i].combine[2] = fogByte(draw.fogTables[f.fogTable], out[i].oow);
+            {
+                float oow = out[i].oow;
+                if (view)
+                {
+                    /* The port's wide fog change: 1/w of the corner's distance from the eye rather than
+                     * of its depth -- the depth times the length of (x/z, y/z, 1), x/z and y/z the
+                     * corner's place on the screen through the view's projection. */
+                    const float across = (out[i].x - (*view)[0]) / (*view)[2];
+                    const float down = (out[i].y - (*view)[1]) / (*view)[3];
+                    oow /= std::sqrt(1.0f + across * across + down * down);
+                }
+                out[i].combine[2] = fogByte(draw.fogTables[f.fogTable], oow);
+            }
+        }
     }
 }
 
@@ -609,6 +626,7 @@ void ThrashRenderer::renderPending()
     draw->vertexCount = m_vertexCount;
     draw->batches.swap(m_batches);
     draw->fogTables = m_fogTables;
+    draw->fogViews = m_fogViews;
     std::copy(m_fogColor, m_fogColor + 3, draw->fogColor);
     draw->alphaTestRef = m_alphaTestRef;
     draw->chromaKeyColor = m_chromaKeyColor;
@@ -643,6 +661,9 @@ void ThrashRenderer::renderPending()
     m_fogTables.front() = m_fogTables[m_fogTableIndex];
     m_fogTables.resize(1);
     m_fogTableIndex = 0;
+    m_fogViews.front() = m_fogViews[size_t(m_fogViewIndex)];
+    m_fogViews.resize(1);
+    m_fogViewIndex = 0;
     ++m_renderStamp;
 }
 
@@ -987,6 +1008,18 @@ void ThrashRenderer::setFogTable(const nfs::u8* table)
     m_fogTableIndex = int(m_fogTables.size()) - 1;
 }
 
+void ThrashRenderer::setFogProjection(float centreX, float centreY, float scaleX, float scaleY)
+{
+    const bool on = scaleX != 0.f && scaleY != 0.f && std::isfinite(scaleX) && std::isfinite(scaleY);
+    const std::array<float, 4> view = on ? std::array<float, 4>{centreX, centreY, scaleX, scaleY}
+                                         : std::array<float, 4>{};
+    if (m_fogViews[size_t(m_fogViewIndex)] == view)
+        return;
+    // No flush either: read as each triangle is put down, as the table is.
+    m_fogViews.push_back(view);
+    m_fogViewIndex = int(m_fogViews.size()) - 1;
+}
+
 void ThrashRenderer::setAlphaTestRef(nfs::u32 value)
 {
     const float ref = float(value & 0xff) / 255.f;
@@ -1231,7 +1264,8 @@ void ThrashRenderer::finishTriangle(ThrashVertex* out)
         std::memcpy(out[i].combine, combine, sizeof combine);
     const nfs::u8 flags = nfs::u8((m_wrapS ? kWrapS : 0) | (m_wrapT ? kWrapT : 0) | (fogged ? kFogged : 0));
     if (flags)
-        m_finishes.push_back({m_vertexCount, nfs::u16(m_fogTableIndex), flags});
+        m_finishes.push_back({m_vertexCount, nfs::u16(m_fogTableIndex),
+                              nfs::u16(m_fogViews[size_t(m_fogViewIndex)][2] != 0.f ? m_fogViewIndex : 0), flags});
     m_vertexCount += 3;
     DrawCounters& counters = s_counters;
     ++counters.triangles;

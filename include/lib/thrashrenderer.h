@@ -97,6 +97,10 @@ public:
     void setFogMode(nfs::u32 mode);
     void setFogColor(nfs::u32 color);
     void setFogTable(const nfs::u8* table);
+    /* The port's wide fog change: the projection of the view being drawn -- its centre and its scales,
+     * screen pixels for a tangent of one -- so that a triangle fogged from now on looks its fog up by its
+     * distance from the eye rather than by its depth alone.  A scale of 0 gives the game's depth fog back. */
+    void setFogProjection(float centreX, float centreY, float scaleX, float scaleY);
     /* The alpha the fragment must pass (the game compares GREATER). */
     void setAlphaTestRef(nfs::u32 value);
     /* The texture downloaded to `address`. */
@@ -154,6 +158,7 @@ public:
     {
         nfs::u32 first;
         nfs::u16 fogTable;
+        nfs::u16 fogView;  // the frame's projection fogTable is looked up through (setFogProjection)
         nfs::u8 flags;
     };
     static constexpr nfs::u8 kWrapS = 1, kWrapT = 2, kFogged = 4;
@@ -239,6 +244,8 @@ private:
     std::vector<std::array<float, 64>> m_fogTables;
     std::vector<Finish>     m_finishes;
     int                     m_fogTableIndex;
+    std::vector<std::array<float, 4>> m_fogViews;  // centre x, y, scale x, y; the first none
+    int                     m_fogViewIndex = 0;
     nfs::u8               m_fogTableRaw[64];
     bool                    m_fogTableValid;
     nfs::u32              m_fogMode;
@@ -271,6 +278,7 @@ struct ThrashDraw
     nfs::u32                          vertexCount;
     std::vector<ThrashRenderer::Batch>  batches;
     std::vector<std::array<float, 64>>  fogTables;
+    std::vector<std::array<float, 4>>   fogViews;
     float                               fogColor[3];
     float                               alphaTestRef;
     nfs::u32                          chromaKeyColor;

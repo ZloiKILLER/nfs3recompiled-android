@@ -201,8 +201,8 @@ class LauncherActivity : ComponentActivity() {
                 if (manual) {
                     if (release != null)
                         GamePreferences.get(this).edit().remove(GamePreferences.UPDATE_SKIPPED).apply()
-                    status = if (release == null) getString(R.string.update_none)
-                        else getString(R.string.update_available, release.version, AppUpdater.installedVersion(this))
+                    // A release found is offered under the button (UpdateOffer), which names it.
+                    status = if (release == null) getString(R.string.update_none) else ""
                 }
                 showUpdate(release)
             }

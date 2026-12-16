@@ -1,3 +1,4 @@
+#include "screen_shapes.h"
 #include "game_settings.h"
 #include "native_controls_devices.h"
 #include "native_controls_race.h"
@@ -750,7 +751,7 @@ void makeDefaultSettings(App* app)
     settings.networkLobby = 0;
     settings.networkGame = 0;
     settings.players[0].colour[3] = 0x7f;
-    settings.screenWidth = 0x280;
+    settings.screenWidth = nfs3hp::kAutoFullMark;  // port: Auto at 1.00 (screen_shapes.h); the game's 640
     settings.viewAngle = 0;
     settings.players[1].colour[0] = 0xf;
     settings.players[1].colour[3] = 0x7f;

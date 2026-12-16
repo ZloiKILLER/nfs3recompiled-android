@@ -144,8 +144,8 @@ typedef struct MadMovieHost
 int32_t mad_play_movie(MadPlayer *p, const MadMovieHost *m, const char *name);
 
 /* Helpers, exported for the tests. */
-void mad_queue_open(MadPlayer *p, int32_t x, int32_t y, int32_t w, int32_t h, int32_t buffers,
-                    int32_t unused, int32_t quality, int32_t software);       /* sub_4957a0 */
+int32_t mad_queue_open(MadPlayer *p, int32_t x, int32_t y, int32_t w, int32_t h, int32_t buffers,
+                       int32_t unused, int32_t quality, int32_t software);    /* sub_4957a0 */
 void mad_queue_close(MadPlayer *p);                                           /* sub_495860 */
 uint8_t *mad_queue_free_buffer(MadPlayer *p);                                 /* sub_495890 */
 void mad_queue_put(MadPlayer *p, int32_t time);                               /* sub_4958c0 */

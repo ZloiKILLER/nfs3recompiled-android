@@ -2,7 +2,7 @@
 #include <nfs3hp.h>
 #include "native_handling.h"
 #include "game_settings.h"
-#include "dynamic_fullscreen.h"
+#include "screen_shapes.h"
 #include "native_load_cardb.h"
 #include "native_load_carmodels.h"
 #include "native_load_track.h"
@@ -1299,7 +1299,7 @@ void carLightsOf(App* app, u32 car, u32 view)
         const u32 lit = wordCall<frontend::rendercars::trackLitColour>(app, car, night);
         lightMatrix = lit;
     }
-    wordCall<frontend::renderobjects::modelSetShading>(app, gameSettings(app).useSpecular != 0 ? 1u : 0u);
+    wordCall<frontend::renderobjects::modelSetShading>(app, gameSettings(app).carChromeAndShading() ? 1u : 0u);
     wordCall<frontend::renderobjects::modelSetLight>(app, 0x55d2a8u);
     wordCall<frontend::renderobjects::modelSetColour>(app, lightMatrix);
     wordCall<render::glareColoursSet>(app, 0x4f4f4f4fu, 0x7f7f7f7fu);
@@ -2343,7 +2343,8 @@ u32 detailSettingsOf(App* app)
         if (!differs)
             settings.alphaIntensityBits = 0x3f000000;
     }
-    const nfs::u32 width = 0x280;
+    // port: Auto at 1.00 (screen_shapes.h); the game's 640 wide
+    const nfs::u32 width = nfs3hp::kAutoFullMark;
     const u32 mode = wordCall<graphics::screenModeFor>(app, width);
     wordCall<frontend::menulists::chooseModeOfWidth>(app, mode);
     wordCall<frontend::menulists::copyChosenMode>(app, frameBase - 0x174);
@@ -3623,10 +3624,11 @@ void screenModeOf(App* app, u32 mode)
         port::driver::pageFlip(app);
     };
 
-    /* port (Dynamic Fullscreen): the screen measured again as a race opens the
-     * mode, so a foldable opened or shut since gets its new shape; a size that
-     * changed opens the mode afresh rather than only refreshing it. */
-    if (dynamicFullscreenMode(mode) && dynamicFullscreenRefresh(app) && m.word(0x55fec0) == mode)
+    /* port (Screen Size, Render Scale): a shape's size worked out again for
+     * the screen and the scale as a race opens the mode, so a foldable opened
+     * or shut since, or a scale chosen since, gets its size; a size that changed
+     * opens the mode afresh rather than only refreshing it. */
+    if (screenShapeRefresh(app, mode) && m.word(0x55fec0) == mode)
         m.word(0x55fec0, 0);
     const u32 about = port::driver::about(app);
     const u32 wanted = i32(mode) < 1 ? 1 : mode;
@@ -3660,9 +3662,9 @@ void screenModeOf(App* app, u32 mode)
 
 }
 
-/* The listing memory Dynamic Fullscreen needs: 32 MB lists modes up to
- * 8 million pixels, 2600x1080 and more. */
-constexpr nfs::u32 kListingMemory = 0x2000000;
+/* The listing memory the shapes need (Screen Size): 64 MB lists modes up to
+ * 16 million pixels, more than any phone's or tablet's screen. */
+constexpr nfs::u32 kListingMemory = 0x4000000;
 
 /* 0x4b59c0: the driver eax (0..10) started (edx the window's message
  * when it cannot be): its library (0x55fd68) loaded by 0x4f87e0,
@@ -3792,7 +3794,7 @@ void startDriverOf(App* app, u32 driver, u32 message)
         m.word(0x7a3a70, 1);
         break;
     }
-    /* port (Dynamic Fullscreen): the memory 0x4bed90 lists a mode by -- twice
+    /* port (Screen Size): the memory 0x4bed90 lists a mode by -- twice
      * its frame, 16-bit, within half of this -- big enough for a race at the
      * screen's own size; nothing else reads it. */
     if (m.word(0x55fed0) < kListingMemory)

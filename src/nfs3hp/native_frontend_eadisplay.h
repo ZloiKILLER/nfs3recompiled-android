@@ -120,21 +120,6 @@ u32 fileSize(App* app, const char* name);
 u32 bitmapDrawToScreen(App* app);
 // The game's 0x4eada0: drawing goes into a bitmap.
 u32 bitmapDrawInto(App* app, u32 bitmap);
-// The game's 0x4eaeb0: `width` by `rows` pixels from `left`, `y` of what is drawn into, read at their width to
-// `out`.
-u32 bitmapReadPixels(App* app, u32 left, u32 y, u32 width, u32 rows, u32 out);
-// The game's 0x4eaf60: the size of a TGA of what is drawn into.
-u32 bitmapTgaSize(App* app);
-// The game's 0x4eafc0: a TGA of what is drawn into, at `tga`: its header, its palette, its pixels.
-u32 bitmapWriteTga(App* app, u32 tga);
-// The game's 0x4eb160: what is drawn into saved as a TGA to the file `name`: the save's answer, 0 without the
-// memory for it.
-u32 bitmapSaveTga(App* app, u32 name);
-// The same to the file named by a host string.
-namespace host
-{
-u32 bitmapSaveTga(App* app, const char* name);
-}  // namespace host
 // The game's 0x4eb1c0: a key's state, by its number.
 u32 keyStateByte(App* app, u32 key);
 // The game's 0x4eb430: a display (os_video.h) for the driver `driver`: the display, and how many have been tried,

@@ -3,6 +3,7 @@
 #include "crt.h"
 #include "native_game.h"
 #include "game_settings.h"
+#include "screen_shapes.h"
 #include "native_frontend.h"
 #include "native_ea_formats.h"
 #include "native_frontend_menulists.h"
@@ -827,7 +828,9 @@ nfs::u32 frontend::menustart::frontEndStart(App* app)
 
     arena.setDword(kFirstTime, 0);
     gameSettings(arena).raceSeed = frontend::appwindow::tickCount(app);
-    const u32 found = graphics::screenModeFor(app, gameSettings(arena).screenWidth);
+    // port: a size saved before Screen Size had shapes taken as the nearest shape (screen_shapes.h)
+    const u32 found = savedScreenModeAtStart(graphics::screenModeFor(app, gameSettings(arena).screenWidth),
+                                             gameSettings(arena).screenWidth);
     menulists::chooseModeOfWidth(app, found);
     const u32 answer = u32(port::loop::menuLoopOf(app, kSetup.address, next));
     menuresults::menusLeave(app);

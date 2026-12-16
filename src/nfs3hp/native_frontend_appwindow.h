@@ -263,8 +263,6 @@ u32 deviceAnswer(App* app, u32 word0, u32 word1, u32 word2, u32 question, u32 wo
 u32 thrashDevice(App* app, char* buffer);
 // The game's 0x4b64c0: the 3D device's description from the registry.
 u32 thrashDescription(App* app, u32 buffer);
-// The game's 0x4b6520: the desktop's wallpaper setting from the registry.
-u32 desktopSetting(App* app);
 // The game's 0x4b6590: what DirectX there is, 0 none, 1, 3 or 5: the port's display has all the game asks, 5.
 u32 directXVersion(App* app);
 // The game's 0x4ea665: entry `index` of a table, or 0 past its end.
@@ -298,8 +296,6 @@ u32 shiftTo64(App* app, u32 value, u32 by, u32 out);
 void paletteToSurface(App* app, u32 surface, u32 first, u32 count);
 // The game's 0x503e50: palette entries set from bytes red green blue.
 void paletteSet(App* app, u32 first, u32 count, u32 from);
-// The game's 0x503ec0: palette entries as bytes red green blue.
-u32 paletteGet(App* app, u32 first, u32 count, std::uint8_t* to);
 // The game's 0x50e800: the queue's first entry of a priority taken off it, 0 when it has none.
 u32 queueTakeByPriority(App* app, u32 queue, u32 wanted);
 // The game's 0x517580: the graphics closed when they are open.

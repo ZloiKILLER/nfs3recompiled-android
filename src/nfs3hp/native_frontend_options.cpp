@@ -26,7 +26,7 @@
 #include "port_sound_music.h"
 #include "port_sound_racesetup.h"
 #include "port_text.h"
-#include "dynamic_fullscreen.h"
+#include "screen_shapes.h"
 #include "native_graphics.h"
 #include <SDL3/SDL.h>
 #include <cstring>
@@ -1563,10 +1563,12 @@ bool displayShading(const Arena& arena)
 }  // namespace
 
 /* 0x448440, graphics as it opens: the modes listed, the settings kept, no
- * car shading where the display has none. */
+ * car shading where the display has none; the port's Render Scale list on
+ * the scale kept (screen_shapes.h). */
 nfs::u32 frontend::options::onGraphicsEnter(App* app, u32 menu)
 {
     Arena arena(app);
+    renderScaleOffered(app);
     frontend::menulists::listModes(app);
     if (std::int32_t(gameSettings(arena).screenMode) >= std::int32_t(arena.dword(kModeCount)))
         gameSettings(arena).screenMode = 0;
@@ -1597,9 +1599,9 @@ nfs::u32 frontend::options::onGraphicsExit(App* app, u32 menu)
     }
     frontend::menulists::listModes(app);
     const nfs::u32 chosen = kModes + kModeSize * gameSettings(arena).screenMode;
-    // port: Dynamic Fullscreen kept as its marker, its width being the screen's
-    gameSettings(arena).screenWidth = dynamicFullscreenMode(arena.dword(chosen)) ? kDynamicFullscreenWidth
-                                                                                 : arena.dword(chosen + 4);
+    // port: Render Scale taken, and a shape kept as its mark (screen_shapes.h)
+    renderScaleTaken(app);
+    gameSettings(arena).screenWidth = screenWidthKept(arena.dword(chosen), arena.dword(chosen + 4));
     return 0;
 }
 

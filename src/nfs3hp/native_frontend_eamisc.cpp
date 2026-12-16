@@ -78,8 +78,7 @@ nfs::u32 driverHook(fe::Arena& arena, nfs::u32 slot)
  *                   (0x5199b0 to 0x519f10, 0x5257c0, 0x5259d0);
  *   palettes        6 and 8 bits a channel to a 32-bit palette (0x51de60, 0x51df60);
  *   the debug keys  bound by 0x517de0: the memory viewer, pause with its message box,
- *                   the screenshot with its banner, a display flag (0x524930 to
- *                   0x524de0, 0x517d70, 0x517da0);
+ *                   a display flag (0x524930 to 0x524c30, 0x524d90 to 0x524de0, 0x517d70);
  *   Watcom's x87    a long double's kind (0x52448c), and the start-up test for the
  *                   Pentium's FDIV bug (0x51f2a0), which does nothing on the port.
  *
@@ -460,21 +459,9 @@ u32 frontend::eamisc::debugKeyDisplayFlag(App* app)
     return renderformats::setDisplayMode(app, g.dword(0x564384), g.dword(0x564388), g.dword(0x56438c));
 }
 
-/* 0x517da0: key 0x16: the screen saved as snap.tga, and a banner that says so. */
-u32 frontend::eamisc::debugKeyScreenshot(App* app)
-{
-    Arena g(app);
-    // The window's two descriptions kept in the arena: appfiles::windowRestore hands the first on to the game's bitmap lock.
-    const arena::Locals window(app, 0x70);
-    appfiles::windowSave(app, window.address());
-    appfiles::windowApply(app);
-    // The game's code hands 0x4eb160 a 4 in edx too, which it keeps: the banner's time.
-    eadisplay::bitmapSaveTga(app, 0x550698u);
-    debugBanner(app, 0x5506a4u, 4u);
-    return appfiles::windowRestore(app, window.address());
-}
-
-/* 0x517de0: the debug keys bound, Ctrl+Escape set to leave. */
+/* 0x517de0: the debug keys bound, Ctrl+Escape set to leave; not key 0x16, the game's (0x517da0)
+ * screen saved as snap.tga with a banner at the foot of the screen (0x524c30), which the port has
+ * not. */
 u32 frontend::eamisc::debugKeysBind(App* app)
 {
     Arena g(app);
@@ -483,7 +470,6 @@ u32 frontend::eamisc::debugKeysBind(App* app)
     eashapes::registerKey(app, 5u, eashapes::DebugKey::ViewerSecond);
     eashapes::registerKey(app, 0x10u, eashapes::DebugKey::Pause);
     eashapes::registerKey(app, 0x18u, eashapes::DebugKey::ExitConfirm);
-    eashapes::registerKey(app, 0x16u, eashapes::DebugKey::Screenshot);
     return eashapes::registerKey(app, 0x17u, eashapes::DebugKey::DisplayFlag);
 }
 
@@ -568,54 +554,6 @@ u32 frontend::eamisc::debugBoxAsk(App* app, u32 text, u32 x, u32 y, u32 width, u
     ealibrary::windowBitmapFree(app, bitmap);
     eashapes::returnZero(app);
     return answer;
-}
-
-/* 0x524c30: a line of text (eax) along the foot of the screen for edx of time, what it
- * covers put back after. */
-u32 frontend::eamisc::debugBanner(App* app, u32 text, u32 time)
-{
-    Arena g(app);
-    // The window's two descriptions kept in the arena, as in debugBoxAsk.
-    const arena::Locals windowRecord(app, 0x70);
-    constexpr u32 kView = 0x56502c;
-    constexpr u32 kDriverBegin = 0x564460, kDriverEnd = 0x564464, kDriverBeginCopy = 0x56445c;
-    constexpr u32 kScreenWidth = 0x564384, kScreenHeight = 0x564388, kBannerHeight = 0xa;
-    const u32 window = windowRecord.address();
-    appfiles::TextState textKept;
-    // As in 0x524970: 0x4feffc answers 0 (the banner's height handed it in edx, which keeps it for the bitmap);
-    // what the calls take in registers the calls before left handed.
-    eashapes::returnZero(app);
-    eashapes::returnZero(app);
-    const u32 bitmap = ealibrary::windowBitmapCreateDefault(
-        app, g.dword(kScreenWidth), kBannerHeight, g.dword(0x56438c), g.dword(0x5643f4));
-    appfiles::windowSave(app, window);
-    appfiles::host::textStateSave(app, textKept);
-    ealibrary::fontUse(app, 0x5662e4u);
-    eadisplay::bitmapDrawInto(app, bitmap);
-    const u32 screenHeight = g.dword(kScreenHeight);
-    debugscreen::setRectClip(app, kView, 0u, screenHeight - kBannerHeight, g.dword(kScreenWidth),
-                                            screenHeight);
-    driverHook(g, kDriverBegin);
-    debugBoxCopyScreen(app, bitmap, 0, g.dword(kScreenHeight) - kBannerHeight);
-    appfiles::windowApply(app);
-    const u32 black = ealibrary::colourPack(app, 0xff000000u);
-    eashapes::drawFilledRect(app, 0u, g.dword(kScreenHeight) - kBannerHeight,
-                                               g.dword(kScreenWidth), kBannerHeight, black);
-    const u32 white = ealibrary::colourPack(app, 0xffffffffu);
-    ealibrary::fontSetColours(app, white, 0u);
-    debugscreen::textCentred(app, text, g.dword(kScreenHeight) - 9);
-    driverHook(g, kDriverEnd);
-    eadisplay::bitmapDrawToScreen(app);
-    eadisplay::bitmapDrawToScreen(app);
-    appfiles::timerWait(app, time);
-    appfiles::windowApply(app);
-    driverHook(g, kDriverBeginCopy);
-    debugBoxPutBack(app, bitmap, 0u, g.dword(kScreenHeight) - kBannerHeight);
-    driverHook(g, kDriverEnd);
-    appfiles::host::textStateRestore(app, textKept);
-    appfiles::windowRestore(app, window);
-    ealibrary::windowBitmapFree(app, bitmap);
-    return eashapes::returnZero(app);
 }
 
 /* 0x524d90: key 0x10: pause: the box in the middle of the screen until a key. */

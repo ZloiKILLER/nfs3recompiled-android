@@ -1404,11 +1404,13 @@ void fitRaceSettingsCore(Game& g)
             break;
         }
     }
+    // Hot Pursuit: the code's 0x2000 (no Ferrari or Mercedes, their licence's cut) left out of both
+    // lists, the player's (0x2008) and the opponents' (0x2084); the port lets them race there.
     if (gameSettings(app).raceType != kHotPursuit)
         ALLOW(0x4008, 1);
     else
     {
-        ALLOW(0x2008, 1);
+        ALLOW(0x8, 1);
         const int32_t players = int32_t(gameSettings(app).playMode);
         bool cops;
         if (players >= 2)
@@ -1425,7 +1427,7 @@ void fitRaceSettingsCore(Game& g)
         }
         else
             cops = true;
-        ALLOW(u32(cops ? 0x2084 : 0xf04), 1);
+        ALLOW(u32(cops ? 0x84 : 0xf04), 1);
     }
 
     // The car screens: the name of the one shown, against each.
@@ -1953,6 +1955,9 @@ u32 screenFreeForFinger(App* app)
 
 }  // namespace
 
+// How far right of a closed cascade's arrow its value is drawn, as a finger finds it (640x480 units).
+constexpr int32_t kCascadeValueWidth = 0x60;
+
 bool nearestWorkingItem(App* app, int32_t x, int32_t y, int32_t reach, int32_t& toX, int32_t& toY)
 {
     const u32 menu = screenFreeForFinger(app);
@@ -1970,13 +1975,19 @@ bool nearestWorkingItem(App* app, int32_t x, int32_t y, int32_t reach, int32_t& 
         const int32_t top = it.boxTop + 1, bottom = it.boxTop + it.boxHeight - 1;
         if (right < left || bottom < top)
             continue;
-        const int32_t px = x < left ? left : x > right ? right : x;
+        /* A closed cascade's box is only its arrow (0x461a70); a finger on the value drawn right of it is
+         * on it too, and the pointer goes to the arrow.  Without this a finger on a value is often nearer
+         * the row above's arrow, the rows' arrows standing on a curve (Graphics' Render Scale). */
+        const bool closedCascade =
+            it.type == menu::kCascade && record<menu::CascadeItem>(app, itemAt(index)).open == 0;
+        const int32_t reachRight = closedCascade ? right + kCascadeValueWidth : right;
+        const int32_t px = x < left ? left : x > reachRight ? reachRight : x;
         const int32_t py = y < top ? top : y > bottom ? bottom : y;
         const int64_t apart = int64_t(px - x) * (px - x) + int64_t(py - y) * (py - y);
         if (apart <= best)
         {
             best = apart;
-            toX = px;
+            toX = px > right ? right : px;
             toY = py;
             found = true;
         }

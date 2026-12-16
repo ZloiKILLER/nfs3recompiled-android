@@ -2,6 +2,7 @@
 #include "port_snd_voices.h"
 #include "port_snd_calls.h"
 #include "port_snd_mixer.h"
+#include "port_snd_binaural.h"
 #include "isnd_calls.h"
 #include "native_ea_threads.h"
 #include "native_game.h"
@@ -519,9 +520,13 @@ int32_t voiceVolume(App* app, int32_t index, int32_t volume, u32 unsetAngle)
             arena::sound<isnd::kDirectVol, &eacsnd::volume>(app, u32(index), u32(volume));
         return int32_t(answer);
     }
+    // A placed voice's levels, the head model's where it renders it (port_snd_binaural.h).
+    binaural::setCentered(index, false);
     if (p.method == 0 || p.method == 2)
         s = p.panSet != 0 ? splitPan(int8_t(voice(app, index).pan), volume)
-                          : panAtPositive(app, p.position, u32(volume));
+                          : binaural::placedSides(app, index, u32(volume), panAtPositive(app, p.position, u32(volume)));
+    else if (p.method == 1 && p.panSet == 0 && binaural::placing(app))
+        s = binaural::placedSides(app, index, u32(volume), Sides{});
     else if (p.method == 1)
     {
         const u32 angle = p.panSet != 0 ? u32(int8_t(voice(app, index).pan) - 0x40) << 8 : unsetAngle;
@@ -631,7 +636,11 @@ int32_t placeVoice(App* app, int32_t index, uint32_t position, int32_t elevation
             arena::sound<isnd::kDirectPos3d, &eacsnd::position>(app, u32(index), position, u32(elevation));
         return int32_t(answer);
     }
-    if (p.method == 1)
+    // Placed: the head model's levels where it renders the voice (port_snd_binaural.h).
+    binaural::setCentered(index, false);
+    if ((p.method == 0 || p.method == 1 || p.method == 2) && binaural::placing(app))
+        s = binaural::placedSides(app, index, volume, Sides{});
+    else if (p.method == 1)
     {
         s = panSurroundAt(app, position, volume, p.surroundLeft, p.surroundRight);
         p.surroundLeft = int8_t(s.left);
@@ -654,6 +663,7 @@ int32_t panVoice(App* app, int32_t index, int32_t pan)
 {
     PlatformVoice& p = platform(app, index);
     p.panSet = 1;
+    binaural::setCentered(index, false);
     const u32 volume = u32(int32_t(voice(app, index).mixLevel));
     Sides s;
     if (p.method == 0 || p.method == 2)

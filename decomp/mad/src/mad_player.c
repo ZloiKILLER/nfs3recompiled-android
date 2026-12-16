@@ -22,15 +22,20 @@ static int32_t rd16s(const uint8_t *p)
 /* frame queue                                                         */
 /* ------------------------------------------------------------------ */
 
-/* sub_4957a0, EA's initrender: `buffers` frame buffers (at most 16) and the display. */
-void mad_queue_open(MadPlayer *p, int32_t x, int32_t y, int32_t w, int32_t h, int32_t buffers,
-                    int32_t unused, int32_t quality, int32_t software)
+/* sub_4957a0, EA's initrender: `buffers` frame buffers (at most 16) and the display.
+ * The port's: 1, or 0 when a buffer could not be had -- those that were given
+ * back, the display not opened (the original went on with a null buffer). */
+int32_t mad_queue_open(MadPlayer *p, int32_t x, int32_t y, int32_t w, int32_t h, int32_t buffers,
+                       int32_t unused, int32_t quality, int32_t software)
 {
     MadPlayerState *s = &p->s;
     const MadPlayerHost *h_ = p->host;
     (void)unused;
     if (buffers > 16)
+    {
         h_->fatal(h_->user, "initrender - too many frame buffers specified\n"); /* 0x53be58 */
+        return 0;
+    }
     s->disp_y = y;
     s->disp_w = w;
     s->disp_h = h;
@@ -40,9 +45,27 @@ void mad_queue_open(MadPlayer *p, int32_t x, int32_t y, int32_t w, int32_t h, in
     s->frames_shown = 0;
     s->frames_dropped = 0;
     s->total_late_ms = 0;
+    /* The port's: room for whole macroblocks, should the height not be a
+     * multiple of 16 (the decoder writes 16 rows at a time). */
+    const uint32_t rows = (uint32_t)((s->disp_h + 15) & ~15);
+    int32_t got = 1;
     for (int32_t i = 0; i < s->buffers; i++)
-        s->queue[i].frame = (uint8_t *)h_->alloc(h_->user, (uint32_t)(s->disp_w * 2 * s->disp_h));
+    {
+        s->queue[i].frame = (uint8_t *)h_->alloc(h_->user, (uint32_t)s->disp_w * 2u * rows);
+        if (!s->queue[i].frame)
+            got = 0;
+    }
+    if (!got)
+    {
+        for (int32_t i = 0; i < s->buffers; i++)
+            if (s->queue[i].frame)
+                h_->release_memory(h_->user, s->queue[i].frame);
+        s->buffers = 0;
+        h_->fatal(h_->user, "showmad - no memory for the movie's frames\n");
+        return 0;
+    }
     h_->display_open(h_->user, s->disp_x, s->disp_y, s->disp_w, s->disp_h, quality, software);
+    return 1;
 }
 
 /* sub_495860 */
@@ -177,8 +200,16 @@ void mad_drain_channel(MadPlayer *p, void *channel)
         p->host->stream_release(p->host->user, channel, chunk);
 }
 
+/* A chunk's length: the stream keeps its channel's number in the top byte. */
+static uint32_t chunk_length(const uint8_t *chunk)
+{
+    return rd32(chunk + 4) & 0xffffffu;
+}
+
 /* sub_495b60: the next MADk/MADm/MADe chunk, others thrown away; NULL at the
- * end.  Waits (polls) while the stream has not delivered. */
+ * end.  Waits (polls) while the stream has not delivered.  The port's: a video
+ * chunk too short for its header and the bitstream's first word is thrown
+ * away too. */
 const uint8_t *mad_next_video_chunk(MadPlayer *p, void *channel)
 {
     const MadPlayerHost *h = p->host;
@@ -188,7 +219,7 @@ const uint8_t *mad_next_video_chunk(MadPlayer *p, void *channel)
         if (chunk)
         {
             const uint32_t tag = rd32(chunk);
-            if (tag == MAD_PRED || tag == MAD_EXTRA || tag == MAD_KEY)
+            if ((tag == MAD_PRED || tag == MAD_EXTRA || tag == MAD_KEY) && chunk_length(chunk) >= 0x1c)
             {
                 p->s.chunks_read++;
                 return chunk;
@@ -210,6 +241,7 @@ static void decode_frame(MadPlayer *p, const uint8_t *chunk, uint8_t *frame, uin
 {
     MadPlayerState *s = &p->s;
     const uint32_t tag = rd32(chunk);
+    p->dec.end = chunk + chunk_length(chunk);
     mad_begin_frame(&p->dec, chunk + 0x18, tag == MAD_KEY ? 0 : 1, chunk[0x15]);
     int32_t shown = 0;
     for (int32_t y = 0; y < s->height; y += 16)
@@ -242,7 +274,18 @@ void mad_player_play(MadPlayer *p, const char *path, int32_t *skip_extra, int32_
     const MadPlayerHost *h = p->host;
 
     void *stream_buffer = h->alloc(h->user, 0x100000);
+    if (!stream_buffer)
+    {
+        h->fatal(h->user, "showmad - no memory for the stream\n");
+        return;
+    }
     void *stream = h->stream_create(h->user, stream_buffer, 0x100000);
+    if (!stream)
+    {
+        h->fatal(h->user, "showmad - the stream could not be made\n");
+        h->release_memory(h->user, stream_buffer);
+        return;
+    }
     void *sound_channel = h->stream_channel(h->user, stream);
     h->stream_setup(h->user, stream);
     void *file = h->stream_open(h->user, stream, path);
@@ -266,6 +309,23 @@ void mad_player_play(MadPlayer *p, const char *path, int32_t *skip_extra, int32_
     s->dropped_catching_up = 0;
     s->extra_skipped = 0;
 
+    /* The port's: a picture the player cannot show (a file that is not one of
+     * the game's movies, or a broken one) is given up, not decoded into
+     * buffers its size cannot describe.  The decoder walks whole 16-pixel
+     * macroblocks across a row; the display takes at most 1024 a side. */
+    if (s->width < 16 || s->width > 1024 || (s->width & 15) != 0 || s->height < 16 || s->height > 1024
+        || s->frame_ms_q16 <= 0)
+    {
+        char text[96];
+        snprintf(text, sizeof text, "showmad - a picture of %dx%d, %d ms/0x10000 a frame, not shown\n",
+                 (int)s->width, (int)s->height, (int)s->frame_ms_q16);
+        h->fatal(h->user, text);
+        h->stream_release(h->user, stream, chunk);
+        h->stream_close(h->user, stream);
+        h->release_memory(h->user, stream_buffer);
+        return;
+    }
+
     /* Centred; at 2x (quality != 0) the picture is twice the size. */
     int32_t x, y;
     if (quality == 0)
@@ -278,7 +338,13 @@ void mad_player_play(MadPlayer *p, const char *path, int32_t *skip_extra, int32_
         x = h->screen_width / 2 - s->width;
         y = h->screen_height / 2 - s->height;
     }
-    mad_queue_open(p, x, y, s->width, s->height, 6, unused, quality, software);
+    if (!mad_queue_open(p, x, y, s->width, s->height, 6, unused, quality, software))
+    {
+        h->stream_release(h->user, stream, chunk);
+        h->stream_close(h->user, stream);
+        h->release_memory(h->user, stream_buffer);
+        return;
+    }
 
     /* Fill the queue before the sound starts: every frame decoded. */
     uint8_t *frame = mad_queue_free_buffer(p);
@@ -302,9 +368,15 @@ void mad_player_play(MadPlayer *p, const char *path, int32_t *skip_extra, int32_
     h->sound_defaults(h->user, params, 0x1e);
     const uint32_t sound_size = h->sound_memory(h->user, 1);
     void *sound_memory = h->alloc(h->user, sound_size);
-    void *sound = h->sound_create(h->user, sound_channel, params, 1, 0x1e, sound_memory, sound_size);
+    /* The port's: no memory for the sound, the movie plays without it.  What
+     * sound_create gives is the stream's index, 0 for the first: whether it was
+     * made is kept apart. */
+    const int32_t sound_made = sound_memory != NULL;
+    void *sound = sound_made
+                      ? h->sound_create(h->user, sound_channel, params, 1, 0x1e, sound_memory, sound_size)
+                      : NULL;
     int32_t sound_handle = -1;
-    if (h->stream_pending(h->user, sound_channel))
+    if (sound_made && h->stream_pending(h->user, sound_channel))
         sound_handle = h->sound_start(h->user, sound, file);
     mad_clock_start(p, sound_handle);
     s->stop = 0;
@@ -382,7 +454,8 @@ void mad_player_play(MadPlayer *p, const char *path, int32_t *skip_extra, int32_
                 break;
         }
     }
-    h->sound_destroy(h->user, sound);
+    if (sound_made)
+        h->sound_destroy(h->user, sound);
     h->stream_close(h->user, stream);
     h->release_memory(h->user, stream_buffer);
     h->release_memory(h->user, sound_memory);

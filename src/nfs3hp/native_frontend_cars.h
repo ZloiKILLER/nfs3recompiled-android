@@ -19,14 +19,6 @@ using u32 = nfs::u32;
 
 // The game's 0x4104b0: as a car screen opens, the menus' music again if another plays.
 void menuMusicBack(App* app);
-// The game's 0x4267a0: the recorder: the screen saved as the car's next frame, `first` and on.
-u32 saveCarFrame(App* app, u32 folder, u32 first);
-// The game's 0x4267f0: the recorder: the screen saved as the track's next frame, `first` and on.
-u32 saveTrackFrame(App* app, u32 folder, u32 first);
-// The game's 0x426870: the recorder, on every pass of car1 and car2: player one's car turning.
-u32 recordCar(App* app);
-// The game's 0x426b00: the recorder, on every pass of location: the track turning.
-u32 recordTrack(App* app);
 // The game's 0x426d60: car1 as it opens (menu, the screen).
 u32 car1Enter(App* app, u32 menu);
 // The game's 0x426ef0: car2 as it opens.

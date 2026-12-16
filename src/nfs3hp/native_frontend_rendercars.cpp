@@ -1232,13 +1232,13 @@ void frontend::rendercars::replayPose(App* app, u32 view, u32 car)
 
     frontend::renderobjects::objectsBegin(app);
     decompiled::sunLightingReset(app);
-    frontend::renderobjects::modelSetShading(app, gameSettings(arena).useSpecular != 0 ? 1u : 0u);
+    frontend::renderobjects::modelSetShading(app, gameSettings(arena).carChromeAndShading() ? 1u : 0u);
     frontend::renderobjects::modelSetLight(app, kSun);
     // edx too, as the game's code hands it: 0x49d800 below reads it.
     frontend::renderobjects::modelSetColour(app, 0xffffffffu);
     render::glareColoursSet(app, 0x7f7f7f7f, 0xffffffff);
     frontend::renderobjects::modelSetAlphas(app, 0x8fu, 0x4fu);
-    if (gameSettings(arena).useLights == 0)
+    if (!gameSettings(arena).carChromeAndShading())
         lightOn = 0;
     else if (lightOn != 0)
     {
@@ -1292,7 +1292,7 @@ nfs::u32 frontend::rendercars::carStates(App* app, u32 view, u32 car, u32 outlin
 {
     static_cast<void>(view);   // in eax, not read
     Arena arena(app);
-    frontend::renderobjects::modelSetShading(app, gameSettings(arena).useSpecular != 0 ? 1u : 0u);
+    frontend::renderobjects::modelSetShading(app, gameSettings(arena).carChromeAndShading() ? 1u : 0u);
     frontend::renderobjects::modelSetLight(app, kSun);
     // The game's code hands it the car in edx too, which it does not read: left there for the caller.
     return frontend::renderobjects::modelSetColour(app, outline);
@@ -1320,7 +1320,7 @@ nfs::u32 frontend::rendercars::carShade(App* app, u32 view, u32 car, u32 paint)
     const u32 flag = arena.dword(arena.dword(kRenderState) + 4);
     if (arena.dword(view) == 1)
         return 0;
-    if (gameSettings(arena).useLights == 0)
+    if (!gameSettings(arena).carChromeAndShading())
         return 0;
     u32 specular = 0x100, ambientShare = 0x100;
     const auto inTunnel = [&](u32 at) {

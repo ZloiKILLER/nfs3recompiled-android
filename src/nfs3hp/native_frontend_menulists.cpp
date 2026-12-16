@@ -99,7 +99,8 @@ namespace nfs3hp
 
 // The port's own, in nfs3hp_main.cpp.
 nfs::u32 shownDepth(nfs::u32 depth);
-void dynamicFullscreenLabel(nfs::App* app, nfs::u32 entry);
+void screenShapeLabel(nfs::App* app, nfs::u32 entry);
+nfs::u32 screenWidthKept(nfs::u32 mode, nfs::u32 width);
 
 namespace
 {
@@ -2510,12 +2511,13 @@ nfs::u32 frontend::menulists::chooseModeOfWidth(App* app, u32 width)
         {
             const u32 height = arena.dword(mode + kModeHeight);
             gameSettings(arena).screenMode = u(i);
-            gameSettings(arena).screenWidth = height;
+            // port: a shape's mark kept in place of its width (screen_shapes.h)
+            gameSettings(arena).screenWidth = screenWidthKept(width, height);
             return height;
         }
     }
     const u32 height = arena.dword(kModes + kModeHeight);
-    gameSettings(arena).screenWidth = height;
+    gameSettings(arena).screenWidth = screenWidthKept(arena.dword(kModes), height);
     gameSettings(arena).screenMode = 0;
     return height;
 }
@@ -2771,7 +2773,7 @@ nfs::u32 frontend::menulists::racePauseMenuFrame(App* app)
 /* 0x448210, the driver's list of modes handed to it one by one: a mode for the Screen
  * Size list, up to 20, with its line, "640 x 480 x 16", " (z)" when it has a depth
  * buffer.  The depth shown is the one a race is drawn in (the port's full colour change's
- * reason), and Dynamic Fullscreen's line its name (the port's widescreen change's). */
+ * reason), and a shape's line its name (Screen Size, the port's; screen_shapes.h). */
 static constexpr ArenaString kModeFormat{ 0x538d48, "%d x %d x %d" };
 static constexpr ArenaString kModeHasDepthBuffer{ 0x538d58, " (z)" };
 
@@ -2801,7 +2803,7 @@ nfs::u32 frontend::menulists::addScreenMode(App* app, u32 width, u32 height, u32
         const u32 length = arena.length(line);
         arena.copyString(line + length, kModeHasDepthBuffer.address);
     }
-    dynamicFullscreenLabel(app, entry);
+    screenShapeLabel(app, entry);
     const u32 index = arena.dword(kModeCount);
     const u32 id = arena.word(kModeCount) + kFirstLineId;
     arena.setDword(kModeCount, index + 1);

@@ -31,6 +31,7 @@
 #include "native_frontend_racetick.h"
 #include "native_graphics.h"
 #include "port_snd.h"
+#include "port_thrash.h"
 #include <nfs3hp.h>
 #include <game_float.h>
 #include <cstdint>
@@ -70,7 +71,12 @@ namespace nfs3hp
 
 /* the port's widescreen change's two changes to the views, in nfs3hp_main.cpp. */
 nfs::u32 widescreenHalfAngle(nfs::App* app, nfs::u32 half, nfs::u32 vertical);
+float widescreenHalfAngleExact(nfs::App* app, nfs::u32 half, nfs::u32 vertical);
+float widescreenVerticalExact(nfs::App* app, nfs::u32 half, nfs::u32 vertical);
+nfs::u32 widescreenVertical(nfs::App* app, nfs::u32 half, nfs::u32 vertical);
 nfs::u32 letterboxHeight(nfs::u32 width, nfs::u32 height, nfs::u32 half);
+bool raceIsRunning();
+void wideFogProjection(nfs::App* app);  // below: the port's wide fog change
 
 namespace
 {
@@ -554,8 +560,10 @@ void frontend::raceloop::takeBlock(App* app, u8* block)
     std::memcpy(block, rows, sizeof rows);
 }
 
-/* 0x4bd000: this tick's controls of a player onto his block; 32 of them packed away. */
-void frontend::raceloop::recordControls(App* app, u32 player)
+/* 0x4bd000: this tick's controls of a player onto his block; 32 of them packed away.  The port's
+ * `portBits` go into the record's buttons' byte beside them, not into the controls the car is
+ * given. */
+void frontend::raceloop::recordControls(App* app, u32 player, u8 portBits)
 {
     Arena arena(app);
     controls::carControlsTaken(app, player);
@@ -566,7 +574,7 @@ void frontend::raceloop::recordControls(App* app, u32 player)
     arena.setByte(block + count + 1 * kRowBytes, arena.byte(kControls + 1));
     arena.setByte(block + count + 2 * kRowBytes, arena.byte(kControls + 2));
     arena.setDword(filled, count + 1);
-    arena.setByte(block + count + 3 * kRowBytes, arena.byte(kControls + 3));
+    arena.setByte(block + count + 3 * kRowBytes, u8(arena.byte(kControls + 3) | portBits));
     if (count + 1 != kRowBytes)
         return;
     arena.setDword(filled, 0);
@@ -631,22 +639,59 @@ void frontend::raceloop::playControls(App* app, u32 player)
         arena.setDword(filled, 0);
 }
 
+namespace
+{
+
+/* The port's: how the car's steering byte is taken -- its player's record's flag
+ * ([[car+0x220]+0x24], 1 digital: turned towards at the car's rate, 0 analog: as it is) --
+ * goes with the controls into the record, as bit 0 of the buttons' byte, which no action
+ * is bound to (the race's slot 4 stays empty) and the car never reads.  The port changes
+ * that flag in the middle of a race as the touch buttons or a pad's stick steer
+ * (nfs3hp_main.cpp's steeringTick), while the game kept it from the start; a replay
+ * played back with the flag the race ended on drove the rest of the race differently.  A
+ * record made before keeps 0 there: played back analog, as a fresh start played it. */
+constexpr u32 kCarSteeringRecord = 0x220, kRecordDigital = 0x24;
+constexpr u8 kDigitalBit = 0x01;
+
+/* The record's flag of `car`'s steering, 0 if its record is not one of the race's entries. */
+u32 steeringFlagAt(Arena& arena, u32 car)
+{
+    const u32 record = arena.dword(car + kCarSteeringRecord);
+    const u32 first = u32(SETTINGS_ADDRESS(entries));
+    const u32 size = u32(sizeof(RaceEntry));
+    if (record < first || record >= first + 16 * size || (record - first) % size != 0)
+        return 0;
+    return record + kRecordDigital;
+}
+
+}  // namespace
+
 /* 0x4bd380: a car's task each tick: the ghost of the player's own, then the record or its
- * playback. */
+ * playback -- with the port's steering flag beside the controls (steeringFlagAt). */
 void frontend::raceloop::replayCarTask(App* app, u32 car)
 {
     Arena arena(app);
     const u32 ours = arena.dword(kCarsAll + 4 * gameSettings(arena).localPlayer);
     if (car == ours && gameSettings(arena).replayMode == 0)
         gamesession::recordCar(app, ours);
+    const u32 flag = steeringFlagAt(arena, car);
     const u32 mode = arena.dword(kReplayMode);
     if (mode == 0 || mode == 1)
     {
-        recordControls(app, arena.dword(car + kCarPlayer));
+        const u8 digital = flag != 0 && arena.dword(flag) != 0 ? kDigitalBit : 0;
+        recordControls(app, arena.dword(car + kCarPlayer), digital);
         recordEvents(app);
         return;
     }
     playControls(app, arena.dword(car + kCarPlayer));
+    // Only where this tick's controls came off the record (the record's end makes the mode 4).
+    if (arena.dword(kReplayMode) == 2)
+    {
+        const u8 buttons = arena.byte(kControls + 3);
+        if (flag != 0)
+            arena.setDword(flag, (buttons & kDigitalBit) != 0 ? 1 : 0);
+        arena.setByte(kControls + 3, u8(buttons & ~kDigitalBit));
+    }
 }
 
 /* 0x4bda00: each car's worth into this moment's row, the most of them kept. */
@@ -843,8 +888,24 @@ nfs::u32 frontend::raceloop::viewsLayout(App* app, u32 form)
     return frontend::pause::fillViewQuads(app);
 }
 
+/* Port (the wide fog change): at View Distance Full a race's fog by the distance from the eye.  The
+ * track ends where a block's centre passes the view's reach, the same distance all round, while the
+ * fog goes by depth alone: straight ahead the end lies deep in the fog, but towards the sides of a
+ * wide view, where depth is the distance times the cosine of the angle (0.53 at a 20:9 view's edge),
+ * the blocks ended in plain sight.  The renderer is handed the projection as it stands ([0x56009c..
+ * 0x5600a8]), so the fog it looks up is the distance's; outside a race, or below Full, the game's. */
+void wideFogProjection(nfs::App* app)
+{
+    if (raceIsRunning() && gameSettings(app).viewDistance == 0)
+        port::driver::fogProjection(app->getMemory<float>(u32(0x5600a4)), app->getMemory<float>(u32(0x5600a8)),
+                                    app->getMemory<float>(u32(0x56009c)), app->getMemory<float>(u32(0x5600a0)));
+    else
+        port::driver::fogProjection(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
 /* 0x4dbce0: the projection a view asks for.  The horizontal half-angle goes through the
- * port's widescreenHalfAngle; the vertical one is 13/16 of what was asked. */
+ * port's widescreenHalfAngle; the vertical one is 13/16 of what was asked, and through the
+ * port's widescreenVertical (Vert+ on a view narrower than 4:3). */
 void frontend::raceloop::setProjection(App* app, u32 x, u32 y, u32 width, u32 height, u32 angle,
                                       u32 mirrored)
 {
@@ -852,10 +913,13 @@ void frontend::raceloop::setProjection(App* app, u32 x, u32 y, u32 width, u32 he
     const u32 vertical = dividedDown(asked + 12 * asked, 4);
     const u32 across = widescreenHalfAngle(app, asked, vertical);
     frontend::moviedisplay::projectionCentre(app, x, y);
-    frontend::moviedisplay::projectionViewDegrees(app, across, vertical, width, height);
+    frontend::moviedisplay::projectionViewDegrees(app, across, widescreenVertical(app, asked, vertical), width, height);
     const auto asFloat = [](u32 value) { return bitsOf(float(Float(s32(value)))); };
-    frontend::rendercars::setProjection(app, asFloat(x), asFloat(y), asFloat(width),
-                                                          asFloat(height), asFloat(across), asFloat(vertical), mirrored);
+    // port: the float projection takes the horizontal angle unrounded (widescreenHalfAngleExact)
+    frontend::rendercars::setProjection(app, asFloat(x), asFloat(y), asFloat(width), asFloat(height),
+                                        bitsOf(widescreenHalfAngleExact(app, asked, vertical)),
+                                        bitsOf(widescreenVerticalExact(app, asked, vertical)), mirrored);
+    wideFogProjection(app);
 }
 
 /* 0x4bed20: a view's projection and clip. */

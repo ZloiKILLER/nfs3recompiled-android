@@ -333,7 +333,9 @@ private fun UpdateOffer(a: LauncherActivity) {
 }
 
 /* The launcher's updates on the Advanced screen: this build's version, the
- * check at the launcher's start, and a check now that says what it found. */
+ * check at the launcher's start, and a check now that says what it found; a
+ * newer release found is offered here as under Play (What's new, Download,
+ * Skip, the download's progress). */
 @Composable
 private fun UpdatesPanel(a: LauncherActivity, modifier: Modifier) {
     val preferences = remember { GamePreferences.get(a) }
@@ -348,6 +350,7 @@ private fun UpdatesPanel(a: LauncherActivity, modifier: Modifier) {
         MenuButton(stringResource(R.string.update_check_now), { a.checkForUpdate(true) }, Modifier.fillMaxWidth())
         if (a.status.isNotEmpty())
             Hint(a.status, color = GameColors.Gold)
+        UpdateOffer(a)
     }
 }
 

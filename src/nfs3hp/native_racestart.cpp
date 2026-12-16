@@ -239,10 +239,10 @@ constexpr u32 kRumbleAcross = 0x5372c0, kRumbleUp = 0x5372c8;
 constexpr double kUpPullFrom = 4.5;  // [0x5372b0]
 constexpr double kRumbleHalf = 0.5;  // [0x5372b8]
 
-// A car's: where it sparkles when put back (a vector in its axes); its driver's +0x14 (0 to 49,
-// as 0x4396e0 takes it).  The sparkle (eax the car), the burst (eax its kind) -- each stdcall, a
-// place's three floats; the spin under which a car put back has settled (a double).
-constexpr u32 kCarRespawnOffset = 0x8d8, kDriverIndex = 0x14;
+// A car's: where it sparkles when put back (a vector in its axes).  The sparkle (eax the car), the
+// burst (eax its kind) -- each stdcall, a place's three floats; the spin under which a car put back
+// has settled (a double).
+constexpr u32 kCarRespawnOffset = 0x8d8;
 constexpr double kSettledSpin = 0.2;  // [0x537310]
 
 // A car's: its slice at the start (+4), its index among the race's (its grid slot's), its lap's
@@ -1349,8 +1349,8 @@ void crashEffectsOf(App* app, u32 car)
 
 /* 0x42b480's: the car just put back (the frames since counting up from 1): a sparkle where it is
  * (+0x8d8 by its axes, on its place: 0x4caea0 past 64 frames, else 0x4cae00 with 9 past 16, 6
- * before) unless 0x4396e0 says no of its driver's +0x14 (0 to 49); the count ended once it is
- * settled: racing, leaning 0.5 or more (by its bits), its spin about +0xe4 and +0xec each under
+ * before), for every car (the code's none for a Ferrari or a Mercedes left out); the count ended
+ * once it is settled: racing, leaning 0.5 or more (by its bits), its spin about +0xe4 and +0xec each under
  * 0x537310. */
 void respawnEffectsOf(App* app, u32 car)
 {
@@ -1359,38 +1359,29 @@ void respawnEffectsOf(App* app, u32 car)
         put(app, car + kCarSinceRespawn, since + 1);
     if (at(app, car + kCarSinceRespawn) != 0)
     {
-        bool shown = true;
-        const u32 index = placeAt<u32>(app, at(app, car + kCarDriver) + kDriverIndex);
-        if (i32(index) >= 0 && i32(index) <= 0x31)
+        // The code shows none for a Ferrari or a Mercedes (0x4396e0 of its driver's +0x14, their
+        // licence's cut); the port shows it for every car.
+        const u32 offset = car + kCarRespawnOffset, axes = car + kCarAxes;
+        Float turned[3];
+        for (u32 k = 0; k < 3; ++k)
+            turned[k] = fp::mul(f32(app, offset), f32(app, axes + 4 * k));
+        for (u32 row = 1; row < 3; ++row)
         {
-            const u32 no = load::makerFlag(app, placeAt<u32>(app, at(app, car + kCarDriver) + kDriverIndex));
-            if (no != 0)
-                shown = false;
-        }
-        if (shown)
-        {
-            const u32 offset = car + kCarRespawnOffset, axes = car + kCarAxes;
-            Float turned[3];
+            Float by[3];
             for (u32 k = 0; k < 3; ++k)
-                turned[k] = fp::mul(f32(app, offset), f32(app, axes + 4 * k));
-            for (u32 row = 1; row < 3; ++row)
-            {
-                Float by[3];
-                for (u32 k = 0; k < 3; ++k)
-                    by[k] = fp::mul(f32(app, offset + 4 * row), f32(app, axes + 0xc * row + 4 * k));
-                for (u32 k = 0; k < 3; ++k)
-                    turned[k] = fp::add(turned[k], by[k]);
-            }
-            u32 where[3];
+                by[k] = fp::mul(f32(app, offset + 4 * row), f32(app, axes + 0xc * row + 4 * k));
             for (u32 k = 0; k < 3; ++k)
-                where[k] = bitsOf(float(fp::add(Float(float(turned[k])), f32(app, car + kCarPlace + 4 * k))));
-            const u32 frames = at(app, car + kCarSinceRespawn);
-            if (i32(frames) > 0x40)
-                frontend::simeffects::host::respawnSparkle(app, car, static_cast<const u32*>(where));
-            else
-                frontend::simeffects::host::crashPuff(app, i32(frames) > 0x10 ? 9u : 6u,
-                                                static_cast<const u32*>(where));
+                turned[k] = fp::add(turned[k], by[k]);
         }
+        u32 where[3];
+        for (u32 k = 0; k < 3; ++k)
+            where[k] = bitsOf(float(fp::add(Float(float(turned[k])), f32(app, car + kCarPlace + 4 * k))));
+        const u32 frames = at(app, car + kCarSinceRespawn);
+        if (i32(frames) > 0x40)
+            frontend::simeffects::host::respawnSparkle(app, car, static_cast<const u32*>(where));
+        else
+            frontend::simeffects::host::crashPuff(app, i32(frames) > 0x10 ? 9u : 6u,
+                                            static_cast<const u32*>(where));
     }
     if (at(app, car + kCarSinceRespawn) == 0 || half(app, car + kCarStage) > 0
         || i32(at(app, car + kCarLean)) < i32(0x3f000000))

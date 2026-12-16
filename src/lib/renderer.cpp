@@ -17,82 +17,6 @@
 namespace
 {
 
-/* Frame grabber.  Set NFS_SCREENSHOT to a .bmp path and the renderer writes the
- * window contents there every NFS_SCREENSHOT_MS milliseconds (default 2000).
- * Reading the framebuffer from inside beats capturing the window from outside:
- * it does not care about z-order or DPI scaling on the desktop, and on Android
- * it works without adb screencap. */
-void maybeGrabFrame(int width, int height)
-{
-    static const char* s_path = SDL_getenv("NFS_SCREENSHOT");
-    if (!s_path || !*s_path || width <= 0 || height <= 0)
-        return;
-
-    static const Uint64 s_period = []() -> Uint64 {
-        const char* v = SDL_getenv("NFS_SCREENSHOT_MS");
-        const int ms = v ? SDL_atoi(v) : 0;
-        return ms > 0 ? Uint64(ms) : 2000;
-    }();
-
-    static Uint64 s_last = 0;
-    const Uint64 now = SDL_GetTicks();
-    if (s_last && now - s_last < s_period)
-        return;
-    s_last = now;
-
-    const size_t rowLen = size_t(width) * 3;
-    const size_t padded = (rowLen + 3) & ~size_t(3);
-    unsigned char* pixels = static_cast<unsigned char*>(malloc(size_t(height) * rowLen));
-    if (!pixels)
-        return;
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
-
-    SDL_IOStream* io = SDL_IOFromFile(s_path, "wb");
-    if (io)
-    {
-        const Uint32 dataSize = Uint32(padded * size_t(height));
-        Uint8 header[54] = {0};
-        header[0] = 'B'; header[1] = 'M';
-        const Uint32 fileSize = 54 + dataSize;
-        const Uint32 offset = 54;
-        const Uint32 dibSize = 40;
-        const Sint32 w32 = width, h32 = height;
-        const Uint16 planes = 1, bpp = 24;
-        SDL_memcpy(header + 2,  &fileSize, 4);
-        SDL_memcpy(header + 10, &offset,   4);
-        SDL_memcpy(header + 14, &dibSize,  4);
-        SDL_memcpy(header + 18, &w32,      4);
-        SDL_memcpy(header + 22, &h32,      4);
-        SDL_memcpy(header + 26, &planes,   2);
-        SDL_memcpy(header + 28, &bpp,      2);
-        SDL_memcpy(header + 34, &dataSize, 4);
-        SDL_WriteIO(io, header, sizeof(header));
-
-        /* glReadPixels returns bottom-up, which is exactly BMP's row order;
-         * only RGB has to be swapped to BGR. */
-        unsigned char* row = static_cast<unsigned char*>(malloc(padded));
-        if (row)
-        {
-            SDL_memset(row, 0, padded);
-            for (int y = 0; y < height; ++y)
-            {
-                const unsigned char* src = pixels + size_t(y) * rowLen;
-                for (int x = 0; x < width; ++x)
-                {
-                    row[x*3 + 0] = src[x*3 + 2];
-                    row[x*3 + 1] = src[x*3 + 1];
-                    row[x*3 + 2] = src[x*3 + 0];
-                }
-                SDL_WriteIO(io, row, padded);
-            }
-            free(row);
-        }
-        SDL_CloseIO(io);
-    }
-    free(pixels);
-}
-
 #ifdef NFS_TRACE_MSG
 struct PresentStats
 {
@@ -586,7 +510,6 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     glEnable(GL_BLEND);
 
     glFlush();
-    maybeGrabFrame(w, h);
     if (!SDL_GL_SwapWindow(m_window->m_window))
     {
         static unsigned s_failures = 0;

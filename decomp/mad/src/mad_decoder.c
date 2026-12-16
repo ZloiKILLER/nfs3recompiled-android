@@ -38,6 +38,15 @@ static uint32_t rd16(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
 }
 
+/* The bitstream's next 16-bit word: zeros past the chunk's end (not in the
+ * original, which reads on). */
+static uint32_t next_word(const MadDecoder *d, const uint8_t *p)
+{
+    if (d->end && p + 2 > d->end)
+        return 0;
+    return rd16(p);
+}
+
 /* High dword of a signed 32x32 product -- `imul` leaves it in edx. */
 static uint32_t mul_high(uint32_t a, uint32_t b)
 {
@@ -171,7 +180,7 @@ void mad_skip_bits(MadDecoder *d, int32_t n)
     int32_t left = d->nbits - n;
     if (left < 16)
     {
-        bits |= rd16(d->ptr) << ((16 - left) & 31);
+        bits |= next_word(d, d->ptr) << ((16 - left) & 31);
         d->ptr += 2;
         left += 16;
     }
@@ -246,7 +255,7 @@ int32_t mad_decode_block(MadDecoder *d)
     {                                                              \
         if (n < 16)                                                \
         {                                                          \
-            bits |= rd16(p) << ((16 - n) & 31);                    \
+            bits |= next_word(d, p) << ((16 - n) & 31);            \
             p += 2;                                                \
             n += 16;                                               \
         }                                                          \

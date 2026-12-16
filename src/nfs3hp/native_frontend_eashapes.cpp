@@ -2065,7 +2065,7 @@ nfs::u32 frontend::eashapes::dispatchKey(App* app, u32 code)
         }
         if (number != 0)
         {
-            // The handlers registerKey was given: eamisc::debugKeysBind's six (none reads the key or its
+            // The handlers registerKey was given: eamisc::debugKeysBind's five (none reads the key or its
             // number, eax and edx at the call).
             switch (DebugKey(arena.dword((number - 1) * 4 + 0x56879e)))
             {
@@ -2073,7 +2073,6 @@ nfs::u32 frontend::eashapes::dispatchKey(App* app, u32 code)
             case DebugKey::ViewerSecond: eamisc::debugKeyViewerSecond(app); break;
             case DebugKey::Pause: eamisc::debugKeyPause(app); break;
             case DebugKey::ExitConfirm: ealibrary::exitConfirm(app); break;
-            case DebugKey::Screenshot: eamisc::debugKeyScreenshot(app); break;
             case DebugKey::DisplayFlag: eamisc::debugKeyDisplayFlag(app); break;
             default: break;
             }

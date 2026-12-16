@@ -352,6 +352,7 @@ constexpr u32 kInRace = 0x559234;
 constexpr u32 kArtRecords = 0x8b48bc;
 constexpr u32 kArtSize = 0x14;
 constexpr u32 kArtX = 0x04;                  // int16
+constexpr u32 kArtHeight = 0x06;             // int16: the shape's height (kArtX is its width)
 constexpr u32 kArtFirstTile = 0x10;          // int16; -1 when not loaded
 constexpr u32 kArtEndTile = 0x12;            // int16: past its last
 // A record's tile, 12 bytes.
@@ -393,6 +394,21 @@ void frontend::menuwidgets::drawArtTiles(App* app, u32 art, std::int32_t x, std:
     {
         const u32 at = kTiles + kTileSize * u32(tile);
         placeTexture(arena, kOneBits, 0, 0, 0, 0, kOneBits, kOneBits, kOneBits);
+        if (int16At(arena, at + kTileSide) == 0)
+        {
+            // The port's art is one texture of the shape's own size (port_shapes.cpp wholeArtOf: size 0, "the whole
+            // shape"), where nfs3.exe cut it in 32-pixel squares counted leftwards, each mirrored (the u's run 1 to 0
+            // across a square's top): the shape drawn whole, mirrored, on the left bars' row.  Its right edge where
+            // the mirror of the compare's left bar ends (left bar at 0xd6, mirrored about the titles' centre 0x17a:
+            // 0x21e, x + 0xca for the compare's x 0x154), as the PC game shows it.
+            constexpr std::int32_t kMirrorRight = 2 * 0x17a - 0xd6 - 0x154;
+            const std::int32_t width = int16At(arena, record + kArtX), height = int16At(arena, record + kArtHeight);
+            const std::int32_t right = x + kMirrorRight, left = right - width;
+            placeCorners(arena, float(left), float(y), float(right), float(y + height));
+            graphics::sendState(app, kRenderStateTexture, arena.dword(at + kTileTexture));
+            clipAndDrawQuad(arena);
+            continue;
+        }
         const Float side = FloatMath::integer(int16At(arena, at + kTileSide));
         const Float column = FloatMath::integer(std::int32_t(u32(int16At(arena, at + kTileColumn)) * kTilePitch + kTilePitch));
         const Float place = FloatMath::integer(std::int32_t(u32(int16At(arena, record + kArtX)) + u32(x)));

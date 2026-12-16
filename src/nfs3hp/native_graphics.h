@@ -130,10 +130,6 @@ void driverClosed(nfs::App* app, bool destroyWindow);
 void driverIdled(nfs::App* app);
 // The game's 0x4d1120: a box drawn behind the 3D card's font's text at x, y, `width` wide.
 void textBox(nfs::App* app, nfs::s32 x, nfs::s32 y, float width);
-// The game's 0x4c4490: the screen captured.
-void screenCaptured(nfs::App* app);
-// The same with its result (0 in a network race or for no folder, else the folder's or THRASH_readrect's).
-nfs::u32 captured(nfs::App* app);
 // The game's 0x4c5c00: the "please wait" message put up.
 void waitMessage(nfs::App* app);
 // The game's 0x4a39f0: its main, with the command line's `argc` and `argv` (the C runtime's start calls it);

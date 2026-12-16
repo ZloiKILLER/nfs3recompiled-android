@@ -2408,11 +2408,6 @@ void frontend::menuawards::host::textDrawFitted(App* app, const char* text, u32 
     textDrawFittedBody(app, text, x, y, font, align, colour, most);
 }
 
-nfs::u32 frontend::menuawards::menuCaptureScreen(App* app)
-{
-    return graphics::captured(app);
-}
-
 nfs::u32 frontend::menuawards::cheatAdvance(App* app, u32 key, u32 progress, u32 code)
 {
     Arena arena(app);

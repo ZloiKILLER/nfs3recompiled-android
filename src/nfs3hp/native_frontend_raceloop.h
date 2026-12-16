@@ -49,8 +49,9 @@ void replayEnd(App* app);
 void storeBlock(App* app, u32 block);
 // The game's 0x4bcee0: a block's four rows (0x80 bytes) taken off the record into `block`.
 void takeBlock(App* app, nfs::u8* block);
-// The game's 0x4bd000: this tick's controls of a player onto his block, 32 of them packed away.
-void recordControls(App* app, u32 player);
+// The game's 0x4bd000: this tick's controls of a player onto his block, 32 of them packed away;
+// the port's `portBits` added to the recorded buttons' byte (the steering flag, replayCarTask's).
+void recordControls(App* app, u32 player, nfs::u8 portBits = 0);
 // The game's 0x4bd090: a player's controls for this tick off the record, the television told.
 void playControls(App* app, u32 player);
 // The game's 0x4bd380: a car's task each tick: the ghost of the player's own, the record or its playback.

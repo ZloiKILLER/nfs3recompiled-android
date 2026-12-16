@@ -12,7 +12,7 @@
 #include "native_frontend_rendercars.h"
 #include "native_thrash.h"
 #include "port_thrash.h"
-#include "dynamic_fullscreen.h"
+#include "screen_shapes.h"
 #include "func_log.h"
 #include "diag_hooks.h"
 #include "replay_trace.h"
@@ -293,33 +293,73 @@ nfs::u32 carWheelStamp(nfs::App* app, nfs::u32 car, nfs::u32 which)
     return last;
 }
 
-/* Dynamic Fullscreen: a race on the whole screen, whatever its proportions --
- * 16:9, 18:9, 19.5:9, 20:9, a tablet's 16:10 or 4:3, a foldable open or shut.
- * One mode of the Voodoo2 driver's table (kDynamicEntry, the last, so the
- * Graphics menu lists it last) is the port's: its size is worked out from the
- * screen, the height the screen's own up to 1080 and the width the screen's
- * proportion of it, and the driver opens it under kResolutionDynamic.  Nothing of
- * the game's art is redrawn for it: every camera already widens its view to
- * the screen's shape (widescreenHalfAngle) and the HUD keeps its proportions
- * (widescreenHudRect).
+/* Screen Size and Render Scale: a race in a shape the player picks -- Auto,
+ * the screen's own, whatever it is (16:9, 20:9, a tablet's 16:10, a
+ * foldable open or shut), or 1:1, 5:4, 4:3, 3:2, 16:10, 16:9, 18:9, 19.5:9,
+ * 20:9 or 21:9 -- at the screen's own resolution or 0.75 or 0.50 of it, in
+ * place of the game's list of fixed sizes.  At the user's word, 2026-12-16;
+ * Auto was Dynamic Fullscreen, which stopped at 1080 lines.  1:1 and 5:4 came
+ * the same day, for a foldable's inner screen.
  *
- * The size is measured again as each race opens its mode (screenModeNative,
+ * Each shape is a mode of the Voodoo2 driver's table, one the race never
+ * took (kShapeEntries), listed in the menu alone and in kShapeOrder's order
+ * (graphics::screenModesListed).  Its size is the largest of its shape the
+ * screen holds, times the Render Scale, never narrower than 1:1: a shape
+ * narrower than the screen stands between bars at its sides, a wider one
+ * between bars above and below, as the presenter puts any picture of a shape
+ * not the screen's.  The driver opens each under kResolutionDynamic, the size
+ * set just before (screenShapeRefresh).  Nothing of the game's art is redrawn:
+ * every camera fits its view to the picture's shape -- on one wider than 4:3
+ * more at the sides, on a narrower one the sides of 4:3 and more above and
+ * below (widescreenHalfAngle, widescreenVerticalExact) -- and the HUD keeps
+ * its proportions (widescreenHudRect).
+ *
+ * The size is worked out again as each race opens its mode (screenModeNative,
  * 0x4bef50), so a foldable opened or shut between races gets its new shape
- * at the next one; during a race the picture keeps its shape and the
- * presenter puts it between bars.  The Graphics menu shows the mode as
- * "Dynamic Fullscreen", and the settings keep kDynamicFullscreenWidth for it
- * in place of a width, which 0x4bee80 (the port's widescreen change) turns
- * back into the mode at start, on any screen. */
+ * at the next one; during a race the picture keeps its shape.  The settings
+ * keep a mark for the shape and the scale in place of a width
+ * (screen_shapes.h), which 0x4bee80 turns back into the mode at start. */
 constexpr nfs::u32 kModeTable = 0xa92018;       // voodoo2a's modes, 40 bytes each
 constexpr nfs::u32 kModeResolutions = 0xa922e8; // each mode's resolution id
-constexpr nfs::u32 kDynamicEntry = 16;
-constexpr nfs::u32 kDynamicMaxHeight = 1080;
-static nfs::u32 s_dynamicWidth = 0;
-static nfs::u32 s_dynamicHeight = 0;
+
+namespace
+{
+
+struct ScreenShape
+{
+    const char* name;
+    nfs::u32 across, down;  // 0 for the screen's own
+};
+constexpr ScreenShape kShapes[] = {
+    {"Auto", 0, 0},   {"4:3", 4, 3},   {"3:2", 3, 2},       {"16:10", 16, 10}, {"16:9", 16, 9},
+    {"18:9", 18, 9},  {"19.5:9", 39, 18}, {"20:9", 20, 9}, {"21:9", 21, 9}, {"1:1", 1, 1},
+    {"5:4", 5, 4},
+};
+constexpr nfs::u32 kShapeCount = sizeof kShapes / sizeof kShapes[0];
+/* The driver's modes the shapes take: those no card of its opened (their
+ * available flag 0 in the driver, or a size of no use here: 320x200,
+ * 400x256, 640x200, 640x350, 856x480, 512x256, 1280x1200, 1600x1200,
+ * 400x300), and for 1:1 and 5:4 640x400 and 960x720, which no race takes
+ * any more.  The menus keep 640x480 (1), the movies 320x240 (4); 800x600,
+ * 512x384 and 1024x768 stay in the table, unlisted.  A shape's number is
+ * what the settings keep (screen_shapes.h), so a new one goes at the end. */
+constexpr nfs::u32 kShapeEntries[kShapeCount] = {3, 5, 7, 8, 11, 12, 14, 15, 16, 9, 10};
+static_assert(sizeof kShapeEntries / sizeof kShapeEntries[0] == kShapeCount, "a mode for each shape");
+/* The shapes in the menu's order: Auto, then from the narrowest. */
+constexpr nfs::u32 kShapeOrder[kShapeCount] = {0, 9, 10, 1, 2, 3, 4, 5, 6, 7, 8};
+
+/* Render Scale: a quarter at a time of the screen's own resolution. */
+constexpr const char* kScaleNames[] = {"0.50", "0.75", "1.00"};
+constexpr nfs::u32 kScaleQuarters[] = {2, 3, 4};
+constexpr nfs::u32 kScaleCount = sizeof kScaleQuarters / sizeof kScaleQuarters[0];
+constexpr nfs::u32 kFullScale = 2;
+
+nfs::u32 s_renderScale = kFullScale;
+nfs::u32 s_shapeWidth[kShapeCount] = {}, s_shapeHeight[kShapeCount] = {};
 
 /* The size of the screen the game is drawn on, in pixels: its window's, or
  * before there is one, the display's. */
-static bool screenPixels(int& w, int& h)
+bool screenPixels(int& w, int& h)
 {
     w = h = 0;
     int count = 0;
@@ -340,47 +380,180 @@ static bool screenPixels(int& w, int& h)
     return w > 0 && h > 0;
 }
 
-/* Dynamic Fullscreen's size for the screen as it is now, landscape: the
- * screen's height up to 1080, the width in its proportion, a multiple of 8
- * and no narrower than 4:3. */
-static void dynamicFullscreenSize(nfs::u32& width, nfs::u32& height)
+/* Shape `shape`'s size at Render Scale `scale` for the screen as it is now,
+ * landscape: the largest rectangle of the shape it holds (the screen's own
+ * for Auto), never narrower than 1:1, times the scale; the height even, the
+ * width a multiple of 8. */
+void shapeSize(nfs::u32 shape, nfs::u32 scale, nfs::u32& width, nfs::u32& height)
 {
     int w = 0, h = 0;
     if (!screenPixels(w, h))
     {
-        width = 1920;
-        height = 1080;
-        return;
+        w = 1920;
+        h = 1080;
     }
-    const nfs::u32 across = nfs::u32(SDL_max(w, h)), down = nfs::u32(SDL_min(w, h));
-    height = SDL_min(down, kDynamicMaxHeight) & ~1u;
-    width = ((across * height / down + 4) / 8) * 8;
-    width = SDL_max(width, (height * 4 / 3 + 7) / 8 * 8);
+    const std::uint64_t across = nfs::u32(SDL_max(w, h)), down = nfs::u32(SDL_min(w, h));
+    std::uint64_t wide = kShapes[shape].across != 0 ? kShapes[shape].across : across;
+    std::uint64_t high = kShapes[shape].across != 0 ? kShapes[shape].down : down;
+    if (wide < high)
+        wide = high = 1;
+    std::uint64_t fitWidth, fitHeight;
+    if (wide * down >= high * across)
+    {
+        fitWidth = across;
+        fitHeight = across * high / wide;
+    }
+    else
+    {
+        fitHeight = down;
+        fitWidth = down * wide / high;
+    }
+    const std::uint64_t quarters = kScaleQuarters[scale < kScaleCount ? scale : kFullScale];
+    height = nfs::u32(fitHeight * quarters / 4) & ~1u;
+    height = SDL_max(height, 240u);
+    width = nfs::u32(((fitWidth * quarters / 4 + 4) / 8) * 8);
+    width = SDL_max(width, (height + 7) / 8 * 8);
 }
 
-bool dynamicFullscreenMode(nfs::u32 mode)
+/* The shape a driver's mode is, or kShapeCount for none. */
+nfs::u32 shapeOfMode(nfs::u32 mode)
 {
-    return mode == kDynamicEntry && s_dynamicWidth != 0;
+    for (nfs::u32 i = 0; i < kShapeCount; ++i)
+        if (kShapeEntries[i] == mode)
+            return i;
+    return kShapeCount;
 }
 
-/* Dynamic Fullscreen's mode measured again and put in the driver's table and
- * its size for the id.  True when its size changed. */
-bool dynamicFullscreenRefresh(nfs::App* app)
+/* Shape `shape`'s size put in the driver's table. */
+void shapeEntrySized(nfs::App* app, nfs::u32 shape, nfs::u32 width, nfs::u32 height)
 {
-    if (s_dynamicWidth == 0)
+    s_shapeWidth[shape] = width;
+    s_shapeHeight[shape] = height;
+    const nfs::u32 mode = kModeTable + kShapeEntries[shape] * 40;
+    app->getMemory<nfs::u32>(mode) = width;
+    app->getMemory<nfs::u32>(mode + 4) = height;
+}
+
+/* The Render Scale list, a row of the menus' lists of the port's own
+ * (menu_records.h's ListRow: its name, its lines' numbers to a 0, which may be
+ * chosen and their colours -- none --, where its line chosen is kept), its
+ * lines' texts after it, in an arena block of the port's own. */
+constexpr nfs::u32 kScaleLineFirst = 0x880;  // past every number the game names (port_text.cpp)
+nfs::u32 s_scaleRow = 0, s_scaleChosen = 0, s_scaleTexts[kScaleCount] = {};
+
+void renderScaleListMade(nfs::App* app)
+{
+    static nfs::MemMap* const block = new nfs::MemMap(nfs::MemMap::granularity());
+    const nfs::u32 at = block->getBlockStart();
+    nfs::u32 next = at + 0x40;
+    const auto text = [&](const char* s) {
+        const nfs::u32 here = next;
+        const std::size_t n = std::strlen(s) + 1;
+        std::memcpy(&app->getMemory<char>(here), s, n);
+        next += nfs::u32((n + 3) & ~std::size_t(3));
+        return here;
+    };
+    const nfs::u32 name = text("renderscale");
+    const nfs::u32 lines = next;
+    for (nfs::u32 i = 0; i < kScaleCount; ++i)
+        app->getMemory<nfs::u16>(lines + i * 2) = nfs::u16(kScaleLineFirst + i);
+    app->getMemory<nfs::u16>(lines + kScaleCount * 2) = 0;
+    next += (kScaleCount + 1) * 2 + 2;
+    s_scaleChosen = next;
+    app->getMemory<nfs::u32>(s_scaleChosen) = s_renderScale;
+    next += 4;
+    for (nfs::u32 i = 0; i < kScaleCount; ++i)
+        s_scaleTexts[i] = text(kScaleNames[i]);
+    s_scaleRow = at;
+    const nfs::u32 row[5] = {name, lines, 0, 0, s_scaleChosen};
+    for (nfs::u32 i = 0; i < 5; ++i)
+        app->getMemory<nfs::u32>(at + i * 4) = row[i];
+    app->getMemory<nfs::u32>(at + 0x14) = 0;  // the rows end
+}
+
+}  // namespace
+
+bool screenShapeMode(nfs::u32 mode)
+{
+    return shapeOfMode(mode) < kShapeCount;
+}
+
+nfs::u32 screenShapeListed(nfs::u32 place)
+{
+    return place < kShapeCount ? kShapeEntries[kShapeOrder[place]] : 0;
+}
+
+bool screenShapeRefresh(nfs::App* app, nfs::u32 mode)
+{
+    const nfs::u32 shape = shapeOfMode(mode);
+    if (shape >= kShapeCount)
         return false;
     nfs::u32 width, height;
-    dynamicFullscreenSize(width, height);
-    if (width == s_dynamicWidth && height == s_dynamicHeight)
-        return false;
-    SDL_Log("[SCREEN] Dynamic Fullscreen %ux%u -> %ux%u", unsigned(s_dynamicWidth), unsigned(s_dynamicHeight),
-            unsigned(width), unsigned(height));
-    s_dynamicWidth = width;
-    s_dynamicHeight = height;
-    app->getMemory<nfs::u32>(kModeTable + kDynamicEntry * 40) = width;
-    app->getMemory<nfs::u32>(kModeTable + kDynamicEntry * 40 + 4) = height;
+    shapeSize(shape, s_renderScale, width, height);
     nfs3hp::port::driver::setDynamicResolution(width, height);
+    if (width == s_shapeWidth[shape] && height == s_shapeHeight[shape])
+        return false;
+    SDL_Log("[SCREEN] %s at %s: %ux%u -> %ux%u", kShapes[shape].name, kScaleNames[s_renderScale],
+            unsigned(s_shapeWidth[shape]), unsigned(s_shapeHeight[shape]), unsigned(width), unsigned(height));
+    shapeEntrySized(app, shape, width, height);
     return true;
+}
+
+nfs::u32 savedScreenMode(nfs::u32 found, nfs::u32 width)
+{
+    if (width == kAutoFullMark)
+    {
+        s_renderScale = kFullScale;
+        return kShapeEntries[0];
+    }
+    if ((width & 0xff00) == kScreenShapeMark)
+    {
+        const nfs::u32 shape = width & 0xf, scale = (width >> 4) & 0xf;
+        s_renderScale = scale < kScaleCount ? scale : kFullScale;
+        return kShapeEntries[shape < kShapeCount ? shape : 0];
+    }
+    return found;
+}
+
+nfs::u32 savedScreenModeAtStart(nfs::u32 found, nfs::u32 width)
+{
+    if (width == kAutoFullMark || (width & 0xff00) == kScreenShapeMark)
+        return savedScreenMode(found, width);
+    s_renderScale = kFullScale;
+    return kShapeEntries[width > 1024 ? 4 : 1];  // 16:9, 4:3
+}
+
+nfs::u32 screenWidthKept(nfs::u32 mode, nfs::u32 width)
+{
+    const nfs::u32 shape = shapeOfMode(mode);
+    return shape < kShapeCount ? kScreenShapeMark | (s_renderScale << 4) | shape : width;
+}
+
+void renderScaleOffered(nfs::App* app)
+{
+    if (s_scaleChosen != 0)
+        app->getMemory<nfs::u32>(s_scaleChosen) = s_renderScale;
+}
+
+void renderScaleTaken(nfs::App* app)
+{
+    if (s_scaleChosen == 0)
+        return;
+    const nfs::u32 chosen = app->getMemory<nfs::u32>(s_scaleChosen);
+    s_renderScale = chosen < kScaleCount ? chosen : kFullScale;
+}
+
+nfs::u32 renderScaleLine(nfs::App* app, nfs::u32 number)
+{
+    static_cast<void>(app);
+    if (number < kScaleLineFirst || number >= kScaleLineFirst + kScaleCount)
+        return 0;
+    return s_scaleTexts[number - kScaleLineFirst];
+}
+
+nfs::u32 renderScaleListRow()
+{
+    return s_scaleRow;
 }
 
 /* View Angle ([0x6fbc40]) in the Graphics menu: Normal, 0 -- the game's Wide,
@@ -406,51 +579,36 @@ void viewAngleStart(nfs::App* app)
     app->getMemory<nfs::u32>(kViewAngleList) = list;
 }
 
-/* Dynamic Fullscreen put in the driver's table at start (main), measured
- * against the display. */
-void dynamicFullscreenStart(nfs::App* app)
+/* The shapes put in the driver's table at start (main), sized for the
+ * display at 1.00, Auto's size handed to the driver for the window it opens
+ * first; the Render Scale list made. */
+void screenShapesStart(nfs::App* app)
 {
-    nfs::u32 width, height;
-    dynamicFullscreenSize(width, height);
-    s_dynamicWidth = width;
-    s_dynamicHeight = height;
-    const nfs::u32 mode = kModeTable + kDynamicEntry * 40;
-    app->getMemory<nfs::u32>(mode) = width;
-    app->getMemory<nfs::u32>(mode + 4) = height;
-    app->getMemory<nfs::u32>(mode + 16) = 1;
-    app->getMemory<nfs::u32>(kModeResolutions + kDynamicEntry * 4) = nfs3hp::port::driver::kResolutionDynamic;
-    nfs3hp::port::driver::setDynamicResolution(width, height);
-    SDL_Log("[SCREEN] Dynamic Fullscreen %ux%u", unsigned(width), unsigned(height));
+    for (nfs::u32 shape = 0; shape < kShapeCount; ++shape)
+    {
+        nfs::u32 width, height;
+        shapeSize(shape, kFullScale, width, height);
+        shapeEntrySized(app, shape, width, height);
+        const nfs::u32 mode = kModeTable + kShapeEntries[shape] * 40;
+        app->getMemory<nfs::u32>(mode + 16) = 1;
+        app->getMemory<nfs::u32>(kModeResolutions + kShapeEntries[shape] * 4) =
+            nfs3hp::port::driver::kResolutionDynamic;
+    }
+    nfs3hp::port::driver::setDynamicResolution(s_shapeWidth[0], s_shapeHeight[0]);
+    renderScaleListMade(app);
+    SDL_Log("[SCREEN] Auto %ux%u", unsigned(s_shapeWidth[0]), unsigned(s_shapeHeight[0]));
 }
 
 /* The Graphics menu's line for a mode as 0x448210 has just written it (a
  * list entry: the mode at +0, its line from +0x14 on, 0x100 bytes of room):
- * Dynamic Fullscreen's by its name (the port's widescreen change, 0x448291). */
-void dynamicFullscreenLabel(nfs::App* app, nfs::u32 entry)
+ * a shape's by its name. */
+void screenShapeLabel(nfs::App* app, nfs::u32 entry)
 {
-    if (!dynamicFullscreenMode(app->getMemory<nfs::u32>(entry)))
+    const nfs::u32 shape = shapeOfMode(app->getMemory<nfs::u32>(entry));
+    if (shape >= kShapeCount)
         return;
     char* line = &app->getMemory<char>(entry + 0x14);
-    SDL_strlcpy(line, kDynamicFullscreenName, 0x100);
-}
-
-/* 0x4bee80's answer for the saved screen size (the port's widescreen change, at
- * 0x4bef35): Dynamic Fullscreen's mode where the settings keep its marker,
- * the nearest mode of that width otherwise. */
-nfs::u32 dynamicSavedMode(nfs::u32 found, nfs::u32 width)
-{
-    return width == kDynamicFullscreenWidth && s_dynamicWidth != 0 ? kDynamicEntry : found;
-}
-
-/* Screen sizes the Graphics menu may list.  0x4bed90 passes the menu only
- * driver modes whose width is exactly 4/3 of their height, and
- * the port's widescreen change has it ask here too: an exact 16:9 is taken as
- * well, which is the 1280x720 main() adds to the Voodoo2 driver's table, and
- * Dynamic Fullscreen's size, whatever its shape.  The driver's own 856x480 is
- * not quite 16:9 and stays unlisted. */
-bool widescreenMode(nfs::u32 width, nfs::u32 height)
-{
-    return width * 9 == height * 16 || (s_dynamicWidth != 0 && width == s_dynamicWidth && height == s_dynamicHeight);
+    SDL_strlcpy(line, kShapes[shape].name, 0x100);
 }
 
 /* Wide Screen in the Graphics menu ([0x6fbc4c]) has a race of one screen drawn
@@ -482,27 +640,79 @@ static bool letterboxed(nfs::App* app)
  * one becomes the one that view's shape asks for.  On a wide screen that is
  * Hor+ -- the vertical view unchanged, more of the world at the sides -- and on
  * any screen it is the game's proportions put right, at every camera angle,
- * which is what a round wheel wants.  The view is the rectangle being drawn
- * into ([0x7cdba0]), so split screen's halves each get their own shape. */
+ * which is what a round wheel wants.  On a view narrower than 4:3 (1:1, 5:4: a
+ * foldable's inner screen) it is Vert+ instead: the horizontal angle the view
+ * would have at 4:3, so the sides show what they show on 4:3, and the vertical
+ * one opened to the view's shape (widescreenVerticalExact), more of the sky and
+ * the road.  The view is the rectangle being drawn into ([0x7cdba0]), so split
+ * screen's halves each get their own shape. */
+float widescreenHalfAngleExact(nfs::App* app, nfs::u32 half, nfs::u32 vertical);
+
 nfs::u32 widescreenHalfAngle(nfs::App* app, nfs::u32 half, nfs::u32 vertical)
+{
+    const float across = widescreenHalfAngleExact(app, half, vertical);
+    const nfs::s32 rounded = nfs::s32(SDL_lround(double(across)));
+    return rounded > 0 && rounded < 90 ? nfs::u32(rounded) : half;
+}
+
+/* The same angle unrounded, for the float projection (0x4bf260), which takes
+ * its angles as floats: in whole degrees the two focal lengths came apart by
+ * the rounding -- 0.9 percent wider than high at View Angle Normal on a 20:9
+ * screen, 1.9 at Wide -- and the picture was stretched across by as much. */
+/* The width and height the camera's angles are worked out for, false for none
+ * to be had. */
+static bool cameraView(nfs::App* app, nfs::s32& width, nfs::s32& height)
 {
     /* Outside a race the view rectangle is stale: a race leaves its own there
      * (1920x1080 on a 1080p race) and the menus never set it again, so the
      * Player Car screen, drawn at 640x480, got Hor+ after the first race --
      * even one quit on its loading screen.  There the screen is the view. */
     const nfs::u32 at = raceIsRunning() ? 0x7cdba0 : 0x7cdae0;
-    const nfs::s32 width = nfs::s32(app->getMemory<nfs::u32>(at));
+    width = nfs::s32(app->getMemory<nfs::u32>(at));
     /* Behind Wide Screen's bars the game projects through the whole screen's
      * height (0x4beb00's rectangle) and draws only into the bars' (0x4beb40's,
      * [0x7cdb98]): the angle is the whole screen's. */
-    const nfs::s32 height = nfs::s32(app->getMemory<nfs::u32>(letterboxed(app) ? 0x7cdae4 : at + 4));
+    height = nfs::s32(app->getMemory<nfs::u32>(letterboxed(app) ? 0x7cdae4 : at + 4));
+    return width > 0 && height > 0;
+}
+
+/* The tangent of the game's vertical half angle `down`, in degrees, times `over` and divided
+ * by `under`, as an angle in degrees. */
+static double angleWidened(nfs::s32 down, double over, double under)
+{
+    return SDL_atan(SDL_tan(double(down) * SDL_PI_D / 180.0) * over / under) * 180.0 / SDL_PI_D;
+}
+
+float widescreenHalfAngleExact(nfs::App* app, nfs::u32 half, nfs::u32 vertical)
+{
+    nfs::s32 width, height;
     const nfs::s32 down = nfs::s32(vertical);
-    if (width <= 0 || height <= 0 || down <= 0 || down >= 90 || nfs::s32(half) <= 0 || half >= 90)
-        return half;
-    const double across = SDL_atan(SDL_tan(double(down) * SDL_PI_D / 180.0) * double(width) / double(height))
-                          * 180.0 / SDL_PI_D;
-    const nfs::s32 rounded = nfs::s32(SDL_lround(across));
-    return rounded > 0 && rounded < 90 ? nfs::u32(rounded) : half;
+    if (!cameraView(app, width, height) || down <= 0 || down >= 90 || nfs::s32(half) <= 0 || half >= 90)
+        return float(half);
+    // Vert+ on a view narrower than 4:3: the sides of 4:3.
+    const bool narrow = std::int64_t(width) * 3 < std::int64_t(height) * 4;
+    const double across = narrow ? angleWidened(down, 4.0, 3.0) : angleWidened(down, double(width), double(height));
+    return across > 0.5 && across < 89.5 ? float(across) : float(half);
+}
+
+/* The vertical half angle for the game's `vertical` (widescreenHalfAngle's Vert+): on a view
+ * narrower than 4:3 the one its shape asks for beside the 4:3 horizontal angle, anywhere else
+ * `vertical` itself. */
+float widescreenVerticalExact(nfs::App* app, nfs::u32 half, nfs::u32 vertical)
+{
+    nfs::s32 width, height;
+    const nfs::s32 down = nfs::s32(vertical);
+    if (!cameraView(app, width, height) || down <= 0 || down >= 90 || nfs::s32(half) <= 0 || half >= 90
+        || std::int64_t(width) * 3 >= std::int64_t(height) * 4)
+        return float(down);
+    const double opened = angleWidened(down, 4.0 * double(height), 3.0 * double(width));
+    return opened > 0.5 && opened < 89.5 ? float(opened) : float(down);
+}
+
+nfs::u32 widescreenVertical(nfs::App* app, nfs::u32 half, nfs::u32 vertical)
+{
+    const nfs::s32 rounded = nfs::s32(SDL_lround(double(widescreenVerticalExact(app, half, vertical))));
+    return rounded > 0 && rounded < 90 ? nfs::u32(rounded) : vertical;
 }
 
 /* Wide Screen's view height (the port's widescreen change, in 0x4be5e0): the
@@ -538,6 +748,19 @@ float zoomHalfWidth(nfs::App* app)
     return float(double(halfHeight) * app->getMemory<double>(0x54972c));
 }
 
+/* The half height the zoom's y scale is made of: on a view narrower than 4:3 the height that
+ * half width has on 4:3, so the sides show what 4:3 shows, pixels are as square as they are on
+ * 4:3 and more of the world shows above and below (Vert+, as widescreenHalfAngle); else the
+ * view's own. */
+float zoomHalfHeight(nfs::App* app)
+{
+    const float halfWidth = app->getMemory<float>(0x5600ac);
+    const float halfHeight = app->getMemory<float>(0x5600b0);
+    if (!raceIsRunning() || !(halfWidth * 3.0f < halfHeight * 4.0f))
+        return halfHeight;
+    return halfWidth * 0.75f;
+}
+
 /* The rectangle the in-car cabin is drawn in (the port's cabin fit change): field
  * 0 to 3 of x, y, width and height.  The game takes the view's own rectangle
  * ([0x7cdb98]), and the cabin picture and the wheel over it are drawn for 4:3, so
@@ -551,8 +774,10 @@ float zoomHalfWidth(nfs::App* app)
  * Centred, a point halfway down the picture stays halfway down the screen, as
  * on 4:3.  How much taller comes from the screen rather than the view, so a
  * split-screen half, which the game squashes to half height on a 4:3 screen too,
- * keeps that look and loses the same share.  A screen no wider than 4:3 keeps the
- * game's own rectangle. */
+ * keeps that look and loses the same share.  On a screen narrower than 4:3 (1:1,
+ * 5:4) it is the other way about: the cabin keeps the view's height and takes the
+ * width that height has on 4:3, centred from side to side, and a little of either
+ * side runs off the view.  A 4:3 screen keeps the game's own rectangle. */
 nfs::u32 cabinRect(nfs::App* app, nfs::u32 field)
 {
     const nfs::s32 x = nfs::s32(app->getMemory<nfs::u32>(0x7cdb98));
@@ -561,14 +786,16 @@ nfs::u32 cabinRect(nfs::App* app, nfs::u32 field)
     const nfs::s32 height = nfs::s32(app->getMemory<nfs::u32>(0x7cdba4));
     const nfs::u32 screenWidth = app->getMemory<nfs::u32>(0x7cdae0);
     const nfs::u32 screenHeight = app->getMemory<nfs::u32>(0x7cdae4);
-    nfs::s32 fitHeight = height;
+    nfs::s32 fitHeight = height, fitWidth = width;
     if (height > 0 && screenHeight && screenWidth * 3 > screenHeight * 4)
         fitHeight = nfs::s32(SDL_lround(double(height) * double(screenWidth) * 3.0 / (double(screenHeight) * 4.0)));
+    else if (width > 0 && screenWidth && screenWidth * 3 < screenHeight * 4)
+        fitWidth = nfs::s32(SDL_lround(double(width) * double(screenHeight) * 4.0 / (double(screenWidth) * 3.0)));
     switch (field)
     {
-    case 0: return nfs::u32(x);
+    case 0: return nfs::u32(x + (width - fitWidth) / 2);
     case 1: return nfs::u32(y + (height - fitHeight) / 2);
-    case 2: return nfs::u32(width);
+    case 2: return nfs::u32(fitWidth);
     default: return nfs::u32(fitHeight);
     }
 }
@@ -603,13 +830,23 @@ nfs::u32 hudReferenceHeight(nfs::App* app)
 /* How a HUD element is drawn on the screen in use against its layout: whether
  * its left and right edges move or its top and bottom, and by what factor about
  * their centre.  False for an element drawn as laid out -- all of them on a
- * screen no wider than 4:3.  See widescreenHudRect. */
+ * 4:3 screen.  See widescreenHudRect. */
 static bool widescreenHudScale(nfs::App* app, nfs::u32 element, bool& across, double& scale)
 {
     const nfs::u32 width = app->getMemory<nfs::u32>(0x7cdae0);
     const nfs::u32 height = app->getMemory<nfs::u32>(0x7cdae4);
-    if (!height || width * 3 <= height * 4)
+    if (!height || !width || width * 3 == height * 4)
         return false;
+    const bool picture = element == 1 || element == 3 || element == 6 || element == 8 || element == 21;
+    if (width * 3 < height * 4)
+    {
+        /* Narrower than 4:3 (1:1, 5:4): every one of them keeps its width, a
+         * fraction of the screen's as laid out, and loses as much height as the
+         * screen is taller than 4:3. */
+        across = false;
+        scale = double(width) * 3.0 / (double(height) * 4.0);
+        return picture;
+    }
     const double narrow = double(height) * 4.0 / (double(width) * 3.0);
     if (element == 1 || element == 3 || element == 6 || element == 8)
     {
@@ -626,8 +863,8 @@ static bool widescreenHudScale(nfs::App* app, nfs::u32 element, bool& across, do
     return false;
 }
 
-/* HUD elements the game draws as pictures keep their shape on a wide screen
- * (the port's widescreen change, at the end of 0x480910).  The game lays every
+/* HUD elements the game draws as pictures keep their shape on a wide screen,
+ * or a narrow one (the port's widescreen change, at the end of 0x480910).  The game lays every
  * element out as a fraction of the screen -- the DashHud .POS files, kept in
  * config.dat -- and 0x480910 turns that into pixels by the screen's width and
  * height, so on 16:9 each came out a third wider than it was drawn.  The analog
@@ -635,8 +872,10 @@ static bool widescreenHudScale(nfs::App* app, nfs::u32 element, bool& across, do
  * 3, 6 and 8 of the 23 a .POS file lists) are narrowed about their centre by as
  * much as the screen is wider than 4:3, and the spike belt indicator (21) is
  * made taller by as much instead: the elements, and the ways, the Modern Patch
- * settled on.  Everything else keeps its layout, still a fraction of the screen.
- * The layout itself stays as laid out, so a 4:3 screen finds the HUD as it was;
+ * settled on.  On a screen narrower than 4:3 all five are made lower instead,
+ * by as much as the screen is taller (widescreenHudScale).  Everything else
+ * keeps its layout, still a fraction of the screen.  The layout itself stays as
+ * laid out, so a 4:3 screen finds the HUD as it was;
  * the HUD editor is told the difference (hudLayoutDesigned, hudLayoutsDrawn).
  * `slot` is the element's offset in the table of pixel rectangles at 0x749758:
  * 23 per player, four ints each -- x0, y0, x1, y1.  How much wider is taken from
@@ -1205,7 +1444,6 @@ void phoneTick(nfs::App* app)
 void steeringTick(nfs::App* app)
 {
     static int s_last = -1;
-    static nfs::u32 s_raced = 0;
     /* Nothing to do where the on-screen controls are bound as the keyboard they
      * are (NFS_TOUCH_DRIVE): the game sees keys steering the car and raises the
      * flag itself, at the start of the race, where a replay raises it again. */
@@ -1234,14 +1472,14 @@ void steeringTick(nfs::App* app)
     if (record < SETTINGS_ADDRESS(entries) || record >= SETTINGS_ADDRESS(entries) + 16 * 0x6c || (record - SETTINGS_ADDRESS(entries)) % 0x6c)
         return;
     /* A replay is the race driven again from what the game recorded of it, so
-     * the car is steered the way it was steered then: the flag keeps the value
-     * the race left it at rather than following a screen nobody is touching.
-     * ([0x6fd3a0] is 2 while a replay runs, as 0x4bcb00 sets it.) */
+     * the car is steered the way it was steered then, tick by tick: the flag
+     * goes into the record beside each tick's controls and comes back off it
+     * (native_frontend_raceloop.cpp's replayCarTask), and nothing here touches
+     * it.  ([0x6fd3a0] is 2 while a replay runs, as 0x4bcb00 sets it.) */
     const bool replay = gameSettings(app).replayMode == 2;
-    const nfs::u32 digital = replay ? s_raced : nfs::u32(nfs::Gamepad::touchSteering() ? 1 : 0);
-    if (!replay)
-        s_raced = digital;
-    if (nfs3hp::settingsAt<nfs::u32>(app, record + 0x24) != digital)
+    const nfs::u32 digital = replay ? nfs3hp::settingsAt<nfs::u32>(app, record + 0x24)
+                                    : nfs::u32(nfs::Gamepad::touchSteering() ? 1 : 0);
+    if (!replay && nfs3hp::settingsAt<nfs::u32>(app, record + 0x24) != digital)
         nfs3hp::settingsAt<nfs::u32>(app, record + 0x24) = digital;
     if (s_last != int(digital))
     {
@@ -2723,6 +2961,8 @@ int main(int argc, char* argv[])
      * SDL's own -- is dropped before it is formatted. */
     if (const char* log = SDL_getenv("NFS_LOG"); log && SDL_strcmp(log, "0") == 0)
         SDL_SetLogPriorities(SDL_LOG_PRIORITY_CRITICAL);
+    else
+        nfs3hp::startLogFiles();  // debug mode: logs/game.log and crash.txt too (port_log_file.cpp)
     /* Debug mode's "Live functions log": which functions run, sampled, to
      * functions.bin (func_log.cpp). */
 #ifdef __ANDROID__
@@ -2811,38 +3051,11 @@ int main(int argc, char* argv[])
         nfs3hp::port::driver::setSwapObserver(onSwap);
         SDL_AddEventWatch(backgroundWatch, static_cast<nfs::App*>(&app));
 
-        /* The screen sizes the Graphics menu offers.  The Voodoo2 driver's mode
-         * table (0xa92018, 40 bytes a mode: width, height, depth, LFB format,
-         * available, then the colour and aux buffer counts 0xa83ac0 works out
-         * from the card's memory) holds entries the card never offered, and the
-         * last three are sizes no card could open -- 1280x1200, 1600x1200,
-         * 400x300 -- so they and the unused 512x256 before them carry the
-         * widescreen modes instead, each under a resolution id of the port's
-         * own in the table THRASH_setvideomode opens the window by (0xa922e8):
-         * 1280x720, 1600x900, 1920x1080, then Dynamic Fullscreen last, the
-         * order the menu lists them in (dynamicFullscreenStart).  The Graphics menu lists them once
-         * the port's widescreen change lets a 16:9 mode through 0x4bed90, which
-         * still applies every other test of its own: 16 bits, at least two
-         * colour buffers, and within the driver's memory limit, which at 8 MB
-         * leaves 1920x1080 about fifty kilobytes to spare.  The driver's data is
-         * in place from construction on -- LoadLibrary does not copy it again --
-         * so this sticks. */
-        {
-            static const struct { nfs::u32 entry, width, height, resolution; } kWide[] = {
-                { 12, 1280, 720, nfs3hp::port::driver::kResolution1280x720 },
-                { 14, 1600, 900, nfs3hp::port::driver::kResolution1600x900 },
-                { 15, 1920, 1080, nfs3hp::port::driver::kResolution1920x1080 },
-            };
-            for (const auto& wide : kWide)
-            {
-                const nfs::u32 mode = 0xa92018 + wide.entry * 40;
-                app.getMemory<nfs::u32>(mode) = wide.width;
-                app.getMemory<nfs::u32>(mode + 4) = wide.height;
-                app.getMemory<nfs::u32>(mode + 16) = 1;
-                app.getMemory<nfs::u32>(0xa922e8 + wide.entry * 4) = wide.resolution;
-            }
-            nfs3hp::dynamicFullscreenStart(&app);
-        }
+        /* The screen sizes the Graphics menu offers: the shapes (Screen Size,
+         * Render Scale) in place of the driver's fixed sizes.  The driver's data
+         * is in place from construction on -- LoadLibrary does not copy it
+         * again -- so this sticks. */
+        nfs3hp::screenShapesStart(&app);
         /* 512x384, the one size the list held below the game's own 640x480.  A
          * phone has pixels to spare and every menu is drawn for 640x480, so it
          * leaves the table the same way the widescreen modes join it: by the

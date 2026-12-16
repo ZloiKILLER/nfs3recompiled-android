@@ -18,7 +18,9 @@
 #include "native_graphics.h"
 #include <lib/app.h>
 #include <lib/file.h>
+#include <SDL3/SDL.h>
 
+#include <cerrno>
 #include <cstdint>
 #include <string>
 
@@ -185,7 +187,10 @@ bool holdsMovie(const std::string& path)
 {
     nfs::File file(path.c_str(), nfs::File::Mode::read, nfs::File::Disposition::openExisting);
     if (!file)
+    {
+        SDL_Log("[MAD] %s: not opened (errno %d), not played", path.c_str(), errno);
         return false;
+    }
     const u32 size = file.size();
     u32 where = 0;
     for (int chunk = 0; chunk < 64 && size >= 8 && where <= size - 8; ++chunk)
@@ -193,15 +198,23 @@ bool holdsMovie(const std::string& path)
         u8 header[8];
         u32 got = 0;
         if (file.seek(0, nfs::s32(where)) != where || !file.read(header, 8, &got) || got != 8)
+        {
+            SDL_Log("[MAD] %s: %u of 8 bytes read at %u of %u, not played", path.c_str(), got, where, size);
             return false;
+        }
         if (header[0] == 'M' && header[1] == 'A' && header[2] == 'D'
             && (header[3] == 'k' || header[3] == 'm' || header[3] == 'e'))
             return true;
         const u32 length = u32(header[4]) | u32(header[5]) << 8 | u32(header[6]) << 16 | u32(header[7]) << 24;
         if (length < 8 || length > size - where)
+        {
+            SDL_Log("[MAD] %s: chunk %d at %u of %u bytes in a file of %u, not a movie, not played", path.c_str(),
+                    chunk, where, length, size);
             return false;
+        }
         where += length;
     }
+    SDL_Log("[MAD] %s: %u bytes, no picture among its first chunks (a dummy), not played", path.c_str(), size);
     return false;
 }
 
@@ -219,6 +232,8 @@ nfs::u32 glue::playMovie(App* app, u32 movie)
         const std::string folder = arena::text(app, kMovieFolder);
         const std::string name = folder + arena::text(app, movie);
         const bool there = ea::host::fileThere(app, name.c_str());
+        if (!there)
+            SDL_Log("[MAD] %s: not there, not played", name.c_str());
         if (there && holdsMovie(name))
         {
             ea::menuKeysFlushed(app);

@@ -58,7 +58,9 @@
 namespace nfs3hp
 {
 
-float zoomHalfWidth(nfs::App* app);  // the port's widescreen change, nfs3hp_main.cpp
+float zoomHalfWidth(nfs::App* app);   // the port's widescreen change, nfs3hp_main.cpp
+float zoomHalfHeight(nfs::App* app);  // the same, on a view narrower than 4:3
+void wideFogProjection(nfs::App* app);  // the port's wide fog change, native_frontend_raceloop.cpp
 
 namespace
 {
@@ -729,11 +731,11 @@ nfs::u32 simviews::viewPass(App* app, u32 pass, u32 record4, u32 record68, u32 r
 
 /* 0x4dbde0: the projection of the view at eax: the first's own, or each player's,
  * and a racing zoom camera's scales (the port's zoomHalfWidth keeps pixels square on
- * a wide view). */
+ * a wide view, zoomHalfHeight on a narrow one). */
 nfs::u32 simviews::setView(App* app, u32 view)
 {
     constexpr u32 kCarZoom = 0x54;
-    constexpr u32 kScaleX = 0x56009c, kScaleY = 0x5600a0, kHalfHeight = 0x5600b0, kAspect = 0x54972c;
+    constexpr u32 kScaleX = 0x56009c, kScaleY = 0x5600a0, kAspect = 0x54972c;
     Arena arena(app);
     if (arena.dword(view) == 1)
     {
@@ -754,12 +756,13 @@ nfs::u32 simviews::setView(App* app, u32 view)
     const Float scaleX = fp::mul(Float(zoomHalfWidth(app)), fldAt(arena, car + kCarZoom));
     car = carOf(arena, arena.dword(view + 4));
     fstpAt(arena, kScaleX, scaleX);
-    const Float scaleY = fp::mul(fp::mul(-fldAt(arena, kHalfHeight), fldAt(arena, car + kCarZoom)),
+    const Float scaleY = fp::mul(fp::mul(-Float(zoomHalfHeight(app)), fldAt(arena, car + kCarZoom)),
                                  loadDouble(arena, kAspect));
     const u32 flip = gameSettings(arena).mirrored;
     fstpAt(arena, kScaleY, scaleY);
     if (flip != 0)
         arena.setByte(kScaleX + 3, u8(arena.byte(kScaleX + 3) ^ 0x80));
+    wideFogProjection(app);  // the zoom's scales, not the angle's
     return car;
 }
 

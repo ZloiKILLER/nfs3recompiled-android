@@ -18,8 +18,12 @@
  * to the exports of those names, eacsnd having no game's code:
  *
  * - iSNDdirectcaps: the formats the card plays.  Ours plays stereo 16-bit at
- *   every rate, no 3D buffers: 0x3e08, as eacsnd worked out from our
- *   DirectSound.
+ *   every rate, 0x3e08, as eacsnd worked out from our DirectSound -- and says
+ *   it has 3D buffers (0x20000), so that Audio offers the game's 3D setup.
+ *   It makes none (create3d below gives no slot), and the game, as it does on
+ *   a card that made none, plays the 3D banks through its mixer; there the
+ *   port's head model renders the placed voices for headphones
+ *   (port_snd_binaural.h).
  * - iSNDdirectstart(flags, window): the rate and format the game picked from
  *   those (22050 Hz, stereo, 16-bit).
  * - iSNDdirectserve: called by the game's sound thread (0x48ec40), woken by
@@ -47,10 +51,10 @@
  * native_game.cpp's natives.
  *
  * eacsnd's twelve other exports -- the version, the game's functions,
- * recording, the 3D buffers -- are native in port_snd_isnd.cpp.  With no 3D
- * buffers (caps) the game creates none, and vol, rate and pos3d only store what
- * they are given while eacsnd's DirectSound flag [0xa3c0b0] is 0, which nothing
- * here sets. */
+ * recording, the 3D buffers -- are native in port_snd_isnd.cpp.  start never
+ * makes DirectSound or asks for 3D buffers, so create3d gives the game none,
+ * and vol, rate and pos3d only store what they are given while eacsnd's
+ * DirectSound flag [0xa3c0b0] is 0, which nothing here sets. */
 
 namespace nfs3hp
 {
@@ -59,7 +63,8 @@ namespace
 {
 
 constexpr nfs::u32 kCaps = isnd::kCapsKept;          // iSNDdirectcaps's answer, kept; -1 until asked
-constexpr nfs::u32 kCapsValue = isnd::kCaps16BitStereo | isnd::kCapsAnyRate;  // 0x3e08: stereo 16-bit at every rate
+// 0x23e08: stereo 16-bit at every rate, and 3D (the setup offered; no buffers made).
+constexpr nfs::u32 kCapsValue = isnd::kCaps16BitStereo | isnd::kCapsAnyRate | isnd::kCaps3dBuffers;
 constexpr nfs::u32 kMixFrames = 0x4000;      // the most mixed at once: 0.37 s at 44100 Hz
 
 struct Sound
@@ -606,3 +611,17 @@ u32 serve(App* app)
 }  // namespace port
 
 }
+
+namespace nfs3hp
+{
+
+SDL_AudioDeviceID movieSoundDevice(SDL_AudioSpec& output, float& ratio)
+{
+    Sound& s = sound();
+    std::lock_guard<std::mutex> guard(s.lock);
+    output = outputSpec();
+    ratio = float(s.fault * s.correction);
+    return s.device;
+}
+
+}  // namespace nfs3hp

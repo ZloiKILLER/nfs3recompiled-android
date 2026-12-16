@@ -2,6 +2,7 @@
 #include "port_snd_play.h"
 #include "port_snd_calls.h"
 #include "port_snd_mixer.h"
+#include "port_snd_binaural.h"
 #include "isnd_calls.h"
 #include "native_ea_memory.h"
 
@@ -781,15 +782,22 @@ int32_t playSample(App* app, u32 tags, int32_t mode, int32_t index, int32_t pan,
     p.compression = uint8_t(compression);
     p.id = length;
     bool mixer = true;
+    // A placed voice's levels, the head model's where it renders it (port_snd_binaural.h).
+    binaural::setCentered(index, false);
     if (method == 1)
     {
         if (channels != 1)
             fail(app, kPlayPlatformError, 0x7c, {0x551970});
         if (play.byPan != 0)
             play.position = u32(pan - 0x40) << 8;
-        s = panSurroundAt(app, play.position, u32(play.volume), p.surroundLeft, p.surroundRight);
-        p.surroundLeft = int8_t(s.left);
-        p.surroundRight = int8_t(s.right);
+        if (play.byPan == 0 && binaural::placing(app))
+            s = binaural::placedSides(app, index, u32(play.volume), Sides{});
+        else
+        {
+            s = panSurroundAt(app, play.position, u32(play.volume), p.surroundLeft, p.surroundRight);
+            p.surroundLeft = int8_t(s.left);
+            p.surroundRight = int8_t(s.right);
+        }
         mixer = false;
     }
     else if (method == 3)
@@ -818,7 +826,9 @@ int32_t playSample(App* app, u32 tags, int32_t mode, int32_t index, int32_t pan,
         mixer = false;
     }
     if (mixer)
-        s = play.byPan == 0 ? panAtPositive(app, play.position, u32(play.volume)) : splitPan(pan, play.volume);
+        s = play.byPan == 0 ? binaural::placedSides(app, index, u32(play.volume),
+                                                   panAtPositive(app, play.position, u32(play.volume)))
+                            : splitPan(pan, play.volume);
     if (const u32 bytes = frameFormat(bits, channels); bytes != 0)
         frameBytes = bytes;
     else

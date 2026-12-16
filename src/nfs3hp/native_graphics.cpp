@@ -1,4 +1,5 @@
 #include "game_settings.h"
+#include "screen_shapes.h"
 #include "native_carstate.h"
 #include "native_collide.h"
 #include "native_controls_input.h"
@@ -1318,11 +1319,6 @@ void screenSetUp(App* app, u32 which, u32 window, u32 record)
 
 }  // namespace graphics
 
-// nfs3hp_main.cpp (the port's widescreen change): a 16:9 size taken with the
-// 4:3 ones, and Dynamic Fullscreen's marker answered with its mode.
-bool widescreenMode(nfs::u32 width, nfs::u32 height);
-nfs::u32 dynamicSavedMode(nfs::u32 found, nfs::u32 width);
-
 namespace graphics
 {
 
@@ -1340,10 +1336,10 @@ u32 modeRecord(App* app, u32 about, u32 index)
     return index * kModeBytes + at(app, about + kAboutModes);
 }
 
-/* Whether a mode's width and height are 4:3, or what nfs3hp::widescreenMode takes (a port). */
-bool raceShape(u32 width, u32 height)
+/* Whether a mode's width and height are 4:3, or the mode one of the port's shapes (screen_shapes.h). */
+bool raceShape(u32 mode, u32 width, u32 height)
 {
-    return width * 3 == height << 2 || widescreenMode(width, height);
+    return width * 3 == height << 2 || screenShapeMode(mode);
 }
 
 /* Whether a mode's flags say it is available and not barred. */
@@ -1354,20 +1350,24 @@ bool modeOpen(u8 flags)
 
 /* 0x4bed90's core: each of THRASH_about's modes the game can race in added to the Screen Size list
  * (the mode, its width, height and bits, and whether it has three buffers): at least two colour
- * buffers, 4:3 or a port's wide one, 15 or 16 bits, available and not barred, and two buffers of it
- * within half the driver's memory. */
+ * buffers, one of the port's shapes (in the game: 4:3), 15 or 16 bits, available and not barred, and
+ * two buffers of it within half the driver's memory.  In the shapes' order (the port's: the game's
+ * went by the table's). */
 void screenModesListed(App* app)
 {
     const u32 about = port::driver::about(app);
-    for (u32 mode = 1;; ++mode)
+    for (u32 place = 0;; ++place)
     {
-        if (s32(mode) > s32(at(app, about + kAboutLastMode)))
+        const u32 mode = screenShapeListed(place);
+        if (mode == 0)
             return;
+        if (s32(mode) > s32(at(app, about + kAboutLastMode)))
+            continue;
         const u32 record = modeRecord(app, about, mode);
         const u32 buffers = at(app, record + kModeColourBuffers), width = at(app, record + kModeWidthAt),
                     height = at(app, record + kModeHeightAt), bits = at(app, record + kModeBitsAt);
         const u8 flags = u8(at(app, record + kModeFlags));
-        if (s32(buffers) < 2 || !raceShape(width, height) || (bits != 0xf && bits != 0x10) || !modeOpen(flags))
+        if (s32(buffers) < 2 || !screenShapeMode(mode) || (bits != 0xf && bits != 0x10) || !modeOpen(flags))
             continue;
         if (s32(at(app, kModeMemory)) / 2 < s32(width * height * 2))
             continue;
@@ -1376,9 +1376,9 @@ void screenModesListed(App* app)
     }
 }
 
-/* 0x4bee80's core: the mode the Screen Size list would have for `width`: of those
- * screenModesListed takes (memory aside), the nearest in width, the first of equals;
- * nfs3hp::dynamicSavedMode for Dynamic Fullscreen's marker (a port).  The mode, 1 for none. */
+/* 0x4bee80's core: the mode of the driver's for `width`: of those 4:3 or the port's shapes, 15 or
+ * 16 bits, with two colour buffers, available and not barred, the nearest in width, the first of
+ * equals; nfs3hp::savedScreenMode for a shape's mark (a port).  The mode, 1 for none. */
 u32 screenModeFor(App* app, u32 width)
 {
     const u32 about = port::driver::about(app);
@@ -1387,7 +1387,7 @@ u32 screenModeFor(App* app, u32 width)
     {
         const u32 record = modeRecord(app, about, mode);
         const u32 modeWidth = at(app, record + kModeWidthAt), modeHeight = at(app, record + kModeHeightAt);
-        if (s32(at(app, record + kModeColourBuffers)) < 2 || !raceShape(modeWidth, modeHeight))
+        if (s32(at(app, record + kModeColourBuffers)) < 2 || !raceShape(mode, modeWidth, modeHeight))
             continue;
         const u32 bits = at(app, record + kModeBitsAt);
         if ((bits != 0xf && bits != 0x10) || !modeOpen(byte(app, modeRecord(app, about, mode) + kModeFlags)))
@@ -1400,7 +1400,7 @@ u32 screenModeFor(App* app, u32 width)
         found = mode;
         nearest = distance;
     }
-    found = dynamicSavedMode(found, width);
+    found = savedScreenMode(found, width);
     return found != 0 ? found : 1;
 }
 
@@ -1450,64 +1450,6 @@ u32 artTexture(App* app, u32 size, u32 formatAt, u32 clear)
     return port::driver::tAlloc(app, size, size, at(app, formatAt), 0, 0);
 }
 
-/* ---- The screen saved to a file (Alt+P) ---- */
-
-constexpr u32 kCaptureTrace = 0x5401c8;
-constexpr u32 kCaptureName = 0x5401d8;       // "%s...%d...": the folder, the number
-constexpr u32 kCaptureNumber = 0x5600f8;
-constexpr u32 kModeWidthPixels = 0x7cdae0, kModeHeightPixels = 0x7cdae4, kModeBits = 0x7cdae8;
-
-/* 0x4c4490's core: the screen saved as a picture -- but in a network race -- under the first
- * number not yet taken in the capture folder: a paused race drawn again first, the front buffer
- * read (THRASH_readrect) into a bitmap of the mode's size, and the bitmap saved and freed.  The
- * name made on the host, the folder's text handed to its sprintf where the game's memory holds it
- * (the code's inlined strcpy copies it first: the same bytes).  The result: 0 in
- * a network race, 0 for no folder, the folder's when no bitmap is had, else THRASH_readrect's. */
-u32 captured(App* app)
-{
-    traced(app, kCaptureTrace);
-    const u32 mode = gameSettings(app).playMode;
-    if (s32(mode) >= 2)
-        return 0;
-    const u32 captures = frontend::appwindow::desktopSetting(app);
-    if (byte(app, captures) == 0)
-        return 0;
-    std::string name;
-    for (;;)
-    {
-        const u32 number = at(app, kCaptureNumber) + 1;
-        put(app, kCaptureNumber, number);
-        name = formatted(app, kCaptureName, arena::Words{captures, number});
-        if (!ea::host::fileThere(app, name.c_str()))
-            break;
-    }
-    const u32 replay = gameSettings(app).replayMode;
-    if (replay == 2)
-    {
-        gameSettings(app).replayMode = 0;
-        frontend::raceloop::pauseDraw(app, 0);
-        flushFlip(app);
-        gameSettings(app).replayMode = replay;
-    }
-    const u32 bitmap = frontend::ealibrary::windowBitmapCreateDefault(
-        app, at(app, kModeWidthPixels), at(app, kModeHeightPixels), at(app, kModeBits), 0x10);
-    if (bitmap == 0)
-        return captures;
-    const u32 prepared = frontend::eadisplay::bitmapDrawInto(app, bitmap);
-    frontend::ealibrary::drawClearClip(app, prepared);
-    port::driver::window(app, 1);
-    const u32 pixels = at(app, bitmap + 0x20) + 0x10;
-    const u32 read = port::driver::readRect(app, 0, 0, at(app, kModeWidthPixels), at(app, kModeHeightPixels), pixels);
-    frontend::eadisplay::host::bitmapSaveTga(app, name.c_str());
-    frontend::ealibrary::windowBitmapFree(app, bitmap);
-    return read;
-}
-
-/* captured without its result. */
-void screenCaptured(App* app)
-{
-    captured(app);
-}
 
 /* ---- A message across the screen ---- */
 

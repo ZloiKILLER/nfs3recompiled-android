@@ -239,8 +239,7 @@ enum class DebugKey : u32
     ViewerSecond = 2,   // its second
     Pause = 3,
     ExitConfirm = 4,
-    Screenshot = 5,
-    DisplayFlag = 6,
+    DisplayFlag = 6,  // 5 was the screen saved as snap.tga
 };
 // The game's 0x50c5d4: a handler given a number, a free one or its own, and the key `key` set to it.
 u32 registerKey(App* app, u32 key, DebugKey handler);
