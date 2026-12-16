@@ -436,12 +436,11 @@ void hostDisplayClose(void* u)
     G.call<frontend::moviedisplay::displayClose>();
 }
 
-void hostFatal(void* u, const char* message)
+/* The game's error (sub_401010) would end the game over a broken movie file; the
+ * port's gives the movie up and the game goes on (the player returns). */
+void hostFatal(void*, const char* message)
 {
-    Game& G = game(u);
-    SDL_strlcpy(reinterpret_cast<char*>(G.m + G.scratch + Game::kMessage), message, 0x60);
-    G.call<ea::error>(G.scratch + Game::kMessage, arena::Words({}));
-    G.dead = true;
+    SDL_Log("[MAD] movie skipped: %s", message);
 }
 
 }

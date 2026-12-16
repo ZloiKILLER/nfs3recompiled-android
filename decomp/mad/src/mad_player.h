@@ -72,7 +72,7 @@ typedef struct MadPlayerHost
                          int32_t quality, int32_t software);         /* sub_4df1f0                          */
     void (*display_frame)(void *user, const uint8_t *frame);         /* sub_4df2b0                          */
     void (*display_close)(void *user);                               /* sub_4df310                          */
-    void (*fatal)(void *user, const char *message);                  /* sub_401010 (does not return)        */
+    void (*fatal)(void *user, const char *message);                  /* sub_401010; the port's returns, the movie given up */
 
     int32_t screen_width, screen_height;                             /* [0x564384], [0x564388]              */
 } MadPlayerHost;

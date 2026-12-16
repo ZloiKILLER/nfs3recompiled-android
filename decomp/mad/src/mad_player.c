@@ -249,7 +249,14 @@ void mad_player_play(MadPlayer *p, const char *path, int32_t *skip_extra, int32_
 
     const uint8_t *chunk = mad_next_video_chunk(p, stream);
     if (!chunk)
+    {
         h->fatal(h->user, "showmad - no MAD chunks found\n"); /* 0x53be8c */
+        /* The port's: the original's fatal never came back.  Here it does, and the
+         * movie is given up -- read on, the code would take a NULL chunk. */
+        h->stream_close(h->user, stream);
+        h->release_memory(h->user, stream_buffer);
+        return;
+    }
 
     /* The first chunk's header. */
     s->frame_ms_q16 = (int32_t)rd32(chunk + 0x0c);
