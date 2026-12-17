@@ -2,8 +2,8 @@
 
 Pulls every shader string out of src/lib/thrashrenderer.cpp (its C string literals, with the
 NFS_* macros of string literals put in), puts the GLES preamble before it, and has
-glslangValidator compile it as OpenGL ES 3.0 -- the main fragment shader once plain and once
-with NFS_DEPTH16, as the renderer compiles it.  Exit 1 and the compiler's messages on any error.
+glslangValidator compile it as OpenGL ES 3.0, as the renderer compiles it.  Exit 1 and the
+compiler's messages on any error.
 
     python tools/check_shaders.py [--source thrashrenderer.cpp] [--validator path/to/glslangValidator]
 """
@@ -67,20 +67,16 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         for name, body in shaders.items():
             stage = "vert" if name in VERTEX else "frag"
-            variants = [("", "")]
-            if name == "g_fragmentShader":
-                variants.append((" (NFS_DEPTH16)", "#define NFS_DEPTH16 1\n"))
-            for label, defines in variants:
-                path = os.path.join(folder, name + "." + stage)
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(PREAMBLE + defines + body)
-                run = subprocess.run([args.validator, path], capture_output=True, text=True)
-                verdict = "ok" if run.returncode == 0 else "FAILED"
-                print("%-22s %s%s" % (name, verdict, label))
-                if run.returncode != 0:
-                    failed = True
-                    print(run.stdout.strip())
-                    print(run.stderr.strip())
+            path = os.path.join(folder, name + "." + stage)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(PREAMBLE + body)
+            run = subprocess.run([args.validator, path], capture_output=True, text=True)
+            verdict = "ok" if run.returncode == 0 else "FAILED"
+            print("%-22s %s" % (name, verdict))
+            if run.returncode != 0:
+                failed = True
+                print(run.stdout.strip())
+                print(run.stderr.strip())
     if not shaders:
         print("no shaders found")
         return 1

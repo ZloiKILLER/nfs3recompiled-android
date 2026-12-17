@@ -50,7 +50,6 @@ final class DebugOptions
      * a handful of lines a session, and they are what makes a report readable. */
     static final Option[] TRACES = {
         new Option("trace_ticks", false, "The game's clock against real time [TICKS]", "NFS_TICK_TRACE", "1"),
-        new Option("finish_inline", false, "Vertices finished on the game's thread, not a thread of their own", "NFS_FINISH_INLINE", "1"),
         new Option("trace_input", false, "What player one's car is driven with [INPUT]", "NFS_INPUT_TRACE", "1"),
         new Option("trace_pointer", false, "The game's cursor and the touch pointer", "NFS_POINTER_TRACE", "1"),
         /* Samples which of the game's functions run, to functions.bin in the
@@ -67,12 +66,6 @@ final class DebugOptions
             "NFS_ARENA_MAP", "1"),
         new Option("replay_fast", false, "The game's time 8 times as fast, no frame cap (for checking replays)",
             "NFS_TIME_SCALE", "8", "NFS_FPS_CAP", "0"),
-        // The port's lights and effects in a replay whatever the settings, to see them and time them.
-        /* The test bench for the sound's rate check (native_sound.cpp): the
-         * device made out to say its rate and play at 44100, as some phones'
-         * drivers do -- every sound low until the check finds it out. */
-        new Option("audio_fault", false, "Sound device that plays at 44100 Hz while saying otherwise (tests the rate check) [SND]",
-            "NFS_AUDIO_FAULT_RATE", "44100"),
         new Option("net_trace", false, "EA's comm library, for network races [COMM]", "NFS_NET_TRACE", "1"),
         /* Every call the game makes through a pointer (its tables, callbacks,
          * imports) by name, File::read's byte counts, and SDL's "opening file
@@ -88,12 +81,13 @@ final class DebugOptions
      * rest.  The car-specs native against the generated code and the natives' checks; the empty
      * Performance page and the cars' memory, both settled; the picture's and the renderer's own,
      * which only turned the port's proven changes off; the depth in 16-bit steps, the renderer's
-     * own choice now. */
+     * own choice now; the vertices finished on the game's thread, and the bench for the sound's rate
+     * check, both settled. */
     static final String[] RETIRED = {
         "debug_natives", "debug_native_check", "debug_perf_trace", "debug_trace_cars",
         "debug_mirror_full", "debug_car_detail_full", "debug_textures32", "debug_widescreen",
         "debug_track_neighbours", "debug_texcoord_rebase", "debug_gl_thread", "debug_perf_hint",
-        "debug_depth16",
+        "debug_depth16", "debug_finish_inline", "debug_audio_fault",
     };
 
     /** Debug mode as the player left it, or as this launch asks. */

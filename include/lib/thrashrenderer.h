@@ -41,7 +41,6 @@ struct DrawCounters
     unsigned merged = 0;      // batches joined to the one before, the same state
     unsigned cut = 0;         // clamped far out, cut along the texture's edges
     unsigned frames = 0;
-    unsigned depth16Frames = 0;  // drawn with the depth in the Voodoo's 16-bit steps
 };
 
 /* 32 bytes: position and Glide's depth, the colour, s/w, t/w and 1/w, and the
@@ -199,7 +198,7 @@ private:
     };
 
     void initGl();
-    void compileShaders(int depthBits, const char* renderer);
+    void compileShaders();
     void clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clipMinY,
                     nfs::u32 clipMaxX, nfs::u32 clipMaxY);
     void flush();
@@ -224,10 +223,9 @@ private:
     struct
     {
         int position, color, texCoord, combine;
-        int transform, fogColor, alphaRef, chromaKey, chromaKeyColor, gamma, wrap, levels, texture,
+        int transform, depthBias, fogColor, alphaRef, chromaKey, chromaKeyColor, gamma, wrap, levels, texture,
             format;
     } m_locations;
-    bool                    m_depth16;
     // GL thread: the frame began by clearing all of the depth, so it need not be kept past the frame.
     bool                    m_depthClearedWhole = false;
 

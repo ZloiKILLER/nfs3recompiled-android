@@ -99,14 +99,12 @@ struct Sound
      * the last serve put frames on it (-1 for nothing to go by), the frames the
      * device took since the window began and when that was; the last window's
      * share of its rate it played (0 for none yet); the correction the stream
-     * runs at for it, and the fault the test bench makes the device out to
-     * have (NFS_AUDIO_FAULT_RATE), 1 on a phone. */
+     * runs at for it. */
     long long heldAfter = -1;
     Uint64 windowStart = 0;
     nfs::u32 windowFrames = 0;
     double lastShare = 0.0;
     double correction = 1.0;
-    double fault = 1.0;
     bool rateLogged = false;
 
     /* The probe (startAudioProbe): the device opened as the port starts, before
@@ -166,19 +164,6 @@ int saidRate(const Sound& s)
     SDL_AudioSpec opened{};
     int frames = 0;
     return SDL_GetAudioDeviceFormat(s.device, &opened, &frames) ? opened.freq : 0;
-}
-
-/* The test bench (debug only, NFS_AUDIO_FAULT_RATE): a device that says it runs
- * at its rate and plays at this one, as some phones' drivers do.  Its share of
- * the said rate, 1 on a phone. */
-double benchFault(int said)
-{
-    const char* faultRate = SDL_getenv("NFS_AUDIO_FAULT_RATE");
-    const int fault = faultRate ? SDL_atoi(faultRate) : 0;
-    if (fault < 8000 || fault > 192000 || said <= 0)
-        return 1.0;
-    SDL_Log("[SND] test bench: the device plays at %d Hz of its %d", fault, said);
-    return double(fault) / double(said);
 }
 
 /* On SDL's audio thread, each of the device's buffers as it is taken: when, and
@@ -258,8 +243,7 @@ void finishProbe(Sound& s)
     SDL_SetAudioPostmixCallback(s.device, nullptr, nullptr);
     const int count = s.probeCount.load(std::memory_order_acquire);
     const int said = saidRate(s);
-    s.fault = benchFault(said);
-    const double perSecond = probeRate(s, count) * s.fault;  // the bench's device takes its frames that much slower
+    const double perSecond = probeRate(s, count);
     const Uint64 waited = SDL_GetTicksNS() - s.probeStart;
     if (perSecond <= 0.0 || said <= 0)
     {
@@ -293,8 +277,6 @@ bool openDevice(Sound& s, const SDL_AudioSpec& game)
             SDL_Log("[SND] no output: %s", SDL_GetError());
             return false;
         }
-        if (s.fault == 1.0)
-            s.fault = benchFault(saidRate(s));
     }
     SDL_PauseAudioDevice(s.device);
     SDL_AudioSpec output = outputSpec();
@@ -316,7 +298,7 @@ bool openDevice(Sound& s, const SDL_AudioSpec& game)
         SDL_Log("[SND] native: the game's %d Hz %d-bit %s to %d Hz, %d frames a buffer", game.freq,
                 int(SDL_AUDIO_BITSIZE(game.format)), game.channels == 2 ? "stereo" : "mono", opened.freq,
                 frames);
-    SDL_SetAudioStreamFrequencyRatio(s.stream, float(s.fault * s.correction));
+    SDL_SetAudioStreamFrequencyRatio(s.stream, float(s.correction));
     return true;
 }
 
@@ -355,7 +337,7 @@ void rateCheck(Sound& s, nfs::u32 queued, int missingBytes, bool stalled, Uint64
     s.windowFrames = 0;
     const bool agreed = s.lastShare > 0.0 && SDL_fabs(share / s.lastShare - 1.0) < 0.01;
     s.lastShare = share;
-    if (!s.rateLogged || s.fault != 1.0)  // the test bench logs every window
+    if (!s.rateLogged)
     {
         s.rateLogged = true;
         SDL_Log("[SND] the device plays %.4f of its rate (%.0f of the game's %u frames a second)", share,
@@ -368,7 +350,7 @@ void rateCheck(Sound& s, nfs::u32 queued, int missingBytes, bool stalled, Uint64
         return;
     s.correction = correction;
     s.lastShare = 0.0;
-    SDL_SetAudioStreamFrequencyRatio(s.stream, float(s.fault * s.correction));
+    SDL_SetAudioStreamFrequencyRatio(s.stream, float(s.correction));
     SDL_Log("[SND] the device plays %.4f of its rate: the stream fed %.4f as fast from now", share,
             s.correction);
 }
@@ -620,7 +602,7 @@ SDL_AudioDeviceID movieSoundDevice(SDL_AudioSpec& output, float& ratio)
     Sound& s = sound();
     std::lock_guard<std::mutex> guard(s.lock);
     output = outputSpec();
-    ratio = float(s.fault * s.correction);
+    ratio = float(s.correction);
     return s.device;
 }
 

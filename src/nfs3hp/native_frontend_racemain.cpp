@@ -552,10 +552,15 @@ void frontend::racemain::runRaceLoop(App* app)
     arena.setDword(kNextKeysFrame, firstFrame);
     frontend::eadisplay::bitmapDrawToScreen(app);
 
+    /* port: a pass that ran no half frame and drew nothing sleeps a millisecond before the next,
+     * where the PC's loop went straight round.  Going round asked the clock some 9000 times a
+     * second between ticks and kept the phone's biggest core from its rest; a millisecond is a
+     * sixteenth of a tick, less than a slow PC's pass took. */
+    bool idle = false;
     for (;;)
     {
         app->unlockContext();
-        SDL_Delay(0);
+        SDL_Delay(idle ? 1 : 0);
         app->lockContext();
         safepoint(app);
         if (arena.dword(kLeaving) != 0)
@@ -584,6 +589,7 @@ void frontend::racemain::runRaceLoop(App* app)
             arena.setDword(kNextKeysFrame, arena.dword(kNextKeysFrame) + 1);
         }
 
+        const u32 halfFrameBefore = arena.dword(kHalfFrame);
         if (arena.dword(kPaused) != 0 || arena.dword(kPanelPausedSeen) != 0 || arena.dword(kLeaving) != 0)
         {
             port::frames::forget();
@@ -592,6 +598,7 @@ void frontend::racemain::runRaceLoop(App* app)
         else
             runFrames(app, arena);
 
+        idle = arena.dword(kSkipDraw) != 0 && arena.dword(kHalfFrame) == halfFrameBefore;
         if (arena.dword(kSkipDraw) == 0)
         {
             const port::frames::Between between(app, arena.dword(kPaused) != 0);

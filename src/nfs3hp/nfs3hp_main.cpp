@@ -1712,17 +1712,15 @@ void traceTicks(nfs::App* app)
             frames ? drawn.cut / unsigned(frames) : 0u);
     /* The GPU's side of the same second: its work is the busy share of its
      * clock, so M cycles a frame compares seconds the governor ran at
-     * different clocks; the cap is the highest clock it may take just now.
-     * depth16 counts the frames drawn with the Voodoo's 16-bit depth steps. */
+     * different clocks; the cap is the highest clock it may take just now. */
     if (s_ticks.gpuLooks && frames)
     {
         const int cap = readKernelNumber("/sys/kernel/gpu/gpu_max_clock");
-        SDL_Log("[GPU] %.0f%% at %.0f MHz, cap %d MHz, %.2f Mcycles a frame; depth16 %u of %u frames; "
+        SDL_Log("[GPU] %.0f%% at %.0f MHz, cap %d MHz, %.2f Mcycles a frame; "
                 "night %u, split %u",
                 s_ticks.gpuLoad / s_ticks.gpuLooks, s_ticks.gpuClock / s_ticks.gpuLooks,
                 cap >= 10000 ? cap / 1000 : cap,
                 s_ticks.gpuBusy / s_ticks.gpuLooks / (double(frames) * 1000.0 / double(span)),
-                drawn.depth16Frames, drawn.frames,
                 unsigned(gameSettings(app).night), unsigned(gameSettings(app).playMode));
     }
     /* And the x87's special cases this second, all threads together: compares

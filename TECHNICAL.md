@@ -463,11 +463,17 @@ The headlights' light pool, a car's shadow and the glow of its lights in the
 rain are laid on the road with a less-or-equal depth test. The Voodoo kept 16
 bits of depth, and a decal came out equal to the road under it; the finer depth
 a phone's GPU keeps differs in the last bits from pixel to pixel, and the decals
-flickered against the road and each other. The fragment shader rounds depth to
-the Voodoo's 16-bit steps, but only where the driver gave a depth buffer of more
-than the 16 bits asked for (Mali gives 24); a real 16-bit buffer already holds
-those steps. Never on an Adreno 5xx: there the shader's depth write broke the
-depth test, and the wheels showed through the body.
+flickered against the road and each other. The projected headlights' pool is
+the road's own triangles drawn again with the light added, but cut and clipped
+differently, so its depth differs from the road's in the last bits. The depth
+buffer has 24 bits (a Mali gives 24 even when asked for 16), and every added
+pass (blended with the destination kept whole) is drawn one Voodoo depth step,
+1/65536 of the range, nearer: the vertex shader moves it, which is the
+allowance the Voodoo's 16 bits gave. Earlier builds rounded depth to 16-bit
+steps in the fragment shader instead; a shader that writes depth costs a tiled
+GPU (Mali, Adreno, PowerVR) its early depth test, so every hidden pixel was
+shaded, and on an Adreno 5xx it broke the depth test outright (the wheels
+showed through the body).
 
 ### Rear-view mirror
 
@@ -841,7 +847,7 @@ from the phone; the rest keep their defaults.
 
 | Variable | Default | Description |
 |---|---|---|
-| `NFS_FPS_CAP` | `64` | The frame rate mode: `64` Normal, a frame for each of the race's 64 ticks a second, kept by the clock; `0` Unlimited, a frame for every refresh of the display, the race drawn between its ticks (`port_frames`). |
+| `NFS_FPS_CAP` | `64` | The frame rate mode: `64` Normal, a frame for each of the race's 64 ticks a second, kept by the clock; `0` Unlimited, a frame for every refresh of the display, the race drawn between its ticks (`port_frames`). Between ticks a pass of the race loop that ran nothing and drew nothing sleeps a millisecond, where the PC's loop went straight round asking the clock; spinning kept the phone's biggest core busy and warm. |
 | `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST` | `1.0`, `0`, `1.0` | Applied to the finished frame in the final blit, so menus and movies are covered as well as a race. Where they start; Advanced Graphics moves them from there. |
 | `NFS_ORIENTATION` | unset | `auto` allows both landscape directions as the rotation lock allows; anything else pins one. Must be set before `SDL_Init`. |
 | `NFS_LOG` | on | `0` (debug mode off, the launcher's Advanced screen) writes nothing to the log: log priority critical, and SDL's direct Android logging held back (`android/app/jni/sdl_quiet.h`). With debug mode off the launcher sets none of the diagnostic variables. |

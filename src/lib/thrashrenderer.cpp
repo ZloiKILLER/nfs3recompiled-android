@@ -26,7 +26,11 @@ namespace nfs
 static const char g_preamble[] = NFS_GLSL_PREAMBLE;
 
 /* The vertex shader: the fog factor is the corner's own, worked out as the triangle was put down
- * (fogByte below). */
+ * (fogByte below).  u_depthBias pulls a batch's depth toward the view by Voodoo steps (one is 1.0
+ * of g_position.z, 65536 to the whole range): an added pass -- the projected headlights' pool, a
+ * light's glow -- lies on what it lights, cut into other triangles than the road, and in a
+ * 24-bit buffer the two differ in the last bits; the Voodoo's 16 bits held them equal.  One step
+ * is that same allowance, given in the vertex shader so the GPU keeps its early depth test. */
 static const char g_vertexShader[] = ""
 "in vec3 g_position;"
 "in vec4 g_color;"
@@ -37,13 +41,14 @@ static const char g_vertexShader[] = ""
 "out float v_fog;"
 "flat out vec4 v_combine;"
 "uniform mat4 u_transform;"
+"uniform float u_depthBias;"
 "void main()"
 "{"
 "    v_texCoord = g_texCoord;"
 "    v_combine = g_combine;"
 "    v_color = g_color;"
 "    v_fog = g_combine.q > 0.5 ? g_combine.p / 255.0 : 0.0;"
-"    gl_Position = u_transform * vec4(g_position, 1.0);"
+"    gl_Position = u_transform * vec4(g_position.xy, max(g_position.z - u_depthBias, 0.0), 1.0);"
 "}";
 
 /* The texture through the GPU's own sampler: bilinear, the nearest mipmap
@@ -126,14 +131,12 @@ static const char g_fragmentShader[] =
 "    if (u_gamma != 1.0)"
 "        color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(1.0 / max(u_gamma, 0.001)));"
 "    o_color = color;"
-/* The Voodoo's 16-bit depth steps where the buffer has finer ones
- * (needsDepthSteps). */
-"\n#ifdef NFS_DEPTH16\n"
-"    gl_FragDepth = (floor(gl_FragCoord.z * 65536.0) + 0.5) / 65536.0;"
-"\n#endif\n"
 "}";
 
 static const nfs::u32 s_maxVertices = ThrashRenderer::s_maxVertices;
+
+// One Voodoo depth step, in g_position.z (u_depthBias).
+static constexpr float kAddedPassBias = 1.0f;
 
 DrawCounters ThrashRenderer::s_counters;
 ThrashRenderer::Watcher* ThrashRenderer::s_watcher = nullptr;
@@ -143,26 +146,6 @@ DrawCounters ThrashRenderer::takeCounters()
     const DrawCounters counters = s_counters;
     s_counters = DrawCounters();
     return counters;
-}
-
-/* Whether the shader writes depth in the Voodoo's 16-bit steps: for a depth
- * buffer finer than 16 bits, but not on an Adreno 5xx, whose finer depth is
- * what the game's polygons need (the headlights' mosaic was a depth fight). */
-static bool needsDepthSteps(int depthBits, const char* renderer)
-{
-    if (renderer)
-    {
-        const char* adreno = SDL_strstr(renderer, "Adreno");
-        if (adreno)
-        {
-            const char* model = adreno;
-            while (*model && (*model < '0' || *model > '9'))
-                ++model;
-            if (model[0] == '5' && model[1] >= '0' && model[1] <= '9' && model[2] >= '0' && model[2] <= '9')
-                return false;
-        }
-    }
-    return depthBits > 16;
 }
 
 static std::mutex s_poolMutex;
@@ -242,7 +225,6 @@ ThrashRenderer::ThrashRenderer(Renderer* renderer)
     ,   m_program(0)
     ,   m_samplers{0, 0, 0, 0}
     ,   m_locations{}
-    ,   m_depth16(false)
     ,   m_vertices(takeVertices())
     ,   m_vertexCount(0)
     ,   m_nextTexture(0)
@@ -320,8 +302,10 @@ void ThrashRenderer::initGl()
         glSamplerParameteri(m_samplers[i], GL_TEXTURE_WRAP_T, (i & 2) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
     }
 
-    /* 24 bits of depth, as the phones have drawn with (the Voodoo's 16-bit steps in the shader,
-     * needsDepthSteps). */
+    /* 24 bits of depth, which a Mali gives even for 16 asked.  The Voodoo's coarser 16 bits held
+     * the added passes equal to the road under them; here the vertex shader gives them that
+     * allowance (u_depthBias).  No depth written by the fragment shader: that costs a tiled GPU
+     * its early depth test, every hidden pixel shaded, and broke the test on an Adreno 5xx. */
     glGenRenderbuffers(1, &m_depthBuffer);
     glBindRenderbuffer(GL_RENDERBUFFER, m_depthBuffer);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, GLsizei(m_renderer->m_width),
@@ -336,14 +320,16 @@ void ThrashRenderer::initGl()
     glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                                           GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depthBits);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    compileShaders(depthBits, (const char*)glGetString(GL_RENDERER));
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] depth buffer of %d bits (%s)", depthBits,
+                (const char*)glGetString(GL_RENDERER));
+    compileShaders();
 }
 
-static GLuint compileShader(GLenum type, const std::string& defines, const char* body)
+static GLuint compileShader(GLenum type, const char* body)
 {
-    const GLchar* sources[3] = { g_preamble, defines.c_str(), body };
+    const GLchar* sources[2] = { g_preamble, body };
     const GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 3, sources, nullptr);
+    glShaderSource(shader, 2, sources, nullptr);
     glCompileShader(shader);
     GLint status = 0;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
@@ -357,16 +343,10 @@ static GLuint compileShader(GLenum type, const std::string& defines, const char*
     return shader;
 }
 
-void ThrashRenderer::compileShaders(int depthBits, const char* renderer)
+void ThrashRenderer::compileShaders()
 {
-    m_depth16 = needsDepthSteps(depthBits, renderer);
-    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] depth in %s (%d bits, %s)",
-                m_depth16 ? "the Voodoo's 16-bit steps" : "the GPU's own precision", depthBits,
-                renderer ? renderer : "?");
-
-    const GLuint vertex = compileShader(GL_VERTEX_SHADER, "", g_vertexShader);
-    const GLuint fragment = compileShader(GL_FRAGMENT_SHADER, m_depth16 ? "#define NFS_DEPTH16 1\n" : "",
-                                          g_fragmentShader);
+    const GLuint vertex = compileShader(GL_VERTEX_SHADER, g_vertexShader);
+    const GLuint fragment = compileShader(GL_FRAGMENT_SHADER, g_fragmentShader);
     m_program = glCreateProgram();
     glAttachShader(m_program, vertex);
     glAttachShader(m_program, fragment);
@@ -388,6 +368,7 @@ void ThrashRenderer::compileShaders(int depthBits, const char* renderer)
     m_locations.texCoord = glGetAttribLocation(m_program, "g_texCoord");
     m_locations.combine = glGetAttribLocation(m_program, "g_combine");
     m_locations.transform = glGetUniformLocation(m_program, "u_transform");
+    m_locations.depthBias = glGetUniformLocation(m_program, "u_depthBias");
     m_locations.fogColor = glGetUniformLocation(m_program, "u_fogColor");
     m_locations.alphaRef = glGetUniformLocation(m_program, "u_alphaRef");
     m_locations.chromaKey = glGetUniformLocation(m_program, "u_chromaKey");
@@ -634,17 +615,12 @@ void ThrashRenderer::renderPending()
     draw->height = m_renderer->m_height;
     draw->finishes.swap(m_finishes);
     m_finishes.clear();
-    // NFS_FINISH_INLINE (the debug switch finish_inline): finished here, on the game's thread, as before.
-    static const bool s_inline = [] {
-        const char* value = SDL_getenv("NFS_FINISH_INLINE");
-        return value && *value && *value != '0';
-    }();
-    if (s_watcher || s_inline)
+    // A watcher reads the draw finished: finished here, on the game's thread.
+    if (s_watcher)
     {
         finishDraw(*draw);
         draw->ready = true;
-        if (s_watcher)
-            s_watcher->drawn(*draw);
+        s_watcher->drawn(*draw);
     }
     else
         Finisher::get().post(draw);
@@ -706,6 +682,7 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
     nfs::u32 first = 0;
     const Batch* previous = nullptr;
     bool scissor = false;
+    bool previousBiased = false;
     for (const Batch& batch : draw.batches)
     {
         if (!previous || batch.texture != previous->texture)
@@ -738,6 +715,11 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
             else
                 glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ZERO);
         }
+        // An added pass compared against the depth: one Voodoo step nearer (u_depthBias).
+        const bool biased = !batch.alphaBlend && batch.zTest && !batch.zTestAlways;
+        if (!previous || biased != previousBiased)
+            glUniform1f(m_locations.depthBias, biased ? kAddedPassBias : 0.0f);
+        previousBiased = biased;
         if (!previous || batch.chromaKey != previous->chromaKey)
             glUniform1i(m_locations.chromaKey, batch.chromaKey ? 1 : 0);
         if (!previous || batch.gamma != previous->gamma)
@@ -786,7 +768,6 @@ void ThrashRenderer::swap()
         s_watcher->swapped();
     DrawCounters& counters = s_counters;
     ++counters.frames;
-    counters.depth16Frames += m_depth16;
     m_renderer->paceFrame();
     glthread::post(m_renderer, [this]() {
         glDisable(GL_SCISSOR_TEST);

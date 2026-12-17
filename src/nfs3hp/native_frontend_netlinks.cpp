@@ -245,8 +245,10 @@ nfs::u32 frontend::netlinks::gatherPulse(App* app, u32 self)
     Arena arena(app);
     // The slot looked at and the message, which the log reads (in the code's frame).
     u32 slotNow = 0, message = 0;
-    const u32 info = arena.dword(self + conn::kInfo);
-    if (arena.dword(info) != 0)
+    // The queue's records are NET_'s services: their +4 is their kind (net_ids.h), where nfs3.exe kept the address
+    // of the kind's transport record, whose first dword (its name) is never 0.  None of a kind: nothing to pulse.
+    const u32 info = netid::recordOf(netid::Kind(arena.dword(self + conn::kInfo)));
+    if (info == 0 || arena.dword(info) != 0)
         return 1;
     if (arena.dword(self + conn::kQuiet) == 0 && arena.dword(self + conn::kHandle) != 0)
     {
