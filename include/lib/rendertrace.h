@@ -61,6 +61,24 @@ void draws(std::uint32_t count);
 void upload(std::uint32_t bytes);  // a texture of the game's
 // A draw's triangles: all of them, and those drawn as solid -- opaque, without blending (ThrashRenderer).
 void triangles(std::uint32_t all, std::uint32_t solid);
+/* Why a draw is a draw of its own, not part of the one before: each state it changes (ThrashRenderer's
+ * Batch), or kCutPass for the first draw of a pass. */
+enum Cut : std::uint32_t
+{
+    kCutPass = 1u << 0,
+    kCutPage = 1u << 1,     // another page of textures
+    kCutFormat = 1u << 2,   // another level count or format on the same page id
+    kCutWrap = 1u << 3,
+    kCutDepth = 1u << 4,    // test, test always, or write
+    kCutBlend = 1u << 5,
+    kCutSolid = 1u << 6,
+    kCutCull = 1u << 7,
+    kCutChroma = 1u << 8,
+    kCutScissor = 1u << 9,
+    kCutGamma = 1u << 10,
+};
+constexpr int kCutKinds = 11;
+void cut(std::uint32_t reasons);
 void frameDone();                  // after the swap: the frame counted, the line written now and then
 
 }  // namespace rendertrace

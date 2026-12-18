@@ -363,8 +363,14 @@ void enter(App* app, nfs::u32 section)
 void leave(App* app, nfs::u32 section)
 {
     lockAt(section).unlock();
-    app->unlockContext();
-    app->lockContext();
+    /* The context is let go and taken back only for a thread that waits for it: with none waiting
+     * (contextWanted counts each before it blocks) nobody could take it in between, and the pair cost
+     * two of the host's mutex calls on every leave of the game's memory, sound and file locks. */
+    if (app->contextWanted())
+    {
+        app->unlockContext();
+        app->lockContext();
+    }
     nfs::stopIfAsked();
 }
 

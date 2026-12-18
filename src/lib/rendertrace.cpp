@@ -53,6 +53,7 @@ struct State
     std::uint64_t uploadBytes = 0;
     unsigned disjoint = 0, skipped = 0;
     std::uint64_t triangles = 0, solidTriangles = 0;
+    std::uint64_t cuts[kCutKinds] = {};  // draws cut by each state (cut): one draw may count under several
     // The GPU's clock and load as the kernel tells them, sampled every 100 ms (gpuSample).
     int clockSource = -1;        // index into kClockFiles, -1 none readable
     std::uint64_t lastSample = 0;
@@ -61,18 +62,18 @@ struct State
     double clockMin = 0, clockMax = 0;
 };
 
-/* Where the kernel shows the GPU's clock and load: a Samsung's Mali (kHz, "41%"), an Adreno (Hz, "41 %").
- * Read where the app may: SELinux may hide them. */
+/* Where the kernel shows the GPU's clock and load: a Samsung's Mali, a Qualcomm's Adreno (also under
+ * /sys/kernel/gpu), kgsl's own files.  The clock's unit differs (gpuSample).  Read where the app may:
+ * SELinux may hide them. */
 struct ClockFile
 {
     const char* clock;
-    double toMHz;
     const char* busy;
 };
 constexpr ClockFile kClockFiles[] = {
-    {"/sys/kernel/gpu/gpu_clock", 1e-3, "/sys/kernel/gpu/gpu_busy"},
-    {"/sys/class/kgsl/kgsl-3d0/gpuclk", 1e-6, "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"},
-    {"/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", 1e-6, nullptr},
+    {"/sys/kernel/gpu/gpu_clock", "/sys/kernel/gpu/gpu_busy"},
+    {"/sys/class/kgsl/kgsl-3d0/gpuclk", "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"},
+    {"/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", nullptr},
 };
 
 bool readNumber(const char* path, double& value)
@@ -162,7 +163,9 @@ void gpuSample(std::uint64_t now)
     double clock = 0, busy = 0;
     if (readNumber(file.clock, clock))
     {
-        const double mhz = clock * file.toMHz;
+        /* The unit by the size: a Samsung's Mali gives kHz, a Qualcomm's /sys/kernel/gpu/gpu_clock MHz,
+         * kgsl's files Hz -- and no GPU runs below 10 MHz or past 10 GHz. */
+        const double mhz = clock < 1e4 ? clock : clock < 1e7 ? clock * 1e-3 : clock * 1e-6;
         s.clockSum += mhz;
         s.clockMin = s.samples ? std::min(s.clockMin, mhz) : mhz;
         s.clockMax = s.samples ? std::max(s.clockMax, mhz) : mhz;
@@ -329,6 +332,16 @@ void triangles(std::uint32_t all, std::uint32_t solid)
     state().solidTriangles += solid;
 }
 
+void cut(std::uint32_t reasons)
+{
+    if (!on())
+        return;
+    State& s = state();
+    for (int i = 0; i < kCutKinds; ++i)
+        if (reasons & (1u << i))
+            ++s.cuts[i];
+}
+
 void frameDone()
 {
     if (!on())
@@ -373,17 +386,30 @@ void frameDone()
     SDL_snprintf(solid, sizeof solid, "; solid %.0f%% of %.0f triangles",
                  s.triangles ? 100.0 * double(s.solidTriangles) / double(s.triangles) : 0.0,
                  f ? double(s.triangles) / f : 0.0);
+    // The draws' cuts, the commonest first.
+    static const char* const kCutNames[kCutKinds] = { "pass",  "page", "format", "wrap",    "depth", "blend",
+                                                      "solid", "cull", "chroma", "scissor", "gamma" };
+    char cuts[256] = "; cuts a frame:";
+    {
+        int order[kCutKinds];
+        for (int i = 0; i < kCutKinds; ++i)
+            order[i] = i;
+        std::sort(order, order + kCutKinds, [&s](int a, int b) { return s.cuts[a] > s.cuts[b]; });
+        for (int i = 0; i < kCutKinds && s.cuts[order[i]]; ++i)
+            SDL_snprintf(cuts + std::strlen(cuts), sizeof cuts - std::strlen(cuts), "%s %s %.1f", i ? "," : "",
+                         kCutNames[order[i]], f ? double(s.cuts[order[i]]) / f : 0.0);
+    }
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "[RENDER] %.1f frames a second; a frame: GL thread scene %.2f ms, present %.2f ms, swap wait %.2f ms, "
                 "uploads %.2f ms, 2D frame %.2f ms; %s; %.2f passes, %.2f clears (%.2f whole), %.1f draws, "
-                "%.2f textures (%.1f KB)%s%s%s",
+                "%.2f textures (%.1f KB)%s%s%s%s",
                 double(f) * 1e9 / double(span), perFrame(s.cpu[int(Cpu::Scene)], f),
                 perFrame(s.cpu[int(Cpu::Present)], f), perFrame(s.cpu[int(Cpu::SwapWait)], f),
                 perFrame(s.cpu[int(Cpu::Upload)], f), perFrame(s.cpu[int(Cpu::Frame2D)], f), gpu,
                 f ? double(s.passes) / f : 0.0, f ? double(s.clears) / f : 0.0, f ? double(s.wholeClears) / f : 0.0,
                 f ? double(s.draws) / f : 0.0, f ? double(s.uploads) / f : 0.0,
                 f ? double(s.uploadBytes) / 1024.0 / f : 0.0, s.skipped ? ", some frames untimed" : "", clock,
-                solid);
+                solid, cuts);
     for (Timer& timer : s.timer)
     {
         timer.ns = 0;
@@ -394,6 +420,7 @@ void frameDone()
     s.uploadBytes = 0;
     s.disjoint = s.skipped = 0;
     s.triangles = s.solidTriangles = 0;
+    std::memset(s.cuts, 0, sizeof s.cuts);
     s.clockSum = s.busySum = 0;
     s.samples = s.busySamples = 0;
     s.windowStart = now;

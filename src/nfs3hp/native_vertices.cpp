@@ -11,6 +11,7 @@
 #include "native_vertices.h"
 #include "port_thrash.h"
 #include <SDL3/SDL.h>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -185,7 +186,16 @@ struct CrossProducts
     double one;
 };
 
-inline CrossProducts crossProducts(float p, float q, float r, float s, float t, float u, float v, float w)
+/* crossProducts' rare case, the products near each other or a difference not finite: through fp::. */
+[[gnu::noinline]] CrossProducts crossProductsRounded(float p, float q, float r, float s, float t, float u, float v,
+                                                     float w)
+{
+    const SingleMath M;
+    return {M.mul(M.sub(t, u), M.sub(v, w)), M.mul(M.sub(p, q), M.sub(r, s))};
+}
+
+[[gnu::always_inline]] inline CrossProducts crossProducts(float p, float q, float r, float s, float t, float u,
+                                                          float v, float w)
 {
     const float a = p - q;
     const float b = r - s;
@@ -195,9 +205,8 @@ inline CrossProducts crossProducts(float p, float q, float r, float s, float t, 
     const double two = double(c) * double(d);
     if (std::isfinite(a) && std::isfinite(b) && std::isfinite(c) && std::isfinite(d)
         && std::fabs(two - one) > 0x1p-20 * std::fmax(std::fabs(one), std::fabs(two)))
-        return {two, one};
-    const SingleMath M;
-    return {M.mul(M.sub(t, u), M.sub(v, w)), M.mul(M.sub(p, q), M.sub(r, s))};
+        [[likely]] return {two, one};
+    return crossProductsRounded(p, q, r, s, t, u, v, w);
 }
 
 /* 0x4bbde0, Render_GetTm's buffer taken on by `bytes`, what it was to `slot`: 1, or 0 when the
@@ -525,6 +534,43 @@ inline bool overlapping(const void* a, std::uintptr_t bytes, const void* b, std:
     return bytes != 0 && otherBytes != 0 && from < other + otherBytes && other < from + bytes;
 }
 
+#if defined(__aarch64__)
+/* NFS_EXACT_CHECK (the Advanced screen's check_exact): what the NEON lists work out four at a time worked
+ * out one by one too, a difference logged -- [EXACT] lines; for a check run only. */
+bool exactCheck()
+{
+    static const bool s_on = [] {
+        const char* value = SDL_getenv("NFS_EXACT_CHECK");
+        return value && *value && *value != '0';
+    }();
+    return s_on;
+}
+
+void exactCount(const char* what, bool same)
+{
+    static std::atomic<unsigned> s_checked{0}, s_differ{0};
+    const unsigned checked = s_checked.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!same)
+    {
+        const unsigned differ = s_differ.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((differ & (differ - 1)) == 0)
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[EXACT] %s differs (%u so far)", what, differ);
+    }
+    if (checked % 200000 == 0)
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[EXACT] vertices: %u checked, %u differ", checked,
+                    s_differ.load(std::memory_order_relaxed));
+}
+
+/* inBand of four floats: all ones in each lane that is in it. */
+inline uint32x4_t inBandLanes(float32x4_t values)
+{
+    const uint32x4_t magnitude = vandq_u32(vreinterpretq_u32_f32(values), vdupq_n_u32(0x7fffffff));
+    const uint32x4_t within =
+        vcltq_u32(vsubq_u32(magnitude, vdupq_n_u32(0x21800000)), vdupq_n_u32(0x5e000000 - 0x21800000));
+    return vorrq_u32(within, vceqzq_u32(magnitude));
+}
+#endif
+
 /* Each vector as floats when it and the matrix are inBand (sums of products of two: the x87's bits),
  * the emulated FPU's way otherwise; decided before it is written, so vectors turn in place as floats
  * too.  The matrix is in band or not once for all -- unless the vectors written run over it, when every
@@ -534,6 +580,51 @@ void rotateVectorList(i32 count, const float* in, const float* m, float* out)
     bool matrixInBand = !overlapping(out, count > 0 ? std::uintptr_t(count) * 0xc : 0, m, 36);
     for (int i = 0; i < 9; ++i)
         matrixInBand = matrixInBand && inBand(m[i]);
+#if defined(__aarch64__)
+    /* Four vectors at a time where the four and the matrix are in band: rotateVector's FloatMath, the
+     * same products and sums in the same order, each a float's to nearest (vmulq, vaddq; no fused
+     * multiply-add).  Only where the vectors are turned in place or into a list apart from theirs, so
+     * that reading four before writing four is what one by one does. */
+    if (matrixInBand && count >= 4
+        && (in == out || !overlapping(in, std::uintptr_t(count) * 0xc, out, std::uintptr_t(count) * 0xc)))
+    {
+        const float32x4_t m0 = vdupq_n_f32(m[0]), m1 = vdupq_n_f32(m[1]), m2 = vdupq_n_f32(m[2]),
+                          m3 = vdupq_n_f32(m[3]), m4 = vdupq_n_f32(m[4]), m5 = vdupq_n_f32(m[5]),
+                          m6 = vdupq_n_f32(m[6]), m7 = vdupq_n_f32(m[7]), m8 = vdupq_n_f32(m[8]);
+        for (; count >= 4; count -= 4, in += 12, out += 12)
+        {
+            const float32x4x3_t v = vld3q_f32(in);
+            if (vminvq_u32(vandq_u32(vandq_u32(inBandLanes(v.val[0]), inBandLanes(v.val[1])),
+                                     inBandLanes(v.val[2]))) != 0xffffffffu)
+            {
+                for (int k = 0; k < 4; ++k)  // one by one, as below
+                {
+                    const float v0 = in[3 * k], v1 = in[3 * k + 1], v2 = in[3 * k + 2];
+                    if (inBand(v0) && inBand(v1) && inBand(v2))
+                        rotateVector(FloatMath(), v0, v1, v2, m, out + 3 * k);
+                    else
+                        rotateVector(SingleMath(), v0, v1, v2, m, out + 3 * k);
+                }
+                continue;
+            }
+            float32x4x3_t r;
+            r.val[0] = vaddq_f32(vaddq_f32(vmulq_f32(v.val[0], m0), vmulq_f32(v.val[1], m3)), vmulq_f32(v.val[2], m6));
+            r.val[1] = vaddq_f32(vaddq_f32(vmulq_f32(v.val[0], m1), vmulq_f32(v.val[1], m4)), vmulq_f32(v.val[2], m7));
+            r.val[2] = vaddq_f32(vaddq_f32(vmulq_f32(v.val[0], m2), vmulq_f32(v.val[1], m5)), vmulq_f32(v.val[2], m8));
+            if (exactCheck())
+                for (int k = 0; k < 4; ++k)
+                {
+                    float plain[3];
+                    rotateVector(FloatMath(), v.val[0][k], v.val[1][k], v.val[2][k], m, plain);
+                    exactCount("turn", plain[0] == r.val[0][k] && plain[1] == r.val[1][k] && plain[2] == r.val[2][k]
+                                           && std::signbit(plain[0]) == std::signbit(r.val[0][k])
+                                           && std::signbit(plain[1]) == std::signbit(r.val[1][k])
+                                           && std::signbit(plain[2]) == std::signbit(r.val[2][k]));
+                }
+            vst3q_f32(out, r);
+        }
+    }
+#endif
     for (i32 k = 0; k < count; ++k, in += 3, out += 3)
     {
         const float v0 = in[0], v1 = in[1], v2 = in[2];
@@ -1532,6 +1623,11 @@ inline uint32x4_t chainBandLanes(float32x4_t values, bool zero)
     return zero ? vorrq_u32(within, vceqzq_u32(magnitude)) : within;
 }
 
+void checkClip(App* app, u32 vertex, nfs::u8 code)
+{
+    exactCount("clip code", objectClip(app, vertex) == code);
+}
+
 /* One vertex of objectVertexList by itself: moved, projected and given its clip code. */
 void objectVertexOne(App* app, const ObjectFrame& f, u32 from, u32 to)
 {
@@ -1552,11 +1648,32 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
     auto overlapsOut = [&](const float* from, std::uintptr_t size) {
         return overlapping(&app->getMemory<nfs::u8>(out), std::uintptr_t(0x20) * std::uintptr_t(count), from, size);
     };
-    if (count < 4 || overlaps(in, 0xcull * nfs::u64(count)) || overlapsOut(matrix, 36) || overlapsOut(position, 12))
+    // The clip bounds (0x7d34f8..0x7d350f) are read once for all here, where objectClip reads them after each
+    // vertex: so the vertices written must not reach them either.
+    if (count < 4 || overlaps(in, 0xcull * nfs::u64(count)) || overlapsOut(matrix, 36) || overlapsOut(position, 12)
+        || overlaps(0x7d34f8, 0x18))
     {
         objectVertexList(app, count, in, matrix, position, out);
         return;
     }
+    auto bound = [app](u32 address) { return vdupq_n_s32(nfs::s32(app->getMemory<u32>(address))); };
+    const int32x4_t far = bound(0x7d34f8), zero = vdupq_n_s32(0);
+    // objectClip's "negative or below low" is "below the larger of 0 and low", as signed integers.
+    const int32x4_t yLow = vmaxq_s32(bound(0x7d3504), zero), yHigh = bound(0x7d3500);
+    const int32x4_t xLow = vmaxq_s32(bound(0x7d34fc), zero), xHigh = bound(0x7d350c);
+    // objectClip of four projected vertices from their floats' bits, side by side.
+    auto clipCodes = [&](float32x4_t x, float32x4_t y, float32x4_t inverse) {
+        const int32x4_t xi = vreinterpretq_s32_f32(x), yi = vreinterpretq_s32_f32(y);
+        const int32x4_t wi = vreinterpretq_s32_f32(inverse);
+        const uint32x4_t behind = vorrq_u32(vcltzq_s32(wi), vcgeq_s32(wi, far));
+        auto axis = [](int32x4_t value, int32x4_t low, int32x4_t high, u32 under, u32 over) {
+            const uint32x4_t below = vcltq_s32(value, low);
+            const uint32x4_t past = vbicq_u32(vcgtq_s32(value, high), below);
+            return vorrq_u32(vandq_u32(below, vdupq_n_u32(under)), vandq_u32(past, vdupq_n_u32(over)));
+        };
+        const uint32x4_t code = vorrq_u32(axis(yi, yLow, yHigh, 8, 4), axis(xi, xLow, xHigh, 1, 2));
+        return vbslq_u32(behind, vdupq_n_u32(0x10), code);
+    };
     const ObjectFrame f(app, matrix, position);
     const float* m = f.m;
     const float* t = f.t;
@@ -1604,8 +1721,14 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
         vst1q_f32(&app->getMemory<float>(at + 0x20), vcombine_f32(vget_high_f32(xy01), vget_high_f32(zw01)));
         vst1q_f32(&app->getMemory<float>(at + 0x40), vcombine_f32(vget_low_f32(xy23), vget_low_f32(zw23)));
         vst1q_f32(&app->getMemory<float>(at + 0x60), vcombine_f32(vget_high_f32(xy23), vget_high_f32(zw23)));
+        u32 codes[4];
+        vst1q_u32(codes, clipCodes(sx, sy, inverse));
         for (u32 k = 0; k < 4; ++k)
-            app->getMemory<nfs::u8>(at + 0x20 * k + 0x14) = objectClip(app, at + 0x20 * k);
+        {
+            if (exactCheck())
+                checkClip(app, at + 0x20 * k, nfs::u8(codes[k]));
+            app->getMemory<nfs::u8>(at + 0x20 * k + 0x14) = nfs::u8(codes[k]);
+        }
     }
     if (done < count)
         objectVertexList(app, count - done, in + 0xc * u32(done), matrix, position, out + 0x20 * u32(done));

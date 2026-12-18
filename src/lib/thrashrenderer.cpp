@@ -6,6 +6,9 @@
 #include <lib/glthread.h>
 #include <lib/rendertrace.h>
 #include <algorithm>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -32,6 +35,14 @@ static const char g_preamble[] = NFS_GLSL_PREAMBLE;
  * light's glow -- lies on what it lights, cut into other triangles than the road, and in a
  * 24-bit buffer the two differ in the last bits; the Voodoo's 16 bits held them equal.  One step
  * is that same allowance, given in the vertex shader so the GPU keeps its early depth test. */
+/* The corner's w is the game's own, 1/oow, so that the GPU interpolates the texture's coordinates in
+ * perspective itself and the fragment shader samples them as they come: a coordinate worked out in the
+ * fragment shader is a dependent fetch, which an Adreno 3xx cannot start before the shader runs.  The
+ * picture is what it was: the coordinate the GPU interpolates is s/w over 1/w, the division the
+ * fragment shader did; the depth is interpolated across the screen whatever w is, as GL has it; the
+ * colour and the fog, which the Voodoo stepped across the screen, go out times w and come back times
+ * gl_FragCoord.w, 1/w as the screen steps it, which gives them across the screen again.  A corner
+ * with no sensible 1/w (not positive, or past 1e30 either way) keeps w 1. */
 static const char g_vertexShader[] = ""
 "invariant gl_Position;"
 "in vec3 g_position;"
@@ -39,7 +50,7 @@ static const char g_vertexShader[] = ""
 "in vec3 g_texCoord;"
 "in vec4 g_combine;"
 "in float g_layer;"
-"out vec3 v_texCoord;"
+"out vec2 v_texCoord;"
 "out vec4 v_color;"
 "out float v_fog;"
 "flat out vec4 v_combine;"
@@ -48,12 +59,14 @@ static const char g_vertexShader[] = ""
 "uniform float u_depthBias;"
 "void main()"
 "{"
-"    v_texCoord = vec3(g_texCoord.st / 256.0, g_texCoord.p);"
+"    float q = g_texCoord.p > 1e-30 && g_texCoord.p < 1e30 ? g_texCoord.p : 1.0;"
+"    float w = 1.0 / q;"
+"    v_texCoord = g_texCoord.st / 256.0 / q;"
 "    v_layer = g_layer;"
 "    v_combine = g_combine;"
-"    v_color = g_color;"
-"    v_fog = g_combine.q > 0.5 ? g_combine.p / 255.0 : 0.0;"
-"    gl_Position = u_transform * vec4(g_position.xy, max(g_position.z - u_depthBias, 0.0), 1.0);"
+"    v_color = g_color * w;"
+"    v_fog = (g_combine.q > 0.5 ? g_combine.p / 255.0 : 0.0) * w;"
+"    gl_Position = u_transform * vec4(g_position.xy, max(g_position.z - u_depthBias, 0.0), 1.0) * w;"
 "}";
 
 /* The texture through the GPU's own sampler: bilinear, the nearest mipmap
@@ -67,7 +80,9 @@ static const char g_vertexShader[] = ""
  *
  * With a chroma key the texels of the key colour have to be dropped before
  * filtering, as the Voodoo2 did, or a halo of half-keyed colour rings every
- * cut-out edge; for those draws the four texels are fetched and weighed here.
+ * cut-out edge; for those draws the four texels are fetched and weighed here,
+ * from the mipmap level the GPU would take -- level 0, with nothing worked out,
+ * when the texture has no other (every texture the game makes).
  *
  * One source, compiled in variants (ThrashRenderer::program): each block only
  * where a batch needs it -- the chroma key's (NFS_CHROMA), the alpha test's
@@ -78,7 +93,7 @@ static const char g_vertexShader[] = ""
  * the GPU's early depth test, which on an Adreno 3xx goes for the whole
  * program as soon as it has a discard in it. */
 static const char g_fragmentShader[] =
-"in vec3 v_texCoord;"
+"in vec2 v_texCoord;"
 "in vec4 v_color;"
 "flat in vec4 v_combine;"
 "in float v_fog;"
@@ -121,22 +136,28 @@ static const char g_fragmentShader[] =
 "\n#endif\n"
 "void main()"
 "{"
-"    vec2 uv = v_texCoord.st / v_texCoord.p;"
+"    vec2 uv = v_texCoord;"
+"    vec4 shade = v_color * gl_FragCoord.w;"
 "    vec4 textureColor;"
 "\n#ifdef NFS_CHROMA\n"
 "    {"
 "        float size = float(textureSize(u_texture, 0).x);"
 "        vec2 texelPos = uv * size;"
-"        float rho = max(length(dFdx(texelPos)), length(dFdy(texelPos)));"
-"        float lod = clamp(floor(log2(max(rho, 1e-6)) + 0.5), 0.0, max(u_levels - 1.0, 0.0));"
-"        float scale = exp2(lod);"
+"        float scale = 1.0;"
+"        int level = 0;"
+"        if (u_levels > 1.0)"
+"        {"
+"            float rho = max(length(dFdx(texelPos)), length(dFdy(texelPos)));"
+"            float lod = clamp(floor(log2(max(rho, 1e-6)) + 0.5), 0.0, u_levels - 1.0);"
+"            scale = exp2(lod);"
+"            level = int(lod);"
+"        }"
 "        float tile = max(size / scale, 1.0);"
 "        vec2 pos = texelPos / scale;"
 "        pos = mix(pos, mod(pos, tile), u_wrap);"
 "        pos = mix(clamp(pos, 0.5, max(tile - 0.5, 0.5)), pos, u_wrap);"
 "        vec2 base = floor(pos - 0.5);"
 "        vec2 w = pos - 0.5 - base;"
-"        int level = int(lod);"
 "        vec4 t00 = texel(base, tile, level);"
 "        vec4 t10 = texel(base + vec2(1.0, 0.0), tile, level);"
 "        vec4 t01 = texel(base + vec2(0.0, 1.0), tile, level);"
@@ -152,13 +173,13 @@ static const char g_fragmentShader[] =
 "\n#else\n"
 "    textureColor = texture(u_texture, vec3(uv, v_layer));"
 "\n#endif\n"
-"    vec4 color = vec4(mix(v_color.rgb, v_color.rgb * textureColor.rgb, v_combine.s),"
-"                      mix(v_color.a, v_color.a * textureColor.a, v_combine.t));"
+"    vec4 color = vec4(mix(shade.rgb, shade.rgb * textureColor.rgb, v_combine.s),"
+"                      mix(shade.a, shade.a * textureColor.a, v_combine.t));"
 "\n#ifdef NFS_KILL\n"
 "    if (color.a <= u_alphaRef) discard;"
 "\n#endif\n"
 "\n#ifdef NFS_FOG\n"
-"    color.rgb = mix(color.rgb, u_fogColor, clamp(v_fog, 0.0, 1.0));"
+"    color.rgb = mix(color.rgb, u_fogColor, clamp(v_fog * gl_FragCoord.w, 0.0, 1.0));"
 "\n#endif\n"
 "\n#ifdef NFS_GAMMA\n"
 "    if (u_gamma != 1.0)"
@@ -230,21 +251,24 @@ static void fogW(float (&w)[64])
  * (fogW), the two entries about it mixed -- in eighths of a byte's 255, the table's own steps.  Worked out
  * here, as the triangle is put down, rather than in the vertex shader from the table: a table the game sets
  * (it changes it from one object to the next) then no longer ends a batch. */
-static nfs::u8 fogByte(const std::array<float, 64>& table, float oow)
+static const std::array<float, 64> s_fogW = []() {
+    std::array<float, 64> w{};
+    float v[64];
+    fogW(v);
+    std::copy(v, v + 64, w.begin());
+    return w;
+}();
+
+/* fogByte with w, 1/oow, worked out by the caller (finishDraw, four at a time where it can); w is read
+ * only when oow is above 0. */
+static nfs::u8 fogByteOf(const std::array<float, 64>& table, float oow, float w)
 {
-    static const auto s_w = []() {
-        std::array<float, 64> w{};
-        float v[64];
-        fogW(v);
-        std::copy(v, v + 64, w.begin());
-        return w;
-    }();
+    const std::array<float, 64>& s_w = s_fogW;
     float f;
     if (!(oow > 0.0f))
         f = 0.0f;
     else
     {
-        const float w = 1.0f / oow;
         if (w <= s_w[0])
             f = table[0];
         else if (w >= s_w[63])
@@ -262,6 +286,11 @@ static nfs::u8 fogByte(const std::array<float, 64>& table, float oow)
         }
     }
     return nfs::u8(std::lround(std::clamp(f, 0.0f, 1.0f) * 255.0f));
+}
+
+static nfs::u8 fogByte(const std::array<float, 64>& table, float oow)
+{
+    return fogByteOf(table, oow, oow > 0.0f ? 1.0f / oow : 0.0f);
 }
 
 ThrashRenderer::ThrashRenderer(Renderer* renderer)
@@ -333,6 +362,27 @@ ThrashRenderer::~ThrashRenderer()
     giveVertices(m_vertices);
 }
 
+/* NFS_QCOM_BINNING (the Advanced screen's binning_gpu or binning_direct): how an Adreno splits the frame into
+ * tiles, through GL_QCOM_binning_control -- "gpu" for its GPU-optimised binning, "direct" for no tiles at all.
+ * Only how the GPU goes about the frame, never what it draws; a test bench for slow Adrenos. */
+static void qcomBinningHint()
+{
+    const char* value = SDL_getenv("NFS_QCOM_BINNING");
+    if (!value || !*value)
+        return;
+    const char* extensions = (const char*)glGetString(GL_EXTENSIONS);
+    if (!extensions || !std::strstr(extensions, "GL_QCOM_binning_control"))
+    {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] QCOM binning hint %s: no GL_QCOM_binning_control", value);
+        return;
+    }
+    constexpr GLenum kBinningControlHint = 0x8FB0, kGpuOptimized = 0x8FB2, kDirectToFramebuffer = 0x8FB3;
+    const bool direct = std::strcmp(value, "direct") == 0;
+    glHint(kBinningControlHint, direct ? kDirectToFramebuffer : kGpuOptimized);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] QCOM binning hint %s (GL error 0x%x)",
+                direct ? "direct" : "gpu", glGetError());
+}
+
 void ThrashRenderer::initGl()
 {
     loadGlFunctions();
@@ -375,6 +425,7 @@ void ThrashRenderer::initGl()
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] depth buffer of %d bits (%s)", depthBits,
                 (const char*)glGetString(GL_RENDERER));
+    qcomBinningHint();
     compileShaders();
 
     /* The vertex array, once: the ring's buffer keeps its name when its storage is renewed, so the
@@ -559,10 +610,111 @@ static void rebase(float coord[3], const float oow[3])
         coord[i] = float(double(coord[i]) - shift * double(oow[i]));
 }
 
+/* NFS_EXACT_CHECK (the Advanced screen's check_exact): every fog worked out the quick way (fogDistances,
+ * the one-value tables) worked out the plain way too, and a difference logged -- [EXACT] lines; for a
+ * check run, nothing a player needs. */
+static bool exactCheck()
+{
+    static const bool s_on = [] {
+        const char* value = SDL_getenv("NFS_EXACT_CHECK");
+        return value && *value && *value != '0';
+    }();
+    return s_on;
+}
+
+/* The fog of a corner the plain way: its 1/w, through the port's wide fog change when the view has one --
+ * 1/w of the corner's distance from the eye rather than of its depth, the depth times the length of
+ * (x/z, y/z, 1), x/z and y/z the corner's place on the screen through the view's projection. */
+static nfs::u8 plainFog(const ThrashVertex& v, const std::array<float, 4>* view, const std::array<float, 64>& table)
+{
+    float oow = v.oow;
+    if (view)
+    {
+        const float across = (v.x - (*view)[0]) / (*view)[2];
+        const float down = (v.y - (*view)[1]) / (*view)[3];
+        oow /= std::sqrt(1.0f + across * across + down * down);
+    }
+    return fogByte(table, oow);
+}
+
+static void checkFog(const ThrashVertex& v, const std::array<float, 4>* view, const std::array<float, 64>& table,
+                     nfs::u8 fog)
+{
+    static std::atomic<unsigned> s_checked{0}, s_differ{0};
+    const unsigned checked = s_checked.fetch_add(1, std::memory_order_relaxed) + 1;
+    const nfs::u8 plain = plainFog(v, view, table);
+    if (plain != fog)
+    {
+        const unsigned differ = s_differ.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((differ & (differ - 1)) == 0)
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[EXACT] fog differs (%u so far): %u quick, %u plain, oow %a",
+                        differ, unsigned(fog), unsigned(plain), double(v.oow));
+    }
+    if (checked % 200000 == 0)
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[EXACT] fog: %u corners checked, %u differ", checked,
+                    s_differ.load(std::memory_order_relaxed));
+}
+
+/* A triangle's three corners' 1/w for the fog (plainFog's) and w, 1/that: the same operations in the same
+ * order as plainFog's, each a float's to nearest, the three side by side in NEON on arm64 (its division and
+ * root are IEEE's, as the scalar ones; the fourth lane repeats the third). */
+static void fogDistances(const ThrashVertex* out, const std::array<float, 4>* view, float (&oow)[3], float (&w)[3])
+{
+#if defined(__aarch64__)
+    const float o4[4] = { out[0].oow, out[1].oow, out[2].oow, out[2].oow };
+    float32x4_t o = vld1q_f32(o4);
+    if (view)
+    {
+        const float x4[4] = { out[0].x, out[1].x, out[2].x, out[2].x };
+        const float y4[4] = { out[0].y, out[1].y, out[2].y, out[2].y };
+        const float32x4_t across = vdivq_f32(vsubq_f32(vld1q_f32(x4), vdupq_n_f32((*view)[0])), vdupq_n_f32((*view)[2]));
+        const float32x4_t down = vdivq_f32(vsubq_f32(vld1q_f32(y4), vdupq_n_f32((*view)[1])), vdupq_n_f32((*view)[3]));
+        const float32x4_t length =
+            vaddq_f32(vaddq_f32(vdupq_n_f32(1.0f), vmulq_f32(across, across)), vmulq_f32(down, down));
+        o = vdivq_f32(o, vsqrtq_f32(length));
+    }
+    const float32x4_t inverse = vdivq_f32(vdupq_n_f32(1.0f), o);
+    float o3[4], w3[4];
+    vst1q_f32(o3, o);
+    vst1q_f32(w3, inverse);
+    for (int i = 0; i < 3; ++i)
+    {
+        oow[i] = o3[i];
+        w[i] = w3[i];
+    }
+#else
+    for (int i = 0; i < 3; ++i)
+    {
+        float d = out[i].oow;
+        if (view)
+        {
+            const float across = (out[i].x - (*view)[0]) / (*view)[2];
+            const float down = (out[i].y - (*view)[1]) / (*view)[3];
+            d /= std::sqrt(1.0f + across * across + down * down);
+        }
+        oow[i] = d;
+        w[i] = d > 0.0f ? 1.0f / d : 0.0f;
+    }
+#endif
+}
+
 /* A draw's corners finished, off the game's thread and the GL one: each triangle's far wrapped texture
  * coordinates brought back and its fog from the table it was drawn under (fogByte). */
 static void finishDraw(ThrashDraw& draw)
 {
+    // Each fog table's one value as its byte when all 64 entries are alike, else -1.
+    int constants[64];
+    const std::size_t tables = std::min<std::size_t>(draw.fogTables.size(), 64);
+    for (std::size_t t = 0; t < tables; ++t)
+    {
+        const std::array<float, 64>& table = draw.fogTables[t];
+        bool alike = true;
+        for (int i = 1; i < 64 && alike; ++i)
+            alike = std::memcmp(&table[size_t(i)], &table[0], sizeof(float)) == 0;
+        constants[t] = alike && std::isfinite(table[0])
+                           ? int(std::lround(std::clamp(table[0], 0.0f, 1.0f) * 255.0f)) : -1;
+    }
+    const bool check = exactCheck();
     for (const ThrashRenderer::Finish& f : draw.finishes)
     {
         ThrashVertex* out = draw.vertices + f.first;
@@ -588,19 +740,24 @@ static void finishDraw(ThrashDraw& draw)
         {
             const std::array<float, 4>* view =
                 f.fogView != 0 && f.fogView < draw.fogViews.size() ? &draw.fogViews[f.fogView] : nullptr;
+            const std::array<float, 64>& table = draw.fogTables[f.fogTable];
+            if (f.fogTable >= 64)
+            {
+                for (int i = 0; i < 3; ++i)  // past what constants holds: the plain way
+                    out[i].combine[2] = plainFog(out[i], view, table);
+                continue;
+            }
+            float oow[3], w[3];
+            fogDistances(out, view, oow, w);
+            const int constant = constants[f.fogTable];
             for (int i = 0; i < 3; ++i)
             {
-                float oow = out[i].oow;
-                if (view)
-                {
-                    /* The port's wide fog change: 1/w of the corner's distance from the eye rather than
-                     * of its depth -- the depth times the length of (x/z, y/z, 1), x/z and y/z the
-                     * corner's place on the screen through the view's projection. */
-                    const float across = (out[i].x - (*view)[0]) / (*view)[2];
-                    const float down = (out[i].y - (*view)[1]) / (*view)[3];
-                    oow /= std::sqrt(1.0f + across * across + down * down);
-                }
-                out[i].combine[2] = fogByte(draw.fogTables[f.fogTable], oow);
+                // A table of one value gives it at every w (fogByteOf mixes two equal entries), 0 at none.
+                const nfs::u8 fog = constant >= 0 ? (oow[i] > 0.0f ? nfs::u8(constant) : nfs::u8(0))
+                                                  : fogByteOf(table, oow[i], w[i]);
+                if (check)
+                    checkFog(out[i], view, table, fog);
+                out[i].combine[2] = fog;
             }
         }
     }
@@ -670,6 +827,33 @@ static bool sameState(const ThrashRenderer::Batch& a, const ThrashRenderer::Batc
            && a.chromaKey == b.chromaKey && a.cullMode == b.cullMode && a.clipMinX == b.clipMinX
            && a.clipMinY == b.clipMinY && a.clipMaxX == b.clipMaxX && a.clipMaxY == b.clipMaxY
            && a.gamma == b.gamma && a.solid == b.solid;
+}
+
+// For trace_render: the states in which batch b differs from a, the one before it (rendertrace::Cut).
+static std::uint32_t cutReasons(const ThrashRenderer::Batch& a, const ThrashRenderer::Batch& b)
+{
+    std::uint32_t r = 0;
+    if (a.page != b.page)
+        r |= rendertrace::kCutPage;
+    if (a.levels != b.levels || a.format != b.format)
+        r |= rendertrace::kCutFormat;
+    if (a.wrapS != b.wrapS || a.wrapT != b.wrapT)
+        r |= rendertrace::kCutWrap;
+    if (a.zTest != b.zTest || a.zTestAlways != b.zTestAlways || a.zBuffer != b.zBuffer)
+        r |= rendertrace::kCutDepth;
+    if (a.alphaBlend != b.alphaBlend)
+        r |= rendertrace::kCutBlend;
+    if (a.solid != b.solid)
+        r |= rendertrace::kCutSolid;
+    if (a.cull != b.cull || a.cullMode != b.cullMode)
+        r |= rendertrace::kCutCull;
+    if (a.chromaKey != b.chromaKey)
+        r |= rendertrace::kCutChroma;
+    if (a.clipMinX != b.clipMinX || a.clipMinY != b.clipMinY || a.clipMaxX != b.clipMaxX || a.clipMaxY != b.clipMaxY)
+        r |= rendertrace::kCutScissor;
+    if (a.gamma != b.gamma)
+        r |= rendertrace::kCutGamma;
+    return r;
 }
 
 void ThrashRenderer::flush()
@@ -818,6 +1002,8 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
     bool scissor = false;
     for (const Batch& batch : draw.batches)
     {
+        if (rendertrace::on())
+            rendertrace::cut(previous ? cutReasons(*previous, batch) : rendertrace::kCutPass);
         // The program the batch needs: only the blocks of the fragment shader its triangles use.
         int variant = 0;
         if (batch.chromaKey)

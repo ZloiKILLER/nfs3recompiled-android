@@ -224,7 +224,8 @@ std::atomic<Renderer*>* activeSlot()
  * to the newest left.  The THRASH driver's own renderer was the active one when the game shut Glide
  * for a movie (the attract demo after the menus), and the movie's frames went to it after it was
  * deleted: the GL thread made the freed renderer's context current and crashed (an Adreno 308 tablet,
- * 0.84).  The window's DirectDraw renderer, there from the start, shows them again. */
+ * 0.84).  The newest one left takes the slot, or none: with no renderer left it stays empty until a
+ * frame is shown, and active() answers the newest alive meanwhile. */
 struct LiveRenderers
 {
     std::mutex             lock;
@@ -720,9 +721,18 @@ void Renderer::setKeyboardLine(float fraction)
     SDL_SetAtomicInt(&s_keyboardLine, fraction < 0.f ? -1 : int(std::clamp(fraction, 0.f, 1.f) * 10000.f + 0.5f));
 }
 
+/* The one that showed a frame last, or else the newest alive.  With voodoo2a the THRASH screen is
+ * the only renderer there is: the race's let go left the slot empty, the menus' screen after it
+ * never takes it (its frames are THRASH swaps, not update()), and every frame of the attract demo
+ * after a race or a replay went nowhere -- the menu's last picture stood still for the whole movie
+ * (the Adreno 308 tablet, 0.85). */
 Renderer* Renderer::active()
 {
-    return activeSlot()->load();
+    if (Renderer* const shown = activeSlot()->load())
+        return shown;
+    LiveRenderers& live = liveRenderers();
+    const std::lock_guard<std::mutex> guard(live.lock);
+    return live.all.empty() ? nullptr : live.all.back();
 }
 
 void Renderer::presentMovieFrame(std::vector<nfs::u8> rgba, nfs::u32 w, nfs::u32 h,

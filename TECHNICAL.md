@@ -731,10 +731,21 @@ pictures are checked by eye on a phone.
   lets a tiled GPU drop what they hide; the vertices go through a ring buffer
   written unsynchronised. A frame is one pass: the clear and the draws, then
   the blit to the window, which applies the picture sliders through a
-  256-point curve. The swap interval drops to 0 while the GPU cannot keep to
+  256-point curve. Each corner's w is the game's own 1/oow, so the GPU
+  interpolates the texture coordinates in perspective and the fragment shader
+  samples them as they come (a coordinate worked out in the shader is a
+  dependent fetch, slow on an Adreno 3xx); the colour and the fog still step
+  across the screen as the Voodoo's did, sent out times w and taken back times
+  `gl_FragCoord.w`. The chroma key's four-texel filter takes level 0 straight
+  away when a texture has no other level, which is every texture the game makes. The swap interval drops to 0 while the GPU cannot keep to
   the display's refresh and returns to 1 when it can (`Renderer::followSwapWait`).
   The Android game is linked with ThinLTO, `-ffp-contract=off` kept through the
-  link. What the game sees of the
+  link. On arm64 the Finisher works out a triangle's three fog distances side by
+  side in NEON, and a fog table of one value skips the lookup; the object clip
+  codes (0x4bf4c0) and the vector turn (0x4e03b0) go four at a time; each is the
+  same IEEE operations in the same order, checked against the plain way with
+  `NFS_EXACT_CHECK`. Leaving one of the game's locks hands the context over only
+  when a thread waits for it. What the game sees of the
   driver stays in voodoo2a's data, where the game patches its mode table; its
   records come from voodoo2a's own heap. It draws as voodoo2a did: Glide's
   triangles, its lines as four triangles, trilinear mipmapping's two passes.
@@ -871,7 +882,9 @@ from the phone; the rest keep their defaults.
 | `NFS_NET_TRACE` | off | `1` (extra `net_trace`) writes a network race into the log: EA's comm library events and packet sends (`[COMM]`), up to 400 datagrams per socket instead of 16 (`[NET]`). For finding where two machines stop on the way into a race. |
 | `NFS_REPLAY_TRACE` | off | `1` (debug mode, Traces: `replay_trace`) every car at every physics step to `logs/trace-*.bin` (see Comparing builds by a replay). |
 | `NFS_AUTO_REPLAY` | off | `1` (debug mode, launch extra `auto_replay`) no movies, and from the first menu straight into the replay in `replay.rp3`. |
-| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads and the 2D frame; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`; and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide. |
+| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads and the 2D frame; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`; and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide. The line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
+| `NFS_QCOM_BINNING` | unset | `gpu` (debug mode, Traces: `binning_gpu`) or `direct` (`binning_direct`) sets `GL_QCOM_binning_control` on an Adreno: GPU-optimised tiling, or none. Only how the GPU goes through the frame, never what it draws; a `[GFX]` line says what was set. |
+| `NFS_EXACT_CHECK` | unset | `1` (debug mode, Traces: `check_exact`) works out what the NEON paths do four at a time -- the Finisher's fog, the vector turn (0x4e03b0) and the object clip codes (0x4bf4c0) -- the plain way too and logs `[EXACT]` lines: a count every 200000 and each power-of-two difference. For a check run only. |
 | `NFS_FUNC_LOG` | off | `1` (debug mode, switch `live_counter`) samples which functions run, to `functions.bin` (see Live functions log). |
 | `NFS_AUDIO_RATE` | unset | The output's own sample rate. The game mixes at 22050 Hz and SDL converts to this; a device opened at any other rate is resampled by Android, off its low-latency path. Unset, the device opens at SDL's default. Some phones' drivers say one rate and play another (48000 said, 44100 played), which puts every sound off pitch: the device's frames taken are measured against the clock as the port starts and in a race, and two 4-second windows in a row agreeing on a rate more than 2% off set the stream to it (`native_sound.cpp`, `rateCheck`). |
 | `NFS_TOUCH_STEER_LEFT` etc. | unset | Keys the touch overlay sends for steering and the pedals, so that endpoint can report them as axes. |

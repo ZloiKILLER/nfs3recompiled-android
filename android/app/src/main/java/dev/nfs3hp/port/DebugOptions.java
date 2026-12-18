@@ -54,6 +54,16 @@ final class DebugOptions
          * wait in the swap, the uploads, and the GPU's own times where the driver has timer queries. */
         new Option("trace_render", false, "What a frame costs the GL thread and the GPU [RENDER]",
             "NFS_RENDER_TRACE", "1"),
+        /* How an Adreno tiles the frame (GL_QCOM_binning_control, thrashrenderer.cpp qcomBinningHint):
+         * only the GPU's way through it, never the picture.  Both on: direct. */
+        new Option("binning_gpu", false, "Adreno: GPU-optimised tiling of the frame [GFX]",
+            "NFS_QCOM_BINNING", "gpu"),
+        new Option("binning_direct", false, "Adreno: no tiles, drawn straight to memory [GFX]",
+            "NFS_QCOM_BINNING", "direct"),
+        /* The NEON fog, vertex turn and clip codes (thrashrenderer.cpp finishDraw, native_vertices.cpp)
+         * worked out the plain way as well and compared; a difference is logged. */
+        new Option("check_exact", false, "Check the fast vertex and fog paths against the plain ones [EXACT]",
+            "NFS_EXACT_CHECK", "1"),
         new Option("trace_input", false, "What player one's car is driven with [INPUT]", "NFS_INPUT_TRACE", "1"),
         new Option("trace_pointer", false, "The game's cursor and the touch pointer", "NFS_POINTER_TRACE", "1"),
         /* Samples which of the game's functions run, to functions.bin in the

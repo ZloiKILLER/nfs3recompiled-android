@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The pointers in the game's initialised data, from nfs3.exe's relocations.
 
-  python tools/image_pointers.py [--exe D:/nfs3android/og/nfs3.exe] [--out report.md]
+  python tools/image_pointers.py [--exe D:/nfs3android/nfs-recompiled/APK/gamedata-original-cd/nfs3.exe] [--out report.md]
 
 Every word of nfs3.exe's data (DGROUP, 0x536000..) that the loader relocates holds an address: of code (a
 function the data names -- a handler, a callback; the port keeps these as identifiers) or of data (a table
@@ -35,7 +35,7 @@ def port_image():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--exe', default='D:/nfs3android/og/nfs3.exe')
+    ap.add_argument('--exe', default='D:/nfs3android/nfs-recompiled/APK/gamedata-original-cd/nfs3.exe')
     ap.add_argument('--out', default='image_pointers.md')
     a = ap.parse_args()
     pe = pefile.PE(a.exe)
