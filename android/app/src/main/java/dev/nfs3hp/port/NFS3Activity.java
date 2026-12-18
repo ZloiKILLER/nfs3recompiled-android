@@ -249,6 +249,7 @@ public class NFS3Activity extends SDLActivity
         // Android would end the game's process in the background, and the race with it.
         GameKeepAlive.start(this);
         attachTouchControls();
+        watchKeyboardHeight();
         pushGamepadSlots();
         ((InputManager) getSystemService(Context.INPUT_SERVICE))
             .registerInputDeviceListener(gamepadListener, null);
@@ -455,6 +456,52 @@ public class NFS3Activity extends SDLActivity
         if (gameSurface != null) gameSurface.cancelPointer();
         if(haptics!=null)haptics.pause();
         super.onPause();
+    }
+
+    /* The phone's keyboard's height, in window pixels, to the game, which raises
+     * the chat's message box just over it (renderer.cpp): from the window's
+     * insets on Android 11 and later, from what the window has left to show
+     * before that, both on every change.  The layout's own insets go on to its
+     * views untouched. */
+    private int keyboardHeight=-1;
+
+    private void watchKeyboardHeight()
+    {
+        if (mLayout == null)
+            return;
+        final android.view.View layout=mLayout;
+        layout.setOnApplyWindowInsetsListener((v,insets)->{
+            if(android.os.Build.VERSION.SDK_INT>=30)
+                tellKeyboardHeight(insets.getInsets(android.view.WindowInsets.Type.ime()).bottom);
+            else
+                tellKeyboardHeight(visibleFrameKeyboard(v));
+            return v.onApplyWindowInsets(insets);
+        });
+        if(android.os.Build.VERSION.SDK_INT<30)
+            layout.getViewTreeObserver().addOnGlobalLayoutListener(
+                ()->tellKeyboardHeight(visibleFrameKeyboard(layout)));
+    }
+
+    /* Before Android 11: how much of the window's bottom the keyboard hides. */
+    private static int visibleFrameKeyboard(android.view.View v)
+    {
+        android.graphics.Rect frame=new android.graphics.Rect();
+        v.getWindowVisibleDisplayFrame(frame);
+        int[] at=new int[2];
+        v.getLocationInWindow(at);
+        int hidden=at[1]+v.getHeight()-frame.bottom;
+        // Under a fifth of the window: the navigation bar or nothing, not a keyboard.
+        return hidden>v.getHeight()/5?hidden:0;
+    }
+
+    private void tellKeyboardHeight(int pixels)
+    {
+        pixels=Math.max(0,pixels);
+        if(pixels==keyboardHeight)
+            return;
+        keyboardHeight=pixels;
+        AppLog.i(TAG,"phone keyboard: "+pixels+" pixels tall");
+        nativeKeyboardHeight(pixels);
     }
 
     private void attachTouchControls()
@@ -899,6 +946,7 @@ public class NFS3Activity extends SDLActivity
     private static native void nativeMousePointer(float x, float y, int buttons);
     private static native void nativeToggleKeyboard();
     private static native boolean nativeKeyboardActive();
+    private static native void nativeKeyboardHeight(int pixels);
     private static native void nativeSetGamepadSlots(String first, String second);
     private static native void nativeSetHeadphones(boolean on);
 

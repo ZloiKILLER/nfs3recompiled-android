@@ -473,7 +473,11 @@ allowance the Voodoo's 16 bits gave. Earlier builds rounded depth to 16-bit
 steps in the fragment shader instead; a shader that writes depth costs a tiled
 GPU (Mali, Adreno, PowerVR) its early depth test, so every hidden pixel was
 shaded, and on an Adreno 5xx it broke the depth test outright (the wheels
-showed through the body).
+showed through the body). The tail lights' reflection on a wet road (texture
+record `0x8b486c`) writes no depth at all (`render::RoadLightDepth`, in both
+polygon drawer sets, `collide::quadsByZ` and `vertices::quadListOf`): two cars'
+reflections overlap at the same depth, and with the step each could win the
+test in turn, which made the reflection tremble.
 
 ### Rear-view mirror
 
@@ -716,9 +720,21 @@ pictures are checked by eye on a phone.
 
 - The THRASH driver behind the renderer, voodoo2a, is the port's own
   (`port_thrash.h`, `port_thrash.cpp`): its 34 exports draw straight through
-  `ThrashRenderer` (`src/lib/thrashrenderer.cpp` -- an OpenGL ES texture for
-  each of the game's, the formats as they are, the GPU's filtering), with no
-  Glide, no glide2x.dll and no DirectDraw under it. What the game sees of the
+  `ThrashRenderer` (`src/lib/thrashrenderer.cpp` -- the game's textures as
+  layers of OpenGL ES array textures, a page for each size, level count and
+  format, the formats as they are, the GPU's filtering), with no
+  Glide, no glide2x.dll and no DirectDraw under it. Triangles of one state are
+  one draw whatever their texture on the page, the layer the vertex's own; the
+  fragment shader is compiled in variants with only the blocks a batch needs
+  (chroma key, alpha test, fog, the game's gamma); opaque triangles under the
+  normal blend are drawn with blending off, which gives the same colour and
+  lets a tiled GPU drop what they hide; the vertices go through a ring buffer
+  written unsynchronised. A frame is one pass: the clear and the draws, then
+  the blit to the window, which applies the picture sliders through a
+  256-point curve. The swap interval drops to 0 while the GPU cannot keep to
+  the display's refresh and returns to 1 when it can (`Renderer::followSwapWait`).
+  The Android game is linked with ThinLTO, `-ffp-contract=off` kept through the
+  link. What the game sees of the
   driver stays in voodoo2a's data, where the game patches its mode table; its
   records come from voodoo2a's own heap. It draws as voodoo2a did: Glide's
   triangles, its lines as four triangles, trilinear mipmapping's two passes.
@@ -848,13 +864,14 @@ from the phone; the rest keep their defaults.
 | Variable | Default | Description |
 |---|---|---|
 | `NFS_FPS_CAP` | `64` | The frame rate mode: `64` Normal, a frame for each of the race's 64 ticks a second, kept by the clock; `0` Unlimited, a frame for every refresh of the display, the race drawn between its ticks (`port_frames`). Between ticks a pass of the race loop that ran nothing and drew nothing sleeps a millisecond, where the PC's loop went straight round asking the clock; spinning kept the phone's biggest core busy and warm. |
-| `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST` | `1.0`, `0`, `1.0` | Applied to the finished frame in the final blit, so menus and movies are covered as well as a race. Where they start; Advanced Graphics moves them from there. |
+| `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST` | `1.0`, `0`, `1.0` | Applied to the finished frame in the final blit, so menus and movies are covered as well as a race. Where they start; Advanced Graphics moves them from there. At all three neutral the blit is a plain copy, without the per-pixel `pow`. |
 | `NFS_ORIENTATION` | unset | `auto` allows both landscape directions as the rotation lock allows; anything else pins one. Must be set before `SDL_Init`. |
 | `NFS_LOG` | on | `0` (debug mode off, the launcher's Advanced screen) writes nothing to the log: log priority critical, and SDL's direct Android logging held back (`android/app/jni/sdl_quiet.h`). With debug mode off the launcher sets none of the diagnostic variables. |
 | `NFS_NET_PORT` | `9803` | TCP port of network races, as the Modern Patch has it; the connection screen offers the original's `1030`. |
 | `NFS_NET_TRACE` | off | `1` (extra `net_trace`) writes a network race into the log: EA's comm library events and packet sends (`[COMM]`), up to 400 datagrams per socket instead of 16 (`[NET]`). For finding where two machines stop on the way into a race. |
 | `NFS_REPLAY_TRACE` | off | `1` (debug mode, Traces: `replay_trace`) every car at every physics step to `logs/trace-*.bin` (see Comparing builds by a replay). |
 | `NFS_AUTO_REPLAY` | off | `1` (debug mode, launch extra `auto_replay`) no movies, and from the first menu straight into the replay in `replay.rp3`. |
+| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads and the 2D frame; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`; and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide. |
 | `NFS_FUNC_LOG` | off | `1` (debug mode, switch `live_counter`) samples which functions run, to `functions.bin` (see Live functions log). |
 | `NFS_AUDIO_RATE` | unset | The output's own sample rate. The game mixes at 22050 Hz and SDL converts to this; a device opened at any other rate is resampled by Android, off its low-latency path. Unset, the device opens at SDL's default. Some phones' drivers say one rate and play another (48000 said, 44100 played), which puts every sound off pitch: the device's frames taken are measured against the clock as the port starts and in a race, and two 4-second windows in a row agreeing on a rate more than 2% off set the stream to it (`native_sound.cpp`, `rateCheck`). |
 | `NFS_TOUCH_STEER_LEFT` etc. | unset | Keys the touch overlay sends for steering and the pedals, so that endpoint can report them as axes. |

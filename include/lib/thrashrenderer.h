@@ -3,6 +3,7 @@
 
 #include <lib/app.h>
 #include <array>
+#include <cstddef>
 #include <condition_variable>
 #include <mutex>
 #include <unordered_map>
@@ -43,16 +44,18 @@ struct DrawCounters
     unsigned frames = 0;
 };
 
-/* 32 bytes: position and Glide's depth, the colour, s/w, t/w and 1/w, and the
- * colour and alpha combine factors (0 or 1) and whether it is fogged. */
+/* 36 bytes: position and Glide's depth, the colour, s/w, t/w and 1/w, the
+ * colour and alpha combine factors (0 or 1) and whether it is fogged, and the
+ * layer of its texture's page (finishTriangle). */
 struct ThrashVertex
 {
     float           x, y, z;
     nfs::u32      color;
     float           u, v, oow;
     nfs::u8       combine[4];
+    float           layer;
 };
-static_assert(sizeof(ThrashVertex) == 32, "the attribute offsets in thrashrenderer.cpp assume this layout");
+static_assert(sizeof(ThrashVertex) == 36, "the attribute offsets in thrashrenderer.cpp assume this layout");
 
 struct ThrashDraw;
 
@@ -77,6 +80,7 @@ public:
     void swap();
     void render(nfs::u32 buffer);
     void setZWrite(bool enable);
+    bool zWrite() const { return m_zBuffer; }
     void setZTest(bool enable);
     /* The depth compared ALWAYS rather than LEQUAL while the test is on: it
      * still writes, as the Voodoo did (the rear-view mirror resets its
@@ -139,7 +143,7 @@ public:
     struct Batch
     {
         nfs::u32 end;
-        nfs::u32 texture;     // index into m_glTextures on the GL thread
+        nfs::u32 page;        // the texture's page: index into m_glPages on the GL thread
         nfs::u32 levels;      // its mipmap levels, for the hand-filtered chroma key
         int format;             // 0 RGBA8, 1 565, 2 1555, 3 4444: how the chroma key compares
         bool wrapS, wrapT;
@@ -148,6 +152,11 @@ public:
         nfs::u32 clipMinX, clipMinY, clipMaxX, clipMaxY;
         float gamma;
         int fogTable;
+        // Of its triangles, not of the state: one may be cut by the alpha test; one is fogged (program).
+        bool mayKill = true, fogged = true;
+        /* Opaque, drawn without blending, which gives each pixel the colour blending gave it (finishTriangle):
+         * a state of its own, as it turns blending off. */
+        bool solid = false;
     };
 
     /* A triangle's work left to the finisher's thread (finishDraw): from its first corner, the far wrapped
@@ -188,6 +197,7 @@ private:
     /* A texture of the game's, as the game thread knows it: the index of its
      * GL texture, its size and levels, and the render pass it was last
      * selected in. */
+    static constexpr nfs::u32 kNoPage = 0xffffffffu;
     struct Texture
     {
         nfs::u32 index;
@@ -195,17 +205,56 @@ private:
         nfs::u32 levels;
         nfs::u32 useStamp;
         int format;
+        // Where it lives: its page (kNoPage before its first download) and layer, and whether every texel
+        // of it is opaque.
+        nfs::u32 page = kNoPage;
+        nfs::u32 layer = 0;
+        bool opaque = false;
     };
+
+    /* A page: an array texture of OpenGL's, of textures of one size, level count and format, each a
+     * layer.  Textures on one page draw in one batch, the layer the vertex's own; the game thread keeps
+     * which layers are taken. */
+    struct Page
+    {
+        nfs::u32 width, height, levels;
+        TextureFormat format;
+        nfs::u32 capacity;
+        std::vector<nfs::u32> free;  // layers to hand out, the lowest last
+    };
+    struct Slot
+    {
+        nfs::u32 page, layer;
+    };
+    Slot takeSlot(nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format);
+    void giveSlot(Texture& texture);
+    // A texture's place made ready for its new shape: kept when the page fits it, else another taken.
+    void placeTexture(Texture& texture, nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format);
+
+    /* A compiled variant of the fragment shader (g_fragmentShader), with the uniforms' places and the
+     * values this program was last given. */
+    struct Program
+    {
+        unsigned int id = 0;
+        int transform = -1, depthBias = -1, fogColor = -1, alphaRef = -1, chromaKeyColor = -1, gamma = -1,
+            wrap = -1, levels = -1, format = -1;
+        unsigned serial = 0;  // the draw its per-draw uniforms were set for
+        float depthBiasSet = -1.f, gammaSet = -1.f, levelsSet = -1.f, wrapSSet = -1.f, wrapTSet = -1.f;
+        int formatSet = -1;
+    };
+    static constexpr int kKill = 1, kFog = 2, kGamma = 4, kChroma = 8, kVariants = 16;
+    Program& program(int variant);
 
     void initGl();
     void compileShaders();
+    void bindTarget();
     void clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clipMinY,
                     nfs::u32 clipMaxX, nfs::u32 clipMaxY);
     void flush();
     void renderPending();
     void drawPending(const ThrashDraw& draw);
-    void upload(nfs::u32 index, nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format,
-                std::vector<nfs::u8>& texels);
+    void upload(Slot slot, nfs::u32 capacity, nfs::u32 width, nfs::u32 height, nfs::u32 levels,
+                TextureFormat format, std::vector<nfs::u8>& texels);
 
     static DrawCounters s_counters;
     static Watcher* s_watcher;
@@ -217,15 +266,19 @@ private:
     unsigned int            m_framebuffer;
     unsigned int            m_vertexBuffer;
     unsigned int            m_vertexArray;
-    unsigned int            m_program;
-    unsigned int            m_samplers[4];  // [wrapS + 2 * wrapT]
-    std::vector<unsigned int> m_glTextures;
-    struct
-    {
-        int position, color, texCoord, combine;
-        int transform, depthBias, fogColor, alphaRef, chromaKey, chromaKeyColor, gamma, wrap, levels, texture,
-            format;
-    } m_locations;
+    /* The vertex buffer as a ring (drawPending): each draw's vertices written after the last's, unsynchronised,
+     * and the buffer's storage given up for a new one when the ring is full -- the GPU may still be reading
+     * the old, and the driver keeps it for that. */
+    std::size_t             m_ringBytes = 0;
+    std::size_t             m_ringAt = 0;
+    unsigned int            m_vertexShader = 0;
+    Program                 m_programs[kVariants];
+    unsigned                m_drawSerial = 0;
+    unsigned int            m_samplers[8];  // [wrapS + 2 * wrapT + 4 for a texture of one level]
+    // What the target has attached (bindTarget): the picture's texture, and its size then.
+    unsigned int            m_attachedTexture = 0;
+    nfs::u32                m_attachedWidth = 0, m_attachedHeight = 0;
+    std::vector<unsigned int> m_glPages;  // by page; 0 until its first upload
     // GL thread: the frame began by clearing all of the depth, so it need not be kept past the frame.
     bool                    m_depthClearedWhole = false;
 
@@ -238,6 +291,18 @@ private:
     nfs::u32              m_texture;
     nfs::u32              m_textureLevels;
     int                     m_textureFormat;
+    // The current texture's page and layer, and whether it is opaque.
+    nfs::u32              m_texturePage = kNoPage;
+    nfs::u32              m_textureLayer = 0;
+    bool                    m_textureOpaque = false;
+    std::vector<Page>       m_pages;
+    // Layers given up while triangles that may use them are pending: free at the next renderPending.
+    std::vector<Slot>       m_heldSlots;
+    // Of the triangles since the last flush: one may be cut by the alpha test; one is fogged.
+    bool                    m_pendingKill = false;
+    bool                    m_pendingFog = false;
+    // Whether the triangles since the last flush are solid (Batch::solid).
+    bool                    m_solid = false;
     nfs::u32              m_renderStamp;
     std::vector<std::array<float, 64>> m_fogTables;
     std::vector<Finish>     m_finishes;

@@ -113,6 +113,21 @@ target_include_directories(nfs_core PRIVATE
     ${NFS_ROOT_DIR}/include)
 target_link_libraries(nfs_core PRIVATE ${SDL3_MAIN_TARGET} ${SDL3_LIB_TARGET} ${NFS_GL_LIBS})
 target_compile_options(nfs_core PRIVATE ${NFS_STRICT_FLAGS})
+
+# ThinLTO on Android: the game and its core library optimised across their files at the link -- inlining
+# and dead code across translation units, where the profile is flat and no one function is hot.  The
+# floating-point results stay the compiler's own: -ffp-contract=off leaves no multiply-add to fuse in the
+# bitcode, and the link's code generator is told the same.
+option(NFS_THINLTO "Link the Android game with ThinLTO" ON)
+if(ANDROID AND NFS_THINLTO)
+    set(NFS_LTO_COMPILE "-flto=thin")
+    set(NFS_LTO_LINK "-flto=thin" "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache"
+        "-Wl,-mllvm,-fp-contract=off")
+    target_compile_options(nfs_core PRIVATE ${NFS_LTO_COMPILE})
+else()
+    set(NFS_LTO_COMPILE "")
+    set(NFS_LTO_LINK "")
+endif()
 if(NFS_TRACE_MSG)
     target_compile_definitions(nfs_core PRIVATE NFS_TRACE_MSG)
 endif()
@@ -167,6 +182,8 @@ function(add_game_exe name)
         # of them might have been replaced by another library's.  Nothing is
         # ever interposed on it; SDL_main is still exported for SDL to find.
         target_link_options(${name} PRIVATE "-Wl,-Bsymbolic-functions")
+        target_compile_options(${name} PRIVATE ${NFS_LTO_COMPILE})
+        target_link_options(${name} PRIVATE ${NFS_LTO_LINK})
     else()
         add_executable(${name} ${GAME_SOURCES} ${DISASM_SOURCES} ${DISASM_HEADERS})
     endif()

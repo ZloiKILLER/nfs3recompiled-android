@@ -6,8 +6,12 @@
 #include <lib/glcompat.h>
 #include <lib/glfuncs.h>
 #include <lib/glthread.h>
+#include <lib/rendertrace.h>
 #include <array>
+#include <cmath>
+#include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <vector>
 #ifdef __ANDROID__
 #include <dlfcn.h>
@@ -48,18 +52,24 @@ inline void tick(const char*) {}
 namespace nfs
 {
 
-/* Fraction of the picture's own height, not the window's: the game's dialog
- * sits at a fixed place in the 640x480 frame, so a fraction of the frame
- * behaves the same whatever the screen's shape.  Nineteen percent clears the
- * keyboard with the dialog's Ok and Cancel still on screen -- fifteen cleared
- * the field alone and cut the buttons off at the keyboard's edge.  The strip it
- * frees at the bottom is itself under the keyboard, so raising the picture
- * exposes nothing. */
+/* Fraction of the picture's own height, for a keyboard with no line to stop
+ * under (setKeyboardLine): the car editor's box, a keyboard raised with the
+ * overlay's button where nothing is typed.  Nineteen percent was fitted by eye
+ * to the name box with its Ok and Cancel, before the keyboard's own height was
+ * known; the strip it frees at the bottom is itself under the keyboard. */
 static const float s_keyboardShiftFraction = 0.19f;
 
 /* Written from the thread SDL raises the event on, read by present() on the
  * SDL thread and by the activity over JNI. */
 static SDL_AtomicInt s_screenKeyboardVisible;
+
+/* The keyboard's height in window pixels (Android's UI thread writes it), and
+ * the line it stops under, in ten-thousandths of the picture's height from its
+ * top, -1 for none (the game's thread writes it).  The line stays this far
+ * clear of the keyboard, a fraction of the picture again. */
+static SDL_AtomicInt s_screenKeyboardHeight;
+static SDL_AtomicInt s_keyboardLine;
+static const float s_keyboardLineMargin = 0.015f;
 
 /* Both edges arrive here, which is why this watches SDL instead of asking
  * Android: SDL raises SHOWN from the task that opens the keyboard, and the
@@ -109,22 +119,56 @@ static const char g_blitVertexShader[] =
  * the point -- the night tracks are lit almost entirely by the car's own
  * headlights.
  *
- * Order matters: gamma first, then contrast around mid grey, then brightness as
- * an offset. */
+ * The three sliders make one curve, the same for red, green and blue: gamma
+ * first, then contrast around mid grey, then brightness as an offset
+ * (adjustmentCurve).  It is worked out on the CPU when a slider moves, 256
+ * points into a texture, and the shader looks a channel up in it -- three
+ * fetches from 512 bytes that stay in the texture cache, where the formula
+ * cost every pixel of the screen three pow.  The lookup is linear between the
+ * points, which a stored level falls exactly on.  At the sliders' neutral
+ * values u_adjust skips it, and the blit is the texel as it is: the same
+ * branch for every pixel, so it costs nothing. */
 static const char g_blitFragmentShader[] =
 "in vec2 v_texCoord;"
 "layout (location=0) out vec4 o_color;"
 "uniform sampler2D u_texture;"
-"uniform float u_gamma;"
-"uniform float u_brightness;"
-"uniform float u_contrast;"
+"uniform sampler2D u_curve;"
+"uniform bool u_adjust;"
+"vec2 point(float level)"
+"{"
+"    return vec2(level * (255.0 / 256.0) + 0.5 / 256.0, 0.5);"
+"}"
 "void main()"
 "{"
 "    vec4 texel = texture(u_texture, v_texCoord);"
-"    vec3 c = pow(max(texel.rgb, vec3(0.0)), vec3(1.0 / max(u_gamma, 0.001)));"
-"    c = (c - vec3(0.5)) * u_contrast + vec3(0.5) + vec3(u_brightness);"
-"    o_color = vec4(clamp(c, vec3(0.0), vec3(1.0)), texel.a);"
+"    if (u_adjust)"
+"    {"
+"        texel.r = texture(u_curve, point(texel.r)).r;"
+"        texel.g = texture(u_curve, point(texel.g)).r;"
+"        texel.b = texture(u_curve, point(texel.b)).r;"
+"    }"
+"    o_color = texel;"
 "}";
+
+/* Whether the picture adjustment changes nothing (no curve): the sliders' own neutral values, and a hair
+ * either side of them, which moves no stored level. */
+static bool neutral(const DisplayAdjustment& adjustment)
+{
+    return std::fabs(adjustment.gamma - 1.0f) < 1e-4f && std::fabs(adjustment.contrast - 1.0f) < 1e-4f
+        && std::fabs(adjustment.brightness) < 1e-4f;
+}
+
+/* The sliders' curve at the 256 stored levels: what the blit's formula gave a level before it was a lookup. */
+static void adjustmentCurve(const DisplayAdjustment& adjustment, float (&curve)[256])
+{
+    const float exponent = 1.0f / std::max(adjustment.gamma, 0.001f);
+    for (int i = 0; i < 256; ++i)
+    {
+        float c = std::pow(float(i) / 255.0f, exponent);
+        c = (c - 0.5f) * adjustment.contrast + 0.5f + adjustment.brightness;
+        curve[i] = std::clamp(c, 0.0f, 1.0f);
+    }
+}
 
 /* The launcher sets them before the game starts, the way it does the frame cap
  * and the orientation, and the game's graphics screens move them from then on
@@ -168,6 +212,32 @@ void setDisplayAdjustment(const DisplayAdjustment& adjustment)
     values.contrast.store(adjustment.contrast, std::memory_order_relaxed);
 }
 
+namespace
+{
+std::atomic<Renderer*>* activeSlot()
+{
+    static std::atomic<Renderer*> slot{nullptr};
+    return &slot;
+}
+
+/* The renderers alive, oldest first: a renderer let go while it is the active one hands that over
+ * to the newest left.  The THRASH driver's own renderer was the active one when the game shut Glide
+ * for a movie (the attract demo after the menus), and the movie's frames went to it after it was
+ * deleted: the GL thread made the freed renderer's context current and crashed (an Adreno 308 tablet,
+ * 0.84).  The window's DirectDraw renderer, there from the start, shows them again. */
+struct LiveRenderers
+{
+    std::mutex             lock;
+    std::vector<Renderer*> all;
+};
+
+LiveRenderers& liveRenderers()
+{
+    static LiveRenderers live;
+    return live;
+}
+}
+
 /* A context is created current on the thread that creates it, and a window's
  * surface can be current on one thread only: the GL thread lets go of its
  * context first. */
@@ -182,9 +252,8 @@ Renderer::Renderer(App* application, Window *window)
     ,   m_window(window)
     ,   m_renderer(createContext(m_window->m_window))
     ,   m_blitProgram(0)
-    ,   m_blitGammaUniform(-1)
-    ,   m_blitBrightnessUniform(-1)
-    ,   m_blitContrastUniform(-1)
+    ,   m_blitAdjustUniform(-1)
+    ,   m_blitCurveTexture(0)
     ,   m_blitVertexArray(0)
     ,   m_blitVertexBuffer(0)
     ,   m_videoMemory(new MemMap(800*600*2*2)) // double buffer 16 bits 800x600
@@ -206,7 +275,13 @@ Renderer::Renderer(App* application, Window *window)
     ,   m_keyboardShift(0)
 {
     SDL_SetAtomicInt(&s_screenKeyboardVisible, 0);
+    SDL_SetAtomicInt(&s_keyboardLine, -1);
     SDL_AddEventWatch(keyboardEventWatch, nullptr);
+    {
+        LiveRenderers& live = liveRenderers();
+        const std::lock_guard<std::mutex> guard(live.lock);
+        live.all.push_back(this);
+    }
     setCurrent();
     loadGlFunctions();
 #if !NFS_GLES
@@ -287,8 +362,21 @@ void Renderer::initBlit()
     m_blitProgram = glCreateProgram();
     glAttachShader(m_blitProgram, vs);
     glAttachShader(m_blitProgram, fs);
+    glBindAttribLocation(m_blitProgram, 0, "a_position");
+    glBindAttribLocation(m_blitProgram, 1, "a_texCoord");
     glLinkProgram(m_blitProgram);
     logProgram(m_blitProgram, "blit program");
+
+    /* The curve: a row of 256 half floats, the precision the lookup between two points keeps; filled when
+     * the sliders first leave neutral (presentFrame). */
+    glGenTextures(1, &m_blitCurveTexture);
+    glBindTexture(GL_TEXTURE_2D, m_blitCurveTexture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16F, 256, 1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
 
     /* x, y, u, v -- triangle strip: top-left, bottom-left, top-right, bottom-right */
     static const float quad[16] = {
@@ -321,15 +409,25 @@ void Renderer::initBlit()
     const GLint texLoc = glGetUniformLocation(m_blitProgram, "u_texture");
     if (texLoc >= 0)
         glUniform1i(texLoc, 0);
-    m_blitGammaUniform = glGetUniformLocation(m_blitProgram, "u_gamma");
-    m_blitBrightnessUniform = glGetUniformLocation(m_blitProgram, "u_brightness");
-    m_blitContrastUniform = glGetUniformLocation(m_blitProgram, "u_contrast");
+    const GLint curveLoc = glGetUniformLocation(m_blitProgram, "u_curve");
+    if (curveLoc >= 0)
+        glUniform1i(curveLoc, 1);
+    m_blitAdjustUniform = glGetUniformLocation(m_blitProgram, "u_adjust");
+    if (m_blitAdjustUniform >= 0)
+        glUniform1i(m_blitAdjustUniform, 0);
     glUseProgram(0);
     glBindVertexArray(0);
 }
 
 Renderer::~Renderer()
 {
+    {
+        LiveRenderers& live = liveRenderers();
+        const std::lock_guard<std::mutex> guard(live.lock);
+        live.all.erase(std::remove(live.all.begin(), live.all.end(), this), live.all.end());
+        Renderer* expected = this;
+        activeSlot()->compare_exchange_strong(expected, live.all.empty() ? nullptr : live.all.back());
+    }
     SDL_RemoveEventWatch(keyboardEventWatch, nullptr);
     glthread::release();
     free(m_convertBuffer);
@@ -438,6 +536,11 @@ void Renderer::present()
 
 void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
 {
+    const Uint64 presentStart = rendertrace::on() ? SDL_GetTicksNS() : 0;
+    rendertrace::begin(rendertrace::Span::Present);
+    /* The window's: the THRASH renderer leaves its own target bound from the frame's clear to its swap,
+     * so that the clear and the draws are one pass. */
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glBindTexture(GL_TEXTURE_2D, m_texture);
     int w, h;
     SDL_GetWindowSizeInPixels(m_window->m_window, &w, &h);
@@ -472,9 +575,21 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
 
     /* Recomputed every frame rather than cached with the letterbox: it follows
      * the keyboard, not the window size. */
-    m_keyboardShift = SDL_GetAtomicInt(&s_screenKeyboardVisible)
-                    ? int(m_vpH * s_keyboardShiftFraction + 0.5f)
-                    : 0;
+    m_keyboardShift = 0;
+    if (SDL_GetAtomicInt(&s_screenKeyboardVisible))
+    {
+        const int line = SDL_GetAtomicInt(&s_keyboardLine);
+        const int keyboard = SDL_GetAtomicInt(&s_screenKeyboardHeight);
+        if (line >= 0 && keyboard > 0)
+        {
+            // How far above the window's bottom the line's bottom is, unraised; it must clear the keyboard.
+            const int lineAbove = m_vpY + int(m_vpH * (1.f - float(line) / 10000.f) + 0.5f);
+            const int wanted = keyboard + int(m_vpH * s_keyboardLineMargin + 0.5f);
+            m_keyboardShift = std::clamp(wanted - lineAbove, 0, h);
+        }
+        else if (line < 0)
+            m_keyboardShift = int(m_vpH * s_keyboardShiftFraction + 0.5f);
+    }
     const int vpX = m_vpX, vpY = m_vpY + m_keyboardShift, vpW = m_vpW, vpH = m_vpH;
     SDL_UnlockSpinlock(&m_viewportLock);
 
@@ -494,12 +609,27 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
 
     glUseProgram(m_blitProgram);
     const DisplayAdjustment adjustment = displayAdjustment();
-    if (m_blitGammaUniform >= 0)
-        glUniform1f(m_blitGammaUniform, adjustment.gamma);
-    if (m_blitBrightnessUniform >= 0)
-        glUniform1f(m_blitBrightnessUniform, adjustment.brightness);
-    if (m_blitContrastUniform >= 0)
-        glUniform1f(m_blitContrastUniform, adjustment.contrast);
+    const bool adjust = !neutral(adjustment);
+    if (adjust != m_blitAdjusting && m_blitAdjustUniform >= 0)
+    {
+        glUniform1i(m_blitAdjustUniform, adjust ? 1 : 0);
+        m_blitAdjusting = adjust;
+    }
+    if (adjust)
+    {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, m_blitCurveTexture);
+        // The curve made again only when a slider has moved.
+        if (adjustment.gamma != m_curveOf.gamma || adjustment.contrast != m_curveOf.contrast
+            || adjustment.brightness != m_curveOf.brightness)
+        {
+            float curve[256];
+            adjustmentCurve(adjustment, curve);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RED, GL_FLOAT, curve);
+            m_curveOf = adjustment;
+        }
+    }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_texture);
     glBindVertexArray(m_blitVertexArray);
@@ -509,13 +639,23 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     glUseProgram(0);
     glEnable(GL_BLEND);
 
-    glFlush();
+    // No glFlush: the swap submits the frame itself.
+    rendertrace::end(rendertrace::Span::Present);
+    const Uint64 swapStartForPacing = SDL_GetTicksNS();
+    const Uint64 swapStart = presentStart ? swapStartForPacing : 0;
+    if (presentStart)
+        rendertrace::addCpu(rendertrace::Cpu::Present, swapStart - presentStart);
     if (!SDL_GL_SwapWindow(m_window->m_window))
     {
         static unsigned s_failures = 0;
         if (++s_failures <= 8u || (s_failures % 600u) == 0u)
             SDL_Log("[GFX] swap failed (%u): %s", s_failures, SDL_GetError());
     }
+    const Uint64 swapEnd = SDL_GetTicksNS();
+    if (presentStart)
+        rendertrace::addCpu(rendertrace::Cpu::SwapWait, swapEnd - swapStart);
+    rendertrace::frameDone();
+    followSwapWait(swapEnd, swapEnd - swapStartForPacing);
     /* The single point where a frame actually reaches the screen, for both the
      * DirectDraw/2D menu path and the THRASH driver's (ThrashRenderer::swap()
      * ends up here too).  Every message-trace line carries this count, which is how
@@ -524,13 +664,60 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     glthread::presentDone();
 }
 
-namespace
+/* The swap interval by how the frames go: 1, a frame a refresh at most and in step with it, while the GPU keeps
+ * up; 0 while it does not.  Behind, a frame waits in the swap for the GPU to give a buffer back, and then for
+ * the next refresh as well -- a 20 ms frame shown at 30 a second on a 60 Hz panel instead of 50.  Android
+ * shows whole buffers, so 0 does not tear.  Judged over two seconds at a time: 0 when the swap waited more
+ * than half a refresh a frame and the frames came slower than the refresh, 1 again when the wait is under a
+ * sixth of one.  A phone that holds its rate never leaves 1. */
+void Renderer::followSwapWait(Uint64 now, Uint64 waited)
 {
-std::atomic<Renderer*>* activeSlot()
-{
-    static std::atomic<Renderer*> slot{nullptr};
-    return &slot;
+    if (m_glSwapInterval < 0)
+        return;
+    if (!m_swapWindowStart)
+    {
+        m_swapWindowStart = now;
+        m_swapWindowFrames = 0;
+        m_swapWindowWait = 0;
+        return;
+    }
+    ++m_swapWindowFrames;
+    m_swapWindowWait += waited;
+    const Uint64 span = now - m_swapWindowStart;
+    if (span < 2 * SDL_NS_PER_SECOND)
+        return;
+    float hz = 60.f;
+    if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(m_window->m_window)))
+        if (mode->refresh_rate > 1.f)
+            hz = mode->refresh_rate;
+    const double refresh = 1e9 / double(hz);
+    const double period = double(span) / double(m_swapWindowFrames);
+    const double wait = double(m_swapWindowWait) / double(m_swapWindowFrames);
+    int interval = m_glSwapInterval;
+    if (interval == 1 && wait > refresh * 0.5 && period > refresh * 1.1)
+        interval = 0;
+    else if (interval == 0 && wait < refresh / 6.0)
+        interval = 1;
+    if (interval != m_glSwapInterval && SDL_GL_SetSwapInterval(interval))
+    {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "[GFX] swap interval %d: frames %.1f ms apart, %.1f ms of each in the swap (a refresh %.1f ms)",
+                    interval, period / 1e6, wait / 1e6, refresh / 1e6);
+        m_glSwapInterval = interval;
+    }
+    m_swapWindowStart = now;
+    m_swapWindowFrames = 0;
+    m_swapWindowWait = 0;
 }
+
+void Renderer::setScreenKeyboardHeight(int pixels)
+{
+    SDL_SetAtomicInt(&s_screenKeyboardHeight, std::max(0, pixels));
+}
+
+void Renderer::setKeyboardLine(float fraction)
+{
+    SDL_SetAtomicInt(&s_keyboardLine, fraction < 0.f ? -1 : int(std::clamp(fraction, 0.f, 1.f) * 10000.f + 0.5f));
 }
 
 Renderer* Renderer::active()
@@ -543,6 +730,7 @@ void Renderer::presentMovieFrame(std::vector<nfs::u8> rgba, nfs::u32 w, nfs::u32
 {
     const nfs::u32 width = m_width, height = m_height;
     glthread::post(this, [this, w, h, x, y, dw, dh, width, height, rgba = std::move(rgba)]() {
+        const rendertrace::CpuScope timed(rendertrace::Cpu::Frame2D);
         if (!m_frameRead || !m_frameDraw)
             return;
         if (!m_movieTexture)
@@ -592,6 +780,7 @@ void Renderer::update()
     if (!deep)
         std::copy(m_colorPalette, m_colorPalette + 256, palette.begin());
     glthread::post(this, [this, width, height, deep, frame = std::move(frame), palette]() {
+        const rendertrace::CpuScope timed(rendertrace::Cpu::Frame2D);
         if (!m_convertBuffer)
             return;
         if (deep && m_frame565)
@@ -702,7 +891,11 @@ void Renderer::ensureFramePacing()
 {
     if (m_swapInterval != 0)
         return;
-    glthread::post(this, []() { SDL_GL_SetSwapInterval(1); });
+    glthread::post(this, [this]() {
+        SDL_GL_SetSwapInterval(1);
+        m_glSwapInterval = 1;
+        m_swapWindowStart = 0;
+    });
     m_swapInterval = 1;
     const char* capEnv = SDL_getenv("NFS_FPS_CAP");
     const int cap = capEnv ? SDL_atoi(capEnv) : 64;

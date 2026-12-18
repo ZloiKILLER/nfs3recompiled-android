@@ -1,0 +1,403 @@
+#include <lib/rendertrace.h>
+#include <lib/glcompat.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace nfs
+{
+namespace rendertrace
+{
+
+namespace
+{
+
+#ifndef GL_TIME_ELAPSED_EXT
+#define GL_TIME_ELAPSED_EXT 0x88BF
+#endif
+#ifndef GL_GPU_DISJOINT_EXT
+#define GL_GPU_DISJOINT_EXT 0x8FBB
+#endif
+
+typedef void (GL_APIENTRYP GetQueryObjectui64v)(GLuint id, GLenum pname, GLuint64* params);
+
+constexpr int kSpans = 2;
+constexpr int kQueries = 6;  // a span's queries in flight: the GPU answers a frame or two late
+
+struct Timer
+{
+    GLuint queries[kQueries] = {};
+    int pending[kQueries] = {};  // query slots waiting for their answer, oldest first
+    int pendingCount = 0;
+    int next = 0;
+    std::uint64_t ns = 0;        // answered this window
+    unsigned answered = 0;
+};
+
+struct State
+{
+    bool checked = false;
+    bool timers = false;
+    SDL_GLContext context = nullptr;  // the context the queries were made in: query objects are each context's own
+    GetQueryObjectui64v resultOf = nullptr;
+    Timer timer[kSpans];
+    int open = -1;               // the span a query is open on (one at a time)
+    bool sceneOpen = false;
+    // This window's sums.
+    std::uint64_t windowStart = 0;
+    unsigned frames = 0;
+    std::uint64_t cpu[5] = {};
+    unsigned passes = 0, clears = 0, wholeClears = 0, draws = 0, uploads = 0;
+    std::uint64_t uploadBytes = 0;
+    unsigned disjoint = 0, skipped = 0;
+    std::uint64_t triangles = 0, solidTriangles = 0;
+    // The GPU's clock and load as the kernel tells them, sampled every 100 ms (gpuSample).
+    int clockSource = -1;        // index into kClockFiles, -1 none readable
+    std::uint64_t lastSample = 0;
+    double clockSum = 0, busySum = 0;
+    unsigned samples = 0, busySamples = 0;
+    double clockMin = 0, clockMax = 0;
+};
+
+/* Where the kernel shows the GPU's clock and load: a Samsung's Mali (kHz, "41%"), an Adreno (Hz, "41 %").
+ * Read where the app may: SELinux may hide them. */
+struct ClockFile
+{
+    const char* clock;
+    double toMHz;
+    const char* busy;
+};
+constexpr ClockFile kClockFiles[] = {
+    {"/sys/kernel/gpu/gpu_clock", 1e-3, "/sys/kernel/gpu/gpu_busy"},
+    {"/sys/class/kgsl/kgsl-3d0/gpuclk", 1e-6, "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"},
+    {"/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", 1e-6, nullptr},
+};
+
+bool readNumber(const char* path, double& value)
+{
+    if (!path)
+        return false;
+    FILE* file = std::fopen(path, "r");
+    if (!file)
+        return false;
+    char text[64] = {};
+    const size_t got = std::fread(text, 1, sizeof text - 1, file);
+    std::fclose(file);
+    if (!got)
+        return false;
+    char* end = nullptr;
+    value = std::strtod(text, &end);
+    return end != text;
+}
+
+State& state()
+{
+    static State s;
+    return s;
+}
+
+bool hasExtension(const char* name)
+{
+#if NFS_GLES
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    for (GLint i = 0; i < count; ++i)
+    {
+        const char* extension = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, GLuint(i)));
+        if (extension && std::strcmp(extension, name) == 0)
+            return true;
+    }
+#else
+    (void)name;
+#endif
+    return false;
+}
+
+/* Once, on the GL thread: what the GPU is and what it can say about itself. */
+void check()
+{
+    State& s = state();
+    if (s.checked)
+        return;
+    s.checked = true;
+    const bool timerQuery = hasExtension("GL_EXT_disjoint_timer_query");
+    const bool binning = hasExtension("GL_QCOM_binning_control");
+#if NFS_GLES
+    if (timerQuery)
+        s.resultOf = reinterpret_cast<GetQueryObjectui64v>(SDL_GL_GetProcAddress("glGetQueryObjectui64vEXT"));
+    s.timers = s.resultOf != nullptr;
+#endif
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[RENDER] %s, %s, %s; GPU timer queries %s, QCOM binning control %s",
+                reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
+                reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
+                reinterpret_cast<const char*>(glGetString(GL_VERSION)),
+                s.timers ? "yes" : (timerQuery ? "listed, no entry point" : "no"), binning ? "yes" : "no");
+    for (int i = 0; i < int(sizeof kClockFiles / sizeof kClockFiles[0]); ++i)
+    {
+        double clock = 0;
+        if (readNumber(kClockFiles[i].clock, clock) && clock > 0)
+        {
+            s.clockSource = i;
+            break;
+        }
+    }
+    if (s.clockSource >= 0)
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[RENDER] GPU clock from %s", kClockFiles[s.clockSource].clock);
+    else
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[RENDER] GPU clock: no file this app may read");
+    s.windowStart = SDL_GetTicksNS();
+}
+
+/* The clock and load now, every 100 ms: a governor moves the clock with the load, and the GPU's
+ * milliseconds mean little without it. */
+void gpuSample(std::uint64_t now)
+{
+    State& s = state();
+    if (s.clockSource < 0 || now - s.lastSample < 100000000ull)
+        return;
+    s.lastSample = now;
+    const ClockFile& file = kClockFiles[s.clockSource];
+    double clock = 0, busy = 0;
+    if (readNumber(file.clock, clock))
+    {
+        const double mhz = clock * file.toMHz;
+        s.clockSum += mhz;
+        s.clockMin = s.samples ? std::min(s.clockMin, mhz) : mhz;
+        s.clockMax = s.samples ? std::max(s.clockMax, mhz) : mhz;
+        ++s.samples;
+    }
+    if (readNumber(file.busy, busy))
+    {
+        s.busySum += busy;
+        ++s.busySamples;
+    }
+}
+
+/* The queries made again in the context current now, when it is another: every renderer has a context of its
+ * own -- the menus', a race's -- and a query of one names nothing in the next.  What the old one had in flight
+ * is let go. */
+void followContext()
+{
+#if NFS_GLES
+    State& s = state();
+    if (!s.timers)
+        return;
+    const SDL_GLContext current = SDL_GL_GetCurrentContext();
+    if (current == s.context)
+        return;
+    s.context = current;
+    for (Timer& timer : s.timer)
+    {
+        glGenQueries(kQueries, timer.queries);
+        timer.pendingCount = 0;
+        timer.next = 0;
+    }
+    s.open = -1;
+#endif
+}
+
+/* Every answer the GPU has given so far, oldest first; stops at the first still out. */
+void collect(Timer& timer)
+{
+#if NFS_GLES
+    State& s = state();
+    while (timer.pendingCount)
+    {
+        const GLuint query = timer.queries[timer.pending[0]];
+        GLuint available = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &available);
+        if (!available)
+            break;
+        GLuint64 ns = 0;
+        s.resultOf(query, GL_QUERY_RESULT, &ns);
+        timer.ns += ns;
+        ++timer.answered;
+        std::memmove(timer.pending, timer.pending + 1, sizeof(int) * size_t(timer.pendingCount - 1));
+        --timer.pendingCount;
+    }
+#else
+    (void)timer;
+#endif
+}
+
+double perFrame(std::uint64_t ns, unsigned frames)
+{
+    return frames ? double(ns) / 1e6 / double(frames) : 0.0;
+}
+
+}  // namespace
+
+bool on()
+{
+    static const bool s_on = [] {
+        const char* value = SDL_getenv("NFS_RENDER_TRACE");
+        return value && *value && *value != '0';
+    }();
+    return s_on;
+}
+
+void begin(Span span)
+{
+    if (!on())
+        return;
+    check();
+    followContext();
+    State& s = state();
+    if (span == Span::Scene)
+    {
+        if (s.sceneOpen)
+            return;
+        s.sceneOpen = true;
+    }
+    else if (s.sceneOpen)
+    {
+        end(Span::Scene);  // a scene the window's present came to without a THRASH swap: it ends here
+    }
+#if NFS_GLES
+    if (!s.timers || s.open >= 0)
+        return;
+    Timer& timer = s.timer[int(span)];
+    if (timer.pendingCount >= kQueries)
+    {
+        ++s.skipped;
+        return;
+    }
+    const int slot = timer.next;
+    timer.next = (timer.next + 1) % kQueries;
+    glBeginQuery(GL_TIME_ELAPSED_EXT, timer.queries[slot]);
+    timer.pending[timer.pendingCount++] = slot;
+    s.open = int(span);
+#endif
+}
+
+void end(Span span)
+{
+    if (!on())
+        return;
+    State& s = state();
+    if (span == Span::Scene)
+        s.sceneOpen = false;
+#if NFS_GLES
+    if (s.open != int(span))
+        return;
+    glEndQuery(GL_TIME_ELAPSED_EXT);
+    s.open = -1;
+#endif
+}
+
+void addCpu(Cpu kind, std::uint64_t ns)
+{
+    state().cpu[int(kind)] += ns;
+}
+
+void pass()
+{
+    if (on())
+        ++state().passes;
+}
+
+void clear(bool whole)
+{
+    if (!on())
+        return;
+    ++state().clears;
+    if (whole)
+        ++state().wholeClears;
+}
+
+void draws(std::uint32_t count)
+{
+    if (on())
+        state().draws += count;
+}
+
+void upload(std::uint32_t bytes)
+{
+    if (!on())
+        return;
+    ++state().uploads;
+    state().uploadBytes += bytes;
+}
+
+void triangles(std::uint32_t all, std::uint32_t solid)
+{
+    if (!on())
+        return;
+    state().triangles += all;
+    state().solidTriangles += solid;
+}
+
+void frameDone()
+{
+    if (!on())
+        return;
+    check();
+    followContext();
+    State& s = state();
+    ++s.frames;
+#if NFS_GLES
+    if (s.timers)
+    {
+        GLint disjoint = 0;
+        glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
+        if (disjoint)
+            ++s.disjoint;
+        for (Timer& timer : s.timer)
+            collect(timer);
+    }
+#endif
+    const std::uint64_t now = SDL_GetTicksNS();
+    gpuSample(now);
+    const std::uint64_t span = now - s.windowStart;
+    if (span < 3000000000ull)
+        return;
+    const unsigned f = s.frames;
+    const Timer& scene = s.timer[int(Span::Scene)];
+    const Timer& present = s.timer[int(Span::Present)];
+    char gpu[160] = "no GPU times";
+    if (s.timers)
+        SDL_snprintf(gpu, sizeof gpu, "GPU scene %.2f ms (%u timed), present %.2f ms (%u timed)%s",
+                     scene.answered ? double(scene.ns) / 1e6 / double(scene.answered) : 0.0, scene.answered,
+                     present.answered ? double(present.ns) / 1e6 / double(present.answered) : 0.0, present.answered,
+                     s.disjoint ? ", disjoint: times unreliable" : "");
+    char clock[120] = "";
+    if (s.samples)
+        SDL_snprintf(clock, sizeof clock, "; GPU clock %.0f MHz (%.0f-%.0f)%s", s.clockSum / s.samples, s.clockMin,
+                     s.clockMax, "");
+    if (s.busySamples)
+        SDL_snprintf(clock + std::strlen(clock), sizeof clock - std::strlen(clock), ", busy %.0f%%",
+                     s.busySum / s.busySamples);
+    char solid[96];
+    SDL_snprintf(solid, sizeof solid, "; solid %.0f%% of %.0f triangles",
+                 s.triangles ? 100.0 * double(s.solidTriangles) / double(s.triangles) : 0.0,
+                 f ? double(s.triangles) / f : 0.0);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "[RENDER] %.1f frames a second; a frame: GL thread scene %.2f ms, present %.2f ms, swap wait %.2f ms, "
+                "uploads %.2f ms, 2D frame %.2f ms; %s; %.2f passes, %.2f clears (%.2f whole), %.1f draws, "
+                "%.2f textures (%.1f KB)%s%s%s",
+                double(f) * 1e9 / double(span), perFrame(s.cpu[int(Cpu::Scene)], f),
+                perFrame(s.cpu[int(Cpu::Present)], f), perFrame(s.cpu[int(Cpu::SwapWait)], f),
+                perFrame(s.cpu[int(Cpu::Upload)], f), perFrame(s.cpu[int(Cpu::Frame2D)], f), gpu,
+                f ? double(s.passes) / f : 0.0, f ? double(s.clears) / f : 0.0, f ? double(s.wholeClears) / f : 0.0,
+                f ? double(s.draws) / f : 0.0, f ? double(s.uploads) / f : 0.0,
+                f ? double(s.uploadBytes) / 1024.0 / f : 0.0, s.skipped ? ", some frames untimed" : "", clock,
+                solid);
+    for (Timer& timer : s.timer)
+    {
+        timer.ns = 0;
+        timer.answered = 0;
+    }
+    std::memset(s.cpu, 0, sizeof s.cpu);
+    s.frames = s.passes = s.clears = s.wholeClears = s.draws = s.uploads = 0;
+    s.uploadBytes = 0;
+    s.disjoint = s.skipped = 0;
+    s.triangles = s.solidTriangles = 0;
+    s.clockSum = s.busySum = 0;
+    s.samples = s.busySamples = 0;
+    s.windowStart = now;
+}
+
+}  // namespace rendertrace
+}  // namespace nfs

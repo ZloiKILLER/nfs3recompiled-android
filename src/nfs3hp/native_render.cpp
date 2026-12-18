@@ -7,6 +7,7 @@
 #include "native_load_carmodels.h"
 #include "native_load_track.h"
 #include "port_thrash.h"
+#include "thrash.h"
 #include "port_sound_calls.h"
 #include "native_render.h"
 #include "native_ea_threads.h"
@@ -6909,6 +6910,30 @@ u32 hudFrameBuilt(nfs::App* app, u32 quads, u32 top, u32 left,
                                    u32 bottom, u32 right)
 {
     return hudFrameOf(app, quads, left, top, right, bottom);
+}
+
+}  // namespace render
+}  // namespace nfs3hp
+
+namespace nfs3hp
+{
+namespace render
+{
+
+RoadLightDepth::RoadLightDepth(nfs::App* app) : m_app(app), m_before(port::driver::depthWriting()) {}
+
+RoadLightDepth::~RoadLightDepth()
+{
+    hold(0);
+}
+
+void RoadLightDepth::hold(nfs::u32 texture)
+{
+    const bool roadLight = texture == kRoadLightTexture;
+    if (roadLight == m_held || !m_before)
+        return;
+    port::driver::setState(m_app, thrash::kStateDepthWrite, roadLight ? 0 : 1);
+    m_held = roadLight;
 }
 
 }  // namespace render

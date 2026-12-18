@@ -2021,11 +2021,13 @@ void polygonState(App* app, nfs::u8 bits, u32 record, std::initializer_list<u32>
 u32 quadListOf(App* app, u32 quad)
 {
     auto word = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
+    render::RoadLightDepth depth(app);  // the port's: road lights drawn without writing depth
     while (true)
     {
         const nfs::u32 a = word(quad + 8), b = word(quad + 0xc), c = word(quad + 0x10), d = word(quad + 0x14);
         const nfs::u8 bits = app->getMemory<nfs::u8>(quad + 6);
         polygonState(app, bits, word(quad + 0x18), { a, b, c, d });
+        depth.hold(word(quad + 0x18));
         if (bits & 0x10)
             render::quadByZDrawn(app, a, b, c, d);
         else

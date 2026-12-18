@@ -18,7 +18,9 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCE = os.path.join(HERE, "..", "src", "lib", "thrashrenderer.cpp")
 PREAMBLE = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
-VERTEX = {"g_vertexShader"}
+VERTEX = {"g_vertexShader", "g_blitVertexShader"}
+# Shaders compiled in variants (ThrashRenderer::program): every set of these defines is checked.
+VARIANTS = {"g_fragmentShader": ["NFS_KILL", "NFS_FOG", "NFS_GAMMA", "NFS_CHROMA"]}
 
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|/\*.*?\*/|//[^\n]*|\bNFS_[A-Z0-9_]+\b|;', re.S)
@@ -67,16 +69,20 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         for name, body in shaders.items():
             stage = "vert" if name in VERTEX else "frag"
-            path = os.path.join(folder, name + "." + stage)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(PREAMBLE + body)
-            run = subprocess.run([args.validator, path], capture_output=True, text=True)
-            verdict = "ok" if run.returncode == 0 else "FAILED"
-            print("%-22s %s" % (name, verdict))
-            if run.returncode != 0:
-                failed = True
-                print(run.stdout.strip())
-                print(run.stderr.strip())
+            names = VARIANTS.get(name, [])
+            for mask in range(1 << len(names)):
+                defines = [d for i, d in enumerate(names) if mask >> i & 1]
+                path = os.path.join(folder, "%s_%d.%s" % (name, mask, stage))
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(PREAMBLE + "".join("#define %s\n" % d for d in defines) + body)
+                run = subprocess.run([args.validator, path], capture_output=True, text=True)
+                verdict = "ok" if run.returncode == 0 else "FAILED"
+                label = name + ("" if not names else " [" + " ".join(d[4:] for d in defines) + "]")
+                print("%-40s %s" % (label, verdict))
+                if run.returncode != 0:
+                    failed = True
+                    print(run.stdout.strip())
+                    print(run.stderr.strip())
     if not shaders:
         print("no shaders found")
         return 1

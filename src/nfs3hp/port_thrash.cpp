@@ -706,6 +706,11 @@ void blend(u32 destination)
 /* THRASH_setstate(state, value): one piece of the driver's state, to the
  * renderer or to voodoo2a's variables.  1 for done, 0 for a state or value it
  * does not take. */
+bool depthWriting()
+{
+    return s_renderer ? s_renderer->zWrite() : true;
+}
+
 u32 setState(App* app, u32 state, u32 value)
 {
     nfs::ThrashRenderer* const r = s_renderer;

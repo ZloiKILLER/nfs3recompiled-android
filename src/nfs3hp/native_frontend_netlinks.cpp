@@ -908,6 +908,8 @@ u32 shutdownLayer(Arena& arena, u32 self, u32 idField, u32 shutdownText, u32 dis
 template <auto Core>
 u32 receiveFrames(Arena& arena, u32 self, u32 bufferField, u32 sizeField, u32 heldField)
 {
+    // In the arena: the count goes to the frame's core by address (0x51bfd0's and 0x51cf30's frame).
+    const fe::Locals ownFrame(arena, 0x24);
     const u32 frame = arena.locals();
     arena.setDword(frame, 0);
     const u32 connection = arena.dword(self + layer::kLink), ops = arena.dword(self + layer::kStream);

@@ -50,6 +50,10 @@ final class DebugOptions
      * a handful of lines a session, and they are what makes a report readable. */
     static final Option[] TRACES = {
         new Option("trace_ticks", false, "The game's clock against real time [TICKS]", "NFS_TICK_TRACE", "1"),
+        /* What a frame costs the GL thread and the GPU (rendertrace.cpp): the scene, the present, the
+         * wait in the swap, the uploads, and the GPU's own times where the driver has timer queries. */
+        new Option("trace_render", false, "What a frame costs the GL thread and the GPU [RENDER]",
+            "NFS_RENDER_TRACE", "1"),
         new Option("trace_input", false, "What player one's car is driven with [INPUT]", "NFS_INPUT_TRACE", "1"),
         new Option("trace_pointer", false, "The game's cursor and the touch pointer", "NFS_POINTER_TRACE", "1"),
         /* Samples which of the game's functions run, to functions.bin in the
@@ -87,7 +91,7 @@ final class DebugOptions
         "debug_natives", "debug_native_check", "debug_perf_trace", "debug_trace_cars",
         "debug_mirror_full", "debug_car_detail_full", "debug_textures32", "debug_widescreen",
         "debug_track_neighbours", "debug_texcoord_rebase", "debug_gl_thread", "debug_perf_hint",
-        "debug_depth16", "debug_finish_inline", "debug_audio_fault",
+        "debug_depth16", "debug_finish_inline", "debug_audio_fault", "debug_solid_ab",
     };
 
     /** Debug mode as the player left it, or as this launch asks. */

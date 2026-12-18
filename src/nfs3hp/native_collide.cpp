@@ -1475,9 +1475,11 @@ u32 trianglesByZ(App* app, u32 record)
 }
 
 /* The quads from `record` on, while they are quads: as trianglesByZ, four
- * corners, the first's and third's coordinates as floats. */
+ * corners, the first's and third's coordinates as floats; a road light drawn without
+ * writing depth (render::RoadLightDepth). */
 u32 quadsByZ(App* app, u32 record)
 {
+    render::RoadLightDepth depth(app);
     for (;;)
     {
         safepoint(app);
@@ -1500,6 +1502,7 @@ u32 quadsByZ(App* app, u32 record)
         }
         textureState(app, record, texture);
         depthBiasState(app, flags);
+        depth.hold(texture);
         if (flags & 0x10)
             drawQuadByZ(app, first, second, third, fourth);
         else

@@ -6,6 +6,7 @@
 #include <nfs3hp.h>
 #include "os_system.h"
 #include <lib/thrashrenderer.h>
+#include <lib/renderer.h>
 #include "game_settings.h"
 #include "image_constants.h"
 #include "native_controls_devices.h"
@@ -2023,15 +2024,67 @@ bool inTextField(nfs::App* app, nfs::s32 x, nfs::s32 y)
         && x >= left - 10 && x <= right + 10 && y >= top - 10 && y <= bottom + 10;
 }
 
+bool chatPanelOpen(nfs::App* app);
+
+/* The network chat's message box -- the messages and the line typed under them -- in the menus' 640x480, as the
+ * panel draws it each frame (native_frontend_menulists.cpp, kBoxLeft and on): beside the lobby's players, or over
+ * a network race's pause.  Only while the panel is open: the same words serve other screens otherwise.  Over a
+ * race the 640x480 is stretched across the whole picture (port_draw2d.cpp, the quads over a race), while the
+ * cursor counts in the picture's pixels; in the lobby both are the menus' 640x480. */
+bool chatBoxRect(nfs::App* app, nfs::s32& left, nfs::s32& top, nfs::s32& right, nfs::s32& bottom)
+{
+    if (!chatPanelOpen(app))
+        return false;
+    left = nfs::s32(app->getMemory<nfs::u32>(0x5f3fbc));
+    right = nfs::s32(app->getMemory<nfs::u32>(0x5f3fb8));
+    top = nfs::s32(app->getMemory<nfs::u32>(0x5f3fc4));
+    bottom = nfs::s32(app->getMemory<nfs::u32>(0x5f3fc0));
+    return right > left && bottom > top && bottom <= 480;
+}
+
+/* Whether the chat takes what is typed now, rather than a name box over it: the panel open, nobody driving. */
+bool chatTyping(nfs::App* app)
+{
+    return !playerDriving(app) && !frontEndTakingText(app) && !nfs3hp::takingText() && chatPanelOpen(app);
+}
+
 /* A press on the picture while the name box is up: on its line the phone's
  * keyboard comes up, anywhere else it goes away (NFS3Activity.onTextFieldTap).
- * The press goes on to the game either way. */
+ * The chat the same by its message box, which raises no keyboard of itself
+ * (textEntryTick): the panel stands open over the lobby and the pause, where
+ * a keyboard nobody asked for would hide it.  The press goes on to the game
+ * either way. */
+/* A press from the cursor's bounds into the 640x480 the boxes are laid out in: the same in the menus, the
+ * picture's pixels over a race, where that 640x480 is stretched across it (chatBoxRect). */
+bool pressIn640(nfs::App* app, nfs::s32 x, nfs::s32 y, nfs::s32& boxX, nfs::s32& boxY)
+{
+    const nfs::s32 lowX = nfs::s32(app->getMemory<nfs::u32>(0x5f38e0)), lowY = nfs::s32(app->getMemory<nfs::u32>(0x5f38e4));
+    const nfs::s32 highX = nfs::s32(app->getMemory<nfs::u32>(0x5f38e8));
+    const nfs::s32 highY = nfs::s32(app->getMemory<nfs::u32>(0x5f38ec));
+    if (highX <= lowX || highY <= lowY)
+        return false;
+    boxX = nfs::s32((int64_t(x) - lowX) * 640 / (highX - lowX));
+    boxY = nfs::s32((int64_t(y) - lowY) * 480 / (highY - lowY));
+    return true;
+}
+
 void textFieldPress(nfs::App* app, nfs::s32 x, nfs::s32 y)
 {
-    if (!frontEndTakingText(app))
+    nfs::s32 boxX, boxY;
+    if (frontEndTakingText(app))
+    {
+        // The name box over a race's pause (the replay's name) is stretched as the chat is.
+        const bool inside = pressIn640(app, x, y, boxX, boxY) && inTextField(app, boxX, boxY);
+        SDL_Log("[TEXT] press at %d,%d %s the name's line", int(x), int(y), inside ? "on" : "off");
+        tellActivity("onTextFieldTap", inside);
         return;
-    const bool inside = inTextField(app, x, y);
-    SDL_Log("[TEXT] press at %d,%d %s the name's line", int(x), int(y), inside ? "on" : "off");
+    }
+    nfs::s32 left, top, right, bottom;
+    if (!chatTyping(app) || !chatBoxRect(app, left, top, right, bottom) || !pressIn640(app, x, y, boxX, boxY))
+        return;
+    const bool inside = boxX >= left - 10 && boxX <= right + 10 && boxY >= top - 10 && boxY <= bottom + 10;
+    SDL_Log("[TEXT] press at %d,%d (%d,%d of 640x480) %s the chat's box %d..%d across, %d..%d down", int(x), int(y),
+            int(boxX), int(boxY), inside ? "on" : "off", int(left), int(right), int(top), int(bottom));
     tellActivity("onTextFieldTap", inside);
 }
 
@@ -2722,13 +2775,31 @@ void textEntryTick(nfs::App* app)
 {
     static int last = -1;
     const int typing = int(typingNow(app));
+    /* The keyboard stops just under the box typed in, wherever the game has it this frame -- its 640x480 covers
+     * the whole picture, in the menus and stretched over a race (chatBoxRect): the chat's message box, or the
+     * name box whole, its Ok and Cancel with it (its rectangle at 0x661050, textFieldRect).  The car editor's
+     * box alone keeps the fixed raise. */
+    {
+        nfs::s32 left, top, right, bottom;
+        float line = -1.f;
+        if (Typing(typing) == Typing::Message && chatBoxRect(app, left, top, right, bottom))
+            line = float(bottom + 4) / 480.f;
+        else if ((Typing(typing) == Typing::Words || Typing(typing) == Typing::Address) && frontEndTakingText(app))
+        {
+            const float boxBottom = app->getMemory<float>(0x661058);
+            if (boxBottom > 0.f && boxBottom <= 480.f)
+                line = (boxBottom + 4.f) / 480.f;
+        }
+        nfs::Renderer::setKeyboardLine(line);
+    }
     if (typing == last)
         return;
     s_typing = typing;
     /* From one kind of text straight to another: the keyboard goes, to come back as the new kind. */
     if (last > 0 && typing > 0 && !tellActivity("onTextEntry", false))
         return;  // asked again next frame
-    if (!tellActivity("onTextEntry", typing != 0))
+    /* The chat raises none of itself: a tap on its message box does (textFieldPress). */
+    if (!tellActivity("onTextEntry", typing != 0 && Typing(typing) != Typing::Message))
         return;
     last = typing;
     static const char* const kTyped[] = {"typing over: keyboard down", "a name or a word", "an address",
@@ -3132,6 +3203,14 @@ Java_dev_nfs3hp_port_NFS3Activity_nativeToggleKeyboard(JNIEnv*, jclass)
 }
 /* Whether the keyboard the overlay's button raises is up, as SDL has it -- the
  * system back key closes it rather than leaving the screen it types into. */
+/* The phone's keyboard's height in window pixels, 0 while it is down (NFS3Activity.watchKeyboardHeight), for the
+ * picture to rise just over it. */
+extern "C" JNIEXPORT void JNICALL
+Java_dev_nfs3hp_port_NFS3Activity_nativeKeyboardHeight(JNIEnv*, jclass, jint pixels)
+{
+    nfs::Renderer::setScreenKeyboardHeight(int(pixels));
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_nfs3hp_port_NFS3Activity_nativeKeyboardActive(JNIEnv*, jclass)
 {

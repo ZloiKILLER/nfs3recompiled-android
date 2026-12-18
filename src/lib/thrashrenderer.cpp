@@ -4,6 +4,7 @@
 #include <lib/glcompat.h>
 #include <lib/glfuncs.h>
 #include <lib/glthread.h>
+#include <lib/rendertrace.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -32,19 +33,23 @@ static const char g_preamble[] = NFS_GLSL_PREAMBLE;
  * 24-bit buffer the two differ in the last bits; the Voodoo's 16 bits held them equal.  One step
  * is that same allowance, given in the vertex shader so the GPU keeps its early depth test. */
 static const char g_vertexShader[] = ""
+"invariant gl_Position;"
 "in vec3 g_position;"
 "in vec4 g_color;"
 "in vec3 g_texCoord;"
 "in vec4 g_combine;"
+"in float g_layer;"
 "out vec3 v_texCoord;"
 "out vec4 v_color;"
 "out float v_fog;"
 "flat out vec4 v_combine;"
+"flat out float v_layer;"
 "uniform mat4 u_transform;"
 "uniform float u_depthBias;"
 "void main()"
 "{"
-"    v_texCoord = g_texCoord;"
+"    v_texCoord = vec3(g_texCoord.st / 256.0, g_texCoord.p);"
+"    v_layer = g_layer;"
 "    v_combine = g_combine;"
 "    v_color = g_color;"
 "    v_fog = g_combine.q > 0.5 ? g_combine.p / 255.0 : 0.0;"
@@ -54,24 +59,44 @@ static const char g_vertexShader[] = ""
 /* The texture through the GPU's own sampler: bilinear, the nearest mipmap
  * level, wrapped or clamped -- what the game asks the Voodoo2 for, in one
  * fetch.  A Glide coordinate spans 256 over the whole texture, whatever its
- * size.
+ * size: divided by 256 in the vertex shader, where it costs three corners
+ * rather than every pixel -- a power of two, so the division is exact either
+ * side of the interpolation.  The texture is a layer of an array of the
+ * textures of its size and format (a page), the layer the corner's own, so
+ * that triangles of different textures are one draw.
  *
  * With a chroma key the texels of the key colour have to be dropped before
  * filtering, as the Voodoo2 did, or a halo of half-keyed colour rings every
- * cut-out edge; for those draws the four texels are fetched and weighed here. */
+ * cut-out edge; for those draws the four texels are fetched and weighed here.
+ *
+ * One source, compiled in variants (ThrashRenderer::program): each block only
+ * where a batch needs it -- the chroma key's (NFS_CHROMA), the alpha test's
+ * discard (NFS_KILL), the fog's mix (NFS_FOG), the game's gamma (NFS_GAMMA).
+ * A block left out is one that changes nothing for that batch: no triangle in
+ * it fogged mixes in a fog of 0, and a batch of opaque triangles under an
+ * alpha reference below 1 never discards.  A program that cannot discard keeps
+ * the GPU's early depth test, which on an Adreno 3xx goes for the whole
+ * program as soon as it has a discard in it. */
 static const char g_fragmentShader[] =
 "in vec3 v_texCoord;"
 "in vec4 v_color;"
 "flat in vec4 v_combine;"
 "in float v_fog;"
+"flat in float v_layer;"
 "layout (location=0) out vec4 o_color;"
-"uniform sampler2D u_texture;"
+"uniform highp sampler2DArray u_texture;"
+"\n#ifdef NFS_FOG\n"
 "uniform vec3 u_fogColor;"
+"\n#endif\n"
+"\n#ifdef NFS_KILL\n"
 "uniform float u_alphaRef;"
-"uniform bool u_chromaKey;"
+"\n#endif\n"
+"\n#ifdef NFS_GAMMA\n"
+"uniform float u_gamma;"
+"\n#endif\n"
+"\n#ifdef NFS_CHROMA\n"
 "uniform ivec3 u_chromaKeyBytes;"
 "uniform int u_format;"
-"uniform float u_gamma;"
 "uniform vec2 u_wrap;"
 "uniform float u_levels;"
 /* Whether a texel is the key colour, compared against the bytes a conversion
@@ -91,13 +116,15 @@ static const char g_fragmentShader[] =
 "vec4 texel(vec2 at, float size, int level)"
 "{"
 "    vec2 t = mix(clamp(at, 0.0, size - 1.0), mod(at, size), u_wrap);"
-"    return texelFetch(u_texture, ivec2(t), level);"
+"    return texelFetch(u_texture, ivec3(ivec2(t), int(v_layer)), level);"
 "}"
+"\n#endif\n"
 "void main()"
 "{"
-"    vec2 uv = (v_texCoord.st / v_texCoord.p) / 256.0;"
+"    vec2 uv = v_texCoord.st / v_texCoord.p;"
 "    vec4 textureColor;"
-"    if (u_chromaKey) {"
+"\n#ifdef NFS_CHROMA\n"
+"    {"
 "        float size = float(textureSize(u_texture, 0).x);"
 "        vec2 texelPos = uv * size;"
 "        float rho = max(length(dFdx(texelPos)), length(dFdy(texelPos)));"
@@ -121,19 +148,40 @@ static const char g_fragmentShader[] =
 "        float wsum = wgt.x + wgt.y + wgt.z + wgt.w;"
 "        if (wsum <= 0.0) discard;"
 "        textureColor = (t00 * wgt.x + t10 * wgt.y + t01 * wgt.z + t11 * wgt.w) / wsum;"
-"    } else {"
-"        textureColor = texture(u_texture, uv);"
 "    }"
+"\n#else\n"
+"    textureColor = texture(u_texture, vec3(uv, v_layer));"
+"\n#endif\n"
 "    vec4 color = vec4(mix(v_color.rgb, v_color.rgb * textureColor.rgb, v_combine.s),"
 "                      mix(v_color.a, v_color.a * textureColor.a, v_combine.t));"
+"\n#ifdef NFS_KILL\n"
 "    if (color.a <= u_alphaRef) discard;"
+"\n#endif\n"
+"\n#ifdef NFS_FOG\n"
 "    color.rgb = mix(color.rgb, u_fogColor, clamp(v_fog, 0.0, 1.0));"
+"\n#endif\n"
+"\n#ifdef NFS_GAMMA\n"
 "    if (u_gamma != 1.0)"
 "        color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(1.0 / max(u_gamma, 0.001)));"
+"\n#endif\n"
 "    o_color = color;"
 "}";
 
 static const nfs::u32 s_maxVertices = ThrashRenderer::s_maxVertices;
+
+// The vertex ring's size: more than a draw can hold (s_maxVertices), so that any draw fits in one go.
+static constexpr nfs::u32 kRingVertices = 1u << 17;
+static_assert(kRingVertices >= ThrashRenderer::s_maxVertices, "a draw must fit in the vertex ring");
+
+/* Below this alpha reference an opaque triangle's alpha, 1 give or take its interpolation's last bit, is never
+ * cut by the alpha test (program). */
+static constexpr float kOpaqueRef = 0.99f;
+
+/* The attributes' places, the same in every program, so that one vertex array serves them all. */
+enum Attribute : GLuint
+{
+    kPosition, kColor, kTexCoord, kCombine, kLayer
+};
 
 // One Voodoo depth step, in g_position.z (u_depthBias).
 static constexpr float kAddedPassBias = 1.0f;
@@ -222,9 +270,7 @@ ThrashRenderer::ThrashRenderer(Renderer* renderer)
     ,   m_framebuffer(0)
     ,   m_vertexBuffer(0)
     ,   m_vertexArray(0)
-    ,   m_program(0)
-    ,   m_samplers{0, 0, 0, 0}
-    ,   m_locations{}
+    ,   m_samplers{}
     ,   m_vertices(takeVertices())
     ,   m_vertexCount(0)
     ,   m_nextTexture(0)
@@ -265,17 +311,21 @@ ThrashRenderer::ThrashRenderer(Renderer* renderer)
 
 ThrashRenderer::~ThrashRenderer()
 {
-    const unsigned int framebuffer = m_framebuffer, depthBuffer = m_depthBuffer, program = m_program;
+    const unsigned int framebuffer = m_framebuffer, depthBuffer = m_depthBuffer;
     const unsigned int vertexBuffer = m_vertexBuffer, vertexArray = m_vertexArray;
-    glthread::post(m_renderer, [this, framebuffer, depthBuffer, program, vertexBuffer, vertexArray]() {
-        for (unsigned int& texture : m_glTextures)
-            if (texture)
-                glDeleteTextures(1, &texture);
-        m_glTextures.clear();
-        glDeleteSamplers(4, m_samplers);
+    glthread::post(m_renderer, [this, framebuffer, depthBuffer, vertexBuffer, vertexArray]() {
+        for (unsigned int& page : m_glPages)
+            if (page)
+                glDeleteTextures(1, &page);
+        m_glPages.clear();
+        for (Program& program : m_programs)
+            if (program.id)
+                glDeleteProgram(program.id);
+        if (m_vertexShader)
+            glDeleteShader(m_vertexShader);
+        glDeleteSamplers(8, m_samplers);
         glDeleteFramebuffers(1, &framebuffer);
         glDeleteRenderbuffers(1, &depthBuffer);
-        glDeleteProgram(program);
         glDeleteBuffers(1, &vertexBuffer);
         glDeleteVertexArrays(1, &vertexArray);
     });
@@ -293,10 +343,13 @@ void ThrashRenderer::initGl()
     glBindVertexArray(m_vertexArray);
     glGenBuffers(1, &m_vertexBuffer);
     glBindBuffer(GL_ARRAY_BUFFER, m_vertexBuffer);
-    glGenSamplers(4, m_samplers);
-    for (int i = 0; i < 4; ++i)
+    /* By wrap, and by whether the texture has levels: with one, its nearest level is the only one, and a plain
+     * bilinear sampler gives the same texel without a level to choose -- every texture the game makes has
+     * one, its THRASH_talloc passing level 0 for both ends. */
+    glGenSamplers(8, m_samplers);
+    for (int i = 0; i < 8; ++i)
     {
-        glSamplerParameteri(m_samplers[i], GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+        glSamplerParameteri(m_samplers[i], GL_TEXTURE_MIN_FILTER, (i & 4) ? GL_LINEAR : GL_LINEAR_MIPMAP_NEAREST);
         glSamplerParameteri(m_samplers[i], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glSamplerParameteri(m_samplers[i], GL_TEXTURE_WRAP_S, (i & 1) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
         glSamplerParameteri(m_samplers[i], GL_TEXTURE_WRAP_T, (i & 2) ? GL_REPEAT : GL_CLAMP_TO_EDGE);
@@ -323,13 +376,30 @@ void ThrashRenderer::initGl()
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] depth buffer of %d bits (%s)", depthBits,
                 (const char*)glGetString(GL_RENDERER));
     compileShaders();
+
+    /* The vertex array, once: the ring's buffer keeps its name when its storage is renewed, so the
+     * pointers stay; a draw starts at its own place in the ring by its first vertex. */
+    m_ringBytes = std::size_t(kRingVertices) * sizeof(ThrashVertex);
+    glBindVertexArray(m_vertexArray);
+    glBindBuffer(GL_ARRAY_BUFFER, m_vertexBuffer);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(m_ringBytes), nullptr, GL_STREAM_DRAW);
+    glVertexAttribPointer(kPosition, 3, GL_FLOAT, GL_FALSE, sizeof(ThrashVertex), (const void*)offsetof(ThrashVertex, x));
+    glVertexAttribPointer(kColor, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(ThrashVertex),
+                          (const void*)offsetof(ThrashVertex, color));
+    glVertexAttribPointer(kTexCoord, 3, GL_FLOAT, GL_FALSE, sizeof(ThrashVertex), (const void*)offsetof(ThrashVertex, u));
+    glVertexAttribPointer(kCombine, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ThrashVertex),
+                          (const void*)offsetof(ThrashVertex, combine));
+    glVertexAttribPointer(kLayer, 1, GL_FLOAT, GL_FALSE, sizeof(ThrashVertex), (const void*)offsetof(ThrashVertex, layer));
+    for (const GLuint attribute : {kPosition, kColor, kTexCoord, kCombine, kLayer})
+        glEnableVertexAttribArray(attribute);
+    glBindVertexArray(0);
 }
 
-static GLuint compileShader(GLenum type, const char* body)
+static GLuint compileShader(GLenum type, const char* defines, const char* body)
 {
-    const GLchar* sources[2] = { g_preamble, body };
+    const GLchar* sources[3] = { g_preamble, defines, body };
     const GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 2, sources, nullptr);
+    glShaderSource(shader, 3, sources, nullptr);
     glCompileShader(shader);
     GLint status = 0;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
@@ -338,49 +408,72 @@ static GLuint compileShader(GLenum type, const char* body)
         GLchar log[2048];
         GLsizei length = 0;
         glGetShaderInfoLog(shader, sizeof log, &length, log);
-        SDL_LogError(SDL_LOG_CATEGORY_RENDER, "[GFX] native THRASH shader: %s", log);
+        SDL_LogError(SDL_LOG_CATEGORY_RENDER, "[GFX] native THRASH shader (%s): %s", defines, log);
     }
     return shader;
 }
 
+/* The variants the frame's common batches use made at the start, the rest when a batch first asks for one. */
 void ThrashRenderer::compileShaders()
 {
-    const GLuint vertex = compileShader(GL_VERTEX_SHADER, g_vertexShader);
-    const GLuint fragment = compileShader(GL_FRAGMENT_SHADER, g_fragmentShader);
-    m_program = glCreateProgram();
-    glAttachShader(m_program, vertex);
-    glAttachShader(m_program, fragment);
-    glLinkProgram(m_program);
+    m_vertexShader = compileShader(GL_VERTEX_SHADER, "", g_vertexShader);
+    for (const int variant : {0, kKill, kFog, kKill | kFog})
+        program(variant);
+}
+
+ThrashRenderer::Program& ThrashRenderer::program(int variant)
+{
+    if (variant & kChroma)
+        variant |= kKill;  // the key's own discard is in its block
+    Program& p = m_programs[variant];
+    if (p.id)
+        return p;
+    std::string defines;
+    if (variant & kKill)
+        defines += "#define NFS_KILL\n";
+    if (variant & kFog)
+        defines += "#define NFS_FOG\n";
+    if (variant & kGamma)
+        defines += "#define NFS_GAMMA\n";
+    if (variant & kChroma)
+        defines += "#define NFS_CHROMA\n";
+    const GLuint fragment = compileShader(GL_FRAGMENT_SHADER, defines.c_str(), g_fragmentShader);
+    p.id = glCreateProgram();
+    glAttachShader(p.id, m_vertexShader);
+    glAttachShader(p.id, fragment);
+    glBindAttribLocation(p.id, kPosition, "g_position");
+    glBindAttribLocation(p.id, kColor, "g_color");
+    glBindAttribLocation(p.id, kTexCoord, "g_texCoord");
+    glBindAttribLocation(p.id, kCombine, "g_combine");
+    glBindAttribLocation(p.id, kLayer, "g_layer");
+    glLinkProgram(p.id);
     GLint status = 0;
-    glGetProgramiv(m_program, GL_LINK_STATUS, &status);
+    glGetProgramiv(p.id, GL_LINK_STATUS, &status);
     if (!status)
     {
         GLchar log[2048];
         GLsizei length = 0;
-        glGetProgramInfoLog(m_program, sizeof log, &length, log);
-        SDL_LogError(SDL_LOG_CATEGORY_RENDER, "[GFX] native THRASH program: %s", log);
+        glGetProgramInfoLog(p.id, sizeof log, &length, log);
+        SDL_LogError(SDL_LOG_CATEGORY_RENDER, "[GFX] native THRASH program %d: %s", variant, log);
     }
-    glDeleteShader(vertex);
+    glDetachShader(p.id, m_vertexShader);
+    glDetachShader(p.id, fragment);
     glDeleteShader(fragment);
-
-    m_locations.position = glGetAttribLocation(m_program, "g_position");
-    m_locations.color = glGetAttribLocation(m_program, "g_color");
-    m_locations.texCoord = glGetAttribLocation(m_program, "g_texCoord");
-    m_locations.combine = glGetAttribLocation(m_program, "g_combine");
-    m_locations.transform = glGetUniformLocation(m_program, "u_transform");
-    m_locations.depthBias = glGetUniformLocation(m_program, "u_depthBias");
-    m_locations.fogColor = glGetUniformLocation(m_program, "u_fogColor");
-    m_locations.alphaRef = glGetUniformLocation(m_program, "u_alphaRef");
-    m_locations.chromaKey = glGetUniformLocation(m_program, "u_chromaKey");
-    m_locations.chromaKeyColor = glGetUniformLocation(m_program, "u_chromaKeyBytes");
-    m_locations.format = glGetUniformLocation(m_program, "u_format");
-    m_locations.gamma = glGetUniformLocation(m_program, "u_gamma");
-    m_locations.wrap = glGetUniformLocation(m_program, "u_wrap");
-    m_locations.levels = glGetUniformLocation(m_program, "u_levels");
-    m_locations.texture = glGetUniformLocation(m_program, "u_texture");
-    glUseProgram(m_program);
-    glUniform1i(m_locations.texture, 0);
-    glUseProgram(0);
+    p.transform = glGetUniformLocation(p.id, "u_transform");
+    p.depthBias = glGetUniformLocation(p.id, "u_depthBias");
+    p.fogColor = glGetUniformLocation(p.id, "u_fogColor");
+    p.alphaRef = glGetUniformLocation(p.id, "u_alphaRef");
+    p.chromaKeyColor = glGetUniformLocation(p.id, "u_chromaKeyBytes");
+    p.gamma = glGetUniformLocation(p.id, "u_gamma");
+    p.wrap = glGetUniformLocation(p.id, "u_wrap");
+    p.levels = glGetUniformLocation(p.id, "u_levels");
+    p.format = glGetUniformLocation(p.id, "u_format");
+    GLint current = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+    glUseProgram(p.id);
+    glUniform1i(glGetUniformLocation(p.id, "u_texture"), 0);
+    glUseProgram(GLuint(current));
+    return p;
 }
 
 void ThrashRenderer::clear(nfs::u32 color)
@@ -394,14 +487,37 @@ void ThrashRenderer::clear(nfs::u32 color)
 }
 
 /* Only the clip window is cleared, as on the Voodoo: the rear-view mirror is
- * drawn by clearing its rectangle and drawing the view behind into it. */
+ * drawn by clearing its rectangle and drawing the view behind into it.  A clip
+ * window over the whole target is a clear of the whole of it, without the
+ * scissor, which a tiled GPU may take for a partial one and load the old frame
+ * for.  The target stays bound after it: the clear and the frame's draws are
+ * one pass, not a clear-only pass and another that loads its result back.
+ * The window's present binds its own (Renderer::presentFrame). */
+void ThrashRenderer::bindTarget()
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
+    // The picture's texture attached again only when it is another, or was made another size.
+    if (m_attachedTexture != m_renderer->m_texture || m_attachedWidth != m_renderer->m_width
+        || m_attachedHeight != m_renderer->m_height)
+    {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_renderer->m_texture, 0);
+        m_attachedTexture = m_renderer->m_texture;
+        m_attachedWidth = m_renderer->m_width;
+        m_attachedHeight = m_renderer->m_height;
+    }
+}
+
 void ThrashRenderer::clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clipMinY,
                                 nfs::u32 clipMaxX, nfs::u32 clipMaxY)
 {
+    const rendertrace::CpuScope timed(rendertrace::Cpu::Scene);
+    rendertrace::begin(rendertrace::Span::Scene);
     glDepthMask(true);
-    glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_renderer->m_texture, 0);
-    if (clipMaxX > clipMinX && clipMaxY > clipMinY)
+    bindTarget();
+    const bool whole = !(clipMaxX > clipMinX && clipMaxY > clipMinY)
+        || (clipMinX == 0 && clipMinY == 0 && clipMaxX >= m_renderer->m_width && clipMaxY >= m_renderer->m_height);
+    rendertrace::clear(whole);
+    if (!whole)
     {
         glEnable(GL_SCISSOR_TEST);
         glScissor(clipMinX, clipMinY, clipMaxX - clipMinX, clipMaxY - clipMinY);
@@ -415,9 +531,7 @@ void ThrashRenderer::clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clip
     glClearDepth(1.0);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glDisable(GL_SCISSOR_TEST);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    if (!(clipMaxX > clipMinX && clipMaxY > clipMinY)
-        || (clipMinX == 0 && clipMinY == 0 && clipMaxX >= m_renderer->m_width && clipMaxY >= m_renderer->m_height))
+    if (whole)
         m_depthClearedWhole = true;
 }
 
@@ -550,12 +664,12 @@ private:
 
 static bool sameState(const ThrashRenderer::Batch& a, const ThrashRenderer::Batch& b)
 {
-    return a.texture == b.texture && a.levels == b.levels && a.format == b.format
+    return a.page == b.page && a.levels == b.levels && a.format == b.format
            && a.wrapS == b.wrapS && a.wrapT == b.wrapT && a.zTest == b.zTest && a.zTestAlways == b.zTestAlways
            && a.zBuffer == b.zBuffer && a.alphaBlend == b.alphaBlend && a.cull == b.cull
            && a.chromaKey == b.chromaKey && a.cullMode == b.cullMode && a.clipMinX == b.clipMinX
            && a.clipMinY == b.clipMinY && a.clipMaxX == b.clipMaxX && a.clipMaxY == b.clipMaxY
-           && a.gamma == b.gamma;
+           && a.gamma == b.gamma && a.solid == b.solid;
 }
 
 void ThrashRenderer::flush()
@@ -568,7 +682,7 @@ void ThrashRenderer::flush()
     }
     Batch batch;
     batch.end = m_vertexCount;
-    batch.texture = m_texture;
+    batch.page = m_texturePage;
     batch.levels = m_textureLevels;
     batch.format = m_textureFormat;
     batch.wrapS = m_wrapS;
@@ -586,10 +700,17 @@ void ThrashRenderer::flush()
     batch.clipMaxY = m_clipMaxY;
     batch.gamma = m_gamma;
     batch.fogTable = 0;
+    batch.mayKill = m_pendingKill;
+    batch.fogged = m_pendingFog;
+    batch.solid = m_solid;
+    m_pendingKill = m_pendingFog = false;
     // The same state as the batch before, nothing between them: one draw, not two.
     if (!m_batches.empty() && sameState(m_batches.back(), batch))
     {
-        m_batches.back().end = batch.end;
+        Batch& last = m_batches.back();
+        last.end = batch.end;
+        last.mayKill = last.mayKill || batch.mayKill;
+        last.fogged = last.fogged || batch.fogged;
         ++counters.merged;
         return;
     }
@@ -641,15 +762,22 @@ void ThrashRenderer::renderPending()
     m_fogViews.resize(1);
     m_fogViewIndex = 0;
     ++m_renderStamp;
+    // What the handed-over triangles may still use is the GL thread's to draw before any upload: free now.
+    for (const Slot& slot : m_heldSlots)
+        m_pages[slot.page].free.push_back(slot.layer);
+    m_heldSlots.clear();
 }
 
 void ThrashRenderer::drawPending(const ThrashDraw& draw)
 {
-    glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_renderer->m_texture, 0);
+    const rendertrace::CpuScope timed(rendertrace::Cpu::Scene);
+    rendertrace::begin(rendertrace::Span::Scene);
+    rendertrace::pass();
+    rendertrace::draws(std::uint32_t(draw.batches.size()));
+    bindTarget();
     glBindVertexArray(m_vertexArray);
     glViewport(0, 0, draw.width, draw.height);
-    glUseProgram(m_program);
+    ++m_drawSerial;
     // glOrtho(0, w, 0, h, 0, -65536).
     const float w = float(draw.width), h = float(draw.height);
     const float matrix[16] = {
@@ -658,43 +786,87 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
         0.0f,     0.0f,     2.0f / 65536.0f, 0.0f,
         -1.0f,    -1.0f,    -1.0f,           1.0f,
     };
-    glUniformMatrix4fv(m_locations.transform, 1, GL_FALSE, matrix);
     glActiveTexture(GL_TEXTURE0);
+
+    /* The vertices after the last draw's in the ring, written without waiting for the GPU, which reads
+     * only what earlier draws put before them; a full ring is given new storage, the old left to the
+     * draws still reading it. */
+    const std::size_t bytes = sizeof(ThrashVertex) * draw.vertexCount;
     glBindBuffer(GL_ARRAY_BUFFER, m_vertexBuffer);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(ThrashVertex) * draw.vertexCount, draw.vertices, GL_STREAM_DRAW);
-    glVertexAttribPointer(m_locations.position, 3, GL_FLOAT, GL_FALSE, sizeof(ThrashVertex),
-                          (const void*)offsetof(ThrashVertex, x));
-    glEnableVertexAttribArray(m_locations.position);
-    glVertexAttribPointer(m_locations.color, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(ThrashVertex),
-                          (const void*)offsetof(ThrashVertex, color));
-    glEnableVertexAttribArray(m_locations.color);
-    glVertexAttribPointer(m_locations.texCoord, 3, GL_FLOAT, GL_FALSE, sizeof(ThrashVertex),
-                          (const void*)offsetof(ThrashVertex, u));
-    glEnableVertexAttribArray(m_locations.texCoord);
-    glVertexAttribPointer(m_locations.combine, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ThrashVertex),
-                          (const void*)offsetof(ThrashVertex, combine));
-    glEnableVertexAttribArray(m_locations.combine);
-    glUniform3f(m_locations.fogColor, draw.fogColor[0], draw.fogColor[1], draw.fogColor[2]);
-    glUniform1f(m_locations.alphaRef, draw.alphaTestRef);
-    glUniform3i(m_locations.chromaKeyColor, GLint(draw.chromaKeyColor >> 16 & 0xff),
-                GLint(draw.chromaKeyColor >> 8 & 0xff), GLint(draw.chromaKeyColor & 0xff));
+    if (m_ringAt + bytes > m_ringBytes)
+    {
+        glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(m_ringBytes), nullptr, GL_STREAM_DRAW);
+        m_ringAt = 0;
+    }
+    void* mapped = glMapBufferRange(GL_ARRAY_BUFFER, GLintptr(m_ringAt), GLsizeiptr(bytes),
+                                    GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    bool written = false;
+    if (mapped)
+    {
+        std::memcpy(mapped, draw.vertices, bytes);
+        written = glUnmapBuffer(GL_ARRAY_BUFFER) == GL_TRUE;
+    }
+    if (!written)
+        glBufferSubData(GL_ARRAY_BUFFER, GLintptr(m_ringAt), GLsizeiptr(bytes), draw.vertices);
+    const GLint base = GLint(m_ringAt / sizeof(ThrashVertex));
+    m_ringAt += bytes;
 
     nfs::u32 first = 0;
+    nfs::u32 solidVertices = 0;
     const Batch* previous = nullptr;
+    Program* current = nullptr;
     bool scissor = false;
-    bool previousBiased = false;
     for (const Batch& batch : draw.batches)
     {
-        if (!previous || batch.texture != previous->texture)
+        // The program the batch needs: only the blocks of the fragment shader its triangles use.
+        int variant = 0;
+        if (batch.chromaKey)
+            variant = kChroma | kKill;
+        else if (batch.mayKill || draw.alphaTestRef >= kOpaqueRef)
+            variant = kKill;
+        if (batch.fogged)
+            variant |= kFog;
+        if (batch.gamma != 1.f)
+            variant |= kGamma;
+        Program& p = program(variant);
+        if (&p != current)
         {
-            glBindTexture(GL_TEXTURE_2D, batch.texture < m_glTextures.size() ? m_glTextures[batch.texture] : 0);
-            glUniform1f(m_locations.levels, float(batch.levels));
-            glUniform1i(m_locations.format, batch.format);
+            glUseProgram(p.id);
+            current = &p;
         }
-        if (!previous || batch.wrapS != previous->wrapS || batch.wrapT != previous->wrapT)
+        if (p.serial != m_drawSerial)
         {
-            glBindSampler(0, m_samplers[(batch.wrapS ? 1 : 0) + (batch.wrapT ? 2 : 0)]);
-            glUniform2f(m_locations.wrap, batch.wrapS ? 1.f : 0.f, batch.wrapT ? 1.f : 0.f);
+            p.serial = m_drawSerial;
+            glUniformMatrix4fv(p.transform, 1, GL_FALSE, matrix);
+            if (p.fogColor >= 0)
+                glUniform3f(p.fogColor, draw.fogColor[0], draw.fogColor[1], draw.fogColor[2]);
+            if (p.alphaRef >= 0)
+                glUniform1f(p.alphaRef, draw.alphaTestRef);
+            if (p.chromaKeyColor >= 0)
+                glUniform3i(p.chromaKeyColor, GLint(draw.chromaKeyColor >> 16 & 0xff),
+                            GLint(draw.chromaKeyColor >> 8 & 0xff), GLint(draw.chromaKeyColor & 0xff));
+        }
+        if (!previous || batch.page != previous->page)
+            glBindTexture(GL_TEXTURE_2D_ARRAY, batch.page < m_glPages.size() ? m_glPages[batch.page] : 0);
+        if (p.levels >= 0 && p.levelsSet != float(batch.levels))
+        {
+            p.levelsSet = float(batch.levels);
+            glUniform1f(p.levels, p.levelsSet);
+        }
+        if (p.format >= 0 && p.formatSet != batch.format)
+        {
+            p.formatSet = batch.format;
+            glUniform1i(p.format, batch.format);
+        }
+        if (!previous || batch.wrapS != previous->wrapS || batch.wrapT != previous->wrapT
+            || (batch.levels <= 1) != (previous->levels <= 1))
+            glBindSampler(0, m_samplers[(batch.wrapS ? 1 : 0) + (batch.wrapT ? 2 : 0) + (batch.levels <= 1 ? 4 : 0)]);
+        const float wrapS = batch.wrapS ? 1.f : 0.f, wrapT = batch.wrapT ? 1.f : 0.f;
+        if (p.wrap >= 0 && (p.wrapSSet != wrapS || p.wrapTSet != wrapT))
+        {
+            p.wrapSSet = wrapS;
+            p.wrapTSet = wrapT;
+            glUniform2f(p.wrap, wrapS, wrapT);
         }
         if (!previous || batch.zTest != previous->zTest)
         {
@@ -708,6 +880,15 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
             glDepthFunc(batch.zTestAlways ? GL_ALWAYS : GL_LEQUAL);
         if (!previous || batch.zBuffer != previous->zBuffer)
             glDepthMask(batch.zBuffer ? GL_TRUE : GL_FALSE);
+        if (!previous || batch.solid != previous->solid)
+        {
+            if (batch.solid)
+                glDisable(GL_BLEND);
+            else
+                glEnable(GL_BLEND);
+        }
+        if (batch.solid)
+            solidVertices += batch.end - first;
         if (!previous || batch.alphaBlend != previous->alphaBlend)
         {
             if (batch.alphaBlend)
@@ -717,13 +898,17 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
         }
         // An added pass compared against the depth: one Voodoo step nearer (u_depthBias).
         const bool biased = !batch.alphaBlend && batch.zTest && !batch.zTestAlways;
-        if (!previous || biased != previousBiased)
-            glUniform1f(m_locations.depthBias, biased ? kAddedPassBias : 0.0f);
-        previousBiased = biased;
-        if (!previous || batch.chromaKey != previous->chromaKey)
-            glUniform1i(m_locations.chromaKey, batch.chromaKey ? 1 : 0);
-        if (!previous || batch.gamma != previous->gamma)
-            glUniform1f(m_locations.gamma, batch.gamma);
+        const float bias = biased ? kAddedPassBias : 0.0f;
+        if (p.depthBiasSet != bias)
+        {
+            p.depthBiasSet = bias;
+            glUniform1f(p.depthBias, bias);
+        }
+        if (p.gamma >= 0 && p.gammaSet != batch.gamma)
+        {
+            p.gammaSet = batch.gamma;
+            glUniform1f(p.gamma, batch.gamma);
+        }
         if (!previous || batch.cull != previous->cull)
         {
             if (batch.cull)
@@ -754,10 +939,13 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
                       batch.clipMaxY - batch.clipMinY);
         scissor = clipped;
         previous = &batch;
-        glDrawArrays(GL_TRIANGLES, GLint(first), GLsizei(batch.end - first));
+        glDrawArrays(GL_TRIANGLES, base + GLint(first), GLsizei(batch.end - first));
         first = batch.end;
     }
     glBindSampler(0, 0);
+    glBindVertexArray(0);
+    glEnable(GL_BLEND);  // as initGl left it, for whoever draws next
+    rendertrace::triangles(draw.vertexCount / 3, solidVertices / 3);
 }
 
 void ThrashRenderer::swap()
@@ -780,11 +968,10 @@ void ThrashRenderer::swap()
             glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
             m_depthClearedWhole = false;
         }
+        rendertrace::end(rendertrace::Span::Scene);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glUseProgram(0);
-        glBindTexture(GL_TEXTURE_2D, m_renderer->m_texture);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        // The picture's filtering is the texture's own, set where it is made (Renderer::setVideoMode).
     });
     m_renderer->present();
     m_vertexCount = 0;
@@ -808,7 +995,7 @@ void ThrashRenderer::snapshot(std::vector<nfs::u32>& out) const
     word(nfs::u32(m_batches.size()));
     for (const Batch& b : m_batches)
     {
-        for (const nfs::u32 w : {b.end, b.texture, b.levels, nfs::u32(b.format), nfs::u32(b.wrapS),
+        for (const nfs::u32 w : {b.end, b.page, b.levels, nfs::u32(b.format), nfs::u32(b.wrapS),
                                    nfs::u32(b.wrapT), nfs::u32(b.zTest), nfs::u32(b.zTestAlways),
                                    nfs::u32(b.zBuffer), nfs::u32(b.alphaBlend), nfs::u32(b.cull),
                                    nfs::u32(b.chromaKey), b.cullMode, b.clipMinX, b.clipMinY, b.clipMaxX,
@@ -1020,14 +1207,105 @@ void ThrashRenderer::setTexture(nfs::u32, nfs::u32 address)
         found = m_textures.find(0);
     if (found == m_textures.end())
         return;
-    if (found->second.index != m_texture)
-    {
+    const Texture& texture = found->second;
+    // Another texture on the same page is the same batch: only the corners' layer changes.
+    if (texture.page != m_texturePage || texture.levels != m_textureLevels || texture.format != m_textureFormat)
         flush();
-        m_texture = found->second.index;
-        m_textureLevels = found->second.levels;
-        m_textureFormat = found->second.format;
-    }
+    m_texture = texture.index;
+    m_textureLevels = texture.levels;
+    m_textureFormat = texture.format;
+    m_texturePage = texture.page;
+    m_textureLayer = texture.layer;
+    m_textureOpaque = texture.opaque;
     found->second.useStamp = m_renderStamp;
+}
+
+/* A free layer of a page of this shape, a new page made if none has one.  A page holds about 2 MB, all its
+ * levels counted, at most 256 layers (the least OpenGL ES 3.0 allows): the game keeps few textures of one
+ * shape at a time -- the Voodoo2 it was made for held 8 MB of them in all. */
+ThrashRenderer::Slot ThrashRenderer::takeSlot(nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format)
+{
+    for (nfs::u32 i = 0; i < m_pages.size(); ++i)
+    {
+        Page& page = m_pages[i];
+        if (page.width == width && page.height == height && page.levels == levels && page.format == format
+            && !page.free.empty())
+        {
+            const nfs::u32 layer = page.free.back();
+            page.free.pop_back();
+            return {i, layer};
+        }
+    }
+    std::size_t layerBytes = 0;
+    for (nfs::u32 across = width, down = height, lod = 0; lod < levels; ++lod, across >>= 1, down >>= 1)
+        layerBytes += std::size_t(std::max(across, 1u)) * std::max(down, 1u) * (format == TF_ARGB_8888 ? 4 : 2);
+    const std::size_t fit = layerBytes ? (std::size_t(2) << 20) / layerBytes : 256;
+    Page page = {width, height, levels, format, nfs::u32(std::clamp<std::size_t>(fit, 1, 256)), {}};
+    for (nfs::u32 layer = page.capacity; layer-- > 1;)
+        page.free.push_back(layer);
+    m_pages.push_back(std::move(page));
+    return {nfs::u32(m_pages.size() - 1), 0};
+}
+
+/* A texture's layer given up: free at once when nothing is pending that may draw with it, else when what is
+ * pending has been handed to the GL thread (renderPending), which draws it before any upload after. */
+void ThrashRenderer::giveSlot(Texture& texture)
+{
+    if (texture.page == kNoPage)
+        return;
+    if (m_vertexCount)
+        m_heldSlots.push_back({texture.page, texture.layer});
+    else
+        m_pages[texture.page].free.push_back(texture.layer);
+    texture.page = kNoPage;
+}
+
+void ThrashRenderer::placeTexture(Texture& texture, nfs::u32 width, nfs::u32 height, nfs::u32 levels,
+                                  TextureFormat format)
+{
+    if (texture.page != kNoPage)
+    {
+        const Page& page = m_pages[texture.page];
+        if (page.width == width && page.height == height && page.levels == levels && page.format == format)
+            return;
+    }
+    // The current texture moves: what is batched so far was drawn with its old place.
+    if (texture.index == m_texture)
+        flush();
+    giveSlot(texture);
+    const Slot slot = takeSlot(width, height, levels, format);
+    texture.page = slot.page;
+    texture.layer = slot.layer;
+}
+
+/* Whether every texel of every level is opaque, the alpha a texel gives the shader 1: a 565 texture
+ * always; the others by their alpha bits (1555 already turned to 5551 by alphaBitDown). */
+static bool opaqueTexels(TextureFormat format, const std::vector<nfs::u8>& texels)
+{
+    switch (format)
+    {
+    case TF_RGB_565:
+        return true;
+    case TF_ARGB_1555:
+    case TF_ARGB_4444:
+    {
+        const std::size_t count = texels.size() / 2;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            nfs::u16 texel;
+            std::memcpy(&texel, texels.data() + 2 * i, 2);
+            if (format == TF_ARGB_1555 ? !(texel & 1) : (texel >> 12) != 0xf)
+                return false;
+        }
+        return true;
+    }
+    case TF_ARGB_8888:
+        for (std::size_t i = 3; i < texels.size(); i += 4)
+            if (texels[i] != 0xff)
+                return false;
+        return true;
+    }
+    return false;
 }
 
 /* A1 R5 G5 B5 to R5 G5 B5 A1: the alpha bit from the top to the bottom, as
@@ -1079,29 +1357,33 @@ void ThrashRenderer::setTextureData(nfs::u32, nfs::u32 address, const void* data
     // The chroma key's comparison (keyed() in the shader) by format.
     const int kind = format == TF_RGB_565 ? 1 : format == TF_ARGB_1555 ? 2 : format == TF_ARGB_4444 ? 3 : 0;
     const bool fresh = texture.size != size || texture.levels != levels || texture.format != kind;
+    placeTexture(texture, size, size, levels, format);
     texture.size = size;
     texture.levels = levels;
     texture.format = kind;
-    if (texture.index == m_texture)
-    {
-        m_textureLevels = levels;
-        m_textureFormat = kind;
-    }
 
     std::vector<nfs::u8> copied(static_cast<const nfs::u8*>(data),
                                   static_cast<const nfs::u8*>(data) + texels * texelBytes);
     if (format == TF_ARGB_1555)
         alphaBitDown(copied);
+    // Its alpha changes with its texels: what is batched with it is drawn as the old ones were.
+    const bool opaque = opaqueTexels(format, copied);
+    texture.opaque = opaque;  // read per triangle (finishTriangle): no batch ends for it
+    if (texture.index == m_texture)
+    {
+        m_textureLevels = levels;
+        m_textureFormat = kind;
+        m_texturePage = texture.page;
+        m_textureLayer = texture.layer;
+        m_textureOpaque = opaque;
+    }
     const nfs::u32 index = texture.index;
     if (s_watcher)
         s_watcher->uploaded(index, size, levels, format, fresh, copied);
-    glthread::post(m_renderer, [this, index, size, levels, format, fresh, copied = std::move(copied)]() mutable {
-        if (fresh && index < m_glTextures.size() && m_glTextures[index])
-        {
-            glDeleteTextures(1, &m_glTextures[index]);
-            m_glTextures[index] = 0;
-        }
-        upload(index, size, size, levels, format, copied);
+    const Slot slot = {texture.page, texture.layer};
+    const nfs::u32 capacity = m_pages[slot.page].capacity;
+    glthread::post(m_renderer, [this, slot, capacity, size, levels, format, copied = std::move(copied)]() mutable {
+        upload(slot, capacity, size, size, levels, format, copied);
     });
 }
 
@@ -1121,33 +1403,37 @@ void ThrashRenderer::setPictureData(nfs::u32 address, const void* data, nfs::u32
     if (texture.useStamp == m_renderStamp && m_vertexCount)
         renderPending();
     const int kind = format == TF_RGB_565 ? 1 : format == TF_ARGB_1555 ? 2 : format == TF_ARGB_4444 ? 3 : 0;
+    // On a page of its own size, not a square of the Voodoo's.
+    placeTexture(texture, width, height, 1, format);
     texture.size = width;
     texture.levels = 1;
     texture.format = kind;
-    if (texture.index == m_texture)
-    {
-        m_textureLevels = 1;
-        m_textureFormat = kind;
-    }
     std::vector<nfs::u8> copied(static_cast<const nfs::u8*>(data),
                                   static_cast<const nfs::u8*>(data) + std::size_t(width) * height * texelBytes);
     if (format == TF_ARGB_1555)
         alphaBitDown(copied);
-    const nfs::u32 index = texture.index;
-    // Always made afresh: its size is its own, not a square of the Voodoo's.
-    glthread::post(m_renderer, [this, index, width, height, format, copied = std::move(copied)]() mutable {
-        if (index < m_glTextures.size() && m_glTextures[index])
-        {
-            glDeleteTextures(1, &m_glTextures[index]);
-            m_glTextures[index] = 0;
-        }
-        upload(index, width, height, 1, format, copied);
+    const bool opaque = opaqueTexels(format, copied);
+    texture.opaque = opaque;  // read per triangle (finishTriangle): no batch ends for it
+    if (texture.index == m_texture)
+    {
+        m_textureLevels = 1;
+        m_textureFormat = kind;
+        m_texturePage = texture.page;
+        m_textureLayer = texture.layer;
+        m_textureOpaque = opaque;
+    }
+    const Slot slot = {texture.page, texture.layer};
+    const nfs::u32 capacity = m_pages[slot.page].capacity;
+    glthread::post(m_renderer, [this, slot, capacity, width, height, format, copied = std::move(copied)]() mutable {
+        upload(slot, capacity, width, height, 1, format, copied);
     });
 }
 
-void ThrashRenderer::upload(nfs::u32 index, nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format,
-                            std::vector<nfs::u8>& texels)
+void ThrashRenderer::upload(Slot slot, nfs::u32 capacity, nfs::u32 width, nfs::u32 height, nfs::u32 levels,
+                            TextureFormat format, std::vector<nfs::u8>& texels)
 {
+    const rendertrace::CpuScope timed(rendertrace::Cpu::Upload);
+    rendertrace::upload(std::uint32_t(texels.size()));
     GLenum internal = GL_RGBA8, layout = GL_RGBA, type = GL_UNSIGNED_BYTE;
     nfs::u32 texelBytes = 2;
     switch (format)
@@ -1169,38 +1455,41 @@ void ThrashRenderer::upload(nfs::u32 index, nfs::u32 width, nfs::u32 height, nfs
         texelBytes = 4;
         break;
     }
-    if (index >= m_glTextures.size())
-        m_glTextures.resize(index + 1, 0);
-    GLuint& name = m_glTextures[index];
+    if (slot.page >= m_glPages.size())
+        m_glPages.resize(slot.page + 1, 0);
+    GLuint& name = m_glPages[slot.page];
     if (!name)
     {
+        // The page's storage, all its layers, made with its first texture.
         glGenTextures(1, &name);
-        glBindTexture(GL_TEXTURE_2D, name);
-        glTexStorage2D(GL_TEXTURE_2D, GLsizei(levels), internal, GLsizei(width), GLsizei(height));
+        glBindTexture(GL_TEXTURE_2D_ARRAY, name);
+        glTexStorage3D(GL_TEXTURE_2D_ARRAY, GLsizei(levels), internal, GLsizei(width), GLsizei(height),
+                       GLsizei(capacity));
         if (format == TF_ARGB_4444)
         {
             // OpenGL reads A R G B as R G B A: each channel from the next one along.
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_GREEN);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_BLUE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_ALPHA);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_RED);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_SWIZZLE_R, GL_GREEN);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_SWIZZLE_G, GL_BLUE);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_SWIZZLE_B, GL_ALPHA);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_SWIZZLE_A, GL_RED);
         }
         else if (format == TF_ARGB_8888)
         {
             // B, G, R, A in memory: red and blue change places.
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_RED);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_SWIZZLE_R, GL_BLUE);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_SWIZZLE_B, GL_RED);
         }
     }
     else
     {
-        glBindTexture(GL_TEXTURE_2D, name);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, name);
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     const nfs::u8* level = texels.data();
     for (nfs::u32 across = width, down = height, lod = 0; lod < levels; ++lod, across >>= 1, down >>= 1)
     {
-        glTexSubImage2D(GL_TEXTURE_2D, GLint(lod), 0, 0, GLsizei(across), GLsizei(down), layout, type, level);
+        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, GLint(lod), 0, 0, GLint(slot.layer), GLsizei(across), GLsizei(down), 1,
+                        layout, type, level);
         level += std::size_t(across) * down * texelBytes;
     }
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
@@ -1220,18 +1509,12 @@ void ThrashRenderer::resetTextures()
             continue;
         }
         released.push_back(it->second.index);
+        giveSlot(it->second);
         it = m_textures.erase(it);
     }
     if (s_watcher)
         s_watcher->released(released);
-    glthread::post(m_renderer, [this, released]() {
-        for (const nfs::u32 index : released)
-            if (index < m_glTextures.size() && m_glTextures[index])
-            {
-                glDeleteTextures(1, &m_glTextures[index]);
-                m_glTextures[index] = 0;
-            }
-    });
+    // The pages stay, their layers free for the next textures; the GL thread has nothing to give up.
 }
 
 /* What a triangle needs of the renderer's state, taken now; the work on its corners -- the texture
@@ -1241,8 +1524,30 @@ void ThrashRenderer::finishTriangle(ThrashVertex* out)
     const bool fogged = (m_fogMode & 0x3) == 0x2;
     const nfs::u8 combine[4] = { nfs::u8(m_colorFactor != 0.f), nfs::u8(m_alphaFactor != 0.f), 0,
                                    nfs::u8(fogged) };
+    const float layer = float(m_textureLayer);
     for (int i = 0; i < 3; ++i)
+    {
         std::memcpy(out[i].combine, combine, sizeof combine);
+        out[i].layer = layer;
+    }
+    /* Whether the alpha test may cut it: unless all three corners are opaque and so is the texture, or its
+     * alpha is not used (program). */
+    const bool opaque = (out[0].color >> 24) == 0xff && (out[1].color >> 24) == 0xff && (out[2].color >> 24) == 0xff
+                        && (m_alphaFactor == 0.f || m_textureOpaque);
+    /* Solid: opaque under the normal blend, drawn with blending off.  Its alpha is exactly 1 -- three
+     * corners of 1 interpolate to 1, a texture's 1 times 1 is 1 -- so blending gave source x 1 + destination
+     * x 0, the source itself, and the alpha written is the same 1.  Off, a tiled GPU can drop what it hides
+     * (Mali's forward pixel kill, Adreno's low-resolution depth), which blending stops for the whole draw. */
+    const bool solid = opaque && m_alphaBlend && !m_chromaKey;
+    if (solid != m_solid)
+    {
+        flush();  // the triangles before this one, as they were
+        m_solid = solid;
+    }
+    if (!opaque || m_chromaKey)
+        m_pendingKill = true;
+    if (fogged)
+        m_pendingFog = true;
     const nfs::u8 flags = nfs::u8((m_wrapS ? kWrapS : 0) | (m_wrapT ? kWrapT : 0) | (fogged ? kFogged : 0));
     if (flags)
         m_finishes.push_back({m_vertexCount, nfs::u16(m_fogTableIndex),

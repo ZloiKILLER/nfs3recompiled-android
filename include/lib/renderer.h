@@ -3,6 +3,7 @@
 
 #include <lib/app.h>
 #include <lib/memmap.h>
+#include <cmath>
 #include <vector>
 
 struct SDL_Renderer;
@@ -77,6 +78,15 @@ public:
      * movie is shown through. */
     static Renderer* active();
 
+    /* The phone's on-screen keyboard's height in window pixels, as Android has
+     * it (NFS3Activity.watchKeyboardHeight); 0 while it is down. */
+    static void setScreenKeyboardHeight(int pixels);
+    /* The line the keyboard must stop under while it is up: its bottom, as a
+     * fraction of the picture's height from the top -- the picture then rises
+     * just far enough for the line to sit over the keyboard.  Below 0 for none:
+     * a fixed raise (renderer.cpp, s_keyboardShiftFraction). */
+    static void setKeyboardLine(float fraction);
+
     /* This renderer's context current on the calling thread, and let go of --
      * glthread's business, and the constructor's. */
     void setCurrent();
@@ -86,6 +96,7 @@ private: // friend class ThrashRenderer
     void present();
     /* present()'s GL work: the letterboxed blit of the frame and the swap. */
     void presentFrame(nfs::u32 width, nfs::u32 height);
+    void followSwapWait(Uint64 now, Uint64 waited);
     /* Sets vsync and works out the frame period from NFS_FPS_CAP, once.  Every
      * path that presents goes through here rather than calling
      * SDL_GL_SetSwapInterval itself. */
@@ -110,11 +121,12 @@ private:
     void*           m_renderer;
     unsigned int    m_texture;
     unsigned int    m_blitProgram;
-    /* Where u_gamma lives in the blit program, or -1 if the driver optimised
-     * it away because the value never differs from one. */
-    int             m_blitGammaUniform;
-    int             m_blitBrightnessUniform;
-    int             m_blitContrastUniform;
+    // u_adjust, whether the blit looks the sliders' curve up; and the curve's texture (texture unit 1).
+    int             m_blitAdjustUniform;
+    unsigned int    m_blitCurveTexture;
+    bool            m_blitAdjusting = false;
+    // The sliders the curve's texture was made for; NaN at first, which equals nothing.
+    DisplayAdjustment m_curveOf{NAN, NAN, NAN};
     unsigned int    m_blitVertexArray;
     unsigned int    m_blitVertexBuffer;
     MemMap*         m_videoMemory;
@@ -124,6 +136,12 @@ private:
     nfs::u32      m_depth;
     /* 0 until ensureFramePacing() has set vsync; 1 after. */
     int             m_swapInterval;
+    // The GL thread's: the swap interval in force (-1 before frame pacing set one), and the window it is
+    // judged over (followSwapWait).
+    int             m_glSwapInterval = -1;
+    Uint64          m_swapWindowStart = 0;
+    unsigned        m_swapWindowFrames = 0;
+    Uint64          m_swapWindowWait = 0;
     /* The frame period NFS_FPS_CAP asks for, in nanoseconds, 0 for none; and
      * when the next frame is due. */
     Uint64          m_frameNs;

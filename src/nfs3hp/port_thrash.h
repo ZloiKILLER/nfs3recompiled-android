@@ -177,6 +177,9 @@ void pageFlip(App* app);
 u32 restore(App* app);
 u32 selectDisplay(App* app, u32 board);
 u32 setState(App* app, u32 state, u32 value);
+/* Whether the renderer writes depth just now (thrash::kStateDepthWrite, or the depth state's
+ * own); true with no renderer. */
+bool depthWriting();
 u32 setTexture(App* app, u32 texture);
 u32 setVideoMode(App* app, u32 mode, u32 buffers, u32 auxiliary);
 u32 sync(App* app, u32 what);
