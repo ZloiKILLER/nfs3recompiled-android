@@ -165,8 +165,16 @@ nfs::u32 buffersCleared(nfs::App* app);
  * drawn after it, must stay behind it. */
 constexpr nfs::u32 kRoadLightTexture = 0x8b486c;
 
-/* Depth writes held off while the polygons drawn are road lights (hold with each polygon's
- * texture record), and given back as they were when the list is done. */
+/* The projected headlights' pool (projectedTriangleOf): the road's own triangles drawn again,
+ * additive, with the texture record 0x8b4814, a pass for each car's light (track's
+ * headlightsOnRoad).  The same case as the road light: one car's pool written, the next car's
+ * over it -- the bot's on the player's -- fought it on the last bits, a mosaic where the two
+ * overlap and at their edges.  Triangles (kind 1, flags 0x13), so the guard sits in the
+ * triangle drawers too, collide::trianglesByZ and vertices::triangleListOf. */
+constexpr nfs::u32 kHeadlightPoolTexture = 0x8b4814;
+
+/* Depth writes held off while the polygons drawn are road lights or headlight pools (hold with
+ * each polygon's texture record), and given back as they were when the list is done. */
 class RoadLightDepth
 {
 public:

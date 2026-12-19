@@ -1441,9 +1441,11 @@ u32 flatTriangle(App* app, u32 record)
  * by the flags, the texture's coordinates into the three corners unless flag
  * 2 (the first's as floats, the others' as words, each from the record's
  * texture read again), the texture, the depth bias by flag 4, the triangle
- * drawn -- by z for flag 0x10.  The next record, or. */
+ * drawn -- by z for flag 0x10; a headlight pool drawn without writing depth
+ * (render::RoadLightDepth).  The next record, or. */
 u32 trianglesByZ(App* app, u32 record)
 {
+    render::RoadLightDepth depth(app);  // the port's: headlight pools drawn without writing depth
     for (;;)
     {
         safepoint(app);
@@ -1464,6 +1466,7 @@ u32 trianglesByZ(App* app, u32 record)
         }
         textureState(app, record, texture);
         depthBiasState(app, flags);
+        depth.hold(texture);
         if (flags & 0x10)
             drawTriangleByZ(app, first, second, third);
         else

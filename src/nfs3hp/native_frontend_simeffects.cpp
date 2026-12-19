@@ -833,7 +833,6 @@ nfs::u32 frontend::simeffects::spawnParticle(App* app, u32 kind, const u32* on)
     constexpr u32 kPosition = 0, kScale = 0xc, kAlong = 0x10, kUp = 0x1c, kBack = 0x28;
     const auto wordAt = [&](u32 at) { return on[at / 4]; };
     constexpr u32 kMinusHalf = 0x5403a8;  // a double
-    const u32 particle = particleSlot(app);
     const u32 shape = kindAt(kind);
     const float spreadX = arena.floatAt(shape + kKindSpread);
     const float spreadY = arena.floatAt(shape + kKindSpread + 4);
@@ -849,6 +848,9 @@ nfs::u32 frontend::simeffects::spawnParticle(App* app, u32 kind, const u32* on)
     if (halfTicks % s32(u32(every) + 1) != 0)
         return 0;
 
+    /* The slot looked for once the spawn is sure: the code looks first, through all 600 when they are
+     * all taken, for most of its calls to give back 0.  The look writes nothing. */
+    const u32 particle = particleSlot(app);
     arena.setDword(particle + kParticleKind, kind);
     const u32 life = arena.dword(shape + kKindLife);
     arena.setDword(particle + kParticleLife, life);

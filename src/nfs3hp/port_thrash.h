@@ -192,6 +192,26 @@ u32 tUpdate(App* app, u32 texture, u32 texels, u32 palette);
  * is taken; new texels into a picture's record.
  * With `blackClear` a 565 shape's black is see-through. */
 u32 pictureTexture(App* app, u32 shape, bool blackClear = false);
+/* What a small texture (a square of one level, 64 or less a side) shows, worked out from its texels
+ * as they are downloaded (updateTexture), for the particles' squares (vertices::particlesOf): its
+ * largest alpha, and for each of kFootprintLevels thresholds an octagon in texels -- x, y and x + y,
+ * x - y between their least and most -- outside which the GPU's bilinear filter reads only texels of
+ * that alpha or less (`shows` false when none is above it).  A square drawn with it reads it from half
+ * a texel in to half a texel short of its far edges, where clamping and wrapping read the same.  Null
+ * for a texture not worked out. */
+constexpr int kFootprintLevels = 5;
+constexpr u32 kFootprintAlpha[kFootprintLevels] = { 0, 7, 15, 31, 63 };
+struct SpriteFootprint
+{
+    u32 side;
+    u32 mostAlpha;
+    struct Level
+    {
+        bool shows;
+        float least[4], most[4];  // x, y, x + y, x - y
+    } levels[kFootprintLevels];
+};
+const SpriteFootprint* spriteFootprint(u32 texture);
 bool pictureTaken(App* app, u32 shape);
 bool pictureUpdate(App* app, u32 record, u32 shape, bool blackClear);
 u32 unlockWindow(App* app, u32 lock);

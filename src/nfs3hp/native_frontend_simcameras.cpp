@@ -921,12 +921,12 @@ void frontend::simcameras::host::placeInLane(App* app, u32 index, u32 lane, u32 
     for (u32 i = 0; i < 3; ++i)
         point[i] = point[i] + fixedTimes(half, side[i]);
 
-    // snapPlace takes the point's three words as floats, and gives them back so.
-    float pointAsFloats[3];
-    std::memcpy(pointAsFloats, point, sizeof point);
+    /* 0x420650 (placeAt): the point's three 16.16 words put on the track, its y written over, as
+     * the code reads them back with fild.  Not 0x4205a0 (snapPlace), which takes floats: handed
+     * these words as floats it gave back float bits, read as 16.16 -- both ends of a spike strip
+     * the same point far off the road, a strip of no width, never drawn and never hit. */
     u32 record[kPlaceDwords];
-    trackdata::host::snapPlace(app, pointAsFloats, record, 1u, index);
-    std::memcpy(point, pointAsFloats, sizeof point);
+    trackdata::host::placeAt(app, point, 1u, index, record);
 
     const Float scale = Float(kScale);
     const Float x = fp::mul(Float(s32(point[0])), scale);

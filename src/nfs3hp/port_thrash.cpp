@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 /* voodoo2a's own arithmetic -- its vertices, its fog table -- rounds as its
  * x87 code rounds: a product rounded to float straight from a fused
@@ -554,10 +555,79 @@ int32_t allocateTexture(App* app, u32 width, u32 height, u32 format, u32 levelCo
     return int32_t(record);
 }
 
+/* The small textures' footprints (spriteFootprint), by their records. */
+std::unordered_map<u32, SpriteFootprint>& footprints()
+{
+    static std::unordered_map<u32, SpriteFootprint> s_footprints;
+    return s_footprints;
+}
+
+/* The footprint of a texture of `side` texels a side, its `format`'s texels at `data`, worked out to
+ * the record's place, or the place cleared for one it cannot be (spriteFootprint).  Texel j stands at
+ * j + 0.5 and the filter reads it from j - 0.5 to j + 1.5: each level's octagon round every texel above
+ * its alpha, grown so, and a 64th more for the corners' own rounding. */
+void noteFootprint(u32 record, u32 side, u32 format, const nfs::u8* data)
+{
+    footprints().erase(record);
+    if (side == 0 || side > 64)
+        return;
+    const auto alphaOf = [&](u32 i) -> u32 {
+        if (format == 0xa)  // RGB 565
+            return 0xff;
+        if (format == 0xb)  // ARGB 1555
+            return (data[i * 2 + 1] & 0x80) != 0 ? 0xff : 0;
+        if (format == 0xc)  // ARGB 4444
+            return u32(data[i * 2 + 1] >> 4) * 0x11;
+        return data[i * 4 + 3];  // ARGB 8888, the bytes B, G, R, A
+    };
+    SpriteFootprint f = {};
+    f.side = side;
+    int least[kFootprintLevels][4], most[kFootprintLevels][4];
+    for (int level = 0; level < kFootprintLevels; ++level)
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            least[level][k] = 1 << 20;
+            most[level][k] = -(1 << 20);
+        }
+    }
+    for (u32 y = 0; y < side; ++y)
+    {
+        for (u32 x = 0; x < side; ++x)
+        {
+            const u32 alpha = alphaOf(y * side + x);
+            f.mostAlpha = std::max(f.mostAlpha, alpha);
+            const int at[4] = { int(x), int(y), int(x + y), int(x) - int(y) };
+            for (int level = 0; level < kFootprintLevels && alpha > kFootprintAlpha[level]; ++level)
+            {
+                f.levels[level].shows = true;
+                for (int k = 0; k < 4; ++k)
+                {
+                    least[level][k] = std::min(least[level][k], at[k]);
+                    most[level][k] = std::max(most[level][k], at[k]);
+                }
+            }
+        }
+    }
+    constexpr float kMore = 1.0f / 64;
+    // A texel's reach: x and y from -0.5 to +1.5, x + y from -1 to +3, x - y from -2 to +2.
+    const float down[4] = { 0.5f, 0.5f, 1.0f, 2.0f }, up[4] = { 1.5f, 1.5f, 3.0f, 2.0f };
+    for (int level = 0; level < kFootprintLevels; ++level)
+    {
+        for (int k = 0; k < 4 && f.levels[level].shows; ++k)
+        {
+            f.levels[level].least[k] = float(least[level][k]) - down[k] - kMore;
+            f.levels[level].most[k] = float(most[level][k]) + up[k] + kMore;
+        }
+    }
+    footprints()[record] = f;
+}
+
 /* THRASH_treset, and a window opening: every texture given up, texture memory
  * free again, every record given back. */
 void resetTextures(App* app)
 {
+    footprints().clear();
     if (s_renderer)
         s_renderer->resetTextures();
     kTextureNext.set(app, kTextureMemoryLow);
@@ -578,13 +648,21 @@ u32 updateTexture(App* app, u32 record, u32 texels)
     if (texels == 0)
         return record;
     put(app, record + kRecordTexels, texels);
+    const u32 format = at(app, record + kRecordFormat);
+    const void* data = &app->getMemory<const nfs::u8>(texels);
+    const u32 largeLod = at(app, record + kRecordLargeLod), smallLod = at(app, record + kRecordSmallLod);
+    {
+        // One level, square (Glide's aspect 1x1, 3), in a format the renderer takes: its footprint.
+        constexpr u32 kAspectSquare = 3;
+        const bool taken = format == 0xa || format == 0xb || format == 0xc || format == kTexFmtArgb8888;
+        const bool one = largeLod == smallLod && at(app, record + kRecordAspect) == kAspectSquare;
+        const u32 side = int32_t(largeLod) < 0 ? u32(256) << (0 - largeLod) : u32(256) >> largeLod;
+        noteFootprint(record, taken && one ? side : 0, format, static_cast<const nfs::u8*>(data));
+    }
     if (!s_renderer)
         return record;
     app->unlockContext();
-    const u32 format = at(app, record + kRecordFormat);
     const u32 start = at(app, record + kRecordStart);
-    const void* data = &app->getMemory<const nfs::u8>(texels);
-    const u32 largeLod = at(app, record + kRecordLargeLod), smallLod = at(app, record + kRecordSmallLod);
     if (format == 0xa)  // GR_TEXFMT_RGB_565
         s_renderer->setTextureData(0, start, data, largeLod, smallLod, nfs::TF_RGB_565);
     else if (format == 0xb)  // GR_TEXFMT_ARGB_1555
@@ -1723,6 +1801,12 @@ u32 restore(App* app)
 void shutdown()
 {
     closePicture();
+}
+
+const SpriteFootprint* spriteFootprint(u32 texture)
+{
+    const auto found = footprints().find(texture);
+    return found != footprints().end() ? &found->second : nullptr;
 }
 
 }  // namespace driver

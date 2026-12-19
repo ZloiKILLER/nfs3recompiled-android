@@ -6929,7 +6929,7 @@ RoadLightDepth::~RoadLightDepth()
 
 void RoadLightDepth::hold(nfs::u32 texture)
 {
-    const bool roadLight = texture == kRoadLightTexture;
+    const bool roadLight = texture == kRoadLightTexture || texture == kHeadlightPoolTexture;
     if (roadLight == m_held || !m_before)
         return;
     port::driver::setState(m_app, thrash::kStateDepthWrite, roadLight ? 0 : 1);

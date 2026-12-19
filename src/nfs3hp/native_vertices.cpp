@@ -11,6 +11,7 @@
 #include "native_vertices.h"
 #include "port_thrash.h"
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
@@ -2169,11 +2170,13 @@ u32 quadListOf(App* app, u32 quad)
 u32 triangleListOf(App* app, u32 triangle)
 {
     auto word = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
+    render::RoadLightDepth depth(app);  // the port's: headlight pools drawn without writing depth
     while (true)
     {
         const nfs::u32 a = word(triangle + 8), b = word(triangle + 0xc), c = word(triangle + 0x10);
         const nfs::u8 bits = app->getMemory<nfs::u8>(triangle + 6);
         polygonState(app, bits, word(triangle + 0x18), { a, b, c });
+        depth.hold(word(triangle + 0x18));
         if (bits & 0x10)
             clipTriangleByZOf(app, a, b, c);
         else
@@ -2562,6 +2565,170 @@ inline nfs::u8 screenCode(nfs::App* app, nfs::u32 vertex)
 
 }  // namespace
 
+namespace
+{
+
+/* The alpha test's limit for a product of the corners' alpha and the texture's, both of 255: 16 * 255,
+ * less a margin for the floats' rounding (ThrashRenderer's u_alphaRef, 0x10). */
+constexpr nfs::u32 kInvisibleProduct = 4064;
+
+/* The port's: a particle's turned square, its record at `quad` with its four corners after it, drawn
+ * as the part of it inside its texture's footprint (port::driver::spriteFootprint) -- the square cut
+ * by the footprint's eight sides, a convex polygon of up to 8 corners, as a fan of three quads of 0xa0
+ * bytes from `quad` on their shared edges -- when the square is kTrimArea pixels or more, its texture
+ * worked out, the polygon at most kMostKept of it, and Render_GetTm's buffer has room for the three
+ * and every particle after them.  The footprint's level is the highest whose alpha, a step more for
+ * the filter's rounding, times the corners' `alpha` the alpha test cuts: outside it the filter reads
+ * only texels of that alpha or less, so no pixel there shows and the picture is the square's.  Every
+ * corner keeps the square's depth, 1/z and colour; its place on the screen and in the texture are the
+ * square's own, in the same proportion along its sides.  The records written: 3, or 1 for the square
+ * as it was. */
+u32 trimmedParticle(App* app, u32 quad, u32 alpha)
+{
+    constexpr float kTrimArea = 1024.0f;  // 32 by 32 pixels: below it the corners cost more than the pixels
+    constexpr u32 kQuad = 0xa0, kCorner = 0x20, kParticles = 0x258;
+    constexpr u32 kArenaStart = 0x55fe34, kArenaSize = 0x7a3d04;  // rendercars's kArena, kArenaSize
+    auto word = [app](nfs::u32 address) -> nfs::u32 { return app->getMemory<nfs::u32>(address); };
+    auto floatAt = [app](nfs::u32 address) -> float { return app->getMemory<float>(address); };
+    auto putWord = [app](nfs::u32 address, nfs::u32 value) { app->getMemory<nfs::u32>(address) = value; };
+    auto putFloat = [app](nfs::u32 address, float value) { app->getMemory<float>(address) = value; };
+    const u32 texture = word(quad + 0x18);
+    if (texture == 0)
+        return 1;
+    const port::driver::SpriteFootprint* f = port::driver::spriteFootprint(word(texture + 4));
+    if (f == nullptr)
+        return 1;
+    // The level whose texels at or below its alpha the alpha test cuts (the corners' alpha times the
+    // texture's, the filter's rounding a step up, at or below 16 * 255 less the floats' margin).
+    int level = 0;
+    while (level + 1 < port::driver::kFootprintLevels
+           && alpha * (port::driver::kFootprintAlpha[level + 1] + 1) <= kInvisibleProduct)
+        ++level;
+    const port::driver::SpriteFootprint::Level& footprint = f->levels[level];
+    if (!footprint.shows)
+        return 1;
+    if (nfs::s32(quad + (3 + kParticles) * kQuad - word(kArenaStart)) > nfs::s32(word(kArenaSize)))
+        return 1;
+
+    // The square's corners 0, 1 and 3 on the screen: its sides from corner 0.
+    const u32 c0 = quad + kCorner, c1 = quad + 2 * kCorner, c3 = quad + 4 * kCorner;
+    const float p0[2] = { floatAt(c0), floatAt(c0 + 4) };
+    const float ps[2] = { floatAt(c1) - p0[0], floatAt(c1 + 4) - p0[1] };
+    const float pt[2] = { floatAt(c3) - p0[0], floatAt(c3 + 4) - p0[1] };
+    const float area = std::fabs(ps[0] * pt[1] - ps[1] * pt[0]);
+    if (!(area >= kTrimArea))
+        return 1;
+    // The same in the texture (in texels; the record's u and v go from 0 to 1 over it), a parallelogram.
+    const float side = float(f->side);
+    const auto uv = [&](u32 c, int k) { return floatAt(texture + 8 + 8 * c + 4 * u32(k)) * side; };
+    const float t0[2] = { uv(0, 0), uv(0, 1) };
+    const float ts[2] = { uv(1, 0) - t0[0], uv(1, 1) - t0[1] };
+    const float tt[2] = { uv(3, 0) - t0[0], uv(3, 1) - t0[1] };
+    if (std::fabs(t0[0] + ts[0] + tt[0] - uv(2, 0)) > 1e-3f || std::fabs(t0[1] + ts[1] + tt[1] - uv(2, 1)) > 1e-3f)
+        return 1;
+    const float det = ts[0] * tt[1] - ts[1] * tt[0];
+    if (!(std::fabs(det) > 1e-6f))
+        return 1;
+
+    // The square in (s, t), 0 to 1 along its sides, cut by the footprint's sides, each a k.(x, y) from
+    // a least to a most in texels: x, y, x + y, x - y.
+    struct Point { float s, t; };
+    Point polygon[16] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+    int corners = 4;
+    static const float kAxes[4][2] = { { 1, 0 }, { 0, 1 }, { 1, 1 }, { 1, -1 } };
+    for (int k = 0; k < 4 && corners >= 3; ++k)
+    {
+        // k.(x, y) at (s, t): a linear function, base + s * along + t * across.
+        const float base = kAxes[k][0] * t0[0] + kAxes[k][1] * t0[1];
+        const float along = kAxes[k][0] * ts[0] + kAxes[k][1] * ts[1];
+        const float across = kAxes[k][0] * tt[0] + kAxes[k][1] * tt[1];
+        for (int bound = 0; bound < 2 && corners >= 3; ++bound)
+        {
+            // Inside where sign * (value - limit) >= 0.
+            const float sign = bound == 0 ? 1.0f : -1.0f;
+            const float limit = bound == 0 ? footprint.least[k] : footprint.most[k];
+            const auto inside = [&](const Point& q) { return sign * (base + q.s * along + q.t * across - limit); };
+            Point kept[16];
+            int count = 0;
+            for (int i = 0; i < corners; ++i)
+            {
+                const Point& a = polygon[i];
+                const Point& b = polygon[(i + 1) % corners];
+                const float da = inside(a), db = inside(b);
+                if (da >= 0)
+                    kept[count++] = a;
+                if ((da >= 0) != (db >= 0))
+                {
+                    const float w = da / (da - db);
+                    kept[count++] = { a.s + (b.s - a.s) * w, a.t + (b.t - a.t) * w };
+                }
+                if (count > 14)
+                    return 1;
+            }
+            corners = count;
+            std::copy(kept, kept + count, polygon);
+        }
+    }
+    if (corners < 3 || corners > 8)
+        return 1;
+    // Its share of the square: past kMostKept the corners cost more than the pixels it saves.
+    constexpr float kMostKept = 0.9f;
+    float kept = 0;
+    for (int i = 0; i < corners; ++i)
+    {
+        const Point& a = polygon[i];
+        const Point& b = polygon[(i + 1) % corners];
+        kept += a.s * b.t - b.s * a.t;
+    }
+    if (!(std::fabs(kept) * 0.5f <= kMostKept))
+        return 1;
+    // Fanned from its first corner: quads (0 1 2 3) (0 3 4 5) (0 5 6 7), the last corner said again to
+    // fill a polygon of fewer than 8.
+    while (corners < 8)
+    {
+        polygon[corners] = polygon[corners - 1];
+        ++corners;
+    }
+
+    // The square's header and one corner as a pattern; then the three quads, last one first so that the
+    // square's own words are read before they are written over.
+    u32 header[8], pattern[8];
+    for (u32 k = 0; k < 8; ++k)
+    {
+        header[k] = word(quad + 4 * k);
+        pattern[k] = word(c0 + 4 * k);
+    }
+    const float u0 = floatAt(texture + 8), v0 = floatAt(texture + 0xc);
+    const float uS = floatAt(texture + 0x10) - u0, vS = floatAt(texture + 0x14) - v0;
+    const float uT = floatAt(texture + 0x20) - u0, vT = floatAt(texture + 0x24) - v0;
+    static const int kPieces[3][4] = { { 0, 1, 2, 3 }, { 0, 3, 4, 5 }, { 0, 5, 6, 7 } };
+    for (int piece = 2; piece >= 0; --piece)
+    {
+        const u32 record = quad + u32(piece) * kQuad;
+        for (u32 k = 0; k < 8; ++k)
+            putWord(record + 4 * k, header[k]);
+        putWord(record, record + kQuad);
+        // Bit 2: the corners' own places in the texture, not the record's (polygonState, quadsByZ).
+        app->getMemory<nfs::u16>(record + 6) = nfs::u16(header[1] >> 16 | 2);
+        for (u32 c = 0; c < 4; ++c)
+        {
+            const Point& q = polygon[kPieces[piece][c]];
+            const u32 at = record + kCorner * (c + 1);
+            putWord(record + 8 + 4 * c, at);
+            for (u32 k = 0; k < 8; ++k)
+                putWord(at + 4 * k, pattern[k]);
+            putFloat(at, p0[0] + q.s * ps[0] + q.t * pt[0]);
+            putFloat(at + 4, p0[1] + q.s * ps[1] + q.t * pt[1]);
+            putFloat(at + 0x18, u0 + q.s * uS + q.t * uT);
+            putFloat(at + 0x1c, v0 + q.s * vS + q.t * vT);
+            app->getMemory<nfs::u8>(at + 0x14) = screenCode(app, at);
+        }
+    }
+    return 3;
+}
+
+}  // namespace
+
 /* 0x4cbc90: the 600 particles (smoke, spray, sparks: 0x7ddfd0, 128 bytes
  * each) of one view pass as quads in Render_GetTm's buffer.
  *   the view (+0 its pass, 1 the mirror; +4 its player; +0x38 the
@@ -2665,6 +2832,23 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
             };
             colour = channel(0x57) << 24 | channel(0x56) << 16 | channel(0x55) << 8 | channel(0x54);
         }
+        /* The port's: a turned square that cannot show is not drawn.  The alpha test (0x10 of 0xff,
+         * ThrashRenderer's u_alphaRef) cuts a pixel whose alpha, the corners' times the texture's, is at or
+         * below it: the whole square when the corners' alpha times the most the texture has
+         * (port::driver::spriteFootprint), a step more for the filter's rounding, is within
+         * kInvisibleProduct -- or, with the texture not worked out, when the corners' alone is 15 or less.
+         * Fading as it grows, it is the particle at its largest: about a quarter of smoke's and spray's
+         * pixels.  A streak is drawn still: its last place is kept for the next pass. */
+        if (byte(particle + 0x7c) == 0)
+        {
+            constexpr nfs::u32 kInvisibleAlpha = 15;
+            const nfs::u32 alpha = colour >> 24;
+            const nfs::u32 texture = word(particle + 0x50);
+            const port::driver::SpriteFootprint* footprint =
+                texture != 0 ? port::driver::spriteFootprint(word(texture + 4)) : nullptr;
+            if (footprint != nullptr ? alpha * (footprint->mostAlpha + 1) <= kInvisibleProduct : alpha <= kInvisibleAlpha)
+                continue;
+        }
         if (!(1.0 > z))
         {
             const float scale = float(M.div(1.0, z));
@@ -2741,14 +2925,16 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
         }
         for (int c = 0; c < 4; ++c)
             app->getMemory<nfs::u8>(corners[c] + 0x14) = screenCode(app, corners[c]);
-        cursor += 0xa0;
+        // The port's: a large square drawn as its texture's octagon, three quads (trimmedParticle).
+        const nfs::u32 records = byte(particle + 0x7c) == 0 ? trimmedParticle(app, cursor, colour >> 24) : 1;
+        cursor += records * 0xa0;
         ++count;
     }
 
     if (count == 0)
         return finish();
     const nfs::u32 tailRecord = cursor - 0xa0;
-    commitArena(app, slot, count * 0xa0);
+    commitArena(app, slot, cursor - first);
     tail = tailRecord;
     head = slot;
     app->getMemory<u32>(tailRecord) = 0;

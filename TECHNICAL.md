@@ -474,10 +474,12 @@ steps in the fragment shader instead; a shader that writes depth costs a tiled
 GPU (Mali, Adreno, PowerVR) its early depth test, so every hidden pixel was
 shaded, and on an Adreno 5xx it broke the depth test outright (the wheels
 showed through the body). The tail lights' reflection on a wet road (texture
-record `0x8b486c`) writes no depth at all (`render::RoadLightDepth`, in both
-polygon drawer sets, `collide::quadsByZ` and `vertices::quadListOf`): two cars'
-reflections overlap at the same depth, and with the step each could win the
-test in turn, which made the reflection tremble.
+record `0x8b486c`) and the projected headlights' pool (`0x8b4814`) write no
+depth at all (`render::RoadLightDepth`, in both polygon drawer sets: the
+reflection's quads in `collide::quadsByZ` and `vertices::quadListOf`, the
+pool's triangles in `collide::trianglesByZ` and `vertices::triangleListOf`):
+two cars' lights overlap at the same depth, and with the step each could win
+the test in turn, which made the overlap and the pools' edges tremble.
 
 ### Rear-view mirror
 
@@ -763,7 +765,22 @@ pictures are checked by eye on a phone.
   drives the driver -- render states, the frame, the window, screen modes and
   the Screen Size list, the textures, the menus' art, the polygon lists'
   drawers, the loading screen and bar (`native_graphics.cpp`). In a race these are about three quarters of the
-  game thread's time.
+  game thread's time. A particle's square that cannot show is not drawn
+  (`vertices::particlesOf`, streaks aside): the alpha test (16 of 255) cuts
+  every pixel of it once its alpha times the most its texture has, a step more
+  for the filter's rounding, comes to 16 x 255 or less (15 or less for a
+  texture not worked out); fading as it grows, it is the particle at its
+  largest. A square of 32 x 32 pixels or more is drawn as the part of it inside
+  its texture's footprint, three quads (`trimmedParticle`): an octagon by x, y,
+  x + y and x - y round what the bilinear filter can read of the texels above
+  an alpha -- 0, 7, 15, 31 or 63, the highest that the square's own alpha makes
+  invisible -- which `port::driver::spriteFootprint` works out, with the
+  texture's most alpha, as a texture of 64 or less a side is downloaded.
+  Outside it no pixel passes the alpha test, so the picture is the same. On
+  test2 the two take about 15 and 16 per cent of the particles' pixels on the
+  screen. A new particle looks for its
+  slot only once its tick and the Effects level let it be made
+  (`simeffects::spawnParticle`); the look writes nothing.
 - The sound: eacsnd, the driver, puts what the game mixes straight onto an SDL
   audio stream (`native_sound.cpp`, the rest of its exports
   `port_snd_isnd.cpp`); EA's SND library -- voices, banks, patches, the 100 Hz
