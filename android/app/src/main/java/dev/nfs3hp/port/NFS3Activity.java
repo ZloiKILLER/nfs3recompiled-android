@@ -886,6 +886,12 @@ public class NFS3Activity extends SDLActivity
         runOnUiThread(()->{
             boolean wanted=inside&&!realKeyboardConnected();
             if(wanted!=nativeKeyboardActive())nativeToggleKeyboard();
+            else if(wanted&&mTextEdit!=null) {
+                // Put away with the keyboard's own button, which SDL is not told of: shown again.
+                mTextEdit.requestFocus();
+                ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE))
+                    .showSoftInput(mTextEdit,0);
+            }
         });
     }
 

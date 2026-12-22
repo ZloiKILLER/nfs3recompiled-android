@@ -3,6 +3,8 @@
 
 #include "native_arena.h"
 
+#include <game_extended.h>
+
 /* native_pursuit.cpp's typed functions that other files call as C++.  Each may call the
  * game's other functions as C++.  A bool result is
  * always true.  What a
@@ -55,7 +57,7 @@ void radioAbortOf(nfs::App* app, nfs::u32 car);
 // The game's 0x40bf50: the cop started again.
 void copRestartOf(nfs::App* app, nfs::u32 cop);
 // The game's 0x40bfe0: the traffic's top speed.
-nfs::Float trafficTopSpeed(nfs::App* app);
+nfs::ExtendedResult trafficTopSpeed(nfs::App* app);
 // The game's 0x40bff0: the car's target speed by the chased car's.
 void followChasedCar(nfs::App* app, nfs::u32 car);
 // The game's 0x40c160: the car's node from the car it follows.

@@ -34,7 +34,7 @@ NM, SYMBOLIZER, CXXFILT, READELF = (os.path.join(NDK, t + EXE) for t in
                                     ("llvm-nm", "llvm-symbolizer", "llvm-cxxfilt", "llvm-readelf"))
 SELF, KNOWN, REL = 0x80000000, 0x40000000, 0x0FFFFFFF
 MARK, WORD, WORD_COUNT, OUTSIDE_OLD, OUTSIDE = 0xFFFFFFFF, 0xFFFFFFFD, 0xFFFFFFFC, 0xFFFFFFFE, 0xFFFFFFE0
-PRECISION = {0: "24 бита", 1: "?", 2: "53 бита", 3: "64 бита", None: "без x87"}
+PRECISION = {0: "24 bits", 1: "?", 2: "53 bits", 3: "64 bits", None: "no x87"}
 WINDOW_MS = 20000
 
 
@@ -127,7 +127,7 @@ def main():
     lib_id = library_build_id(so)
     warn = ""
     if build_id and lib_id and build_id != lib_id:
-        warn = "\n**Внимание:** build id журнала (%s) не совпадает с библиотекой (%s): имена могут быть чужими.\n" % (
+        warn = "\n**Warning:** the log's build id (%s) is not the library's (%s): the names may be wrong.\n" % (
             build_id[:12], lib_id[:12])
 
     starts, funcs = load_functions(so)
@@ -182,12 +182,12 @@ def main():
 
     L = []
     w = L.append
-    w("# Журнал работающих функций\n")
-    w("Библиотека `%s`, снимков %d, длительность %d с, выборок %d (вне игры: %.1f%%).%s" % (
+    w("# Log of running functions\n")
+    w("Library `%s`, %d snapshots, %d s long, %d samples (outside the game: %.1f%%).%s" % (
         os.path.basename(so), len(snaps), end // 1000, samples, 100 * tot_out / max(1, samples), warn))
-    w("\nВыборка: функция, которая успела хоть раз попасть в стек, видна; редкие вызовы могут не попасть.")
-    w("\n## Сколько функций видно\n")
-    w("| категория | в сборке | в стеке | выполнялись | доля времени |")
+    w("\nA sample: a function caught on the stack even once is seen; rare calls may be missed.")
+    w("\n## How many functions are seen\n")
+    w("| category | in the build | on stack | running | share of time |")
     w("|---|---:|---:|---:|---:|")
     run_all = sum(tot_run.values()) or 1
     for k in ("generated", "native", "ported", "other"):
@@ -196,10 +196,10 @@ def main():
         w("| %s | %d | %d (%.0f%%) | %d | %.1f%% |" % (
             k, in_build[k], len(seen), 100 * len(seen) / max(1, in_build[k]), len(running),
             100 * sum(tot_run[f] for f in running) / run_all))
-    w("\n«Доля времени» считается от выборок внутри библиотеки. `other` — шаблоны из заголовков, рантайм.")
+    w("\nThe share of time is of the samples inside the library. `other` is the headers' templates and the runtime.")
 
-    w("\n## По отрезкам по %d с\n" % (WINDOW_MS // 1000))
-    w("| с | выборок | гонка на стеке | generated: в стеке / доля времени | native | ported |")
+    w("\n## By stretches of %d s\n" % (WINDOW_MS // 1000))
+    w("| s | samples | race on stack | generated: on stack / share of time | native | ported |")
     w("|---|---:|---:|---|---|---|")
     for a in range(0, end, WINDOW_MS):
         inc, run, n_out = collections.Counter(), collections.Counter(), 0
@@ -219,23 +219,23 @@ def main():
         w("| %d–%d | %d | %.0f%% | %s |" % (a // 1000, min(a + WINDOW_MS, end) // 1000, n,
                                            100 * inc.get(race, 0) / n if race else 0, " | ".join(row)))
 
-    w("\n## Точность x87\n")
-    w("Слово управления потока в момент выборки: до скольки бит x87 округляет каждый результат. "
-      "«без x87» — поток, который слово не задавал (GL, система, Java).\n")
-    w("Установки слова (fldcw и fninit) за сессию: " + (", ".join(
-        "0x%04x (%s) ×%d" % (wd, PRECISION[(wd >> 8) & 3], c) for wd, c in sorted(words.items())) or "нет") + ".\n")
+    w("\n## x87 precision\n")
+    w("The thread's control word at the sample: how many bits the x87 rounds each result to. "
+      "'no x87' is a thread that set no word (GL, the system, Java).\n")
+    w("Times the word was set (fldcw and fninit) in the session: " + (", ".join(
+        "0x%04x (%s) ×%d" % (wd, PRECISION[(wd >> 8) & 3], c) for wd, c in sorted(words.items())) or "none") + ".\n")
     allp = collections.Counter()
     for ms, pc in prec:
         allp.update(pc)
     order = [0, 2, 3, None]
-    w("| где выполнялась выборка | " + " | ".join(PRECISION[p] for p in order) + " |")
+    w("| where the sample was running | " + " | ".join(PRECISION[p] for p in order) + " |")
     w("|---|" + "---:|" * len(order))
     for where in ("generated", "native", "ported", "other", "outside"):
         row = [allp.get((p, where), 0) for p in order]
         tot = sum(row)
         if tot:
             w("| %s | %s |" % (where, " | ".join("%d (%.0f%%)" % (v, 100 * v / tot) for v in row)))
-    w("\n| с | " + " | ".join(PRECISION[p] for p in order) + " | гонка на стеке |")
+    w("\n| s | " + " | ".join(PRECISION[p] for p in order) + " | race on stack |")
     w("|---|" + "---:|" * (len(order) + 1))
     for a in range(0, end, WINDOW_MS):
         c = collections.Counter()
@@ -255,13 +255,13 @@ def main():
                                        100 * inc.get(race, 0) / n if race else 0))
 
     for k in ("generated", "native", "ported"):
-        w("\n## %s: на чём уходит время (топ-25)\n" % k)
-        w("| выполнялась, выборок | на стеке | функция | файл |")
+        w("\n## %s: where the time goes (top 25)\n" % k)
+        w("| running, samples | on stack | function | file |")
         w("|---:|---:|---|---|")
         for f in sorted((f for f in tot_run if cat.get(f) == k), key=lambda f: -tot_run[f])[:25]:
             w("| %d | %d | `%s` | %s |" % (tot_run[f], tot_incl[f], funcs[f][1][:95], src.get(f, "")))
     gen = [f for f in tot_incl if cat.get(f) == "generated"]
-    w("\n## Сгенерированные функции в стеке: %d из %d\n" % (len(gen), in_build["generated"]))
+    w("\n## Generated functions on the stack: %d of %d\n" % (len(gen), in_build["generated"]))
     w(", ".join("%s ×%d" % (short(funcs[f][1]), tot_incl[f])
                 for f in sorted(gen, key=lambda f: -tot_incl[f])[:40]))
     text = "\n".join(L)

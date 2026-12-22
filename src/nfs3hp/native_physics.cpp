@@ -16,6 +16,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "race_float.h"
+
 /* A car's physics, frame by frame: the step the race calls for each car
  * (carPhysics, whose address raceload stores at 0x42c429), the full step
  * (physicsStep) and the parts of it that are this file's -- the car's speed
@@ -93,8 +95,8 @@ constexpr u32 kSurfaceGrip = 0x55ed30;
 // cores give back nothing of eax.
 
 u16 half(App* app, u32 a) { return app->getMemory<u16>(a); }
-nfs::Float f32(App* app, u32 a) { return nfs::Float(app->getMemory<float>(a)); }
-nfs::Float f64(App* app, u32 a) { return nfs::Float(app->getMemory<double>(a)); }
+nfs::Extended f32(App* app, u32 a) { return nfs::Extended(app->getMemory<float>(a)); }
+nfs::Extended f64(App* app, u32 a) { return nfs::Extended(app->getMemory<double>(a)); }
 
 // The car's fields the typed functions name (the file's comment above says what each is).
 constexpr u32 kCarVelocity = 0xa4, kCarSpin = 0xe4, kCarSpinUp = 0xe8;
@@ -154,9 +156,9 @@ Vector turned(App* app, const Vector& v, u32 matrix)
     Vector out;
     for (u32 j = 0; j < 3; ++j)
     {
-        const nfs::Float first = fp::mul(nfs::Float(v[0]), f32(app, matrix + 4 * j));
-        const nfs::Float second = fp::mul(nfs::Float(v[1]), f32(app, matrix + 0xc + 4 * j));
-        const nfs::Float third = fp::mul(nfs::Float(v[2]), f32(app, matrix + 0x18 + 4 * j));
+        const nfs::Extended first = fp::mul(nfs::Extended(v[0]), f32(app, matrix + 4 * j));
+        const nfs::Extended second = fp::mul(nfs::Extended(v[1]), f32(app, matrix + 0xc + 4 * j));
+        const nfs::Extended third = fp::mul(nfs::Extended(v[2]), f32(app, matrix + 0x18 + 4 * j));
         out[j] = float(fp::add(fp::add(first, second), third));
     }
     return out;
@@ -168,9 +170,9 @@ Vector turned(const Vector& v, const float* matrix)
     Vector out;
     for (u32 j = 0; j < 3; ++j)
     {
-        const nfs::Float first = fp::mul(nfs::Float(v[0]), nfs::Float(matrix[j]));
-        const nfs::Float second = fp::mul(nfs::Float(v[1]), nfs::Float(matrix[3 + j]));
-        const nfs::Float third = fp::mul(nfs::Float(v[2]), nfs::Float(matrix[6 + j]));
+        const nfs::Extended first = fp::mul(nfs::Extended(v[0]), nfs::Extended(matrix[j]));
+        const nfs::Extended second = fp::mul(nfs::Extended(v[1]), nfs::Extended(matrix[3 + j]));
+        const nfs::Extended third = fp::mul(nfs::Extended(v[2]), nfs::Extended(matrix[6 + j]));
         out[j] = float(fp::add(fp::add(first, second), third));
     }
     return out;
@@ -191,7 +193,7 @@ void turnInto(App* app, u32 vector, const float* matrix, u32 to)
  * to the bit. */
 float sizeOf(float value)
 {
-    return 0.0 > nfs::Float(value) ? float(-nfs::Float(value)) : value;
+    return 0.0 > nfs::Extended(value) ? float(-nfs::Extended(value)) : value;
 }
 
 /* The module's compares of a float with a constant, as their bits are integers: a NaN or -0 by
@@ -216,9 +218,9 @@ void scaleBy(App* app, u32 field, u32 factor)
 }
 
 /* 0x4967e0 (simopponents's), stdcall: the game's quick length of two floats. */
-nfs::Float planarLength(App* app, float first, float second)
+nfs::Extended planarLength(App* app, float first, float second)
 {
-    return nfs::Float(frontend::simopponents::planarLengthOf(app, floatBits(first), floatBits(second)));
+    return nfs::Extended(frontend::simopponents::planarLengthOf(app, floatBits(first), floatBits(second)));
 }
 
 /* 0x4e0050 (vertices') for one vector, its own: the floats at `vector` times the float of
@@ -268,10 +270,10 @@ float steeringAngle(App* app, u32 car)
 {
     if (half(app, car + kCarStage) != 0)
         return 0.0f;
-    float angle = float(fp::add(nfs::Float(nfs::s32(at(app, car + kCarSteering))), 0.0));
+    float angle = float(fp::add(nfs::Extended(nfs::s32(at(app, car + kCarSteering))), 0.0));
     // The x87's "below" of a compare with 0, as the code's jae has it: over 0, or a NaN.
-    const auto overZero = [](float value) { return !(0.0 >= nfs::Float(value)); };
-    const auto underZero = [](float value) { return 0.0 > nfs::Float(value); };
+    const auto overZero = [](float value) { return !(0.0 >= nfs::Extended(value)); };
+    const auto underZero = [](float value) { return 0.0 > nfs::Extended(value); };
     if (byte(app, car + kCarHandbrake) != 0 && overZero(sizeOf(getFloat(app, car + kCarSpeedForward))))
     {
         // The slip and the steering the same way?
@@ -282,10 +284,10 @@ float steeringAngle(App* app, u32 car)
             cut = underZero(angle);
         if (cut)
         {
-            const nfs::Float size = nfs::Float(sizeOf(getFloat(app, car + kCarSpeedForward)));
-            const float factor = float(fp::sub(nfs::Float(kHandbrakeCutBase), fp::mul(size, nfs::Float(kHandbrakeCutScale))));
+            const nfs::Extended size = nfs::Extended(sizeOf(getFloat(app, car + kCarSpeedForward)));
+            const float factor = float(fp::sub(nfs::Extended(kHandbrakeCutBase), fp::mul(size, nfs::Extended(kHandbrakeCutScale))));
             const float least = bitsOver(factor, kHandbrakeCutLeast) ? factor : 0.55f;
-            angle = float(fp::mul(nfs::Float(angle), nfs::Float(least)));
+            angle = float(fp::mul(nfs::Extended(angle), nfs::Extended(least)));
         }
     }
     else
@@ -306,24 +308,24 @@ float steeringAngle(App* app, u32 car)
                 cut = underZero(angle);
             if (cut)
             {
-                const float factor = float(fp::mul(nfs::Float(sizeOf(getFloat(app, car + kCarSlip))), f32(app, slipScale)));
+                const float factor = float(fp::mul(nfs::Extended(sizeOf(getFloat(app, car + kCarSlip))), f32(app, slipScale)));
                 if (bitsUnder(factor, kOneBits))
-                    angle = float(fp::mul(nfs::Float(angle), nfs::Float(factor)));
+                    angle = float(fp::mul(nfs::Extended(angle), nfs::Extended(factor)));
             }
         }
     }
     // Past 40, by the speed's share, 1 to 1.5.
     if (bitsOver(sizeOf(getFloat(app, car + kCarSpeedForward)), kSpeedyBits))
     {
-        float share = float(fp::mul(nfs::Float(sizeOf(getFloat(app, car + kCarSpeedForward))), nfs::Float(kSpeedShare)));
+        float share = float(fp::mul(nfs::Extended(sizeOf(getFloat(app, car + kCarSpeedForward))), nfs::Extended(kSpeedShare)));
         share = bitsOver(share, kOneBits) ? share : 1.0f;
         share = bitsOver(share, kShareMostBits) ? 1.5f : share;
-        angle = float(fp::div(nfs::Float(angle), nfs::Float(share)));
+        angle = float(fp::div(nfs::Extended(angle), nfs::Extended(share)));
     }
-    angle = float(fp::mul(nfs::Float(angle), nfs::Float(kSteeringScale)));
+    angle = float(fp::mul(nfs::Extended(angle), nfs::Extended(kSteeringScale)));
     const u32 handling = at(app, car + kCarHandling);
-    const nfs::Float lock = fp::div(fp::mul(f32(app, handling + kHandlingLock), nfs::Float(kLockScale)), nfs::Float(kLockDivisor));
-    return float(fp::mul(lock, nfs::Float(angle)));
+    const nfs::Extended lock = fp::div(fp::mul(f32(app, handling + kHandlingLock), nfs::Extended(kLockScale)), nfs::Extended(kLockDivisor));
+    return float(fp::mul(lock, nfs::Extended(angle)));
 }
 
 /* The car's slip -- its speed across over its speed forward -- where it goes faster than 5
@@ -332,7 +334,7 @@ void updateSlip(App* app, u32 car)
 {
     const float forward = getFloat(app, car + kCarSpeedForward);
     if (bitsOver(sizeOf(forward), kFiveBits))
-        putFloat(app, car + kCarSlip, float(fp::div(f32(app, car + kCarSpeedAcross), nfs::Float(forward))));
+        putFloat(app, car + kCarSlip, float(fp::div(f32(app, car + kCarSpeedAcross), nfs::Extended(forward))));
     else
         put(app, car + kCarSlip, 0);
 }
@@ -343,7 +345,7 @@ void updateGroundSpeed(App* app, u32 car)
 {
     const float across = sizeOf(getFloat(app, car + kCarSpeedAcross));
     const float forward = sizeOf(getFloat(app, car + kCarSpeedForward));
-    const nfs::Float length = planarLength(app, across, forward);
+    const nfs::Extended length = planarLength(app, across, forward);
     putFloat(app, car + kCarGroundSpeed, float(length));
     if (0.0 > f32(app, car + kCarSpeedForward))
         putByte(app, car + kCarGroundSpeed + 3, u8(byte(app, car + kCarGroundSpeed + 3) ^ 0x80));
@@ -395,7 +397,7 @@ constexpr u32 kShiftForwardSettle = 0x53deac, kShiftForwardSettleDamped = 0x53de
 void settleLoad(App* app, u32 car)
 {
     const u32 shift = car + kCarLoadShift;
-    const nfs::Float value = f32(app, shift);
+    const nfs::Extended value = f32(app, shift);
     if (0.0 > value)
     {
         scaleBy(app, shift, kShiftBackSettle);
@@ -433,13 +435,13 @@ void applyDriveForce(App* app, u32 car)
         const float tuning = placeAt<float>(app, at(app, car + kCarChoice) + kChoiceTuning);
         if (bitsOver(tuning, kOneBits) && byte(app, car + kCarGear) <= kLowGearsTop)
         {
-            const nfs::Float more = fp::add(fp::mul(nfs::Float(tuning), nfs::Float(kTuningLowGears)), 1.0);
+            const nfs::Extended more = fp::add(fp::mul(nfs::Extended(tuning), nfs::Extended(kTuningLowGears)), 1.0);
             putFloat(app, force, float(fp::mul(more, f32(app, force))));
         }
         else if (bitsUnder(tuning, kOneBits))
         {
-            const nfs::Float less =
-                fp::add(fp::mul(fp::add(nfs::Float(tuning), nfs::Float(kTuningShortfall)), nfs::Float(kTuningShortfallScale)), 1.0);
+            const nfs::Extended less =
+                fp::add(fp::mul(fp::add(nfs::Extended(tuning), nfs::Extended(kTuningShortfall)), nfs::Extended(kTuningShortfallScale)), 1.0);
             putFloat(app, force, float(fp::mul(less, f32(app, force))));
         }
     }
@@ -482,10 +484,10 @@ void gripSideways(App* app, u32 car)
         grip = 0.99f;
     else
     {
-        const float scaled = float(fp::mul(fp::add(nfs::Float(size), nfs::Float(kGripBase)), nfs::Float(kGripScale)));
-        grip = float(fp::add(nfs::Float(scaled), nfs::Float(kGripOffset)));
+        const float scaled = float(fp::mul(fp::add(nfs::Extended(size), nfs::Extended(kGripBase)), nfs::Extended(kGripScale)));
+        grip = float(fp::add(nfs::Extended(scaled), nfs::Extended(kGripOffset)));
     }
-    putFloat(app, car + kCarSpeedAcross, float(fp::mul(f32(app, car + kCarSpeedAcross), nfs::Float(grip))));
+    putFloat(app, car + kCarSpeedAcross, float(fp::mul(f32(app, car + kCarSpeedAcross), nfs::Extended(grip))));
 }
 
 constexpr u32 kHandbrakeDragDamped = 0x53decc, kHandbrakeDrag = 0x53ded0, kHandbrakeDragNeutral = 0x53ded4;
@@ -519,24 +521,23 @@ constexpr u32 kSkidSlowDamping = 0x3f333333, kSkidFastDamping = 0x3f4ccccd;  // 
  * handed. */
 struct Length
 {
-    nfs::Float length;
+    nfs::Extended length;
     u32 vector;  // the vector's address, as handed in
 };
 
 Length vectorLength(App* app, u32 vector)
 {
-    const double length = vertices::vectorLength(app, vector);
-    return Length{nfs::Float(length), vector};
+    return Length{nfs::Extended(vertices::vectorLength(app, vector)), vector};
 }
 
 /* The x87's answers of fcom a, b with the status word it leaves: below
  * (the carry, so for a NaN too), above (neither carry nor zero). */
-bool compareBelow(const nfs::Float& a, const nfs::Float& b)
+bool compareBelow(const nfs::Extended& a, const nfs::Extended& b)
 {
     return (fp::compare(a, b) & 0x0100) != 0;
 }
 
-bool compareAbove(const nfs::Float& a, const nfs::Float& b)
+bool compareAbove(const nfs::Extended& a, const nfs::Extended& b)
 {
     return (fp::compare(a, b) & 0x4100) == 0;
 }
@@ -550,17 +551,17 @@ void dampYawByShare(App* app, u32 car, u32 scale, u32 scaleToo, u32 most, u32 sl
 {
     const u32 yaw = car + kCarYaw;
     const u32 handling = at(app, car + kCarHandling);
-    const float limit = float(fp::mul(fp::mul(fp::mul(nfs::Float(sizeOf(getFloat(app, yaw))), f64(app, scale)),
+    const float limit = float(fp::mul(fp::mul(fp::mul(nfs::Extended(sizeOf(getFloat(app, yaw))), f64(app, scale)),
                                               f32(app, handling + kHandlingSpinSpeed)),
                                       f64(app, scaleToo)));
     bool share = false;
-    if (compareBelow(nfs::Float(sizeOf(getFloat(app, car + kCarSpeedForward))), nfs::Float(limit)))
-        share = compareBelow(nfs::Float(sizeOf(getFloat(app, car + kCarSpeedAcross))), nfs::Float(limit));
+    if (compareBelow(nfs::Extended(sizeOf(getFloat(app, car + kCarSpeedForward))), nfs::Extended(limit)))
+        share = compareBelow(nfs::Extended(sizeOf(getFloat(app, car + kCarSpeedAcross))), nfs::Extended(limit));
     if (share)
     {
-        const float ratio = sizeOf(float(fp::div(f32(app, car + kCarSpeedForward), nfs::Float(limit))));
-        const float factor = compareAbove(f32(app, most), nfs::Float(ratio)) ? ratio : 0.98f;
-        putFloat(app, yaw, float(fp::mul(f32(app, yaw), nfs::Float(factor))));
+        const float ratio = sizeOf(float(fp::div(f32(app, car + kCarSpeedForward), nfs::Extended(limit))));
+        const float factor = compareAbove(f32(app, most), nfs::Extended(ratio)) ? ratio : 0.98f;
+        putFloat(app, yaw, float(fp::mul(f32(app, yaw), nfs::Extended(factor))));
     }
     else
     {
@@ -586,18 +587,18 @@ void dampYaw(App* app, u32 car)
     else if (i32(integerSize(at(app, car + kCarSteering))) < kSteeringStill && byte(app, car + kCarGear) == kGearReverse)
         scaleBy(app, yaw, kYawStillDamping);
 
-    if (compareBelow(nfs::Float(sizeOf(getFloat(app, car + kCarSpeedAcross))),
-                     nfs::Float(sizeOf(getFloat(app, car + kCarSpeedForward)))))
+    if (compareBelow(nfs::Extended(sizeOf(getFloat(app, car + kCarSpeedAcross))),
+                     nfs::Extended(sizeOf(getFloat(app, car + kCarSpeedForward)))))
     {
         dampYawByShare(app, car, kSlowSpinScale, kSlowSpinScaleToo, kSlowShareMost, kSlowSlipDamping, kSlowSkidDamping);
         return;
     }
     // Faster across than forward.
     const float forward = getFloat(app, car + kCarSpeedForward);
-    if (!compareAbove(nfs::Float(sizeOf(getFloat(app, car + kCarSpeedAcross))), nfs::Float(sizeOf(forward))))
+    if (!compareAbove(nfs::Extended(sizeOf(getFloat(app, car + kCarSpeedAcross))), nfs::Extended(sizeOf(forward))))
         return;
     const Length length = vectorLength(app, car + kCarSpeedAcross);
-    if (!compareBelow(length.length, nfs::Float(kSkidSpeed)))
+    if (!compareBelow(length.length, nfs::Extended(kSkidSpeed)))
         return;
     dampYawByShare(app, car, kSkidSpinScale, kSkidSpinScaleToo, kSkidShareMost, kSkidSlipDamping, kSkidSkidDamping);
     const float speed = getFloat(app, car + kCarSpeedForward);
@@ -618,7 +619,7 @@ void dampIdle(App* app, u32 car)
     const float forward = getFloat(app, car + kCarSpeedForward);
     const float size = sizeOf(forward);
     // The size over 0 (or a NaN: the x87's carry, as the code's jae has it) and under 4.
-    const bool slow = !(0.0 >= nfs::Float(size)) && bitsUnder(size, kFourBits);
+    const bool slow = !(0.0 >= nfs::Extended(size)) && bitsUnder(size, kFourBits);
     if (!(slow && byte(app, car + kCarGear) == kGearReverse))
     {
         if (!bitsUnder(size, kFiveBits))
@@ -659,10 +660,10 @@ constexpr u32 kReverseTorque = 0x53df34;
 constexpr double kTenth = 0.1;  // what the code writes where the share is under kShareLeast: 0x3fb999999999999a
 
 /* The ground speed's share of the spin's torque, before its clamp. */
-nfs::Float speedShare(App* app, u32 car)
+nfs::Extended speedShare(App* app, u32 car)
 {
-    return fp::add(fp::mul(nfs::Float(sizeOf(getFloat(app, car + kCarGroundSpeed))), nfs::Float(kShareScale)),
-                   nfs::Float(kShareBase));
+    return fp::add(fp::mul(nfs::Extended(sizeOf(getFloat(app, car + kCarGroundSpeed))), nfs::Extended(kShareScale)),
+                   nfs::Extended(kShareBase));
 }
 
 /* The spin's torque: 0 while the race is not under way; else -(|[+0xe8]| x 0x53df20 x ([+0xb0]
@@ -673,19 +674,19 @@ float spinTorqueOf(App* app, u32 car)
     float torque = 0.0f;
     if (half(app, car + kCarStage) == 0)
     {
-        const nfs::Float spin = fp::mul(nfs::Float(sizeOf(getFloat(app, car + kCarSpinUp))), nfs::Float(kSpinTorqueScale));
-        const nfs::Float scale = fp::mul(f32(app, car + kCarSpinScale), f32(app, car + kCarSpinScaleToo));
-        torque = float(-nfs::Float(fp::mul(spin, scale)));
+        const nfs::Extended spin = fp::mul(nfs::Extended(sizeOf(getFloat(app, car + kCarSpinUp))), nfs::Extended(kSpinTorqueScale));
+        const nfs::Extended scale = fp::mul(f32(app, car + kCarSpinScale), f32(app, car + kCarSpinScaleToo));
+        torque = float(-nfs::Extended(fp::mul(spin, scale)));
         // Not under the double (so never a NaN): the share itself, else 0.1; then to a float.
-        const nfs::Float share = speedShare(app, car);
-        const double least = share >= nfs::Float(kShareLeast) ? double(share) : kTenth;
+        const nfs::Extended share = speedShare(app, car);
+        const double least = share >= nfs::Extended(kShareLeast) ? double(share) : kTenth;
         const float shareFloat = float(least);
         const float factor = bitsOver(shareFloat, kOneBits) ? 1.0f : shareFloat;
-        torque = float(fp::mul(nfs::Float(torque), nfs::Float(factor)));
+        torque = float(fp::mul(nfs::Extended(torque), nfs::Extended(factor)));
         if (byte(app, car + kCarGear) == kGearReverse)
-            torque = float(fp::mul(nfs::Float(torque), f32(app, kReverseTorque)));
+            torque = float(fp::mul(nfs::Extended(torque), f32(app, kReverseTorque)));
     }
-    return float(-nfs::Float(torque));
+    return float(-nfs::Extended(torque));
 }
 
 /* physicsStep's four wheels' records lie in the arena (kRecordSize each, the front's two first): 0x4aca4f
@@ -771,7 +772,7 @@ void stepPhysics(App* app, u32 car)
     // The air's drag on each axis.
     Vector drag;
     for (u32 k = 0; k < 3; ++k)
-        drag[k] = float(fp::mul(-fp::mul(f32(app, car + kCarOwnSpeed + 4 * k), nfs::Float(kDragScale)), nfs::Float(kDragFactor)));
+        drag[k] = float(fp::mul(-fp::mul(f32(app, car + kCarOwnSpeed + 4 * k), nfs::Extended(kDragScale)), nfs::Extended(kDragFactor)));
     const float torque = spinTorqueOf(app, car);
     putVector(app, kGravity, turned(Vector{0.0f, floatOf(kGravityDownBits), 0.0f}, axes));
     // The wheels' speeds: the drag, the spin's torque across with it on the front, against it on
@@ -784,8 +785,8 @@ void stepPhysics(App* app, u32 car)
     }
     else
     {
-        const float front = float(fp::add(nfs::Float(drag[0]), nfs::Float(torque)));
-        const float back = float(fp::sub(nfs::Float(drag[0]), nfs::Float(torque)));
+        const float front = float(fp::add(nfs::Extended(drag[0]), nfs::Extended(torque)));
+        const float back = float(fp::sub(nfs::Extended(drag[0]), nfs::Extended(torque)));
         for (u32 wheel = 0; wheel < kWheels; ++wheel)
             putVector(app, record(wheel) + kRecordSpeed, Vector{wheel < kFrontWheels ? front : back, drag[1], drag[2]});
     }
@@ -800,12 +801,12 @@ void stepPhysics(App* app, u32 car)
     };
     // The engine's force, front and back by the handling's split.
     const float force = drivetrain::forceAtWheels(app, car);
-    const float frontDrive = float(fp::mul(nfs::Float(force), f32(app, handling + kHandlingFrontDrive)));
-    const float backDrive = float(fp::sub(nfs::Float(force), nfs::Float(frontDrive)));
+    const float frontDrive = float(fp::mul(nfs::Extended(force), f32(app, handling + kHandlingFrontDrive)));
+    const float backDrive = float(fp::sub(nfs::Extended(force), nfs::Extended(frontDrive)));
     putDrives(frontDrive, backDrive);
     // Standing too lightly: under the double, or a NaN (the x87's carry).
     if (half(app, car + kCarStage) != 0 || at(app, car + kCarPutBackFrames) != 0 || at(app, car + kCarPutBackSlice) != 0
-        || compareBelow(f32(app, car + kCarStanding), nfs::Float(kStandingLeast)))
+        || compareBelow(f32(app, car + kCarStanding), nfs::Extended(kStandingLeast)))
     {
         put(app, car + kCarBackLoad, 0);
         putFloat(app, car + kCarFrontLoad, float(f32(app, car + kCarBackLoad)));
@@ -818,49 +819,49 @@ void stepPhysics(App* app, u32 car)
     // against its way: the sign flipped going forward (or the speed a NaN: the x87's carry).
     put(app, car + kCarThrottleOff, 0);
     float brake = float(fp::mul(f32(app, car + kCarBrakeTravel), f32(app, handling + kHandlingBrakes)));
-    const nfs::Float stopping = fp::mul(f32(app, car + kCarSpeedForward), nfs::Float(kBrakeHold));
-    const float limit = float(compareAbove(nfs::Float(0.0), stopping) ? -stopping : stopping);
-    if (compareAbove(nfs::Float(brake), nfs::Float(limit)))
+    const nfs::Extended stopping = fp::mul(f32(app, car + kCarSpeedForward), nfs::Extended(kBrakeHold));
+    const float limit = float(compareAbove(nfs::Extended(0.0), stopping) ? -stopping : stopping);
+    if (compareAbove(nfs::Extended(brake), nfs::Extended(limit)))
         brake = limit;
-    if (compareBelow(nfs::Float(0.0), f32(app, car + kCarSpeedForward)))
+    if (compareBelow(nfs::Extended(0.0), f32(app, car + kCarSpeedForward)))
         brake = floatOf(floatBits(brake) ^ kSignBit);
     // The front's share of them; with the handbrake, the handling's moved by kHandbrakeFrontBrakes.
     const float frontBrake =
         byte(app, car + kCarHandbrake) != 0
-            ? float(fp::mul(fp::add(f32(app, handling + kHandlingFrontBrakes), nfs::Float(kHandbrakeFrontBrakes)),
-                            nfs::Float(brake)))
-            : float(fp::mul(nfs::Float(brake), f32(app, handling + kHandlingFrontBrakes)));
-    putDrives(float(fp::add(nfs::Float(frontDrive), nfs::Float(frontBrake))),
-              float(fp::add(fp::sub(nfs::Float(brake), nfs::Float(frontBrake)), nfs::Float(backDrive))));
+            ? float(fp::mul(fp::add(f32(app, handling + kHandlingFrontBrakes), nfs::Extended(kHandbrakeFrontBrakes)),
+                            nfs::Extended(brake)))
+            : float(fp::mul(nfs::Extended(brake), f32(app, handling + kHandlingFrontBrakes)));
+    putDrives(float(fp::add(nfs::Extended(frontDrive), nfs::Extended(frontBrake))),
+              float(fp::add(fp::sub(nfs::Extended(brake), nfs::Extended(frontBrake)), nfs::Extended(backDrive))));
     drivetrain::setWheelGrip(app, car);
     // Each wheel's grip under gravity: its load's.
     float grip[kWheels];
     for (u32 wheel = 0; wheel < kWheels; ++wheel)
     {
         grip[wheel] = float(fp::mul(-f32(app, kGravityY), f32(app, handling + kHandlingMass)));
-        grip[wheel] = float(fp::mul(f32(app, car + kCarWheelGrips + 4 * wheel), nfs::Float(grip[wheel])));
+        grip[wheel] = float(fp::mul(f32(app, car + kCarWheelGrips + 4 * wheel), nfs::Extended(grip[wheel])));
     }
     // None of the four on the ground (over 0, or a NaN: the x87's carry): done.
     bool grounded = false;
     for (u32 wheel = 0; wheel < kWheels && !grounded; ++wheel)
-        grounded = compareBelow(nfs::Float(0.0), nfs::Float(grip[wheel]));
+        grounded = compareBelow(nfs::Extended(0.0), nfs::Extended(grip[wheel]));
     if (!grounded)
         return;
-    const float front0 = float(fp::mul(nfs::Float(grip[0]), f32(app, handling + kHandlingFrontGrip)));
-    const float front1 = float(fp::mul(nfs::Float(grip[1]), f32(app, handling + kHandlingFrontGrip)));
-    const float back3 = float(fp::mul(fp::sub(1.0, f32(app, handling + kHandlingFrontGrip)), nfs::Float(grip[3])));
-    const float back2 = float(fp::mul(fp::sub(1.0, f32(app, handling + kHandlingFrontGrip)), nfs::Float(grip[2])));
+    const float front0 = float(fp::mul(nfs::Extended(grip[0]), f32(app, handling + kHandlingFrontGrip)));
+    const float front1 = float(fp::mul(nfs::Extended(grip[1]), f32(app, handling + kHandlingFrontGrip)));
+    const float back3 = float(fp::mul(fp::sub(1.0, f32(app, handling + kHandlingFrontGrip)), nfs::Extended(grip[3])));
+    const float back2 = float(fp::mul(fp::sub(1.0, f32(app, handling + kHandlingFrontGrip)), nfs::Extended(grip[2])));
     settleLoad(app, car);
     // The wheels' grips with the load's shift, front less it, back with it, by their shares.
-    const auto putGrip = [&](u32 wheel, nfs::Float shifted) {
+    const auto putGrip = [&](u32 wheel, nfs::Extended shifted) {
         const float kept = float(shifted);
         putFloat(app, record(wheel) + kRecordGrip,
-                 float(fp::mul(nfs::Float(kept), f32(app, car + kCarGripShares + 4 * wheel))));
+                 float(fp::mul(nfs::Extended(kept), f32(app, car + kCarGripShares + 4 * wheel))));
     };
-    putGrip(0, fp::sub(nfs::Float(front0), f32(app, car + kCarLoadShift)));
-    putGrip(1, fp::sub(nfs::Float(front1), f32(app, car + kCarLoadShift)));
-    putGrip(3, fp::add(fp::sub(nfs::Float(grip[3]), nfs::Float(back3)), f32(app, car + kCarLoadShift)));
-    putGrip(2, fp::add(fp::sub(nfs::Float(grip[2]), nfs::Float(back2)), f32(app, car + kCarLoadShift)));
+    putGrip(0, fp::sub(nfs::Extended(front0), f32(app, car + kCarLoadShift)));
+    putGrip(1, fp::sub(nfs::Extended(front1), f32(app, car + kCarLoadShift)));
+    putGrip(3, fp::add(fp::sub(nfs::Extended(grip[3]), nfs::Extended(back3)), f32(app, car + kCarLoadShift)));
+    putGrip(2, fp::add(fp::sub(nfs::Extended(grip[2]), nfs::Extended(back2)), f32(app, car + kCarLoadShift)));
     // The steering's angle on the front wheels.
     put(app, record(2) + kRecordAngle, 0);
     put(app, record(3) + kRecordAngle, 0);
@@ -883,23 +884,23 @@ void stepPhysics(App* app, u32 car)
     }
     const float share = getFloat(app, car + kCarWheelsShare);
     for (const u32 offset : {kCarFrontLoad, kCarBackLoad})
-        putFloat(app, car + offset, float(fp::mul(fp::sub(nfs::Float(kLoadsKept), nfs::Float(share)), f32(app, car + offset))));
+        putFloat(app, car + offset, float(fp::mul(fp::sub(nfs::Extended(kLoadsKept), nfs::Extended(share)), f32(app, car + offset))));
     // The car's force: each axle's half, the front's and the back's (the wheels 3 and 2).
     const auto axles = [&](const float* forces) {
-        return fp::add(fp::mul(fp::add(nfs::Float(forces[0]), nfs::Float(forces[1])), nfs::Float(kAxleHalf)),
-                       fp::mul(fp::add(nfs::Float(forces[3]), nfs::Float(forces[2])), nfs::Float(kAxleHalf)));
+        return fp::add(fp::mul(fp::add(nfs::Extended(forces[0]), nfs::Extended(forces[1])), nfs::Extended(kAxleHalf)),
+                       fp::mul(fp::add(nfs::Extended(forces[3]), nfs::Extended(forces[2])), nfs::Extended(kAxleHalf)));
     };
     putFloat(app, car + kCarForceForward, float(axles(along)));
     putFloat(app, car + kCarForce, float(axles(across)));
     applyDriveForce(app, car);
-    const float slope = float(fp::mul(-f32(app, kGravityZ), nfs::Float(kSlopeShift)));
-    const nfs::Float byForce = fp::mul(f32(app, car + kCarForceForward), f32(app, handling + kHandlingShiftByForce));
-    putFloat(app, car + kCarLoadShift, float(fp::add(byForce, nfs::Float(slope))));
+    const float slope = float(fp::mul(-f32(app, kGravityZ), nfs::Extended(kSlopeShift)));
+    const nfs::Extended byForce = fp::mul(f32(app, car + kCarForceForward), f32(app, handling + kHandlingShiftByForce));
+    putFloat(app, car + kCarLoadShift, float(fp::add(byForce, nfs::Extended(slope))));
     // A change (the acceleration, the spin's) by the step's scale onto the car's vector.
     const auto stepOnto = [&](u32 change, u32 onto) {
         for (u32 k = 0; k < 3; ++k)
             putFloat(app, onto + 4 * k,
-                     float(fp::add(fp::mul(f32(app, change + 4 * k), nfs::Float(kStepScale)), f32(app, onto + 4 * k))));
+                     float(fp::add(fp::mul(f32(app, change + 4 * k), nfs::Extended(kStepScale)), f32(app, onto + 4 * k))));
     };
     // The acceleration in the world's axes, onto the speed.
     turnInto(app, car + kCarForce, car + kCarAxes, car + kCarAcceleration);
@@ -910,10 +911,10 @@ void stepPhysics(App* app, u32 car)
     dragHandbrake(app, car);
     turnInto(app, car + kCarOwnSpeed, car + kCarAxes, car + kCarVelocity);
     // The yaw's torque: the front wheels' forces across less the back's.
-    const float yaw = float(fp::sub(fp::mul(fp::add(nfs::Float(across[0]), nfs::Float(across[1])), nfs::Float(kAxleHalf)),
-                                    fp::mul(fp::add(nfs::Float(across[3]), nfs::Float(across[2])), nfs::Float(kAxleHalf))));
-    const nfs::Float spinScale = fp::mul(f32(app, car + kCarSpinScale), f32(app, car + kCarSpinScaleToo));
-    const float yawTorque = float(fp::mul(fp::mul(spinScale, nfs::Float(kStepScale)), nfs::Float(yaw)));
+    const float yaw = float(fp::sub(fp::mul(fp::add(nfs::Extended(across[0]), nfs::Extended(across[1])), nfs::Extended(kAxleHalf)),
+                                    fp::mul(fp::add(nfs::Extended(across[3]), nfs::Extended(across[2])), nfs::Extended(kAxleHalf))));
+    const nfs::Extended spinScale = fp::mul(f32(app, car + kCarSpinScale), f32(app, car + kCarSpinScaleToo));
+    const float yawTorque = float(fp::mul(fp::mul(spinScale, nfs::Extended(kStepScale)), nfs::Extended(yaw)));
     putVector(app, car + kCarSpinChange, turned(app, Vector{0.0f, yawTorque, 0.0f}, car + kCarAxes));
     stepOnto(car + kCarSpinChange, car + kCarSpin);
     turnInto(app, car + kCarSpin, axes, car + kCarOwnSpin);

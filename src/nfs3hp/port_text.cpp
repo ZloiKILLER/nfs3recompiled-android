@@ -1091,6 +1091,14 @@ bool keyHeld(App* app, u32 key)
     return os::window::keyDown(key);
 }
 
+/* Whether `key` is one the phone's keyboard types into a line, a character or a backspace.  Each is a press of
+ * its own however soon it comes: the same one twice running is a doubled letter or two taken back, not a key
+ * held, and the menus' wait before a held key repeats is not for it. */
+bool typedOnPhone(u32 key)
+{
+    return (key == 8 || (key >= 0x20 && key <= 0xff)) && os::window::phoneKeyboardUp();
+}
+
 /* The keys queued thrown away. */
 void keysFlushed(App* app)
 {
@@ -1106,7 +1114,8 @@ void keysFlushed(App* app)
  * (every 40 ticks) the joystick's -- as a key and its scan code, each made
  * from the other where only one came; Enter's click played.  With `repeating`
  * a key held repeats after 45 ticks every 15, and Enter or Escape still held
- * from the last time gives none, the keys queued thrown away. */
+ * from the last time gives none, the keys queued thrown away.  What the phone's keyboard
+ * types does not wait (the port's own, typedOnPhone). */
 int32_t menuKeyOf(App* app, u32 repeating)
 {
     return host::menuKey(app, repeating);
@@ -1169,7 +1178,7 @@ int32_t host::menuKey(App* app, u32 repeating)
                 return 0;
             }
         }
-        if (key == kHeldKey(app))
+        if (key == kHeldKey(app) && !typedOnPhone(key))
         {
             if (kClock(app) < kRepeatFirst(app) || kClock(app) <= kRepeatNext(app))
                 return 0;

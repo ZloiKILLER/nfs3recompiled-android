@@ -28,6 +28,8 @@
 #include <vector>
 #include <utility>
 
+#include "race_float.h"
+
 /* The traffic and the opponents' lane driving, the track's animation paths
  * and the sound's start-up, native whole (0x40c4f0..0x40fcf0).
  * The game's code calls each by the name it has here.
@@ -89,7 +91,7 @@ using nfs::u8;
 using nfs::s16;
 using nfs::s32;
 using App = nfs::App;
-using Float = nfs::Float;
+using Float = nfs::Extended;
 using i32 = std::int32_t;
 
 // The cars: the list and its count, the per-type list, the players' cars.
@@ -270,15 +272,15 @@ constexpr double kFirmGrip = 0.9;  // [0x536704]
 constexpr u32 kPullOverSpeed = 0x40d6930c, kHalf = 0x3f000000;
 
 /* 0x4dfd56 (__CHP): value to an integer towards 0, as a whole value. */
-Float chop(App* app, const Float& value)
+Float chop(App*, const Float& value)
 {
-    return Float(crt::chop(app, double(value)));
+    return fp::chop(value);
 }
 
 /* 0x40bfe0: the traffic's top speed. */
 Float trafficTopSpeed(App* app)
 {
-    const nfs::Float speed = pursuit::trafficTopSpeed(app);
+    const nfs::Extended speed = pursuit::trafficTopSpeed(app);
     return speed;
 }
 
@@ -1157,8 +1159,9 @@ void scoreCars(App* app, u32 car)
                 put(app, lane * 4 + kCarCostLeft, at(app, lane * 4 + kCarCostLeft) + cut);
             continue;
         }
-        const Float outrun = fp::sub(Float(sizeOf(app->getMemory<float>(car + kCarTargetSpeed))),
-                                     Float(sizeOf(app->getMemory<float>(other + kCarSpeed))));
+        // Kept as a double, as the code does.
+        const Float outrun = Float(double(fp::sub(Float(sizeOf(app->getMemory<float>(car + kCarTargetSpeed))),
+                                                  Float(sizeOf(app->getMemory<float>(other + kCarSpeed))))));
         if (0.0 >= outrun)
             continue;
         const i32 gap = i32(at(app, lane * 4 + kSensedGaps));
@@ -1569,7 +1572,7 @@ i32 directionPart(App* app, u32 record, u32 part)
 
 /* The dot product of nodes `a`'s and `b`'s forward directions (directionPart, as 1/65536), in the
  * code's order: z's product, then x's added. */
-Float directionDot(App* app, u32 a, u32 b)
+nfs::ExtendedResult directionDot(App* app, u32 a, u32 b)
 {
     const u32 nodes = at(app, kNodes);
     const u32 recordB = nodes + b * kNodeSize, recordA = nodes + a * kNodeSize;

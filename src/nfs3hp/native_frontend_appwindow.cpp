@@ -32,6 +32,7 @@
 #include "native_graphics.h"
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <optional>
 #include <string>
 #include <strings.h>
@@ -1607,10 +1608,56 @@ nfs::u32 frontend::appwindow::movePointer(App* app, u32 window, u32 x, u32 y)
     return 0;
 }
 
-/* 0x4cc8e0: a key on the queue, the oldest dropped when it is full. */
+namespace
+{
+
+/* The keys the phone's keyboard gave while the game's queue was full, oldest first: it holds 31, and a word
+ * corrected or a text pasted comes all at once, where the original's keys came one by one.  Under the
+ * queue's lock. */
+struct WaitingKey { u32 key, scan, flags; };
+std::deque<WaitingKey> s_waitingKeys;
+constexpr std::size_t kMostWaiting = 512;
+
+bool queueFull(const Arena& arena)
+{
+    return (arena.dword(kKeyTail) + 1) % arena.dword(kKeyRoom) == arena.dword(kKeyHead);
+}
+
+}  // namespace
+
+/* The port's own: the keys waiting put on the queue as it has room, by who takes a key off it (glue::nextKey),
+ * the queue's lock held. */
+void frontend::appwindow::waitingKeysQueued(App* app)
+{
+    Arena arena(app);
+    while (!s_waitingKeys.empty() && !queueFull(arena))
+    {
+        const WaitingKey next = s_waitingKeys.front();
+        s_waitingKeys.pop_front();
+        const u32 tail = arena.dword(kKeyTail);
+        arena.setByte(tail * 4 + kKeyQueue + 1, std::uint8_t(next.scan));
+        arena.setByte(tail * 4 + kKeyQueue, std::uint8_t(next.flags));
+        arena.setWord(tail * 4 + kKeyQueue + 2, std::uint16_t(next.key));
+        arena.setDword(kKeyTail, (tail + 1) % arena.dword(kKeyRoom));
+    }
+}
+
+/* 0x4cc8e0: a key on the queue, the oldest dropped when it is full -- but what the phone's keyboard types,
+ * which waits for room. */
 nfs::u32 frontend::appwindow::pushKey(App* app, u32 key, u32 scan, u32 flags)
 {
     Arena arena(app);
+    if (os::window::phoneKeyboardUp())
+    {
+        const u32 keysLock = arena.dword(kKeyLock);
+        enterLock(arena, keysLock);
+        const bool waits = (!s_waitingKeys.empty() || queueFull(arena)) && s_waitingKeys.size() < kMostWaiting;
+        if (waits)
+            s_waitingKeys.push_back({ key, scan, flags });
+        fe::leaveLock(arena, keysLock);
+        if (waits)
+            return 0;  // nobody reads the answer
+    }
     const u32 tail = arena.dword(kKeyTail);
     const u32 extended = (flags & 0xffff00ffu) | ((scan & 0xff) << 8);
     const u32 lock = arena.dword(kKeyLock);

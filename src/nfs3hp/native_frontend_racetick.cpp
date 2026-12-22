@@ -37,6 +37,8 @@
 #include <optional>
 #include "native_arena.h"
 
+#include "race_float.h"
+
 /* The last of the game's own logic, decompiled:
  *
  *   a frame        0x4c48d0: a tick of the race: the countdown's four steps, the task
@@ -75,7 +77,7 @@ namespace
 {
 
 using fe::Arena;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u16;
 using nfs::u32;
 using nfs::s32;

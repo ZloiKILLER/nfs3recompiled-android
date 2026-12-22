@@ -19,6 +19,8 @@
 #include <optional>
 #include <type_traits>
 
+#include "race_float.h"
+
 /* The police of a Hot Pursuit race, native whole.
  *
  * What the code at 0x401220..0x404d12 is: not the opponents' driving (that is
@@ -81,7 +83,7 @@ using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using Float = nfs::Float;
+using Float = nfs::Extended;
 
 // The race's clock; the track run backwards; the track's nodes and their count.
 constexpr u32 kClock = 0x7d3684;
@@ -360,9 +362,9 @@ void sirenOff(App* app, u32 index)
 }
 
 /* __CHP: the value to an integer, towards 0, as a whole value. */
-Float chop(App* app, const Float& value)
+Float chop(App*, const Float& value)
 {
-    return Float(crt::chop(app, double(value)));
+    return fp::chop(value);
 }
 
 /* 0x4965b0 (simopponents's): the distance from the place at `from` to that at `to`. */

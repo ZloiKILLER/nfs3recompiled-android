@@ -30,6 +30,8 @@
 #include <iterator>
 #include <string>
 
+#include "race_float.h"
+
 /* What the race draws besides the track and the cars' bodies, decompiled:
  *
  *   the cones        two rows of them along the road, one of the six aids at
@@ -67,7 +69,7 @@ namespace
 
 using fe::Arena;
 using fe::ArenaString;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u32;
 using nfs::s32;
 
@@ -80,8 +82,7 @@ public:
     Float load(u32 address) const { return Float(m_guest.floatAt(address)); }
     std::int32_t truncated(const Float& value)
     {
-        const double chopped = crt::chop(m_guest.app(), double(value));
-        return fp::toInteger<s32>(chopped);  // fistp
+        return fp::toInteger<s32>(fp::chop(value));  // fistp
     }
 
 private:
@@ -975,14 +976,14 @@ void frontend::renderobjects::wrapFraction(App* app, float* value)
     // floor and ceil (the C library's) of the double the code pushes, laid where it pushes it.
     if (s32(bits) > 0x3f800000)
     {
-        const double down = crt::floored(app, Float(*value));
+        const double down = crt::floored(app, *value);
         *value = float(fp::sub(Float(*value), down));
         return;
     }
     if (isBelowOrEqual(fp::compare(0.0, Float(floatOf(bits)))))
         return;
     const float size = float(-Float(floatOf(bits)));
-    const double up = crt::ceiled(app, Float(size));
+    const double up = crt::ceiled(app, size);
     *value = float(fp::add(up, Float(*value)));
 }
 

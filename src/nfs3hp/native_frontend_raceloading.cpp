@@ -42,6 +42,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "race_float.h"
+
 /* What a race's loading does around the track and the cars' files, decompiled:
  *
  *   the cast         who is in the race: the players, the opponents, the cops and the
@@ -74,7 +76,7 @@ namespace
 {
 
 using fe::Arena;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u32;
 using nfs::s32;
 

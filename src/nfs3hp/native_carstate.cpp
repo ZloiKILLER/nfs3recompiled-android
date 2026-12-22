@@ -15,6 +15,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "race_float.h"
+
 /* The race's cameras, native whole.  The game's code calls each function here by name.
  *
  * Each player (0, or 1 in a split screen: the code takes an index as
@@ -58,7 +60,7 @@ using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using Float = nfs::Float;
+using Float = nfs::Extended;
 
 // The race's mode (1 a split screen); the cameras in use and those overriding them; the
 // cameras of each mode; each player's mark of a change.
@@ -470,7 +472,7 @@ void pushOutOfCars(App* app, float* place)
         const u8 shown = byte(app, car + kCarShown);
         if (shown == 0 || byte(app, car + kCarWrecked) != 0)
             continue;
-        const Float reach = fp::add(f32(app, car + kCarSize), f64(app, 0x536e1c));
+        const Float reach = Float(double(fp::add(f32(app, car + kCarSize), f64(app, 0x536e1c))));  // kept as a double
         const Float distance =
             frontend::simopponents::host::quickDistanceOf(app, vertices::vec::floats(app, car + kCarPlace), place);
         if (distance > reach)
@@ -821,7 +823,7 @@ void blend(App* app, u32 orientation, u32 place, u32 player, u32 turned)
         return;
     const Float time = fp::mul(fp::add(f32(app, record + kBlendTime), f32(app, 0x536e84)), f32(app, 0x536e88));
     const Float power = fp::mul(Float(1.4426950408889634), time);
-    const Float raised = fp::scale(fp::add(1.0, fp::f2xm1(fp::rem(power, 1.0))), power);
+    const Float raised = fp::scale(fp::add(1.0, fp::f2xm1(fp::fraction(power))), power);
     const float weight = float(fp::div(1.0, fp::add(raised, 1.0)));
     const float rest = float(fp::sub(1.0, Float(weight)));
     // The start's quaternion, copied as its bits are.

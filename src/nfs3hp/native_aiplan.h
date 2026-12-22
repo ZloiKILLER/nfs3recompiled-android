@@ -3,6 +3,8 @@
 
 #include "native_arena.h"
 
+#include <game_extended.h>
+
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -80,7 +82,7 @@ nfs::u32 trackTuningDistance(nfs::App* app);
 // The game's 0x40ef10: the first word of the track's tuning record.
 nfs::u32 trackTuningFirst(nfs::App* app);
 // The game's 0x40ef70: the dot product of nodes a's and b's forward directions.
-nfs::Float directionDot(nfs::App* app, nfs::u32 a, nfs::u32 b);
+nfs::ExtendedResult directionDot(nfs::App* app, nfs::u32 a, nfs::u32 b);
 // The game's 0x40f000: whether node lies in the run of `run` nodes from node `from`.
 bool nodeInRun(nfs::App* app, nfs::u32 node, nfs::u32 from, nfs::u32 run);
 // The game's 0x40f050: whether car is within reach of `distance` along the track.

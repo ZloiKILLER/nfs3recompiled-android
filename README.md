@@ -15,7 +15,17 @@ gamepads with split screen, vibration, widescreen races at up to the
 display's full refresh rate, and full-colour textures.
 
 Network races work: phone with phone over Wi-Fi (IPX or TCP/IP), and phone
-with a PC original game over TCP/IP in both directions (host and client).
+with a PC over TCP/IP, as host or client.
+
+Racing online against PC players on the Modern Patch works, and the race stays
+in sync. On the TCP/IP connection screen, set Network Mode to:
+
+- **Modern Patch** (port 9803) for a PC with the Modern Patch 1.6.0 or newer;
+- **Original** (port 1030) for a PC with the original game.
+
+Everyone in a race needs the same mode and the same car files: a car mod on one
+side only puts the race out of sync. In Modern Patch mode, all phones need
+version 0.88 or newer.
 
 The game's data comes from your own disc: its folders, a ZIP of them, or an
 image of the disc (ISO or BIN/CUE), which the launcher reads directly.

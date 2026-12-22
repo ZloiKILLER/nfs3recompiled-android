@@ -4,6 +4,8 @@
 #include "native_frontend.h"
 #include "native_arena.h"
 
+#include <game_extended.h>
+
 /* native_frontend_simroad.cpp's typed functions (a car on the track: put on the road, its probes and
  * the road ahead, what it goes into, its downforce and drag, its numbers on the road, a turn by
  * three angles), which other files call as C++, and how the game's code calls each.
@@ -37,7 +39,7 @@ void downforceAndDrag(App* app, u32 car);
 // The game's 0x4a2690: an active car's numbers as it stands on the road.
 void settle(App* app, u32 car);
 // The game's 0x4a2bc0: how far across the road the car is at its node, which it leaves on the x87.
-double offsetAcrossValue(App* app, u32 car);
+nfs::ExtendedResult offsetAcrossValue(App* app, u32 car);
 // The game's 0x4a2cc0: a turn by three angles (floats' bits) as one matrix at `out`, their
 // magnitudes added to the float at `total`; 1 when one of them is not nothing.
 u32 turnMatrix(App* app, u32 out, u32 angleX, u32 angleY, u32 angleZ, u32 total);

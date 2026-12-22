@@ -38,6 +38,8 @@
 #include <cstring>
 #include <string>
 
+#include "race_float.h"
+
 /* The race's loop around the simulation, decompiled:
  *
  *   laps and standings  who is ahead (a qsort of the cars by state, progress and the
@@ -83,7 +85,7 @@ namespace
 
 using fe::Arena;
 using fx::Arith;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
@@ -777,8 +779,8 @@ nfs::u32 frontend::raceloop::pointerAtChoice(App* app, u32 choice)
         x = float(fp::mul(sum, half));
     }
     Arith x87(arena);
-    const std::int32_t pointerY = x87.truncated(Float(y));
-    const std::int32_t pointerX = x87.truncated(Float(x));
+    const std::int32_t pointerY = x87.truncated(double(y));
+    const std::int32_t pointerX = x87.truncated(double(x));
     return frontend::screen::setPointer(app, u32(pointerX), u32(pointerY));
 }
 
@@ -875,12 +877,12 @@ nfs::u32 frontend::raceloop::viewsLayout(App* app, u32 form)
     const Float bottom = fp::mul(h, Float(gameSettings(arena).hudAt(at).rects[9].bottom));
     const Float left = fp::mul(w, Float(gameSettings(arena).hudAt(at).rects[9].left));
     Arith x87(arena);
-    const u32 leftEdge = u32(x87.truncated(left));
-    const u32 rightEdge = u32(x87.truncated(right));
+    const u32 leftEdge = u32(x87.truncated(double(left)));
+    const u32 rightEdge = u32(x87.truncated(double(right)));
     const u32 mirrorWidth = rightEdge - leftEdge + 1;
     const u32 raise = u32(s32(height * 5) / 60);
-    const u32 topEdge = u32(x87.truncated(top));
-    const u32 bottomEdge = u32(x87.truncated(bottom));
+    const u32 topEdge = u32(x87.truncated(double(top)));
+    const u32 bottomEdge = u32(x87.truncated(double(bottom)));
     rectFirst(app, kViewMirror, leftEdge, topEdge - raise, mirrorWidth, quarter);
     rectSecond(app, kViewMirror, leftEdge, topEdge, mirrorWidth, bottomEdge - topEdge + 1);
     rectFirst(app, kViewMenu, 0, 0, 0x280, 0x1e0);

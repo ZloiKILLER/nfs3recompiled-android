@@ -1,6 +1,7 @@
 #include "native_frontend_glue.h"
 #include "menu_handlers.h"
 #include "menu_records.h"
+#include "native_frontend_appwindow.h"
 #include "native_frontend_draw.h"
 #include "game_settings.h"
 #include "native_controls_devices.h"
@@ -380,6 +381,7 @@ nfs::u32 glue::nextKey(App* app)
             character = typed;
         }
         put(app, kKeyRead, u32(std::int64_t(s32(read + 1)) % s32(at(app, kKeyRingSize))));
+        frontend::appwindow::waitingKeysQueued(app);  // the port's own
     }
     os::locks::leave(app, at(app, kKeyLock));
     return (scan << 16) | character;

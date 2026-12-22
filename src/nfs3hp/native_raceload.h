@@ -3,6 +3,8 @@
 
 #include "native_arena.h"
 
+#include <game_extended.h>
+
 #include <cstdint>
 
 /* native_raceload.cpp's typed functions that other files call as C++.  A bool result of one that
@@ -15,7 +17,7 @@ namespace raceload
 // The game's 0x42ce10: car's distance into the race (+8) from its laps and node.
 void setRaceDistance(nfs::App* app, nfs::u32 car);
 // The game's 0x42cff0: the frame counter modulo 32, in 32nds -- what its thunk leaves on the x87's stack.
-double fractionOfFrame(nfs::App* app);
+nfs::ExtendedResult fractionOfFrame(nfs::App* app);
 // The game's 0x42d160: car's shadow and lights' frame placed; false when it has no shadow.
 bool placeShadow(nfs::App* app, nfs::u32 car);
 // The game's 0x42d500: a hook that does nothing.

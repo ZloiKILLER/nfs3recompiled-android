@@ -15,10 +15,11 @@
 #include <jni.h>
 #endif
 
-/* The connection screen's own additions: the TCP/IP port, switched by its button
- * between the Modern Patch's and the original's, and the address the others find
- * this phone at.  The items come from menu_data.cpp, without them nothing here
- * does anything.
+/* The connection screen's own additions: the Network Mode, switched by its button
+ * between the Modern Patch's and the original's -- the TCP/IP port, and what
+ * precision a TCP/IP race is worked out at (native_frontend_gamesession.cpp) --
+ * and the address the others find this phone at.  The items come from
+ * menu_data.cpp, without them nothing here does anything.
  *
  * The game's handler of the screen stays as it is; this runs after it, put in its
  * place in the menus' handlers (menu::replace, menu_handlers.h) as the application
@@ -32,6 +33,7 @@ namespace nfs3hp
 // nfs3hp_main.cpp.
 nfs::u32 networkPort();
 void setNetworkPort(nfs::u32 port);
+bool networkModern();
 
 namespace
 {
@@ -41,15 +43,15 @@ using nfs::u32;
 
 constexpr u32 kPortModern = 9803, kPortOriginal = 1030;
 
-constexpr std::size_t kPortRoom = 20, kAddressRoom = 15;
+constexpr std::size_t kModeRoom = 20, kAddressRoom = 15;
 constexpr Uint64 kAddressEveryMs = 2000;
 
-u32 s_portText, s_addressText;  // where the two values are written
+u32 s_modeText, s_addressText;  // where the two values are written
 u32 s_gameFrame;                // the screen's own handler for each pass (an ID), if any
 Uint64 s_nextAddress;
 
 // The port's own handlers' IDs, and the game's opening of the screen, which this one runs first.
-menu::ButtonClickId s_portClicked{0};
+menu::ButtonClickId s_modeClicked{0};
 menu::ScreenFrameId s_screenFrame{0};
 menu::Fn<menu::Kind::ScreenEnter> s_gameEnter;
 
@@ -62,11 +64,9 @@ void writeText(App* app, u32 to, const char* text, std::size_t room)
     place[room] = 0;
 }
 
-void showPort(App* app)
+void showMode(App* app)
 {
-    char text[kPortRoom + 1];
-    std::snprintf(text, sizeof text, "%u", unsigned(networkPort()));
-    writeText(app, s_portText, text, kPortRoom);
+    writeText(app, s_modeText, networkModern() ? "Modern Patch" : "Original", kModeRoom);
 }
 
 void showAddress(App* app)
@@ -118,13 +118,13 @@ u32 findItem(App* app, u32 screen, const char* codelink)
     }
 }
 
-/* The port button's handler: the port switched.  2: the key is spent. */
-u32 portClicked(App* app, u32)
+/* The Network Mode button's handler: the mode switched.  2: the key is spent. */
+u32 modeClicked(App* app, u32)
 {
-    const u32 port = networkPort() == kPortModern ? kPortOriginal : kPortModern;
+    const u32 port = networkModern() ? kPortOriginal : kPortModern;
     setNetworkPort(port);
     rememberPort(port);
-    showPort(app);
+    showMode(app);
     return fe::kDialogHandled;
 }
 
@@ -146,15 +146,15 @@ u32 screenFrame(App* app, u32 menu)
 u32 screenEnter(App* app, u32 screen)
 {
     const u32 result = s_gameEnter != nullptr ? s_gameEnter(app, screen) : 0;
-    const u32 button = findItem(app, screen, "NET_PORT");
-    const u32 portValue = findItem(app, screen, "NET_PORT_VALUE");
+    const u32 button = findItem(app, screen, "NET_MODE");
+    const u32 modeValue = findItem(app, screen, "NET_MODE_VALUE");
     const u32 address = findItem(app, screen, "NET_ADDRESS_VALUE");
-    if (button == 0 || portValue == 0 || address == 0)
+    if (button == 0 || modeValue == 0 || address == 0)
         return result;
-    port::record<menu::ButtonItem>(app, button).onClick = s_portClicked;
-    s_portText = port::record<menu::TextItem>(app, portValue).text;
+    port::record<menu::ButtonItem>(app, button).onClick = s_modeClicked;
+    s_modeText = port::record<menu::TextItem>(app, modeValue).text;
     s_addressText = port::record<menu::TextItem>(app, address).text;
-    showPort(app);
+    showMode(app);
     showAddress(app);
     menu::Screen& s = port::record<menu::Screen>(app, screen);
     if (s.onFrame != s_screenFrame)
@@ -171,7 +171,7 @@ void installConnectScreen(App* app)
 {
     (void)app;
     s_gameEnter = menu::replace(menu::id::connectEnter, &screenEnter);
-    s_portClicked = menu::add<menu::Kind::ButtonClick>("port::connect::portClicked", &portClicked);
+    s_modeClicked = menu::add<menu::Kind::ButtonClick>("port::connect::modeClicked", &modeClicked);
     s_screenFrame = menu::add<menu::Kind::ScreenFrame>("port::connect::screenFrame", &screenFrame);
 }
 

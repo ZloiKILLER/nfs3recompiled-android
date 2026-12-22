@@ -29,6 +29,8 @@
 #include <initializer_list>
 #include <string>
 
+#include "race_float.h"
+
 /* What was left of the simulation above 0x4b7000, decompiled, and the
  * pan-and-zoom widget's last small functions:
  *
@@ -66,7 +68,7 @@ namespace
 {
 
 using fe::Arena;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
@@ -283,7 +285,7 @@ void slerpQuaternions(nfs::App* app, const float* from, const float* to, u32 tBi
     dot = fp::add(dot, fp::mul(Float(from[0]), Float(to[0])));
     dot = fp::add(dot, fp::mul(Float(from[2]), Float(to[2])));
     dot = fp::add(dot, fp::mul(Float(from[3]), Float(to[3])));
-    double cosine = dot;
+    Float cosine = dot;
     const bool negated = above(fp::compare(0.0, cosine));
     float flipped[4] = {};
     if (negated)
@@ -294,10 +296,10 @@ void slerpQuaternions(nfs::App* app, const float* from, const float* to, u32 tBi
     }
     const auto target = [&](u32 i) { return negated ? Float(flipped[i]) : Float(to[i]); };
 
-    double fromWeight, toWeight;
+    Float fromWeight, toWeight;
     if (above(fp::compare(fp::sub(1.0, cosine), Float(kNear))))
     {
-        const Float angle = Float(crt::arcCosine(double(cosine)));
+        const Float angle = fp::arcCosine(double(cosine));
         const Float sine = fp::sin(angle);
         const Float t = fromBits(tBits);
         const Float sineFrom = fp::sin(fp::mul(fp::sub(1.0, t), angle));
@@ -308,7 +310,7 @@ void slerpQuaternions(nfs::App* app, const float* from, const float* to, u32 tBi
     }
     else
     {
-        const double t = fromBits(tBits);
+        const Float t = fromBits(tBits);
         fromWeight = fp::sub(1.0, t);
         toWeight = t;
     }
@@ -680,7 +682,7 @@ void simviews::host::turnAboutLastRow(App* app, const float* matrix, const float
 }
 
 /* 0x4ea920: the square root of the float on the stack, onto the x87's. */
-double simviews::squareRootOf(App*, u32 value)
+nfs::ExtendedResult simviews::squareRootOf(App*, u32 value)
 {
     return fp::sqrt(fromBits(value));
 }

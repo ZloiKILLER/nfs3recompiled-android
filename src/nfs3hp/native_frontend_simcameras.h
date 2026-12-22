@@ -4,6 +4,8 @@
 #include "native_frontend.h"
 #include "native_arena.h"
 
+#include <game_extended.h>
+
 #include <cstdint>
 #include <optional>
 
@@ -48,7 +50,7 @@ void cameraGlideTowards(App* app, u32 camera, u32 spot, u32 base, u32 rate);
 // The game's 0x426370: a mode's camera of a view begun.
 void cameraPrepare(App* app, u32 camera, u32 view, u32 mode);
 // The game's 0x4e0090: the length of `to` less `from`, in `length`.
-u32 vectorDistance(App* app, u32 from, u32 to, double& length);
+u32 vectorDistance(App* app, u32 from, u32 to, nfs::ExtendedResult& length);
 // The game's 0x4e0110: a matrix turned over, `from` to `to`.
 u32 transpose(App* app, u32 from, u32 to);
 // The game's 0x4e0160: the cross product a by b to `out`.
@@ -56,12 +58,12 @@ u32 cross(App* app, u32 a, u32 b, u32 out);
 // The game's 0x4e01a0: the cross product made one long, to `out`.
 u32 unitCross(App* app, u32 a, u32 b, u32 out);
 // The game's 0x4ea930 and 0x4ea950: the sine and the cosine of the float `angle` in the game's units, which they leave on the x87.
-double sineValue(App* app, u32 angle);
-double cosineValue(App* app, u32 angle);
+nfs::ExtendedResult sineValue(App* app, u32 angle);
+nfs::ExtendedResult cosineValue(App* app, u32 angle);
 // The game's 0x4ea970: the sine and the cosine of the float at `angleAt`.
 u32 sineCosine(App* app, u32 angleAt, u32 sineAt, u32 cosineAt);
 // The game's 0x4ea9c0: the angle of two floats in the game's units, which it leaves on the x87 (the runtime's atan2 it calls still runs on the x87's stack).
-double angleOfFloatsValue(App* app, u32 first, u32 second);
+nfs::ExtendedResult angleOfFloatsValue(App* app, u32 first, u32 second);
 // The game's 0x4ea9e0: the matrix turned by the float `angle` about its first row, to `out`.
 u32 rotateX(App* app, u32 matrix, u32 angle, u32 out);
 // The game's 0x4eaab0: about its second row.

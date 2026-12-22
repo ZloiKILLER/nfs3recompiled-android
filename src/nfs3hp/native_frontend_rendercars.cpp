@@ -794,7 +794,7 @@ void frontend::rendercars::carLights(App* app, u32 view, u32 car, const float* m
         const std::uint8_t side = arena.byte(name + kModelLightNames + 1);
         if (side == 'R')
         {
-            const double behind = -facingViewer();
+            const double behind = -double(facingViewer());
             facing = float(behind);
             if (isBelow(fp::compare(0.0, behind)))
             {

@@ -78,8 +78,7 @@ struct Event
     nfs::u32 key = 0;           // key: its virtual-key code, the code the game's tables know keys by
     nfs::u32 character = 0;     // character: what was typed
     nfs::u32 scan = 0;          // key, character: the key's scan code (set 1), 0 for one without
-    nfs::u32 repeats = 0;       // key, character: how many times it counts -- 1, or for a character
-                                // typed before any key came, 0
+    nfs::u32 repeats = 0;       // key, character: how many times it counts
     Handle window = 0;          // closed, message: the window it is for; 0 for a key or a character
     nfs::u32 message = 0;       // message: the game's own number for it, and its two words
     nfs::u32 first = 0;
@@ -101,6 +100,9 @@ void quit(nfs::u32 from = 0);
 
 /* Whether the key `virtualKey` is down, as the window's thread has taken the keys so far. */
 bool keyDown(nfs::u32 virtualKey);
+
+/* Whether the phone's keyboard is up, as SDL has it: what is typed then comes from it. */
+bool phoneKeyboardUp();
 
 }  // namespace window
 }  // namespace os

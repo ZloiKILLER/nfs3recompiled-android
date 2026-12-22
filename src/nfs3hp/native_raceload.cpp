@@ -37,6 +37,8 @@
 #include <utility>
 #include <vector>
 
+#include "race_float.h"
+
 /* The race's cars brought in and kept up, and what goes with them (the
  * game's code from 0x42c2a0 to 0x42f550).
  *
@@ -165,14 +167,14 @@ void putHalf(nfs::App* app, u32 address, u16 value)
     app->getMemory<u16>(address) = value;
 }
 
-nfs::Float f32(nfs::App* app, u32 address)
+nfs::Extended f32(nfs::App* app, u32 address)
 {
-    return nfs::Float(app->getMemory<float>(address));
+    return nfs::Extended(app->getMemory<float>(address));
 }
 
-nfs::Float f64(nfs::App* app, u32 address)
+nfs::Extended f64(nfs::App* app, u32 address)
 {
-    return nfs::Float(app->getMemory<double>(address));
+    return nfs::Extended(app->getMemory<double>(address));
 }
 
 /* fcomp, fcompp or fucompp's comparison and fnstsw ax: the x87's status
@@ -184,14 +186,14 @@ struct Status
     bool below, equal;
 };
 
-Status compare(const nfs::Float& a, const nfs::Float& b)
+Status compare(const nfs::Extended& a, const nfs::Extended& b)
 {
     const u16 word = fp::compare(a, b);
     return {word, (word & 0x100) != 0, (word & 0x4000) != 0};
 }
 
 using App = nfs::App;
-using nfs::Float;
+using Float = nfs::Extended;
 using i32 = std::int32_t;
 
 // A car's record's (the race's, 0x9ac bytes): the node it was at, its
@@ -238,8 +240,7 @@ u32 lockLines(App* app, bool enter)
 /* The dot product of the vectors at `a` and `b` (0x4e01f0), off the x87's stack. */
 Float dot(App* app, u32 a, u32 b)
 {
-    const double product = vertices::dotProduct(app, a, b);
-    return Float(product);
+    return Float(vertices::dotProduct(app, a, b));
 }
 
 /* The same on vectors the caller holds (the game's through vertices::vec::floats). */
@@ -268,9 +269,9 @@ Float arcTangent(App* app, u32 xBits, u32 zBits)
 }
 
 /* __CHP: the value to an integer, towards 0, as a whole value. */
-Float chop(App* app, Float value)
+Float chop(App*, Float value)
 {
-    return Float(crt::chop(app, double(value)));
+    return fp::chop(value);
 }
 
 /* 0x4dffb0: the vector at `a` and the one at `b` added into `out` (1, the
@@ -491,7 +492,7 @@ void loadCars(App* app)
     ea::clearBytes(app, kPerformances, kPerformancesBytes);
     for (i32 i = 0; i < i32(gameSettings(app).entryCount); ++i)
     {
-        bar = float(fp::add(fp::div(nfs::Float(kBarCars), Float(i32(gameSettings(app).entryCount))), Float(bar)));
+        bar = float(fp::add(fp::div(nfs::Extended(kBarCars), Float(i32(gameSettings(app).entryCount))), Float(bar)));
         {
             // The per cent in the word the code pushes, the bar handed its address.
             u32 perCent = floatBits(bar);
@@ -751,7 +752,7 @@ void updateCars(App* app)
         const u32 x = at(app, car + kCarDirection), z = at(app, car + kCarDirection + 8);
         put(app, car + kCarSlice, gear);
         const Float angle = arcTangent(app, x, z);
-        const Float heading = chop(app, fp::mul(angle, nfs::Float(kHeadingScale)));
+        const Float heading = chop(app, fp::mul(angle, nfs::Extended(kHeadingScale)));
         put(app, car + kCarHeading, u32(fp::toInteger<s32>(heading)));
         const float forward = float(forwardSpeed(app, car));
         putFloat(app, car + kCarForwardSpeed, forward);
@@ -765,7 +766,7 @@ void updateCars(App* app)
             const u32 bits = at(app, records + at(app, car + kCarNode) * 0x24 + offset);
             return Float(s32(u32(s32(bits) >> 0x18) << 9));
         };
-        const Float scale = nfs::Float(kNodeScale);
+        const Float scale = nfs::Extended(kNodeScale);
         float direction[3];  // the node's forward direction, for the dot product
         direction[0] = float(fp::mul(part(0x11), scale));
         direction[1] = float(fp::mul(part(0x12), scale));
@@ -785,9 +786,9 @@ void updateCars(App* app)
 
 /* 0x42cff0: the frame counter ([0x7d3684]) modulo 32, in 32nds, onto the
  * x87's stack. */
-Float fractionOfFrame(App* app)
+nfs::ExtendedResult fractionOfFrame(App* app)
 {
-    return fp::mul(Float(i32(at(app, kFrameCounter)) % 0x20), nfs::Float(kThirtySecond));
+    return fp::mul(Float(i32(at(app, kFrameCounter)) % 0x20), nfs::Extended(kThirtySecond));
 }
 
 /* 0x42d020: the car's headlights' beam (if it has them, +0x734): its
@@ -865,7 +866,7 @@ bool placeShadow(App* app, u32 car)
     std::memcpy(point, vertices::vec::floats(app, car + 0x98), sizeof point);
     scaleVectors(vertices::vec::floats(app, car + 0xcc), at(app, car + 0x10c), step);
     addVectors(point, step, point);
-    const float up = float(fp::mul(f32(app, car + 0x11c), nfs::Float(kQuarter)));
+    const float up = float(fp::mul(f32(app, car + 0x11c), nfs::Extended(kQuarter)));
     scaleVectors(vertices::vec::floats(app, car + 0x67c), floatBits(up), step);
     addVectors(point, step, point);
     std::memcpy(vertices::vec::floats(app, car + 0x6ac), point, sizeof point);
@@ -1837,7 +1838,7 @@ Impulse impulse(App* app, u32 car, float* words)
     float lever[3], along[3], axis[3];
     const Float length = normalize(direction);
     // fcompp: five times the size under the length (or unordered): scaled.
-    if (!(fp::mul(f32(app, car + kCarSize), nfs::Float(kFiveTimes)) >= length))
+    if (!(fp::mul(f32(app, car + kCarSize), nfs::Extended(kFiveTimes)) >= length))
         scaleVectors(direction, at(app, kImpulseScale), direction);
     std::memcpy(lever, point, sizeof lever);
     const float leverLength = float(vectorLength(lever));
@@ -1870,7 +1871,7 @@ Impulse impulse(App* app, u32 car, float* words)
         const Float sized = fp::mul(size, f32(app, car + kCarPush));
         const Float strong = fp::mul(inverse, Float(*strength));
         turned = float(fp::mul(sized, Float(*strength)));
-        const float factor = float(fp::mul(fp::mul(strong, nfs::Float(kOneTurn)), f32(app, car + kCarPush)));
+        const float factor = float(fp::mul(fp::mul(strong, nfs::Extended(kOneTurn)), f32(app, car + kCarPush)));
         scaleVectors(axis, floatBits(factor), axis);
         for (u32 k = 0; k < 0xc; k += 4)
             putFloat(app, car + kCarSpin + k, float(fp::add(f32(app, car + kCarSpin + k), Float(axis[k / 4]))));
@@ -1963,10 +1964,10 @@ void host::bounce(App* app, u32 car, const float* normal)
     takePart(across, into, velocity, part);
     const Float up = dotWith(app, car + kCarUp, normal);
     // fcomp: the up axis over 0.9 along the normal (a NaN not).
-    const bool upright = up > nfs::Float(kNinetenths);
+    const bool upright = up > nfs::Extended(kNinetenths);
     damp(app, velocity[0], f32(app, kWallDamping));
     damp(app, velocity[1], f32(app, kWallDamping));
-    damp(app, velocity[2], upright ? nfs::Float(kSlowZ) : f32(app, kWallDamping));
+    damp(app, velocity[2], upright ? nfs::Extended(kSlowZ) : f32(app, kWallDamping));
     addPart(velocity, part);
     const Float turning = dot(spin, across);
     takePart(across, turning, spin, part);
@@ -2104,7 +2105,7 @@ u32 boxCorners(App* app, u32 car, float* corners)
     set(1, bits(0), neg(1), bits(2));
     set(2, bits(0), neg(1), neg(2));
     set(3, neg(0), neg(1), neg(2));
-    const Float threeQuarters = nfs::Float(kThreeQuarters), oneHalf = nfs::Float(kHalf), fourFifths = f64(app, kFourFifths);
+    const Float threeQuarters = nfs::Extended(kThreeQuarters), oneHalf = nfs::Extended(kHalf), fourFifths = f64(app, kFourFifths);
     const u32 x4 = floatBits(float(fp::mul(-size(0), threeQuarters)));
     const u32 y4 = floatBits(float(fp::mul(size(1), oneHalf)));
     const u32 z4 = floatBits(float(fp::mul(size(2), fourFifths)));
@@ -2181,7 +2182,7 @@ void impulseFrom(App* app, u32 car, u32 other, u32 point, float* words)
     for (u32 k = 0; k < 0xc; k += 4)
         put(app, car + kCarHitAt + k, at(app, point + k));
     // fcomp with 5: over it (a NaN not), a hard hit.
-    const Status s = compare(f32(app, car + kCarImpact), nfs::Float(kFive));
+    const Status s = compare(f32(app, car + kCarImpact), nfs::Extended(kFive));
     if (s.below || s.equal)
         return;
     putHalf(app, car + kCarHardHits, u16(half(app, car + kCarHardHits) + 1));

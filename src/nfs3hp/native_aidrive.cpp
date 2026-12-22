@@ -25,6 +25,8 @@
 #include <optional>
 #include <type_traits>
 
+#include "race_float.h"
+
 /* The opponents' and the cops' driving, the middle of nfs3.exe's AI module
  * (0x404d30 to 0x408acb): the cops' Hot Pursuit -- their places at the start,
  * the racers they watch and clock, the siren and the roadblock a player's cop
@@ -91,7 +93,7 @@ using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using Float = nfs::Float;
+using Float = nfs::Extended;
 using i32 = std::int32_t;
 
 // The race's: the players on this machine (1 a split screen), the second
@@ -186,8 +188,7 @@ Float f64(App* app, u32 a) { return Float(app->getMemory<double>(a)); }
 /* 0x4e01f0 (vertices::dotProduct): the dot product of the vectors at a and b. */
 Float dot(App* app, u32 a, u32 b)
 {
-    const double product = vertices::dotProduct(app, a, b);
-    return Float(product);
+    return Float(vertices::dotProduct(app, a, b));
 }
 
 /* 0x4965b0 (simopponents's): the distance from the place at a to the place at d. */
@@ -305,9 +306,9 @@ i32 sliceGap(App* app, u32 from, u32 to)
 constexpr i32 kNearSlices = 0x32;
 
 /* 0x4dfd56 (__CHP): `value` chopped to an integer, towards 0. */
-Float chop(App* app, const Float& value)
+Float chop(App*, const Float& value)
 {
-    return Float(crt::chop(app, double(value)));
+    return fp::chop(value);
 }
 
 /* 0x4064f0 (simopponents's): an opponent's pull for car. */
@@ -1918,7 +1919,7 @@ void steerOn(App* app, u32 car)
             return fp::div(Float(acrossPush), belowOrEqual(Float(0.0), half) ? half : -half);
         };
         const Float drag = above(Float(0.0), overHalf()) ? -overHalf() : overHalf();
-        float dragF = float(drag);
+        float dragF = float(double(drag));  // through a double, as the code stores it
         if ((byte(app, car + kCarKind) & kKindRacer) != 0)
         {
             const u32 performance = at(app, car + kCarPerformance);
@@ -1933,7 +1934,7 @@ void steerOn(App* app, u32 car)
     along = float(fp::mul(Float(along), Float(one)));
 
     // A skid past 7 across, more of it braking.
-    const Float past = fp::sub(Float(sizeOf(across)), f32(app, kSkidAcross));
+    const Float past = Float(double(fp::sub(Float(sizeOf(across)), f32(app, kSkidAcross))));  // kept as a double
     if (below(Float(0.0), past))
     {
         put(app, car + kCarSkid, floatBits(float(fp::mul(past, Float(kSkidShare)))));

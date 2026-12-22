@@ -31,6 +31,8 @@
 #include <optional>
 #include <type_traits>
 
+#include "race_float.h"
+
 /* The game's collisions -- car with car, car with the track's walls, car with
  * the track's objects -- the COLL file of a track's objects, and the drawing
  * code that follows them in nfs3.exe: render states, the polygon lists'
@@ -81,7 +83,7 @@ using arena::at;
 using arena::byte;
 using arena::put;
 using arena::putByte;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
@@ -211,8 +213,7 @@ u32 bitsOf(float value)
  * x87 holds it. */
 Float dot(App* app, u32 a, u32 b)
 {
-    const double product = vertices::dotProduct(app, a, b);
-    return Float(product);
+    return Float(vertices::dotProduct(app, a, b));
 }
 
 /* The corner test of a kind (raceload's cornerIn, cornerInBack, cornerIn2 or cornerInBack2) of the box a against b, the three signs

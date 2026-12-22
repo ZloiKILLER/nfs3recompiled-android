@@ -15,6 +15,8 @@
 #include <optional>
 #include <type_traits>
 
+#include "race_float.h"
+
 /* A car's engine, gears and its driver's inputs, as the car physics' full
  * step (0x4ad7a3) has them each frame: the pedals and the steering eased
  * towards what the driver asks (driverInputs), or worked out for a car the
@@ -132,9 +134,9 @@ constexpr double kSlipSmallDouble = 0.05;  // [0x53dcac]
 
 u16 half(App* app, u32 a) { return app->getMemory<u16>(a); }
 void putHalf(App* app, u32 a, u16 v) { app->getMemory<u16>(a) = v; }
-nfs::Float f32(App* app, u32 a) { return nfs::Float(app->getMemory<float>(a)); }
-nfs::Float f64(App* app, u32 a) { return nfs::Float(app->getMemory<double>(a)); }
-nfs::Float i32At(App* app, u32 a) { return nfs::Float(nfs::s32(at(app, a))); }
+nfs::Extended f32(App* app, u32 a) { return nfs::Extended(app->getMemory<float>(a)); }
+nfs::Extended f64(App* app, u32 a) { return nfs::Extended(app->getMemory<double>(a)); }
+nfs::Extended i32At(App* app, u32 a) { return nfs::Extended(nfs::s32(at(app, a))); }
 
 u32 floatBits(float f)
 {
@@ -143,21 +145,21 @@ u32 floatBits(float f)
     return bits;
 }
 
-nfs::Float floatAt(u32 bits)
+nfs::Extended floatAt(u32 bits)
 {
     float f;
     std::memcpy(&f, &bits, sizeof f);
-    return nfs::Float(f);
+    return nfs::Extended(f);
 }
 
 /* fcom's answers (fp::compare's status word: c0 0x100, c2 0x400, c3 0x4000): a over b, not so for
  * a NaN; a below b, so for a NaN. */
-bool compareAbove(const nfs::Float& a, const nfs::Float& b)
+bool compareAbove(const nfs::Extended& a, const nfs::Extended& b)
 {
     return (fp::compare(a, b) & 0x4100) == 0;
 }
 
-bool compareBelow(const nfs::Float& a, const nfs::Float& b)
+bool compareBelow(const nfs::Extended& a, const nfs::Extended& b)
 {
     return (fp::compare(a, b) & 0x0100) != 0;
 }
@@ -166,7 +168,7 @@ bool compareBelow(const nfs::Float& a, const nfs::Float& b)
  * rest is kept to the bit. */
 float sizeOf(float value)
 {
-    return 0.0 > nfs::Float(value) ? float(-nfs::Float(value)) : value;
+    return 0.0 > nfs::Extended(value) ? float(-nfs::Extended(value)) : value;
 }
 
 /* An int's size as the game's code has it: the lowest int stays itself. */
@@ -178,16 +180,15 @@ u32 magnitude(u32 value)
 void putFloat(App* app, u32 a, float f) { app->getMemory<float>(a) = f; }
 
 /* The length of the vector at `vector` (vertices', 0x4e06a0). */
-nfs::Float vectorLength(App* app, u32 vector)
+nfs::Extended vectorLength(App* app, u32 vector)
 {
-    const double length = vertices::vectorLength(app, vector);
-    return nfs::Float(length);
+    return nfs::Extended(vertices::vectorLength(app, vector));
 }
 
 /* __CHP: the value to an integer, towards 0, as a whole value. */
-nfs::Float chop(App* app, const nfs::Float& value)
+nfs::Extended chop(App*, const nfs::Extended& value)
 {
-    return nfs::Float(crt::chop(app, double(value)));
+    return fp::chop(value);
 }
 
 /* The track's heading at the slice (simopponents's, 0x49fee0). */
@@ -197,19 +198,19 @@ u32 sliceHeading(App* app, u32 slice)
 }
 
 /* The computer's speed at the slice (aiplan's, 0x40e080). */
-nfs::Float sliceSpeed(App* app, u32 slice)
+nfs::Extended sliceSpeed(App* app, u32 slice)
 {
     const float speed = aiplan::targetSpeed(app, slice);
-    return nfs::Float(speed);
+    return nfs::Extended(speed);
 }
 
 /* Whether the car's velocity's length, as its sign has it, is under 0.5, as bits: a NaN's sign
  * decides.  The vector's length asked twice as the game's code does. */
 bool isStanding(App* app, u32 car)
 {
-    const nfs::Float first = vectorLength(app, car + kCarVelocity);
+    const nfs::Extended first = vectorLength(app, car + kCarVelocity);
     const bool negative = compareAbove(0.0, first);
-    const nfs::Float second = vectorLength(app, car + kCarVelocity);
+    const nfs::Extended second = vectorLength(app, car + kCarVelocity);
     return i32(floatBits(float(negative ? -second : second))) < kStandingSpeedBits;
 }
 
@@ -326,8 +327,8 @@ void driveByComputer(App* app, u32 car)
         speedSlice = i32(u32(slices) + u32(speedSlice));
     }
     float target = float(sliceSpeed(app, u32(speedSlice)));
-    target = float(fp::mul(nfs::Float(target), floatAt(scale)));
-    const float gap = float(fp::sub(nfs::Float(target), f32(app, car + kCarVelocityAhead)));
+    target = float(fp::mul(nfs::Extended(target), floatAt(scale)));
+    const float gap = float(fp::sub(nfs::Extended(target), f32(app, car + kCarVelocityAhead)));
     const i32 gapBits = i32(floatBits(gap));
 
     // The steering eased: 0x20 a frame at most.
@@ -347,7 +348,7 @@ void driveByComputer(App* app, u32 car)
     put(app, car + kCarComputerSteering, u32(steering));
 
     // The pedal back to the middle when it is the wrong way round.
-    const bool overSpeed = compareAbove(0.0, nfs::Float(gap));
+    const bool overSpeed = compareAbove(0.0, nfs::Extended(gap));
     bool middle = false;
     if (overSpeed && i32(at(app, car + kCarComputerPedal)) > kPedalMiddle)
     {
@@ -362,12 +363,12 @@ void driveByComputer(App* app, u32 car)
     i32 step = 0;
     if (gapBits > kOneBits)
     {
-        const i32 pushed = i32(u32(fp::toInteger<i32>(fp::mul(nfs::Float(gap), nfs::Float(kUnderSpeedScale)))) + 4);
+        const i32 pushed = i32(u32(fp::toInteger<i32>(fp::mul(nfs::Extended(gap), nfs::Extended(kUnderSpeedScale)))) + 4);
         step = pushed > 0x10 ? 0x10 : pushed;
     }
     else if (overSpeed)
     {
-        const i32 eased = i32(u32(fp::toInteger<i32>(fp::mul(nfs::Float(gap), nfs::Float(kOverSpeedScale)))) - 8);
+        const i32 eased = i32(u32(fp::toInteger<i32>(fp::mul(nfs::Extended(gap), nfs::Extended(kOverSpeedScale)))) - 8);
         step = eased > -0x18 ? eased : -0x18;
     }
     else
@@ -380,10 +381,10 @@ void driveByComputer(App* app, u32 car)
         {
             const i32 range = i32(at(app, handling + kHandlingTopRevs) - u32(idle));
             const i32 over = i32(u32(revs) - u32(idle));
-            held = float(nfs::Float(i32(std::int64_t(over) / range)));
+            held = float(nfs::Extended(i32(std::int64_t(over) / range)));
         }
         put(app, car + kCarComputerPedal,
-            u32(fp::toInteger<i32>(fp::mul(nfs::Float(held), nfs::Float(kHeldScale)))) + kPedalMiddle);
+            u32(fp::toInteger<i32>(fp::mul(nfs::Extended(held), nfs::Extended(kHeldScale)))) + kPedalMiddle);
     }
 
     // The step taken (none held), as far as the steering asked lets it, 0 at least.
@@ -416,7 +417,7 @@ constexpr float kLastCurvePoint = 40.0f;
  * as the game does: this is not the same number as the two points' mix, in the last bits. */
 float torqueAt(App* app, u32 car, i32 revs)
 {
-    float position = float(fp::mul(nfs::Float(revs), nfs::Float(kRevsToCurve)));
+    float position = float(fp::mul(nfs::Extended(revs), nfs::Extended(kRevsToCurve)));
     if (position > kLastCurvePoint)
         position = kLastCurvePoint;
     else if (position < 0.0f)
@@ -428,9 +429,9 @@ float torqueAt(App* app, u32 car, i32 revs)
     if (position == below)
         return point(index);
     const float low = point(index);
-    const float slope = float(fp::sub(nfs::Float(point(index + 1)), nfs::Float(low)));
-    const float start = float(fp::sub(nfs::Float(low), fp::mul(nfs::Float(index), nfs::Float(slope))));
-    return float(fp::add(fp::mul(nfs::Float(slope), nfs::Float(position)), nfs::Float(start)));
+    const float slope = float(fp::sub(nfs::Extended(point(index + 1)), nfs::Extended(low)));
+    const float start = float(fp::sub(nfs::Extended(low), fp::mul(nfs::Extended(index), nfs::Extended(slope))));
+    return float(fp::add(fp::mul(nfs::Extended(slope), nfs::Extended(position)), nfs::Extended(start)));
 }
 
 /* The automatic box of car, in a forward gear: up a gear (+0x50c cleared) past seven eighths of
@@ -464,7 +465,7 @@ u32 shiftAutomatically(App* app, u32 car)
 
     // The top gear's revs at the speed where the air drags harder: over the top, the top gear is used.
     const u32 gears = at(app, handling + kHandlingGears);
-    const nfs::Float topGearSpeed =
+    const nfs::Extended topGearSpeed =
         fp::mul(i32At(app, handling + kHandlingTopRevs), f32(app, gears * 4 + car + kCarRatiosBySpeed));
     const bool useTopGear = compareAbove(topGearSpeed, f32(app, handling + kHandlingDragSpeed));
     const i32 lastToShiftFrom = i32(gears - 1 - (useTopGear ? 1 : 0));
@@ -518,14 +519,14 @@ u32 shiftAutomatically(App* app, u32 car)
         return change(twoDown, 1);
     // Down one.  A NaN's slip counts as below 0.05 in the first compare, as bits in the second.
     const bool toFirst = halfTop > revsOneDown && oneDown == kFirstGear
-                         && compareBelow(floatAt(slip), nfs::Float(kSlipSmallDouble));
+                         && compareBelow(floatAt(slip), nfs::Extended(kSlipSmallDouble));
     if (!toFirst && !(revsOneDown < fiveSixths && oneDown > kFirstGear && slipSmall))
         return u32(revsOneDown);
     return gear == oneDown ? gear : change(oneDown, 1);
 }
 
 /* What gearLimit's bar compares with the car's speed: the top revs in the first forward gear's ratio. */
-nfs::Float firstGearTopSpeed(App* app, u32 car)
+nfs::Extended firstGearTopSpeed(App* app, u32 car)
 {
     return fp::mul(i32At(app, at(app, car + kCarHandling) + kHandlingTopRevs), f32(app, car + kCarFirstGearRatio));
 }
@@ -647,7 +648,7 @@ void easePedals(App* app, u32 car)
     if (i32(placeAt<u32>(app, driver + kDriverSkill)) > kSkillOneBits && i32(gameSettings(app).playMode) <= 1
         && gameSettings(app).raceType != 1 && gameSettings(app).raceType != 2)
     {
-        const i32 more = fp::toInteger<i32>(fp::mul(fp::add(nfs::Float(placeAt<float>(app, driver + kDriverSkill)), nfs::Float(kSkillAdd)), nfs::Float(kSkillScale)));
+        const i32 more = fp::toInteger<i32>(fp::mul(fp::add(nfs::Extended(placeAt<float>(app, driver + kDriverSkill)), nfs::Extended(kSkillAdd)), nfs::Extended(kSkillScale)));
         throttleDown = u8(u32(kThrottleStep) + u32(more));
     }
     const u8 throttle = byte(app, car + kCarThrottle);
@@ -714,7 +715,7 @@ void putGearIn(App* app, u32 car, u32 pan)
         u32 chosen = kFirstGear;
         for (u32 inGear = kFirstGear; i32(inGear) < i32(at(app, handling + kHandlingGears)); ++inGear)
         {
-            const nfs::Float topSpeed =
+            const nfs::Extended topSpeed =
                 fp::mul(i32At(app, handling + kHandlingTopRevs), f32(app, inGear * 4 + car + kCarRatiosByGear));
             if (compareBelow(topSpeed, f32(app, car + kCarVelocityAhead)))
                 chosen = inGear;
@@ -747,8 +748,9 @@ void easeSteering(App* app, u32 car)
 void pedalRatio(App* app, u32 car, u32 pedal, u32 ratio)
 {
     constexpr float kPedalScale = 255.0f;  // [0x53dcbc]
-    const nfs::Float value = fp::div(nfs::Float(byte(app, car + pedal)), nfs::Float(kPedalScale));
-    putFloat(app, car + ratio, float(compareAbove(1.0, value) ? value : nfs::Float(1.0)));
+    const nfs::Extended value = fp::div(nfs::Extended(byte(app, car + pedal)), nfs::Extended(kPedalScale));
+    // Through a double, as the code stores it.
+    putFloat(app, car + ratio, float(double(compareAbove(1.0, value) ? value : nfs::Extended(1.0))));
 }
 
 /* The inputs of car, each frame.  Into reverse and out (reverseOnItsOwn) first.  A player's car
@@ -804,7 +806,7 @@ void readInputs(App* app, u32 car)
     // The steering's, by 128 (the steering one more).
     const u32 steering = at(app, car + kCarSteering) + 1;
     const u32 size = i32(steering) < 0 ? 0u - steering : steering;
-    putFloat(app, car + kCarSteeringEased, float(fp::mul(nfs::Float(i32(size)), nfs::Float(kSteeringScale))));
+    putFloat(app, car + kCarSteeringEased, float(fp::mul(nfs::Extended(i32(size)), nfs::Extended(kSteeringScale))));
 }
 
 /* The grip of car's wheels: its scale (+0x134, 0.75 to 1) at each, by the surface each is on
@@ -841,18 +843,18 @@ void setWheelGrip(App* app, u32 car)
         {
             const u32 first = kind == 2 ? kDoubleKind2First : kDoubleKind1First;
             const u32 second = kind == 2 ? kDoubleKind2Second : kDoubleKind1Second;
-            const nfs::Float scaled =
+            const nfs::Extended scaled =
                 fp::mul(fp::mul(fp::mul(f32(app, surfaceGrip), floatAt(scale)), f64(app, first)), f64(app, second));
-            putFloat(app, grip, float(fp::add(scaled, f32(app, grip))));
+            putFloat(app, grip, float(double(fp::add(scaled, f32(app, grip)))));  // through a double, as the code stores it
         }
         else
         {
-            const nfs::Float scaled = fp::mul(fp::mul(f32(app, surfaceGrip), floatAt(scale)), nfs::Float(kKindOtherScale));
+            const nfs::Extended scaled = fp::mul(fp::mul(f32(app, surfaceGrip), floatAt(scale)), nfs::Extended(kKindOtherScale));
             putFloat(app, grip, float(fp::add(scaled, f32(app, grip))));
         }
         putFloat(app, grip, float(fp::mul(f32(app, surfaceGrip), f32(app, grip))));
         if (gameSettings(app).raceOptionSimulation != 0 || (std::uint8_t(gameSettings(app).raceFlags) & 1) != 0)
-            putFloat(app, grip, float(fp::mul(f32(app, grip), nfs::Float(kSimulationGrip))));
+            putFloat(app, grip, float(fp::mul(f32(app, grip), nfs::Extended(kSimulationGrip))));
     }
 
     // The grip with the speed, either way.  Only a value under 0 is negated: never a NaN.
@@ -862,7 +864,7 @@ void setWheelGrip(App* app, u32 car)
     const u32 handling = at(app, car + kCarHandling);
     // 1 + the speed by a growth, to a wheel's field.
     const auto grow = [&](u32 field, float growth) {
-        putFloat(app, car + field, float(fp::add(fp::mul(f32(app, car + kCarVelocityAhead), nfs::Float(growth)), 1.0)));
+        putFloat(app, car + field, float(fp::add(fp::mul(f32(app, car + kCarVelocityAhead), nfs::Extended(growth)), 1.0)));
     };
     // A field copied to another, through the x87.
     const auto copy = [&](u32 from, u32 to) { putFloat(app, car + to, float(f32(app, car + from))); };
@@ -875,17 +877,17 @@ void setWheelGrip(App* app, u32 car)
     {
         float growth = app->getMemory<float>(handling + kHandlingGripGrowth);
         if (gameSettings(app).raceOptionSimulation != 0)
-            growth = float(fp::mul(nfs::Float(growth), nfs::Float(kSimulationGrowth)));
+            growth = float(fp::mul(nfs::Extended(growth), nfs::Extended(kSimulationGrowth)));
         grow(kCarGripGrowth, growth);
         grow(kCarGripGrowth + 4, growth);
-        growth = float(fp::mul(f32(app, handling + kHandlingGripGrowth), nfs::Float(kBackWheelsGrowth)));
+        growth = float(fp::mul(f32(app, handling + kHandlingGripGrowth), nfs::Extended(kBackWheelsGrowth)));
         grow(kCarGripGrowth + 0xc, growth);
         grow(kCarGripGrowth + 8, growth);
     }
     else if (gameSettings(app).raceOptionSimulation != 0)
     {
         putFloat(app, car + kCarGripGrowth,
-                 float(fp::add(fp::mul(f32(app, handling + kHandlingGripGrowth), nfs::Float(kSimulationBaseGrowth)), 1.0)));
+                 float(fp::add(fp::mul(f32(app, handling + kHandlingGripGrowth), nfs::Extended(kSimulationBaseGrowth)), 1.0)));
         sameAllRound();
     }
     else
@@ -905,21 +907,21 @@ float engineDrag(App* app, u32 car)
     constexpr float kHarderDrag = 0.01f;  // [0x53dd10]
     const u32 handling = at(app, car + kCarHandling);
     const GameSettings& settings = gameSettings(app);
-    nfs::Float scale = floatAt(kRaceDragBits);
+    nfs::Extended scale = floatAt(kRaceDragBits);
     if (!(i32(settings.playMode) > 1 || settings.raceType == 1 || settings.raceType == 2))
     {
-        const nfs::Float driver = nfs::Float(placeAt<float>(app, at(app, car + kCarDriver) + kDriverDrag));
-        scale = nfs::Float(float(fp::mul(fp::div(fp::add(1.0, driver), nfs::Float(kDriverDragDivisor)), nfs::Float(kDriverDragScale))));
+        const nfs::Extended driver = nfs::Extended(placeAt<float>(app, at(app, car + kCarDriver) + kDriverDrag));
+        scale = nfs::Extended(float(fp::mul(fp::div(fp::add(1.0, driver), nfs::Extended(kDriverDragDivisor)), nfs::Extended(kDriverDragScale))));
     }
-    const nfs::Float ahead = f32(app, car + kCarVelocityAhead);
+    const nfs::Extended ahead = f32(app, car + kCarVelocityAhead);
     float drag = float(fp::mul(fp::mul(fp::mul(fp::mul(f32(app, car + kCarDrag), ahead), ahead), ahead), scale));
     const float speed = sizeOf(app->getMemory<float>(car + kCarVelocityAhead));
-    if (nfs::Float(speed) > f32(app, handling + kHandlingDragSpeed))
+    if (nfs::Extended(speed) > f32(app, handling + kHandlingDragSpeed))
     {
-        float past = float(fp::sub(nfs::Float(speed), f32(app, handling + kHandlingDragSpeed)));
-        past = float(fp::mul(nfs::Float(past), nfs::Float(past)));
-        past = float(fp::mul(nfs::Float(past), nfs::Float(kHarderDrag)));
-        drag = float(fp::add(nfs::Float(drag), nfs::Float(past)));
+        float past = float(fp::sub(nfs::Extended(speed), f32(app, handling + kHandlingDragSpeed)));
+        past = float(fp::mul(nfs::Extended(past), nfs::Extended(past)));
+        past = float(fp::mul(nfs::Extended(past), nfs::Extended(kHarderDrag)));
+        drag = float(fp::add(nfs::Extended(drag), nfs::Extended(past)));
     }
     return drag;
 }
@@ -930,10 +932,10 @@ i32 revsAimedAt(App* app, u32 car)
 {
     const u32 handling = at(app, car + kCarHandling);
     const i32 top = i32(at(app, handling + kHandlingTopRevs));
-    const nfs::Float byThrottle = fp::mul(nfs::Float(top), f32(app, car + kCarThrottleEased));
-    const nfs::Float idle = i32At(app, handling + kHandlingIdleRevs);
+    const nfs::Extended byThrottle = fp::mul(nfs::Extended(top), f32(app, car + kCarThrottleEased));
+    const nfs::Extended idle = i32At(app, handling + kHandlingIdleRevs);
     const float aim = float(idle >= byThrottle ? idle : byThrottle);
-    const nfs::Float chopped = chop(app, nfs::Float(aim));
+    const nfs::Extended chopped = chop(app, nfs::Extended(aim));
     const i32 revs = fp::toInteger<i32>(chopped);
     return top > revs ? revs : top;
 }
@@ -1000,14 +1002,14 @@ float holdTorque(App* app, u32 gear, float torque, u32 reverseLimit)
     if (gear == kFirstGear)
         return i32(floatBits(torque)) > kTenBits ? 10.0f : torque;
     if (gear == kReverse)
-        return nfs::Float(torque) > f64(app, reverseLimit) ? torque : -6.0f;
+        return nfs::Extended(torque) > f64(app, reverseLimit) ? torque : -6.0f;
     return i32(floatBits(torque)) > kEightBits ? 8.0f : torque;
 }
 
 /* The torque's size by the gear's torque ratio, at the revs. */
 float gearTorque(App* app, u32 car, u32 gear, i32 revs)
 {
-    return float(fp::mul(nfs::Float(torqueAt(app, car, revs)), f32(app, gear * 4 + car + kCarTorqueRatios)));
+    return float(fp::mul(nfs::Extended(torqueAt(app, car, revs)), f32(app, gear * 4 + car + kCarTorqueRatios)));
 }
 
 /* Over the aim: the engine braking, the revs down to the wheels' -- the clutch slipping (+0x514
@@ -1022,14 +1024,14 @@ float engineBraking(App* app, u32 car, u32 gear, float torque, i32 aim, i32 from
     const i32 top = i32(at(app, handling + kHandlingTopRevs));
     const i32 idle = i32(at(app, handling + kHandlingIdleRevs));
     const u32 ratio = gear * 4 + car + kCarRatiosByGear;
-    torque = float(fp::mul(-nfs::Float(torque), f32(app, handling + kHandlingEngineBraking)));
-    const nfs::Float ahead = f32(app, car + kCarVelocityAhead);
+    torque = float(fp::mul(-nfs::Extended(torque), f32(app, handling + kHandlingEngineBraking)));
+    const nfs::Extended ahead = f32(app, car + kCarVelocityAhead);
     if (gear > kNeutral && 0.0 > ahead)
         torque = sizeOf(torque);
     else if (gear < kNeutral && !(0.0 >= ahead))
-        torque = float(-nfs::Float(sizeOf(torque)));
-    const nfs::Float chopped =
-        chop(app, fp::mul(fp::mul(f32(app, ratio), nfs::Float(kBrakingFirst)), nfs::Float(kBrakingSecond)));
+        torque = float(-nfs::Extended(sizeOf(torque)));
+    const nfs::Extended chopped =
+        chop(app, fp::mul(fp::mul(f32(app, ratio), nfs::Extended(kBrakingFirst)), nfs::Extended(kBrakingSecond)));
     const i32 most = fp::toInteger<i32>(chopped);
     const i32 toWheels = i32(0u - u32(fromEngine));
     const i32 revs = i32(at(app, car + kCarRevs) + u32(toWheels > most ? most : toWheels));
@@ -1041,13 +1043,13 @@ float engineBraking(App* app, u32 car, u32 gear, float torque, i32 aim, i32 from
         put(app, car + kCarRevs, u32(aimed > idle ? aimed : idle));
     }
     // The top revs at the speed in the gear, by 1.15: the clutch slipping under them.
-    const float slipping = float(fp::mul(fp::mul(nfs::Float(top), f32(app, ratio)), nfs::Float(kSlippingScale)));
+    const float slipping = float(fp::mul(fp::mul(nfs::Extended(top), f32(app, ratio)), nfs::Extended(kSlippingScale)));
     const float speed = sizeOf(app->getMemory<float>(car + kCarVelocityAhead));
-    if (nfs::Float(speed) > nfs::Float(slipping) && gear > kNeutral)
+    if (nfs::Extended(speed) > nfs::Extended(slipping) && gear > kNeutral)
     {
         put(app, car + kCarLimiterOn, 1);
-        const float topSpeed = float(fp::mul(nfs::Float(top), f32(app, ratio)));
-        torque = float(fp::mul(fp::div(nfs::Float(topSpeed), nfs::Float(speed)), nfs::Float(torque)));
+        const float topSpeed = float(fp::mul(nfs::Extended(top), f32(app, ratio)));
+        torque = float(fp::mul(fp::div(nfs::Extended(topSpeed), nfs::Extended(speed)), nfs::Extended(torque)));
         putByte(app, car + kCarClutchSlipping, 1);
         // The wheelspin counted, 0x180 at most: by the track's kind.
         const u32 kind = at(app, car + kCarTrackKind);
@@ -1100,7 +1102,7 @@ float engineInGear(App* app, u32 car, const float drag, i32 aim, i32 sixth, bool
     bool limit = false;
     if (fromEngine > sixth && half(app, car + kCarGearChangeFrames) == 0 && gear <= 4)
         limit = true;
-    else if (gear > kNeutral && !(f32(app, car + kCarWheelSpeed) >= nfs::Float(kWheelsStopped)) && throttleOn)
+    else if (gear > kNeutral && !(f32(app, car + kCarWheelSpeed) >= nfs::Extended(kWheelsStopped)) && throttleOn)
         limit = true;
     else if (gear == kReverse && i32(at(app, car + kCarWheelSpeed)) > kReverseSpinBits)
         limit = throttleOn;
@@ -1133,11 +1135,11 @@ float engineInGear(App* app, u32 car, const float drag, i32 aim, i32 sixth, bool
             revs = u32(wheels > idle ? wheels : idle);
         const i32 held = i32(revs) > aim ? aim : i32(revs);
         put(app, car + kCarRevs, u32(held > idle ? held : idle));
-        torque = float(fp::mul(nfs::Float(torque), f32(app, car + kCarThrottleEased)));
+        torque = float(fp::mul(nfs::Extended(torque), f32(app, car + kCarThrottleEased)));
         const float slip = sizeOf(app->getMemory<float>(car + kCarSlip));
-        const float scale = float(fp::add(fp::mul(nfs::Float(slip), nfs::Float(kSlipScale)), 1.0));
-        const float most = nfs::Float(kSlipMost) > nfs::Float(scale) ? scale : 1.5f;
-        torque = float(fp::mul(nfs::Float(torque), nfs::Float(most)));
+        const float scale = float(fp::add(fp::mul(nfs::Extended(slip), nfs::Extended(kSlipScale)), 1.0));
+        const float most = nfs::Extended(kSlipMost) > nfs::Extended(scale) ? scale : 1.5f;
+        torque = float(fp::mul(nfs::Extended(torque), nfs::Extended(most)));
     }
 
     // Under the idle: the idle's torque.
@@ -1198,10 +1200,10 @@ float forceAtWheels(App* app, u32 car)
     // The force: the torque less the drag the way the car goes.
     const bool backwards = compareAbove(0.0, f32(app, car + kCarVelocityAhead));
     if (half(app, car + kCarRaceStage) != 0)
-        return backwards ? drag : float(fp::mul(-nfs::Float(drag), nfs::Float(kStartReverseDrag)));
+        return backwards ? drag : float(fp::mul(-nfs::Extended(drag), nfs::Extended(kStartReverseDrag)));
     if (backwards)
-        return float(fp::add(fp::mul(nfs::Float(drag), f32(app, kHalfDrag)), nfs::Float(torque)));
-    return float(fp::sub(nfs::Float(torque), nfs::Float(drag)));
+        return float(fp::add(fp::mul(nfs::Extended(drag), f32(app, kHalfDrag)), nfs::Extended(torque)));
+    return float(fp::sub(nfs::Extended(torque), nfs::Extended(drag)));
 }
 
 }  // namespace drivetrain

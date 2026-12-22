@@ -15,6 +15,8 @@
 #include <iterator>
 #include <optional>
 
+#include "race_float.h"
+
 /* The track's data and a place on it: its nodes, the road's quads around
  * them, and what the cars, the sound and the renderer ask of them.
  * The game's code calls each function here by name.
@@ -61,7 +63,7 @@ using arena::at;
 using arena::byte;
 using arena::put;
 using arena::putByte;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u16;
 using nfs::u32;
 using nfs::u8;
@@ -620,10 +622,9 @@ float sizeOf(float value)
 }
 
 /* __CHP (0x4dfd56): the value truncated, then fistp'd. */
-u32 chopped(App* app, const Float& value)
+u32 chopped(const Float& value)
 {
-    const double whole = crt::chop(app, double(value));
-    return u32(fp::toInteger<s32>(Float(whole)));
+    return u32(fp::toInteger<s32>(fp::chop(value)));
 }
 
 /* How far the point is from the quad's corners at +0x54 and +0x5c, along x and z: each
@@ -636,7 +637,7 @@ u32 cornersAway(App* app, Place place, const Float& px, const Float& pz)
     const float firstSum = float(fp::add(Float(firstX), Float(firstZ)));
     const float thirdZ = sizeOf(float(fp::sub(pz, f32(app, third + 8))));
     const float thirdX = sizeOf(float(fp::sub(px, f32(app, third))));
-    return chopped(app, fp::add(fp::add(Float(thirdX), Float(thirdZ)), Float(firstSum)));
+    return chopped(fp::add(fp::add(Float(thirdX), Float(thirdZ)), Float(firstSum)));
 }
 
 /* The searches' point: its x and z (16.16) times a double, as floats. */

@@ -200,6 +200,8 @@ u32 onSettingChange(App* app, u32 window, u32 hwnd, u32 message, u32 wParam, u32
                       u32* result);
 // The game's 0x4ccf50: the window was moved or sized: its place kept, the resize told.
 u32 onMoved(App* app, u32 window, u32 hwnd, u32 message, u32 wParam, u32 lParam, u32* result);
+// The port's own: the phone's keys that found the queue full put on it as it has room, its lock held.
+void waitingKeysQueued(App* app);
 // The game's 0x4ccfc0: WM_CHAR: the character on the key queue, as many times as it repeats.
 u32 onChar(App* app, u32 window, u32 hwnd, u32 message, u32 wParam, u32 lParam, u32* result);
 // The game's 0x4cd020: WM_KEYDOWN: the key down in the table, and on the queue when it is one the game asks for by

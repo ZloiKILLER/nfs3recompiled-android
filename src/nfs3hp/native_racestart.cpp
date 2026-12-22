@@ -32,6 +32,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "race_float.h"
+
 /* A car's race state between the frames' physics: put back on the road when
  * it is stuck or the player asks (respawnCar, resetCar, stuckCheck), its
  * wheels on the track (wheelCells, wheelSurface), their skid marks, dust and
@@ -281,10 +283,10 @@ constexpr double kTouchLean = -0.9;  // [0x537300]
 constexpr float kScrapeHit = 4.0f;  // [0x537308]
 
 u16 half(App* app, u32 a) { return app->getMemory<u16>(a); }
-nfs::Float f32(App* app, u32 a) { return nfs::Float(app->getMemory<float>(a)); }
-nfs::Float f64(App* app, u32 a) { return nfs::Float(app->getMemory<double>(a)); }
+nfs::Extended f32(App* app, u32 a) { return nfs::Extended(app->getMemory<float>(a)); }
+nfs::Extended f64(App* app, u32 a) { return nfs::Extended(app->getMemory<double>(a)); }
 
-using nfs::Float;
+using Float = nfs::Extended;
 
 float floatOf(u32 bits)
 {
@@ -458,7 +460,7 @@ void stuckCheckOf(App* app, u32 car)
         if (bits(kCarAboveRoad) < i32(0x40a00000) && !asked() && half(app, car + kCarStage) == 0
             && bits(kCarLean) < i32(0x3f000000))
         {
-            const Float k = nfs::Float(kStuckSpinCut);
+            const Float k = nfs::Extended(kStuckSpinCut);
             const Float x = fp::mul(f32(app, car + kCarSpin), k);
             const Float y = fp::mul(f32(app, car + kCarSpin + 4), k);
             const Float z = fp::mul(k, f32(app, car + kCarSpin + 8));
@@ -525,7 +527,7 @@ u32 surfaceRecord(App* app, u32 car)
  * 64th, 0 to 1, by 0.5) (0x4ea930).  The 64th is held to 1 by its bits, as the code does. */
 void shakeAmplitudeOf(App* app, u32 car)
 {
-    const Float speed = fp::mul(f32(app, car + kCarSpeed), nfs::Float(kSixtyFourth));
+    const Float speed = fp::mul(f32(app, car + kCarSpeed), nfs::Extended(kSixtyFourth));
     const u32 surface = surfaceRecord(app, car);
     const u32 handling = at(app, car + kCarHandling);
     const Float rumble = fp::mul(f32(app, surface + kSurfaceRumble), f32(app, handling + kHandlingRumble));
@@ -534,7 +536,7 @@ void shakeAmplitudeOf(App* app, u32 car)
     u32 phase = 0;
     if (!fAbove(0.0, Float(scaled)))
         phase = i32(bitsOf(scaled)) > i32(kOneBits) ? kOneBits : bitsOf(scaled);
-    const auto wave = sine(app, float(fp::mul(Float(floatOf(phase)), nfs::Float(kHalfTurn))));
+    const auto wave = sine(app, float(fp::mul(Float(floatOf(phase)), nfs::Extended(kHalfTurn))));
     const float s = float(wave);
     putFloat(app, car + kCarRumble, float(fp::mul(f32(app, car + kCarRumble), Float(s))));
 }
@@ -551,10 +553,10 @@ void startShakeOf(App* app, u32 car, u32 acrossFrames, u32 upFrames)
     const float up = float(fp::mul(f32(app, kShakeUp), f32(app, handling + kHandlingShake)));
     if (i32(at(app, car + kCarHit)) < i32(0x40a00000))
         return;
-    const float hit = float(fp::mul(f32(app, car + kCarHit), nfs::Float(kHitScale)));
+    const float hit = float(fp::mul(f32(app, car + kCarHit), nfs::Extended(kHitScale)));
     Float share = 0.0;
     if (!fAbove(0.0, Float(hit)))
-        share = fAbove(Float(hit), nfs::Float(kMostShake)) ? 1.5 : Float(hit);
+        share = fAbove(Float(hit), nfs::Extended(kMostShake)) ? 1.5 : Float(hit);
     const float shared = float(share);
     put(app, car + kCarWaves + kWaveFrames, acrossFrames);
     putFloat(app, car + kCarWaves, float(fp::mul(share, Float(across))));
@@ -575,7 +577,7 @@ void startShakeOf(App* app, u32 car, u32 acrossFrames, u32 upFrames)
  * 0x80). */
 void startIdleShakeOf(App* app, u32 car)
 {
-    if (fAbove(f32(app, car + kCarLean), nfs::Float(kIdleLean)) || half(app, car + kCarStage) != 0)
+    if (fAbove(f32(app, car + kCarLean), nfs::Extended(kIdleLean)) || half(app, car + kCarStage) != 0)
         return;
     for (const u32 wave : {car + kCarWaves, car + kCarWaves + kWaveSize})
     {
@@ -594,8 +596,8 @@ Float shakeWaveOf(App* app, float amplitude, i32 frames)
 {
     const Float count = Float(frames);
     const float counted = float(count);
-    const auto wave = sine(app, float(fp::mul(count, nfs::Float(kTwelfth))));
-    return fp::mul(fp::mul(fp::mul(wave, Float(amplitude)), Float(counted)), nfs::Float(kTwelfth));
+    const auto wave = sine(app, float(fp::mul(count, nfs::Extended(kTwelfth))));
+    return fp::mul(fp::mul(fp::mul(wave, Float(amplitude)), Float(counted)), nfs::Extended(kTwelfth));
 }
 
 /* 0x4297d0's: the car against the scenery's objects: the player's first (0x493ad0); then, a
@@ -655,9 +657,9 @@ Slip wheelSlipOf(App* app, u32 car, u32 front)
         const u32 back = at(app, car + kCarBackSlide);
         slide = i32(back) > 0 ? back : 0u - back;
     }
-    const Float base = nfs::Float(kSlipBase);
+    const Float base = nfs::Extended(kSlipBase);
     const Float slid = fp::add(base, fp::mul(Float(i32(slide)), base));
-    const float slip = float(fp::add(slid, fp::mul(fp::mul(Float(turning), nfs::Float(kSlipBySpin)), Float(sideways))));
+    const float slip = float(fp::add(slid, fp::mul(fp::mul(Float(turning), nfs::Extended(kSlipBySpin)), Float(sideways))));
     const Float least = fAbove(0.0, Float(slip)) ? 0.0 : Float(slip);
     return Slip{fAbove(1.0, least) ? least : Float(1.0)};
 }
@@ -672,7 +674,7 @@ void wheelCellsOf(App* app, u32 car)
 {
     const float across = f32At(app, car + kCarHalfSizes), down = f32At(app, car + kCarHalfSizes + 4);
     const float along = f32At(app, car + kCarHalfSizes + 8);
-    const Float alongShare = nfs::Float(kWheelsAlong), acrossShare = nfs::Float(kWheelsAcross);
+    const Float alongShare = nfs::Extended(kWheelsAlong), acrossShare = nfs::Extended(kWheelsAcross);
     const Float ahead = fp::mul(Float(along), alongShare);
     const Float right = fp::mul(Float(across), acrossShare);
     const Float left = fp::mul(acrossShare, -Float(across));
@@ -686,7 +688,7 @@ void wheelCellsOf(App* app, u32 car)
     for (u32 c = 0; c < 4; ++c)
         for (u32 k = 0; k < 3; ++k)
             corners[3 * c + k] = corner[c][k];
-    const Float step = nfs::Float(kThirtySecond);
+    const Float step = nfs::Extended(kThirtySecond);
     float moved[3];
     moved[0] = float(fp::add(fp::mul(f32(app, car + kCarVelocity), step), f32(app, car + kCarPlace)));
     moved[1] = float(fp::add(fp::mul(f32(app, car + kCarVelocity + 4), step), f32(app, car + kCarPlace + 4)));
@@ -697,7 +699,7 @@ void wheelCellsOf(App* app, u32 car)
     {
         u32 place[3];
         for (u32 k = 0; k < 3; ++k)
-            place[k] = u32(fp::toInteger<i32>(fp::mul(Float(turned[3 * wheel + k]), nfs::Float(kToFixed))));
+            place[k] = u32(fp::toInteger<i32>(fp::mul(Float(turned[3 * wheel + k]), nfs::Extended(kToFixed))));
         u32 record[kWheelSize / 4];
         trackdata::host::placeAt(app, place, 1, at(app, car + kCarSlice), record);
         for (u32 k = 0; k < kWheelSize / 4; ++k)
@@ -803,7 +805,7 @@ void skidSoundsOf(App* app, u32 car)
     const auto sound = [&](u32 wheel) { return u32(byte(app, car + kCarMarkSounds + wheel)); };
     const auto skid = [&](u32 wheel) { return car + kCarSkids + 4 * wheel; };
     const auto both = [&](u32 wheel) {
-        return bitsOf(float(fp::mul(fp::add(f32(app, skid(wheel)), f32(app, skid(wheel + 1))), nfs::Float(kSkidHalf))));
+        return bitsOf(float(fp::mul(fp::add(f32(app, skid(wheel)), f32(app, skid(wheel + 1))), nfs::Extended(kSkidHalf))));
     };
     // The front wheels' (the event's kind 2 played, 3 stopped; 8 the channel).
     {
@@ -872,8 +874,8 @@ void wheelSprayOf(App* app, u32 car, u32 wheel)
     if (fBelowOrEqual(Float(speed), f64(app, kSparksSpeed)))
         return;
     const u32 cell = car + kCarWheels + wheel * kWheelSize;
-    const Float scale = nfs::Float(kFromFixed);
-    const Float bySpeed = fp::mul(Float(speed), nfs::Float(kSparksBySpeed));
+    const Float scale = nfs::Extended(kFromFixed);
+    const Float bySpeed = fp::mul(Float(speed), nfs::Extended(kSparksBySpeed));
     const Float x = fp::mul(Float(i32(at(app, cell + kWheelPlace))), scale);
     const Float y = fp::mul(Float(i32(at(app, cell + kWheelPlace + 4))), scale);
     const Float z = fp::mul(scale, Float(i32(at(app, cell + kWheelPlace + 8))));
@@ -920,7 +922,7 @@ void surfaceEffectsOf(App* app, u32 car, u32 wheel)
         putByte(app, mark + kCarMarkSounds, byte(app, surface * kSurfaceSize + tracks + kSurfaceRearSound));
     }
     const Float skidding = fp::mul(
-        fp::div(fp::sub(f32(app, car + kCarSpeed), Float(floatOf(from))), Float(floatOf(over))), nfs::Float(kMostSkid));
+        fp::div(fp::sub(f32(app, car + kCarSpeed), Float(floatOf(from))), Float(floatOf(over))), nfs::Extended(kMostSkid));
     putFloat(app, skid, float(skidding));
     const Float stored = f32(app, skid);
     if (fAbove(0.0, stored))
@@ -928,7 +930,7 @@ void surfaceEffectsOf(App* app, u32 car, u32 wheel)
         putFloat(app, skid, 0.0f);
         return;
     }
-    const Float held = fAbove(stored, nfs::Float(kMostSkid)) ? 5.0 : stored;
+    const Float held = fAbove(stored, nfs::Extended(kMostSkid)) ? 5.0 : stored;
     putFloat(app, skid, float(held));
 }
 
@@ -944,7 +946,7 @@ void wheelSkidOf(App* app, u32 car, u32 wheel)
     if ((at(app, skid) & 0x7fffffff) != 0 && at(app, record + kSurfaceMarks) != 0)
     {
         extendSkidMarkOf(app, car, wheel);
-        if (front || fBelowOrEqual(f32(app, skid), nfs::Float(kSmokingSkid)))
+        if (front || fBelowOrEqual(f32(app, skid), nfs::Extended(kSmokingSkid)))
             return;
         wheelEffect(app, car, wheel, kSmoke);
         return;
@@ -957,7 +959,7 @@ Float heldSkid(App* app, const Float& slide)
 {
     if (fAbove(0.0, slide))
         return 0.0;
-    return fAbove(slide, nfs::Float(kMostWheelSkid)) ? 10.0 : slide;
+    return fAbove(slide, nfs::Extended(kMostWheelSkid)) ? 10.0 : slide;
 }
 
 /* 0x42a560's: the car's wheels: what it hit (kept while +0x621 has 0x40, the frames since
@@ -987,11 +989,11 @@ void wheelEffectsOf(App* app, u32 car)
     {
         putByte(app, car + wheel + kCarMarkSounds, 0);
         const u32 skid = car + wheel * 4 + kCarSkids;
-        if (half(app, car + kCarStage) == 0 && !fBelow(f32(app, car + kCarLean), nfs::Float(kSkidLean)))
+        if (half(app, car + kCarStage) == 0 && !fBelow(f32(app, car + kCarLean), nfs::Extended(kSkidLean)))
         {
             Float held;
             if (i32(wheel) < 2)
-                held = heldSkid(app, fp::mul(f32(app, car + kCarFrontSlip), nfs::Float(kSkidBySlip)));
+                held = heldSkid(app, Float(double(fp::mul(f32(app, car + kCarFrontSlip), nfs::Extended(kSkidBySlip)))));
             else
                 held = heldSkid(app, f32(app, car + kCarBackSlip));
             putFloat(app, skid, float(held));
@@ -1032,7 +1034,7 @@ void rumbleOn(App* app, u32 car, u32 field, u32 share, bool byDriver)
 {
     const Float fraction = ea::randomFractionOf(app);
     Float rumble = fp::sub(fp::mul(fraction, f32(app, car + kCarRumble)),
-                           fp::mul(f32(app, car + kCarRumble), nfs::Float(kRumbleHalf)));
+                           fp::mul(f32(app, car + kCarRumble), nfs::Extended(kRumbleHalf)));
     rumble = fp::mul(rumble, f64(app, share));
     if (byDriver)
         rumble = fp::mul(rumble, Float(placeAt<float>(app, at(app, car + kCarDriver) + kDriverShake)));
@@ -1056,25 +1058,25 @@ void updateShakeOf(App* app, u32 car)
         const Float acrossSize = fp::mul(f32(app, kShakeAcross), f32(app, handling + kHandlingShake));
         const float turnAcross = f32At(app, car + kCarTurn), turnAhead = f32At(app, car + kCarTurn + 8);
         const Float upSize = fp::mul(f32(app, kShakeUp), f32(app, handling + kHandlingShake));
-        const Float gravity = nfs::Float(kShakeGravity);
+        const Float gravity = nfs::Extended(kShakeGravity);
         const Float gravityAhead = fp::mul(f32(app, car + kCarAxes + 0x1c), gravity);
         const Float gravityAcross = fp::mul(gravity, f32(app, car + kCarAxes + 4));
-        const Float acrossLet = fp::mul(f32(app, acrossSpring), nfs::Float(kSpringKeep));
+        const Float acrossLet = fp::mul(f32(app, acrossSpring), nfs::Extended(kSpringKeep));
         const float acrossLimit = float(acrossSize), upLimit = float(upSize);
         const float pullAhead = float(fp::sub(Float(turnAhead), gravityAhead));
         const float pullAcross = float(fp::sub(Float(turnAcross), gravityAcross));
         putFloat(app, acrossSpring, float(acrossLet));
-        if (fAbove(Float(sizeOf(pullAhead)), nfs::Float(kAcrossPullFrom)))
+        if (fAbove(Float(sizeOf(pullAhead)), nfs::Extended(kAcrossPullFrom)))
             putFloat(app, acrossSpring,
                      float(fp::sub(f32(app, acrossSpring),
-                                   fp::mul(fp::mul(Float(pullAhead), Float(acrossLimit)), nfs::Float(kPullShare)))));
+                                   fp::mul(fp::mul(Float(pullAhead), Float(acrossLimit)), nfs::Extended(kPullShare)))));
         const u32 acrossHeld = heldTo(app, acrossSpring, acrossLimit, f32(app, acrossSpring));
-        const Float upLet = fp::mul(f32(app, upSpring), nfs::Float(kSpringKeep));
+        const Float upLet = fp::mul(f32(app, upSpring), nfs::Extended(kSpringKeep));
         put(app, acrossSpring, acrossHeld);
         putFloat(app, upSpring, float(upLet));
-        if (fAbove(Float(sizeOf(pullAcross)), nfs::Float(kUpPullFrom)))
+        if (fAbove(Float(sizeOf(pullAcross)), nfs::Extended(kUpPullFrom)))
             putFloat(app, upSpring,
-                     float(fp::add(fp::mul(fp::mul(Float(pullAcross), Float(upLimit)), nfs::Float(kPullShare)),
+                     float(fp::add(fp::mul(fp::mul(Float(pullAcross), Float(upLimit)), nfs::Extended(kPullShare)),
                                    f32(app, upSpring))));
         put(app, upSpring, heldTo(app, upSpring, upLimit, f32(app, upSpring)));
         if (half(app, car + kCarStage) == 0)
@@ -1190,7 +1192,7 @@ void crashEffectsOf(App* app, u32 car)
         if (((byte(app, car + kCarFlags) & kWreck) != 0 || i32(hit()) > i32(0x41f00000))
             && at(app, car + kCarSinceRespawn) == 0)
         {
-            const auto pushed = [&] { return fp::toInteger<i32>(fp::mul(f32(app, car + kCarHit), nfs::Float(kPushByHit))); };
+            const auto pushed = [&] { return fp::toInteger<i32>(fp::mul(f32(app, car + kCarHit), nfs::Extended(kPushByHit))); };
             i32 by = pushed();
             by = by > 0 ? pushed() : -pushed();
             put(app, car + kCarSinceRespawn, at(app, car + kCarSinceRespawn) + u32(by));
@@ -1252,7 +1254,7 @@ void crashEffectsOf(App* app, u32 car)
         case 0x50000:
         {
             crashShake(app, car, 0x18, false);
-            const u32 many = bitsOf(float(fp::mul(f32(app, car + kCarHit), nfs::Float(kSparksByHit))));
+            const u32 many = bitsOf(float(fp::mul(f32(app, car + kCarHit), nfs::Extended(kSparksByHit))));
             sparksAt(app, car, pointAt, many);
             burstAt(app, 2, pointAt);
             sound = other;
@@ -1271,7 +1273,7 @@ void crashEffectsOf(App* app, u32 car)
             break;
         }
         carEvent(app, car, 1, 0xffffffff, channel,
-                      {sound, bitsOf(float(fp::mul(f32(app, car + kCarHit), nfs::Float(kCrashLoudness)))), 0});
+                      {sound, bitsOf(float(fp::mul(f32(app, car + kCarHit), nfs::Extended(kCrashLoudness)))), 0});
     }
     if ((hit() & 0x7fffffff) != 0 && kind == 0x40000)
     {
@@ -1282,7 +1284,7 @@ void crashEffectsOf(App* app, u32 car)
                 const u32 effect = at(app, other * 4 + kCrashEffects);
                 if (effect == 3)
                 {
-                    const u32 many = bitsOf(float(fp::mul(f32(app, car + kCarSpeed), nfs::Float(kSparksBySpeedHit))));
+                    const u32 many = bitsOf(float(fp::mul(f32(app, car + kCarSpeed), nfs::Extended(kSparksBySpeedHit))));
                     sparksAt(app, car, pointAt, many);
                     carEvent(app, car, 1, 0xffffffff, 5, {0x12, 0, 0});
                 }
@@ -1295,8 +1297,8 @@ void crashEffectsOf(App* app, u32 car)
         else
         {
             bool showing = true;
-            if (fBelowOrEqual(f32(app, car + kCarSpeed), nfs::Float(kLandingHard)))
-                showing = !fBelowOrEqual(f32(app, car + kCarHit), nfs::Float(kLandingHard));
+            if (fBelowOrEqual(f32(app, car + kCarSpeed), nfs::Extended(kLandingHard)))
+                showing = !fBelowOrEqual(f32(app, car + kCarHit), nfs::Extended(kLandingHard));
             if (showing)
                 burstAt(app, 6, pointAt);
         }
@@ -1307,17 +1309,17 @@ void crashEffectsOf(App* app, u32 car)
         carEvent(app, car, 5, 0xa, 5, {1, 0, 0});
         putByte(app, car + kCarScrapes + 2, 0);
     };
-    if (fBelow(f32(app, car + kCarAboveRoad), nfs::Float(kScrapeHeight)) && (at(app, car + kCarLean) & 0x7fffffff) != 0)
+    if (fBelow(f32(app, car + kCarAboveRoad), nfs::Extended(kScrapeHeight)) && (at(app, car + kCarLean) & 0x7fffffff) != 0)
     {
-        if (fAbove(f32(app, car + kCarSpeed), nfs::Float(kSparksByHit))
-            && fBelow(f32(app, car + kCarLean), nfs::Float(kScrapeLean)))
+        if (fAbove(f32(app, car + kCarSpeed), nfs::Extended(kSparksByHit))
+            && fBelow(f32(app, car + kCarLean), nfs::Extended(kScrapeLean)))
         {
             carEvent(app, car, 4, 0xa, 5, {scrapeSound, at(app, car + kCarSpeed), 0});
             putByte(app, car + kCarScrapes + 2, 1);
         }
         else
             scrapeOff();
-        if (fBelow(f32(app, car + kCarLean), nfs::Float(kTouchLean)))
+        if (fBelow(f32(app, car + kCarLean), nfs::Extended(kTouchLean)))
         {
             if (i32(at(app, car + kCarSpeed)) <= i32(0x40000000))
                 return;
@@ -1336,7 +1338,7 @@ void crashEffectsOf(App* app, u32 car)
         if ((hit() & 0x7fffffff) == 0 || kind != 0x30000)
             return;
         const float sum = float(fp::add(f32(app, car + kCarSpeed), f32(app, car + kCarHit)));
-        if (fBelowOrEqual(Float(sum), nfs::Float(kScrapeHit)))
+        if (fBelowOrEqual(Float(sum), nfs::Extended(kScrapeHit)))
             return;
         if (scrapeKind == 3)
             sparksAt(app, car, pointAt, bitsOf(sum));
@@ -1389,7 +1391,7 @@ void respawnEffectsOf(App* app, u32 car)
     for (const u32 about : {car + kCarSpin, car + kCarSpin + 8})
     {
         const float size = sizeOf(f32At(app, about));
-        if (!fBelow(Float(size), nfs::Float(kSettledSpin)))
+        if (!fBelow(Float(size), nfs::Extended(kSettledSpin)))
             return;
     }
     put(app, car + kCarSinceRespawn, 0);

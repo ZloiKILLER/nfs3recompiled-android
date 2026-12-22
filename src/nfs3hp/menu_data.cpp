@@ -44,7 +44,7 @@
  * row: the display sliders were taken off it at the user's word (2026-11-13).
  *
  * MENUS/CONNECT.MNU, how the game is connected: IPX named for what it is here,
- * and under TCP/IP's button the TCP/IP port and this phone's address, in the
+ * and under TCP/IP's button the Network Mode and this phone's address, in the
  * rows of the hidden modem and serial; port_connect.cpp fills them in.
  *
  * MENUS/CONTROL1.MNU and PSCNTL1.MNU, the Controllers screens of the front end
@@ -531,7 +531,7 @@ Section connectText(const char* codelink, const char* text, int x, int y, int co
 std::string fixConnectMenu(const std::string& original)
 {
     // Rows 4 and 5 of the table at 0x559c6c, 0x559c94; align 3 stands a text beside its row.
-    constexpr int kPortRow = 4, kAddressRow = 5, kAddressRowX = 9, kAddressRowY = 313;
+    constexpr int kModeRow = 4, kAddressRow = 5, kAddressRowX = 9, kAddressRowY = 313;
     constexpr int kYellow = 0, kBlue = 1, kBesideRow = 3, kPlateText = 11;
     bool ipx = false, tcp = false;
     std::vector<Section> out;
@@ -545,19 +545,19 @@ std::string fixConnectMenu(const std::string& original)
         }
         else if (codelink == "tcp")
         {
-            Section port;
+            Section mode;
             for (const std::string& line : section)
             {
                 const std::string key = lower(line);
                 if (key.rfind("help=", 0) != 0 && key.rfind("nextmenu=", 0) != 0)
-                    port.push_back(line);
+                    mode.push_back(line);
             }
-            tcp = setValue(port, "codelink", "NET_PORT") && setValue(port, "text", "TCP Port")
-                && setValue(port, "ypos", std::to_string(kPortRow));
+            tcp = setValue(mode, "codelink", "NET_MODE") && setValue(mode, "text", "Network Mode")
+                && setValue(mode, "ypos", std::to_string(kModeRow));
             if (!tcp)
                 return std::string();
-            out.push_back(port);
-            out.push_back(connectText("NET_PORT_VALUE", "00000000000000000000", 0, 0, kYellow, kPortRow, kBesideRow));
+            out.push_back(mode);
+            out.push_back(connectText("NET_MODE_VALUE", "00000000000000000000", 0, 0, kYellow, kModeRow, kBesideRow));
             out.push_back({ "[image]", "x=" + std::to_string(kAddressRowX), "y=" + std::to_string(kAddressRowY),
                             "priority=6", "postonly=0", "mainonly=0", "EnableForDemo=1", "EnableForE3Demo=1", "",
                             "image=sbut", "fadelevel=95", "borderColor=0", "", "" });

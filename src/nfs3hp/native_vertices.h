@@ -3,6 +3,8 @@
 
 #include "native_arena.h"
 
+#include <game_extended.h>
+
 #include <cstdint>
 #include <cstring>
 
@@ -73,7 +75,7 @@ void objectVerticesOf(nfs::App* app, std::int32_t count, nfs::u32 in, nfs::u32 m
 template <bool Add>
 void offsetVectorList(nfs::App* app, std::int32_t count, nfs::u32 in, nfs::u32 by, nfs::u32 out);
 // The game's 0x4e0050: `count` vectors at `in` times `scale` into `out`.
-void scaleVectorList(nfs::App* app, std::int32_t count, nfs::u32 in, double scale, nfs::u32 out);
+void scaleVectorList(nfs::App* app, std::int32_t count, nfs::u32 in, const nfs::Extended& scale, nfs::u32 out);
 // scaleVectorList by a float, as the game's callers hand it.
 inline void scaleVectorsBy(nfs::App* app, std::int32_t count, nfs::u32 in, float scale, nfs::u32 out)
 {
@@ -82,7 +84,7 @@ inline void scaleVectorsBy(nfs::App* app, std::int32_t count, nfs::u32 in, float
 // The game's 0x4e01c0: the vector at `from` divided by its length into `to`.
 void makeUnitVector(nfs::App* app, nfs::u32 from, nfs::u32 to);
 // The game's 0x4e01f0: the dot product of the vectors at `a` and `b`, as wide as the x87 holds it.
-double dotProduct(nfs::App* app, nfs::u32 a, nfs::u32 b);
+nfs::ExtendedResult dotProduct(nfs::App* app, nfs::u32 a, nfs::u32 b);
 // The game's 0x4e0210: `count` vectors at `in` each dotted with the one at `d`, the floats into `out`.
 void dotProductsOf(nfs::App* app, std::int32_t count, nfs::u32 in, nfs::u32 d,
                    nfs::u32 out);
@@ -98,7 +100,7 @@ void turnVectorsBy(nfs::App* app, std::int32_t count, nfs::u32 in, const float* 
 void transformPointList(nfs::App* app, std::int32_t count, nfs::u32 in, nfs::u32 matrix,
                         nfs::u32 move, nfs::u32 out);
 // The game's 0x4e06a0: the length of the vector at `vector`, as wide as the x87 holds it.
-double vectorLength(nfs::App* app, nfs::u32 vector);
+nfs::ExtendedResult vectorLength(nfs::App* app, nfs::u32 vector);
 
 // The same on vectors (three floats) and 3x3 matrices (nine, row by row) the caller holds -- its
 // own, or the game's in the arena (&app->getMemory<float>(address)) -- with the same arithmetic.
@@ -111,13 +113,13 @@ inline float* floats(nfs::App* app, nfs::u32 address)
 }
 template <bool Add>
 void offset(std::int32_t count, const float* in, const float* by, float* out);
-void scale(std::int32_t count, const float* in, double scale, float* out);
+void scale(std::int32_t count, const float* in, const nfs::Extended& scale, float* out);
 inline void scaleBy(std::int32_t count, const float* in, float by, float* out)
 {
     scale(count, in, by, out);
 }
 void unit(const float* from, float* to);
-double dot(const float* a, const float* b);
+nfs::ExtendedResult dot(const float* a, const float* b);
 // The game's 0x4e0210: `count` vectors at `in` each dotted with `d`, the floats into `out`.
 void dots(std::int32_t count, const float* in, const float* d, float* out);
 void multiply(const float* a, const float* b, float* c);
@@ -126,7 +128,7 @@ void transpose(const float* from, float* to);
 // The game's 0x4e03b0: `count` vectors turned by `matrix` (the row vector on the left), in place too.
 void turn(std::int32_t count, const float* in, const float* matrix, float* out);
 void transform(std::int32_t count, const float* in, const float* matrix, const float* move, float* out);
-double length(const float* vector);
+nfs::ExtendedResult length(const float* vector);
 float normalise(float* vector);
 // groundDistanceAt on host pointers: two points of three 16.16 words.
 nfs::u32 groundDistance(const nfs::u32* a, const nfs::u32* b);

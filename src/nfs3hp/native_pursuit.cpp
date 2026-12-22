@@ -26,6 +26,8 @@
 #include <optional>
 #include <type_traits>
 
+#include "race_float.h"
+
 /* Hot Pursuit's police, native whole: the cops' and the speeders' speeds in
  * a pursuit and the cop's state from frame to frame, the radio's phrases and
  * the speeches of the dispatcher and the cops ("a speeder, red Lamborghini,
@@ -95,7 +97,7 @@ using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using Float = nfs::Float;
+using Float = nfs::Extended;
 using s16 = nfs::s16;
 
 // The race's: its type (3 Hot Pursuit), its mode (1 a split screen), the
@@ -188,10 +190,10 @@ float floatOf(u32 bits)
 
 /* x87 compares as the jumps after fnstsw ax; sahf read them: below (carry) and below-or-equal also
  * for a NaN, above and above-or-equal not -- each as the C++ compare that agrees on every value. */
-bool isBelow(double a, double b) { return !(a >= b); }
-bool isBelowEqual(double a, double b) { return !(a > b); }
-bool isAbove(double a, double b) { return a > b; }
-bool isAboveEqual(double a, double b) { return a >= b; }
+bool isBelow(const Float& a, const Float& b) { return !(a >= b); }
+bool isBelowEqual(const Float& a, const Float& b) { return !(a > b); }
+bool isAbove(const Float& a, const Float& b) { return a > b; }
+bool isAboveEqual(const Float& a, const Float& b) { return a >= b; }
 
 /* The sign of the car's target speed flipped, a byte as the code does it. */
 void flipTarget(App* app, u32 car) { putByte(app, car + kCarTargetSign, byte(app, car + kCarTargetSign) ^ 0x80); }
@@ -532,8 +534,9 @@ void targetSpeedOf(App* app, u32 car)
                                           fp::mul(fp::mul(fp::mul(Float(byClass), Float(first)), Float(byLeader)), Float(pace))),
                                   Float(second));
     putFloat(app, car + kCarFactor, float(product));
-    const bool over = isBelow(1.0, product);
-    putFloat(app, car + kCarFactor, float(over ? Float(1.0) : product));
+    const Float kept = Float(double(product));  // through a double, as the code keeps it
+    const bool over = isBelow(1.0, kept);
+    putFloat(app, car + kCarFactor, float(over ? Float(1.0) : kept));
     if ((std::uint8_t(gameSettings(app).raceFlags) & 0x20) != 0)
         put(app, car + kCarFactor, kOneBits);
     putFloat(app, car + kCarTarget, float(fp::mul(f32(app, car + kCarFactor), f32(app, car + kCarTarget))));
@@ -561,7 +564,7 @@ void matchChased(App* app, u32 car)
     const Float target = f32(app, car + kCarTarget);
     const bool forwards = isBelow(0.0, target);
     const float size = forwards ? float(target) : float(-target);
-    const Float gap = fp::sub(Float(size), f32(app, chased + kCarSpeedAbs));
+    const Float gap = Float(double(fp::sub(Float(size), f32(app, chased + kCarSpeedAbs))));  // kept as a double
     if (isAboveEqual(0.0, gap))
         return;
     const u32 level = at(app, kChaseLevel);
@@ -724,7 +727,7 @@ void scoreSpeedsOf(App* app, u32 car)
         fp::mul(fp::mul(f32(app, car + kCarSpeedAbs), Float(kStageScale)), Float(kStageScaleToo)),
         f64(app, kStageOffset)));
     // A score where the value is over 0: the value times the scale, as an integer.
-    const auto score = [&](double value, u32 scale, u32 into) {
+    const auto score = [&](const Float& value, u32 scale, u32 into) {
         if (isAboveEqual(0.0, value))
             return;
         put(app, into, at(app, into) + u32(fp::toInteger<i32>(fp::mul(value, f64(app, scale)))));
@@ -1450,9 +1453,9 @@ constexpr u32 kPlaceAgain = 0x20, kPrefixFar = 0x7f, kPrefixNear = 0x7e;
 constexpr u32 kNoPlace = 0xffffffff;
 
 /* __CHP: the value to an integer, towards 0, as a whole value. */
-Float chop(App* app, Float value)
+Float chop(App*, Float value)
 {
-    return Float(crt::chop(app, double(value)));
+    return fp::chop(value);
 }
 
 /* Where the car is said to be, by its voice (`whom` 1) or the dispatcher (0): the dispatcher repeats the
@@ -2067,7 +2070,7 @@ void copRestartOf(App* app, u32 cop)
 constexpr double kTrafficTop = 40.0;  // [0x53669c]
 
 /* The traffic's top speed. */
-Float trafficTopSpeed(App* app)
+nfs::ExtendedResult trafficTopSpeed(App* app)
 {
     return Float(kTrafficTop);
 }

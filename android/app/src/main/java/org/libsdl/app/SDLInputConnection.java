@@ -42,7 +42,11 @@ class SDLInputConnection extends BaseInputConnection
             }
         }
 
-        return super.sendKeyEvent(event);
+        final boolean sent = super.sendKeyEvent(event);
+        if (event.getKeyCode() == KeyEvent.KEYCODE_ENTER) {
+            lineEntered();
+        }
+        return sent;
     }
 
     @Override
@@ -84,51 +88,94 @@ class SDLInputConnection extends BaseInputConnection
         return true;
     }
 
+    /* nfs3hp: some keyboards delete by code points. */
+    @Override
+    public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+        if (!super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)) {
+            return false;
+        }
+        updateText();
+        return true;
+    }
+
+    /* nfs3hp: the text as the game can take it: its fonts' characters, a byte each (Latin-1), and Return.  The
+     * quotes, dashes and dots a phone's keyboard sets in their place become the plain ones; anything else, an
+     * emoji or another alphabet, is left out here, so that the backspaces below count only what was sent. */
+    private static String typedText(CharSequence text) {
+        StringBuilder typed = new StringBuilder();
+        for (int i = 0; i < text.length(); ++i) {
+            char c = text.charAt(i);
+            switch (c) {
+            case '\u2018': case '\u2019': case '\u201a': case '\u2032': typed.append('\''); break;
+            case '\u201c': case '\u201d': case '\u201e': case '\u2033': typed.append('"'); break;
+            case '\u2010': case '\u2011': case '\u2013': case '\u2014': case '\u2212': typed.append('-'); break;
+            case '\u2026': typed.append("..."); break;
+            case '\u00a0': typed.append(' '); break;
+            default:
+                if (c == '\n' || (c >= 0x20 && c < 0x7f) || (c > 0xa0 && c <= 0xff)) {
+                    typed.append(c);
+                }
+            }
+        }
+        return typed.toString();
+    }
+
+    /* nfs3hp: the line has been entered and the game starts an empty one: so does this side, or the keyboard would
+     * go on correcting words that are no longer there. */
+    private void lineEntered() {
+        final Editable content = getEditable();
+        if (content != null) {
+            content.clear();
+        }
+        mCommittedText = "";
+    }
+
+    /* nfs3hp: what was typed since the last time, and before it the backspaces for what is gone.  SDL's own sends
+     * the whole of it after its keys, Return's among them, and the whole as one text of any characters. */
     protected void updateText() {
         final Editable content = getEditable();
         if (content == null) {
             return;
         }
 
-        String text = content.toString();
-        int compareLength = Math.min(text.length(), mCommittedText.length());
-        int matchLength, offset;
-
-        /* Backspace over characters that are no longer in the string */
-        for (matchLength = 0; matchLength < compareLength; ) {
-            int codePoint = mCommittedText.codePointAt(matchLength);
-            if (codePoint != text.codePointAt(matchLength)) {
-                break;
-            }
-            matchLength += Character.charCount(codePoint);
+        final String text = typedText(content);
+        final int compareLength = Math.min(text.length(), mCommittedText.length());
+        int matchLength = 0;
+        while (matchLength < compareLength && mCommittedText.charAt(matchLength) == text.charAt(matchLength)) {
+            ++matchLength;
         }
-        /* FIXME: This doesn't handle graphemes, like '🌬️' */
-        for (offset = matchLength; offset < mCommittedText.length(); ) {
-            int codePoint = mCommittedText.codePointAt(offset);
+        for (int gone = matchLength; gone < mCommittedText.length(); ++gone) {
             nativeGenerateScancodeForUnichar('\b');
-            offset += Character.charCount(codePoint);
-        }
-
-        if (matchLength < text.length()) {
-            String pendingText = text.subSequence(matchLength, text.length()).toString();
-            if (!SDLActivity.dispatchingKeyEvent()) {
-                for (offset = 0; offset < pendingText.length(); ) {
-                    int codePoint = pendingText.codePointAt(offset);
-                    if (codePoint == '\n') {
-                        if (SDLActivity.onNativeSoftReturnKey()) {
-                            return;
-                        }
-                    }
-                    /* Higher code points don't generate simulated scancodes */
-                    if (codePoint > 0 && codePoint < 128) {
-                        nativeGenerateScancodeForUnichar((char)codePoint);
-                    }
-                    offset += Character.charCount(codePoint);
-                }
-            }
-            SDLInputConnection.nativeCommitText(pendingText, 0);
         }
         mCommittedText = text;
+
+        for (int from = matchLength; from < text.length(); ) {
+            int end = text.indexOf('\n', from);
+            final boolean entered = end >= 0;
+            if (!entered) {
+                end = text.length();
+            }
+            if (end > from) {
+                final String typed = text.substring(from, end);
+                if (!SDLActivity.dispatchingKeyEvent()) {
+                    for (int i = 0; i < typed.length(); ++i) {
+                        /* Higher code points don't generate simulated scancodes */
+                        if (typed.charAt(i) < 128) {
+                            nativeGenerateScancodeForUnichar(typed.charAt(i));
+                        }
+                    }
+                }
+                SDLInputConnection.nativeCommitText(typed, 0);
+            }
+            if (entered) {
+                if (!SDLActivity.onNativeSoftReturnKey()) {
+                    nativeGenerateScancodeForUnichar('\n');
+                }
+                lineEntered();
+                return;
+            }
+            from = end;
+        }
     }
 
     public static native void nativeCommitText(String text, int newCursorPosition);

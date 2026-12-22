@@ -4,6 +4,8 @@
 #include "native_frontend.h"
 #include "native_arena.h"
 
+#include <game_extended.h>
+
 /* native_frontend_simopponents.cpp's typed functions (the opponents' engine and heading, the race cameras'
  * modes, a car's place on the track), which other files call as C++.
  * Each calls the game's other functions as C++; its result is what the game's function
@@ -21,7 +23,7 @@ using u32 = nfs::u32;
 // The game's 0x40de30: an opponent's lane votes added up and acted on.
 void laneSteer(App* app, u32 car);
 // enginePull's core: the pull, which the code leaves on the x87's stack.
-double enginePullOf(App* app, u32 car);
+nfs::ExtendedResult enginePullOf(App* app, u32 car);
 // The game's 0x4070c0: how far the way the driver wants to go is from the way its car points.
 void headingError(App* app, u32 car);
 // The game's 0x425060: camera mode 8, beside the road near the car.
@@ -49,9 +51,9 @@ void forcedMode(App* app, u32 view);
 // The game's 0x426680: every view's camera stepped.
 void camerasStep(App* app);
 // quickDistance's core: the distance and the word it leaves (read outside).
-double quickDistanceOf(App* app, u32 a, u32 b);
+nfs::ExtendedResult quickDistanceOf(App* app, u32 a, u32 b);
 // planarLength's core: the length.
-double planarLengthOf(App* app, u32 a, u32 b);
+nfs::ExtendedResult planarLengthOf(App* app, u32 a, u32 b);
 // The game's 0x49fde0: whether a car leans over too far: 1 or 0.
 u32 carTiltedOver(App* app, u32 car);
 // The game's 0x49fee0: the track's heading at a slice, as a fixed angle.
@@ -72,7 +74,7 @@ void carTrackEnvironment(App* app, u32 car);
 namespace host
 {
 // quickDistanceOf of the two points' three floats where the caller holds them.
-double quickDistanceOf(App* app, const float* a, const float* b);
+nfs::ExtendedResult quickDistanceOf(App* app, const float* a, const float* b);
 }  // namespace host
 
 }  // namespace simopponents

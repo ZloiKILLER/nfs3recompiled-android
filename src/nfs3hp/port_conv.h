@@ -4,6 +4,8 @@
 #include "native_arena.h"
 #include "port.h"
 
+#include <game_extended.h>
+
 /* A car against the road: thirteen functions of the game's simulation (0x49fe70..0x4a2f03) as typed
  * C++ of the port's own -- parameters and results, the car's record where the game keeps it, the
  * floats through fp:: in the code's order, so a race comes out as the original's to the bit
@@ -21,8 +23,8 @@ namespace conv
 // The game's 0x49fe70: a car's place on the track brought to its point.
 void carNodeNow(App* app, u32 car);
 // The game's 0x4a00d0, 0x4a0440 (floats): a car's height over the road, its lowest corner's.
-nfs::Float carHeightOverRoad(App* app, u32 car);
-nfs::Float carLowestPoint(App* app, u32 car);
+nfs::ExtendedResult carHeightOverRoad(App* app, u32 car);
+nfs::ExtendedResult carLowestPoint(App* app, u32 car);
 // The game's 0x4a0980, 0x4a0a10: the road's frame as a car's frame and as the frame it follows,
 // `facesBack` whether it faces back.
 void frameFromRoad(App* app, u32 car, u32 facesBack);

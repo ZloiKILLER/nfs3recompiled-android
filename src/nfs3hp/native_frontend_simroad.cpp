@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "race_float.h"
+
 /* A car on the track, the part of the simulation at 0x4a0aa0..0x4a2f40 that was
  * still to do, decompiled:
  *
@@ -54,7 +56,7 @@ namespace
 {
 
 using fe::Arena;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u32;
 using nfs::s32;
 
@@ -851,7 +853,7 @@ void frontend::simroad::settle(App* app, u32 car)
 
 /* 0x4a2bc0: how far across the road the car is at its node: its point from the
  * node's, along the road's right.  The answer stays on the x87. */
-double frontend::simroad::offsetAcrossValue(App* app, u32 car)
+nfs::ExtendedResult frontend::simroad::offsetAcrossValue(App* app, u32 car)
 {
     const Arena arena(app);
     const u32 point = arena.dword(kNodes) + arena.dword(car + kCurrentNode) * kNodeBytes;

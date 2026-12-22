@@ -169,7 +169,8 @@ recorded inputs, the opponents and the physics included, so the same replay on t
 builds must drive the same cars. `replay_trace` (under Traces,
 `src/nfs3hp/replay_trace.cpp`) writes every car at every physics step to
 `logs/trace-race.bin` or `logs/trace-replay.bin`; a replay's first pass only, since
-it goes round again at its end. `tools/replay_run.py` plays one on the phone with
+it goes round again at its end. A network race is written at the same moments on
+every machine, on a PC by `tools/modern_trace.py`. `tools/replay_run.py` plays one on the phone with
 nothing touched (launch extra `auto_replay`: no movies, from the first menu straight
 into `replay.rp3`) and fetches the trace; `tools/replay_compare.py` says whether two
 traces match, or the first step, car and field that differ:
@@ -260,7 +261,8 @@ screen -- the main menu's cheat codes and a network game's chat from the menu
 over a race -- and it follows the touch size and opacity settings. When the game asks for
 a name, a tap on the line being typed in brings up the phone's keyboard and a
 tap beside it puts it away; a box opened from a pad brings the keyboard up at
-once, and with a real keyboard connected it never comes up. A tap on the
+once, and with a real keyboard connected it never comes up. An address gets the
+whole keyboard and not the digits' pad, since a name may stand there too. A tap on the
 player's name beside its tab opens the same box. A pad's buttons follow the same
 two worlds — the racing set while a race is driven, confirm and back everywhere
 else.
@@ -513,12 +515,13 @@ are hidden, as nothing carries them any more.
   network's broadcast address. Only the port speaks it; a PC would need an IPX
   wrapper.
 - **TCP/IP** connects to an address: phone with phone, or phone with a PC
-  running the Modern Patch (tested both ways with 1.6.1). The port is 9803, as
-  the Modern Patch has it; the connection screen shows the phone's address and
-  switches to the original's 1030 (`NFS_NET_PORT`).
+  running the Modern Patch (tested both ways with 1.6.1). The connection screen
+  shows the phone's address and has the Network Mode: Modern Patch, its port 9803
+  and its races at 64 bits (see below), or Original, port 1030 and 24 bits
+  (`NFS_NET_PORT`).
 
-The game's own connection screen calls IPX "Local WiFi", and has the TCP/IP port
-and the phone's address under its buttons: the port's version of
+The game's own connection screen calls IPX "Local WiFi", and has the Network
+Mode and the phone's address under its buttons: the port's version of
 `MENUS/CONNECT.MNU` (`src/nfs3hp/menu_data.cpp`) and `src/nfs3hp/port_connect.cpp`.
 
 A race is lockstep: every machine simulates every car from the players'
@@ -539,7 +542,7 @@ every sum, product and quotient of the physics and of the opponents' driving
 keeps a float's significand. The single precision starts as the game leaves its
 menus, so a race's loading and its replay run in it too. The Modern Patch drops
 that fldcw and races at 64 bits. The port's arithmetic is the original race's, all
-the time: 24 bits in the race as on a PC, and in the menus too, where the original
+the time but in a TCP/IP race of the Modern Patch's Network Mode: 24 bits in the race as on a PC, and in the menus too, where the original
 had 64; a replay comes out the same to the bit whichever the menus and the
 tables built at the start are in. Every machine of a network race needs the same.
 
@@ -555,6 +558,20 @@ code itself loads a control word around its work, its arithmetic goes by it: 64
 bits to turn numbers into text and back in the runtime, and chopping for an
 integer. The HUD and view rewrites (`port_view`, `port_hud`) compute in doubles,
 which only what is drawn sees.
+
+**The Modern Patch's 64 bits.** A TCP/IP race in the Modern Patch's Network Mode, its
+loading included, is worked out as the Patch (1.6.0 or newer) works it out; versions
+before 1.6.0 race at 24 bits. `RacePrecision` in `native_frontend_gamesession.cpp`
+turns it on. The race's files take their floats as `nfs::Extended`
+(`include/game_extended.h`, by `src/nfs3hp/race_float.h`): a double and a bound on how
+far it may be from the x87's register. Where the bound cannot change the float
+stored, the double is stored; else the steps behind the value, kept on a tape, are
+worked out again in 64-bit integers. Sine, cosine and arctangent are its own series
+in pairs of doubles (`src/nfs3hp/game_extended.cpp`). With the mode off the same code
+gives `fp::`'s 24 bits. At 64 bits it matters where the code keeps a value in a
+register and where it stores it as a float or a double, which 24 bits do not show:
+new race code has to follow the original there too. A replay plays at 24 bits, one
+of such a race too.
 
 ## What the old processors asked for, removed
 
@@ -895,7 +912,7 @@ from the phone; the rest keep their defaults.
 | `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST` | `1.0`, `0`, `1.0` | Applied to the finished frame in the final blit, so menus and movies are covered as well as a race. Where they start; Advanced Graphics moves them from there. At all three neutral the blit is a plain copy, without the per-pixel `pow`. |
 | `NFS_ORIENTATION` | unset | `auto` allows both landscape directions as the rotation lock allows; anything else pins one. Must be set before `SDL_Init`. |
 | `NFS_LOG` | on | `0` (debug mode off, the launcher's Advanced screen) writes nothing to the log: log priority critical, and SDL's direct Android logging held back (`android/app/jni/sdl_quiet.h`). With debug mode off the launcher sets none of the diagnostic variables. |
-| `NFS_NET_PORT` | `9803` | TCP port of network races, as the Modern Patch has it; the connection screen offers the original's `1030`. |
+| `NFS_NET_PORT` | `9803` | TCP port of network races, as the Modern Patch has it, and with it the Network Mode: any but `1030`, the original's, is the Modern Patch's, whose races are at 64 bits. |
 | `NFS_NET_TRACE` | off | `1` (extra `net_trace`) writes a network race into the log: EA's comm library events and packet sends (`[COMM]`), up to 400 datagrams per socket instead of 16 (`[NET]`). For finding where two machines stop on the way into a race. |
 | `NFS_REPLAY_TRACE` | off | `1` (debug mode, Traces: `replay_trace`) every car at every physics step to `logs/trace-*.bin` (see Comparing builds by a replay). |
 | `NFS_AUTO_REPLAY` | off | `1` (debug mode, launch extra `auto_replay`) no movies, and from the first menu straight into the replay in `replay.rp3`. |

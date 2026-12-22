@@ -12,6 +12,6 @@
     <color name="colorPrimary">#3F51B5</color>
     <color name="colorPrimaryDark">#303F9F</color>
     <color name="colorAccent">#FF4081</color>
-    <!-- фон адаптивной иконки: тот же чёрный, что и у самой картинки -->
+    <!-- the adaptive icon's background: the same black as the picture's own -->
     <color name="ic_launcher_background">#000000</color>
 </resources>

@@ -3,6 +3,8 @@
 
 #include "native_arena.h"
 
+#include <game_extended.h>
+
 /* native_ea_threads.cpp's typed functions that other files call as C++. */
 namespace nfs3hp
 {
@@ -51,7 +53,7 @@ nfs::u32 rotateAboutY(nfs::App* app, float* matrix, const float* angle);
 nfs::u32 rotateAboutZ(nfs::App* app, float* matrix, const float* angle);
 }  // namespace host
 // The game's 0x4eb230: a random fraction, 0 to 65535/65536.
-nfs::Float randomFractionOf(nfs::App* app);
+nfs::ExtendedResult randomFractionOf(nfs::App* app);
 // The game's 0x4eb2e0: a lock made: the lock, or 0.
 nfs::u32 newLock(nfs::App* app);
 // The game's 0x4eb360: `lock` (a token) deleted and put back on the free list: the list's head

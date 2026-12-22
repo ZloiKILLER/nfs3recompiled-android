@@ -97,7 +97,7 @@ static bool requestMovieSkip()
 /* The TCP/IP port a race is hosted and joined on (the port's network port change):
  * NFS_NET_PORT to start with, 9803 as the Modern Patch has it unless the player
  * chose 1030, the original's, and the connection screen moves it from there
- * (port_connect.cpp).  Every player of one race needs the same. */
+ * (port_connect.cpp), as its Network Mode.  Every player of one race needs the same. */
 static std::atomic<nfs::u32>& networkPortChosen()
 {
     static std::atomic<nfs::u32> port{ []() {
@@ -116,6 +116,13 @@ nfs::u32 networkPort()
 void setNetworkPort(nfs::u32 port)
 {
     networkPortChosen().store(port, std::memory_order_relaxed);
+}
+
+/* Whether the Network Mode is the Modern Patch's: any port but the original's. */
+bool networkModern()
+{
+    constexpr nfs::u32 kPortOriginal = 1030;
+    return networkPort() != kPortOriginal;
 }
 
 /* Whether the player is driving.  A race is one call of the game's own -- set
@@ -2710,7 +2717,7 @@ void raceControlsTick(nfs::App* app)
  * keyboard left up over a race would be a keyboard nobody could put away.
  *
  * The keyboard is the kind the text wants (androidInputType): a network address
- * or a phone number on the digits with a dot, a name or a word with no
+ * or a phone number on the whole keyboard with its digits, a name or a word with no
  * suggestions -- each letter goes in as it is typed, and nothing corrects a
  * name -- a chat message as a message is typed anywhere.
  *
@@ -2720,7 +2727,7 @@ enum class Typing
 {
     None,
     Words,    // a name or a word: the game's line to type in, the car editor's box
-    Address,  // a network address or a phone number
+    Address,  // a network address or name, or a phone number
     Message,  // the chat panel's line
 };
 // What is typed now, for nativeToggleKeyboard on Android's thread (textEntryTick keeps it).
@@ -2753,7 +2760,7 @@ bool chatPanelOpen(nfs::App* app)
 }
 
 /* What the game is taking typed now.  The line to type in keeps the buffer it was opened on ([0x558c58]): the
- * network address's or the phone number's take digits. */
+ * network address's or the phone number's are addresses. */
 Typing typingNow(nfs::App* app)
 {
     if (playerDriving(app))
@@ -3162,19 +3169,21 @@ static SDL_Window* keyboardWindow()
     return window;
 }
 
-/* The Android keyboard for what is typed (textEntryTick's Typing), as an EditorInfo input type: digits with a
- * dot for an address; a message as a message is typed; anything else -- a name, a word, a cheat typed on the
+/* The Android keyboard for what is typed (textEntryTick's Typing), as an EditorInfo input type: the whole
+ * keyboard with its row of digits for an address, which may be a name -- the digits' own pad has no letters, and
+ * keyboards keep a size and a place for it apart from the rest's, small or floating over the box; a message as a
+ * message is typed; anything else -- a name, a word, a cheat typed on the
  * main menu with the overlay's button -- with each word's first letter up for a name and no suggestions, so
  * that each letter goes in as it is typed and nothing corrects it. */
 static Sint64 androidInputType(int typing)
 {
-    constexpr Sint64 kClassText = 0x1, kClassNumber = 0x2, kNumberDecimal = 0x2000;
+    constexpr Sint64 kClassText = 0x1, kVisiblePassword = 0x90;
     constexpr Sint64 kCapWords = 0x2000, kCapSentences = 0x4000, kAutoCorrect = 0x8000, kNoSuggestions = 0x80000;
     constexpr Sint64 kShortMessage = 0x40;
     switch (Typing(typing))
     {
     case Typing::Address:
-        return kClassNumber | kNumberDecimal;
+        return kClassText | kVisiblePassword | kNoSuggestions;
     case Typing::Message:
         return kClassText | kShortMessage | kCapSentences | kAutoCorrect;
     case Typing::Words:

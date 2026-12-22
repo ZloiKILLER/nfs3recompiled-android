@@ -15,6 +15,8 @@
 #include <initializer_list>
 #include <optional>
 
+#include "race_float.h"
+
 /* A car against the road: thirteen functions of nfs3.exe's simulation (0x49fe70..0x4a2f03) as typed
  * C++, each under a name of its own:
  *
@@ -65,7 +67,7 @@ using arena::at;
 using arena::byte;
 using arena::put;
 using arena::putByte;
-using nfs::Float;
+using Float = nfs::Extended;
 using i32 = std::int32_t;
 using u16 = std::uint16_t;
 using u8 = std::uint8_t;
@@ -221,7 +223,7 @@ void carNodeNow(App* app, u32 car)
 /* 0x4a00d0: how high the car's point is over the road, on the x87: groundHeight's of it on the plane of
  * the road's frame (+0x124) at the road's point (+0x148) -- or -32000 when the road's up has its y's
  * bits not past 0.1's.  The height, on the x87's stack. */
-Float carHeightOverRoad(App* app, u32 car)
+nfs::ExtendedResult carHeightOverRoad(App* app, u32 car)
 {
     if (i32(at(app, car + kRoadUp + 4)) <= kBits0_1)
         return Float(floatOf(kBitsNoRoad));
@@ -236,7 +238,7 @@ Float carHeightOverRoad(App* app, u32 car)
  * road's point along the road's up, plus each half size by its axis's share of that up, taken the way
  * down (by 1 where the product is below 0, else by -1); 100 for a stopped car.  The height, on the
  * x87's stack. */
-Float carLowestPoint(App* app, u32 car)
+nfs::ExtendedResult carLowestPoint(App* app, u32 car)
 {
     float fromRoad[3] = {}, up[3], point[3];  // fromRoad starts as the zero vector (nfs3.exe 0x49fdd0)
     if (at(app, car + kStopped) != 0)
@@ -311,7 +313,7 @@ u32 setUpForRace(App* app, u32 car, u32 number, const u32* words)
     put(app, car + kHalfLength, words[3]);
     const Float lengthSquared = fp::mul(length, length);
     const float squares = float(fp::add(sum, lengthSquared));
-    const double radius = frontend::simviews::squareRootOf(app, bitsOf(squares));
+    const Float radius = frontend::simviews::squareRootOf(app, bitsOf(squares));
     setFloat(app, car + kRadius, float(radius));
     put(app, car + kMass, words[0]);
     if ((words[0] & kBitsNotSign) == 0)

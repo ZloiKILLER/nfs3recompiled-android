@@ -1,122 +1,119 @@
-# Видео NFS3: декодер MAD и плеер
+# NFS3's video: the MAD decoder and the player
 
-Ролики Need for Speed III (`fedata\movies\titleav.mad`, `demoav1..3.mad`): декодер
-MAD и плеер `showmad`, переписанные на C99 с машинного кода `nfs3.exe` и сверенные
-с ним бит в бит. Порт собирает их вместе с игрой (`CMakeLists.txt`) и вызывает из
-`src/nfs3hp/native_movie.cpp`; кадр уходит на экран через OpenGL, программный вывод
-оригинала порту не нужен.
+The films of Need for Speed III (`fedata\movies\titleav.mad`, `demoav1..3.mad`): the MAD
+decoder and the `showmad` player, rewritten in C99 from the machine code of `nfs3.exe` and
+checked against it bit for bit. The port builds them with the game (`CMakeLists.txt`) and calls
+them from `src/nfs3hp/native_movie.cpp`; a frame goes to the screen through OpenGL, and the port
+has no need of the original's software output.
 
-| Файл | Что |
+| File | What |
 |---|---|
-| `src/mad_decoder.c/.h` | Декодер MAD: коды, коэффициенты, обратное ДКП (AAN), предсказание, вывод строк. 13 функций |
-| `src/mad_player.c/.h` | Плеер `showmad`, очередь кадров `initrender`, часы, обёртка `sub_4960e0`. 13 функций |
-| `src/mad_tables.h` | Таблицы и константы из `nfs3.exe` |
+| `src/mad_decoder.c/.h` | The MAD decoder: codes, coefficients, the inverse DCT (AAN), prediction, writing the rows. 13 functions |
+| `src/mad_player.c/.h` | The `showmad` player, the `initrender` frame queue, the clock, the `sub_4960e0` wrapper. 13 functions |
+| `src/mad_tables.h` | Tables and constants from `nfs3.exe` |
 
-## Карта функций
+## Map of the functions
 
-| Адрес | Имя EA | C | Что делает |
+| Address | EA's name | C | What it does |
 |---|---|---|---|
-| `sub_4960e0` | — | `mad_play_movie` | `fedata\movies\` + имя; `-nomovie`; пауза звука и музыки; режим по частоте CPU |
-| `sub_495bc0` | `showmad` | `mad_player_play` | Плеер: поток, предзагрузка, звук, главный цикл, пропуски, завершение |
-| `sub_4957a0` | `initrender` | `mad_queue_open` | 6 буферов кадров, открыть дисплей |
-| `sub_495860` | | `mad_queue_close` | Освободить буферы, закрыть дисплей |
-| `sub_495890` | | `mad_queue_free_buffer` | Свободный буфер или NULL |
-| `sub_4958c0` | | `mad_queue_put` | В очередь по времени |
-| `sub_495920` | | `mad_queue_show` | Показать последний созревший, опоздавшие — сбросить |
-| `sub_495a10` | | `mad_clock_start` | Часы от `GetTickCount` |
-| `sub_495a50` | | `mad_clock_now` | Время, подтянутое к звуку (фильтр 7/8, скачок при >264 мс) |
-| `sub_495b10` | | `mad_check_key` | Любая клавиша — стоп |
-| `sub_495b30` | | `mad_drain_channel` | Выбросить звуковые блоки, если звука нет |
-| `sub_495b60` | | `mad_next_video_chunk` | Следующий MADk/MADm/MADe, прочие блоки — мимо |
-| `sub_4f30d0` | | `mad_build_tables` | Таблицы кодов, ограничения, векторов |
-| `sub_4f3350` | | `mad_skip_bits` | Пропустить n бит |
-| `sub_4f33b0` | | `mad_read_small` | Вектор движения / сдвиг яркости, −16..16 |
-| `sub_4f33e0` | | `mad_fill_dc` | Блок только из DC |
-| `sub_4f3420` | | `mad_predict_luma` | Яркость 8x8 из опорного кадра, полпикселя |
-| `sub_4f34f0` | | `mad_predict_chroma` | Цветность 8x8 из опорного кадра |
-| `sub_4f3560` | | `mad_begin_frame` | Начало кадра: биты, матрица деквантования |
-| `sub_4f3600` | | `mad_decode_macroblock` | Макроблок 16x16 |
-| `sub_510e48` | | `mad_decode_block` | Коэффициенты блока |
-| `sub_510cbd` | | `mad_idct` | Обратное ДКП 8x8 |
-| `sub_510a50` / `sub_510bb3` | | `mad_idct_row` / `mad_idct_col` | Его проходы (часть на x87) |
-| `sub_510ff8` | | `mad_put_row` | Строка 16 пикселей в упакованный YUV |
+| `sub_4960e0` | — | `mad_play_movie` | `fedata\movies\` + the name; `-nomovie`; sound and music paused; the mode by the CPU's clock |
+| `sub_495bc0` | `showmad` | `mad_player_play` | The player: stream, preloading, sound, main loop, skipping, the end |
+| `sub_4957a0` | `initrender` | `mad_queue_open` | 6 frame buffers, the display opened |
+| `sub_495860` | | `mad_queue_close` | The buffers freed, the display closed |
+| `sub_495890` | | `mad_queue_free_buffer` | A free buffer or NULL |
+| `sub_4958c0` | | `mad_queue_put` | Into the queue by time |
+| `sub_495920` | | `mad_queue_show` | The last frame that is due shown, late ones dropped |
+| `sub_495a10` | | `mad_clock_start` | The clock from `GetTickCount` |
+| `sub_495a50` | | `mad_clock_now` | The time, pulled towards the sound (a 7/8 filter, a jump above 264 ms) |
+| `sub_495b10` | | `mad_check_key` | Any key stops it |
+| `sub_495b30` | | `mad_drain_channel` | Sound chunks thrown away if there is no sound |
+| `sub_495b60` | | `mad_next_video_chunk` | The next MADk/MADm/MADe, other chunks passed over |
+| `sub_4f30d0` | | `mad_build_tables` | The tables of codes, clamping and vectors |
+| `sub_4f3350` | | `mad_skip_bits` | n bits skipped |
+| `sub_4f33b0` | | `mad_read_small` | A motion vector / brightness shift, −16..16 |
+| `sub_4f33e0` | | `mad_fill_dc` | A block of DC alone |
+| `sub_4f3420` | | `mad_predict_luma` | 8x8 luma from the reference frame, half a pixel |
+| `sub_4f34f0` | | `mad_predict_chroma` | 8x8 chroma from the reference frame |
+| `sub_4f3560` | | `mad_begin_frame` | A frame's start: the bits, the dequantisation matrix |
+| `sub_4f3600` | | `mad_decode_macroblock` | A 16x16 macroblock |
+| `sub_510e48` | | `mad_decode_block` | A block's coefficients |
+| `sub_510cbd` | | `mad_idct` | The 8x8 inverse DCT |
+| `sub_510a50` / `sub_510bb3` | | `mad_idct_row` / `mad_idct_col` | Its passes (partly on the x87) |
+| `sub_510ff8` | | `mad_put_row` | A row of 16 pixels into packed YUV |
 
-## Форматы
+## Formats
 
-**Блок видео** в потоке EA:
-`+0x00` тег `MADk` (ключевой) / `MADm` (разностный) / `MADe` (разностный, от него
-ничего не предсказывается — плеер может его выбросить); `+0x0c` длительность кадра,
-мс в 16.16; `+0x10`/`+0x12` ширина/высота (int16); `+0x15` квантователь; `+0x18`
-битовый поток.
+**A video chunk** in EA's stream:
+`+0x00` the tag `MADk` (a key frame) / `MADm` (a difference frame) / `MADe` (a difference frame
+nothing is predicted from, so the player may drop it); `+0x0c` the frame's duration, ms in 16.16;
+`+0x10`/`+0x12` width/height (int16); `+0x15` the quantiser; `+0x18` the bit stream.
 
-**Битовый поток**: 16-битные слова little-endian, старший бит первым. Макроблок в
-разностном кадре: `00` — всё кодировано; `1` + вектор — всё предсказано; `01` +
-6 бит маски + вектор — по блокам. Коэффициенты: DC 8 бит, коды MPEG-1 (B.14),
-escape `000001` + уровень:10 + run:6, конец блока `10`. Порядок обхода —
-транспонированный зигзаг.
+**The bit stream**: 16-bit little-endian words, the highest bit first. A macroblock in a
+difference frame: `00` — all of it coded; `1` + a vector — all of it predicted; `01` + 6 bits of
+mask + a vector — block by block. Coefficients: DC 8 bits, MPEG-1 codes (B.14), the escape
+`000001` + level:10 + run:6, the block's end `10`. The scan order is a transposed zigzag.
 
-**Выход декодера** — не RGB: упакованный YUV 4:2:2, по 32 бита на два пикселя,
-байты `Cr, Cb, Y правого, Y левого`, каждая компонента 7 бит (0..127).
+**The decoder's output** is not RGB but packed YUV 4:2:2, 32 bits for two pixels, the bytes
+`Cr, Cb, Y of the right one, Y of the left one`, each component 7 bits (0..127).
 
-## Что плеер вызывает снаружи
+## What the player calls outside itself
 
-Всё это в C — поля `MadPlayerHost` / `MadMovieHost`, по одному на вызов оригинала.
+In C all of these are fields of `MadPlayerHost` / `MadMovieHost`, one for each of the original's
+calls.
 
-| Адрес | Что | Аргументы в оригинале |
+| Address | What | Arguments in the original |
 |---|---|---|
-| `sub_4e1620` / `sub_4e1890` | Память EA, `reservememadr` / `purgememadr` (`cmn\memstd.c`) | размер; блок |
-| `sub_4cfa80` | Создать поток EA | (2, 2, 2, буфер, 0x100000) |
-| `sub_4cfe70` | Канал для звуковых блоков `SC..` | (поток, 2, 0xffff, 'SC') |
-| `sub_4cfca0` | Настройка потока | (поток, 1, 2) |
-| `sub_4cfef0` | Открыть файл в потоке | (поток, путь, 0, 0) → файл |
-| `sub_4d0300` / `sub_4d03c0` | Следующий блок / вернуть блок | канал; канал, блок |
-| `sub_4d04c0` / `sub_4d0460` | Поток кончился? / сколько блоков ждёт | канал |
-| `sub_4cfd30` | Закрыть поток | поток |
-| `sub_4e9b20` | `SNDplaysetdef` (`cmn\splysdef.c`) | (параметры, 0x1e) |
-| `sub_4f3a10` / `sub_4f3a60` | Память звукового потока / создать его | (1); (канал, параметры, 1, 0x1e, память, размер) |
-| `sub_4f3a80` | Запустить звук | (плеер, 0, файл) → дескриптор или <0 |
-| `sub_4f2f50` | `SNDSTRM_requeststatus` (`cmn\sstrstat.c`) | [0] = 3 — доиграл, [1] — мс проиграно |
-| `sub_4f43c0` | Остановить и освободить звук | плеер |
+| `sub_4e1620` / `sub_4e1890` | EA's memory, `reservememadr` / `purgememadr` (`cmn\memstd.c`) | the size; the block |
+| `sub_4cfa80` | Create an EA stream | (2, 2, 2, buffer, 0x100000) |
+| `sub_4cfe70` | A channel for the sound chunks `SC..` | (stream, 2, 0xffff, 'SC') |
+| `sub_4cfca0` | A stream's setting | (stream, 1, 2) |
+| `sub_4cfef0` | Open a file in a stream | (stream, path, 0, 0) → file |
+| `sub_4d0300` / `sub_4d03c0` | The next chunk / give a chunk back | the channel; the channel, the chunk |
+| `sub_4d04c0` / `sub_4d0460` | Has the stream ended? / how many chunks are waiting | the channel |
+| `sub_4cfd30` | Close a stream | the stream |
+| `sub_4e9b20` | `SNDplaysetdef` (`cmn\splysdef.c`) | (parameters, 0x1e) |
+| `sub_4f3a10` / `sub_4f3a60` | A sound stream's memory / create it | (1); (channel, parameters, 1, 0x1e, memory, size) |
+| `sub_4f3a80` | Start the sound | (player, 0, file) → a handle or <0 |
+| `sub_4f2f50` | `SNDSTRM_requeststatus` (`cmn\sstrstat.c`) | [0] = 3 — played to the end, [1] — ms played |
+| `sub_4f43c0` | Stop the sound and free it | the player |
 | `sub_4f2790` | `GetTickCount` | — |
-| `sub_4e7630` | Прокачка сообщений | (0) |
-| `sub_4df340` | Режим дисплея (`[0x8ca2d4]`), 2 — программный | — |
-| `sub_451960` | Нажата ли клавиша (`GetAsyncKeyState`) | (1) |
-| `sub_4df1f0` / `sub_4df2b0` / `sub_4df310` | Открыть дисплей / показать кадр / закрыть | (x, y, w, h, режим, 1); кадр; — |
-| `sub_4e0e60` | Файл есть? | путь |
-| `sub_4f0240` | Очистить очередь ввода | — |
-| `sub_4d5d30` / `sub_4d5d70` | Пауза / возобновление звука игры | — |
-| `sub_410aa0` / `sub_410330` | Остановить / запустить музыку | — |
+| `sub_4e7630` | Pump the messages | (0) |
+| `sub_4df340` | The display's mode (`[0x8ca2d4]`), 2 is software | — |
+| `sub_451960` | Whether a key is down (`GetAsyncKeyState`) | (1) |
+| `sub_4df1f0` / `sub_4df2b0` / `sub_4df310` | Open the display / show a frame / close it | (x, y, w, h, mode, 1); the frame; — |
+| `sub_4e0e60` | Is there a file? | the path |
+| `sub_4f0240` | Clear the input queue | — |
+| `sub_4d5d30` / `sub_4d5d70` | Pause / resume the game's sound | — |
+| `sub_410aa0` / `sub_410330` | Stop / start the music | — |
 
-Звук ролика декодирует пакетный проигрыватель EA внутри `nfs3.exe`;
-`eacsnd.dll` — только прослойка к DirectSound (`iSNDdirect*`).
+A film's sound is decoded by EA's packet player inside `nfs3.exe`; `eacsnd.dll` is only a layer
+over DirectSound (`iSNDdirect*`).
 
-## Найдено по пути
+## Found along the way
 
-- **В роликах всегда программный вывод**: плеер открывает дисплей с флагом 1, путь
-  через оверлей DirectDraw не используется. Режим 1/2/3 — по частоте CPU (<133 МГц,
-  <200 МГц, иначе); порт сообщает 2 ГГц, так что в порте режим 3, полная
-  интерполяция 2x.
-- **Кадры MADe почти всегда выбрасываются**: в программном режиме плеер сам ставит
-  флаг пропуска, так что после предзагрузки (до 6 кадров) MADe не декодируются.
-  Ролики на ПК шли с пониженной частотой кадров — нативный плеер может
-  показывать их плавнее оригинала.
-- **Ошибка оригинала**: в таблице ограничения значение 127 не заполнено и даёт 0 —
-  самый яркий отсчёт становится чёрным. Повторено как есть.
-- **x87**: обратное ДКП округляет через «магическое число» 1,5·2⁵²; результат
-  зависит от точности x87. C считает в `double` = 53 бита — как эмулятор порта.
-  Игра перед первой гонкой делает `fninit` (64 бита), так что на ПК ролики после
-  гонки идут в 64 битах; на пикселях разницы не найдено.
+- **Films always use the software output**: the player opens the display with the flag 1, and the
+  path through a DirectDraw overlay is not used. Mode 1/2/3 goes by the CPU's clock (<133 MHz,
+  <200 MHz, above); the port reports 2 GHz, so in the port it is mode 3, full 2x interpolation.
+- **MADe frames are almost always dropped**: in the software mode the player sets the skip flag
+  itself, so after the preloading (up to 6 frames) MADe are not decoded. On a PC the films ran at
+  a reduced frame rate, and a native player can show them more smoothly than the original.
+- **The original's bug**: in the clamping table the value 127 is not filled in and gives 0, so
+  the brightest sample turns black. Kept as it is.
+- **x87**: the inverse DCT rounds through the "magic number" 1.5·2⁵², and the result depends on
+  the x87's precision. The C code computes in `double` = 53 bits, as the port's emulator did.
+  Before the first race the game does `fninit` (64 bits), so on a PC the films after a race run
+  at 64 bits; no difference was found in the pixels.
 
-## Где C сознательно отличается от оригинала
+## Where the C code departs from the original on purpose
 
-Только там, где оригинал портит память или читает мусор; на корректных данных
-поведение то же:
+Only where the original corrupts memory or reads garbage; on valid data the behaviour is the
+same:
 
-- `mad_decode_block`: на испорченном потоке оригинал пишет коэффициенты за блок по
-  мусору после таблицы обхода. Здесь — флаг `overflow` и выход из блока.
-- `mad_player_play`: если ролик начинается не с ключевого кадра, оригинал читает
-  опорный кадр по неинициализированному указателю. Здесь берётся сам кадр.
-- Только little-endian (x86, arm64): декодер, как и оригинал, адресует байты внутри
-  32-битных слов.
-- Собирать без FMA (`-ffp-contract=off`): иначе обратное ДКП может разойтись с
-  оригиналом в целой части (было найдено 35 таких случаев).
+- `mad_decode_block`: on a damaged stream the original writes coefficients past the block, by the
+  garbage after the scan table. Here it is the `overflow` flag and an exit from the block.
+- `mad_player_play`: if a film does not start with a key frame, the original reads the reference
+  frame through an uninitialised pointer. Here the frame itself is taken.
+- Little-endian only (x86, arm64): the decoder, like the original, addresses bytes inside 32-bit
+  words.
+- Build without FMA (`-ffp-contract=off`): otherwise the inverse DCT can differ from the original
+  in the integer part (35 such cases were found).

@@ -4,6 +4,8 @@
 #include "native_frontend.h"
 #include "native_arena.h"
 
+#include <game_extended.h>
+
 /* native_frontend_simviews.cpp's typed functions (quaternions and matrices, a view's pass, the replay's
  * panel, the television director, small helpers, the view widget), which other files call as C++.
  * Each calls the game's other functions as C++; its result is what the game's function leaves
@@ -69,7 +71,7 @@ void turnAboutFirstRow(App* app, u32 matrix, u32 angleAt, u32 out);
 // The game's 0x4ea820: the 3x3 matrix turned about its last row by the angle at `angleAt`.
 void turnAboutLastRow(App* app, u32 matrix, u32 angleAt, u32 out);
 // The game's 0x4ea920: the square root of the float `value`, which it leaves on the x87.
-double squareRootOf(App* app, u32 value);
+nfs::ExtendedResult squareRootOf(App* app, u32 value);
 // The game's 0x4bc470: a view's pass: the view's record filled, the frame drawn through it.
 u32 viewPass(App* app, u32 pass, u32 record4, u32 record68, u32 record6c, u32 record70);
 // The game's 0x4dbde0: the projection of the view.

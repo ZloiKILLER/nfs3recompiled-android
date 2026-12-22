@@ -20,6 +20,8 @@
 #include <SDL3/SDL.h>
 #include <cstring>
 
+#include "race_float.h"
+
 /* The simulation's code that was left under 0x4a0aa0, decompiled:
  *
  *   the opponents    the pull of an engine at its speed (0x4064f0), how far the
@@ -60,7 +62,7 @@ namespace
 {
 
 using fe::Arena;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u16;
 using nfs::u32;
 using nfs::s32;
@@ -192,7 +194,7 @@ void frontend::simopponents::laneSteer(App* app, u32 car)
 }
 
 /* 0x4064f0: the pull of an opponent's engine at its speed, onto the x87. */
-double frontend::simopponents::enginePullOf(App* app, u32 car)
+nfs::ExtendedResult frontend::simopponents::enginePullOf(App* app, u32 car)
 {
     Arena arena(app);
     constexpr std::uint8_t kCarLimited = 0x01, kCarInTraffic = 0x10, kCarSlowed = 0x20;
@@ -214,9 +216,9 @@ double frontend::simopponents::enginePullOf(App* app, u32 car)
         const u32 limitBits = arena.dword(arena.dword(car + kDriving) + kLimitShare);
         const Float limit = Float(floatOf(limitBits));
         if (jumpsBelow(fp::compare(fp::mul(limit, floatFrom(arena, car + kThrottle)), floatFrom(arena, car + kPedal))))
-            return 0.0;
+            return Float(0.0);
         if (jumpsAbove(fp::compare(floatFrom(arena, car + kPedal), limit)))
-            return 0.0;
+            return Float(0.0);
     }
     // The speed in m/s, a row of the car's table.
     s32 row = fp::toInteger<s32>(fp::add(floatFrom(arena, car + kSpeed), Float(kMinusHalf)));
@@ -256,7 +258,7 @@ double frontend::simopponents::enginePullOf(App* app, u32 car)
     {
         pull = float(fp::mul(Float(pull), doubleAt(arena, kHalf)));
     }
-    return double(pull);
+    return Float(pull);
 }
 
 /* 0x4070c0: how far the way the driver wants to go (0x406e50) is from the way
@@ -279,7 +281,8 @@ void frontend::simopponents::headingError(App* app, u32 car)
     const Float wanted = s32(planned) > 0
         ? fp::mul(integerFrom(arena, car + kPlannedTurn), Float(kTurnsPerPositive))
         : fp::add(fp::mul(Float(s32(planned + 0x200)), Float(kTurnsPerNegative)), Float(kHalfTurn));
-    arena.setFloat(kWanted, float(wanted));
+    // The values the code keeps in doubles between are rounded to them (fstp qword).
+    arena.setFloat(kWanted, float(double(wanted)));
 
     float toGo[3];  // across, up, along
     aidrive::host::wayToGoFor(app, car, toGo);
@@ -287,13 +290,14 @@ void frontend::simopponents::headingError(App* app, u32 car)
     const Float along = Float(toGo[2]), across = Float(toGo[0]);
     const Float way = fp::mul(fp::atan(along, across), Float(kTurnsPerRadian));
     arena.setFloat(kWay, float(way));
-    if (jumpsAbove(fp::compare(0.0, way)))
-        arena.setFloat(kWay, float(fp::add(1.0, way)));
+    const Float keptWay = Float(double(way));
+    if (jumpsAbove(fp::compare(0.0, keptWay)))
+        arena.setFloat(kWay, float(fp::add(1.0, keptWay)));
 
     const Float error = fp::sub(floatFrom(arena, kWanted), floatFrom(arena, kWay));
     arena.setFloat(kError, float(error));
     if (jumpsBelow(fp::compare(error, Float(kMinusHalfTurn))))
-        arena.setFloat(kError, float(fp::add(1.0, error)));
+        arena.setFloat(kError, float(fp::add(1.0, Float(double(error)))));
 
     const Float kept = floatFrom(arena, kError);
     if (jumpsAbove(fp::compare(kept, Float(kHalfTurn))))
@@ -1042,13 +1046,13 @@ void frontend::simopponents::camerasStep(App* app)
 
 /* 0x4965b0: the distance between two points, without a root: the
  * longest way and a quarter of each other's, onto the x87. */
-double frontend::simopponents::quickDistanceOf(App* app, u32 a, u32 b)
+nfs::ExtendedResult frontend::simopponents::quickDistanceOf(App* app, u32 a, u32 b)
 {
     return host::quickDistanceOf(app, vertices::vec::floats(app, a), vertices::vec::floats(app, b));
 }
 
 /* quickDistanceOf on host pointers: the two points' three floats where the caller holds them. */
-double frontend::simopponents::host::quickDistanceOf(App* app, const float* a, const float* b)
+nfs::ExtendedResult frontend::simopponents::host::quickDistanceOf(App* app, const float* a, const float* b)
 {
     constexpr u32 kQuarter = 0x53bedc;
     u16 status;
@@ -1062,12 +1066,12 @@ double frontend::simopponents::host::quickDistanceOf(App* app, const float* a, c
     status = fp::compare(Float(flat), Float(dz));
     const float whole = float(jumpsAbove(status) ? fp::add(fp::mul(Float(dz), quarter), Float(flat))
                                                  : fp::add(fp::mul(Float(flat), quarter), Float(dz)));
-    return double(whole);
+    return Float(whole);
 }
 
 /* 0x4967e0: a length in the plane without a root, of two sizes on the stack: the
  * larger and a share of the smaller, the share by how near the smaller comes. */
-double frontend::simopponents::planarLengthOf(App* app, u32 aBits, u32 bBits)
+nfs::ExtendedResult frontend::simopponents::planarLengthOf(App* app, u32 aBits, u32 bBits)
 {
     Arena arena(app);
     const float a = floatOf(aBits), b = floatOf(bBits);
@@ -1084,7 +1088,7 @@ double frontend::simopponents::planarLengthOf(App* app, u32 aBits, u32 bBits)
         share = kShareLess;
     else if (jumpsAbove(fp::compare(fp::mul(larger, Float(kThreeQuarters)), smaller)))
         share = kShareMore;
-    return double(float(fp::add(fp::mul(smaller, doubleAt(arena, share)), larger)));
+    return Float(float(fp::add(fp::mul(smaller, doubleAt(arena, share)), larger)));
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,10 +1129,8 @@ nfs::u32 frontend::simopponents::sliceHeading(App* app, u32 index)
     const Float scale = doubleAt(arena, kScale);
     const Float x = fp::mul(Float(s32(arena.dword(to) - arena.dword(from))), scale);
     const Float z = fp::mul(scale, Float(s32(arena.dword(to + 8) - arena.dword(from + 8))));
-    const double angle = simcameras::angleOfFloatsValue(app, bitsOf(float(x)), bitsOf(float(z)));
-    const double whole =
-        crt::chop(app, double(fp::mul(Float(angle), Float(kToFixed))));
-    return u32(fp::toInteger<s32>(Float(whole)));
+    const Float angle = simcameras::angleOfFloatsValue(app, bitsOf(float(x)), bitsOf(float(z)));
+    return u32(fp::toInteger<s32>(fp::chop(fp::mul(angle, Float(kToFixed)))));
 }
 
 /* 0x49ffa0: a car in the race given the track's frame where it is (0x420230, in

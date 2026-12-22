@@ -35,6 +35,7 @@
 #include "port_sound_calls.h"
 #include "port_sound_effects.h"
 #include "native_graphics.h"
+#include <game_extended.h>
 #include <SDL3/SDL.h>
 #include <nfs3hp.h>
 #include <lib/app.h>
@@ -563,6 +564,7 @@ void frontend::racemain::runRaceLoop(App* app)
         SDL_Delay(idle ? 1 : 0);
         app->lockContext();
         safepoint(app);
+        nfs::Tape::s_race.rewind();  // port: nothing worked out in the last pass is still held
         if (arena.dword(kLeaving) != 0)
             break;
 

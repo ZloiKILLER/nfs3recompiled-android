@@ -6,13 +6,14 @@
 #include <SDL3/SDL.h>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 
 /* The window's events come from SDL's one queue: the keys and the text SDL gives, and what the
  * port pushes there itself -- the game's messages (nfs::g_gameMessageEvent), the port's own word to
- * stop or to let a window go (nfs::g_portEvent), a character a key gave (nfs::g_characterEvent),
+ * stop or to let a window go (nfs::g_portEvent),
  * and a thread woken to stop (nfs::g_threadStopEvent, os::threads' stop).  The wait blocks in
  * SDL_WaitEvent: the original's loop blocked in GetMessageA too, so anything that repaints
  * without input has to post into the queue from somewhere else. */
@@ -37,10 +38,12 @@ Handle s_lastWindow = 0;
 /* The keys down, by virtual-key code, as the window's thread has taken them. */
 bool s_keyDown[256];
 
-/* The last key's scan code, for the characters typed after it, and whether a key came at all:
- * a character typed before any key counts 0 times. */
+/* The last key's scan code, for the character typed after it. */
 nfs::u32 s_lastScan = 0;
-bool s_keyCame = false;
+
+/* The characters still to be handed on, one an event: a text the phone's keyboard gave at once (a
+ * word it corrected or suggested, a paste), or what a control character's key types.  The window's thread's alone. */
+std::deque<Event> s_typed;
 
 /* SDL's scan codes to set 1's, for the first 100. */
 const nfs::u8 kScanCodes[100] =
@@ -127,7 +130,8 @@ nfs::u32 virtualKeyOf(SDL_Keycode key)
 
 /* A key pressed or let go, as the thread takes it: its virtual-key code (letters as capitals), its
  * scan code and the key table.  A control character's key (backspace to escape) pressed also
- * types it: the character is queued behind the key. */
+ * types it: the character comes right behind the key, before anything else waiting -- a word the
+ * phone's keyboard corrects is backspaces and the new letters, all in SDL's queue at once. */
 Event keyEvent(const SDL_KeyboardEvent& key, bool down)
 {
     const nfs::u32 virtualKey = virtualKeyOf(key.key);
@@ -137,18 +141,63 @@ Event keyEvent(const SDL_KeyboardEvent& key, bool down)
     event.repeats = 1;
     event.scan = key.scancode < 100 ? kScanCodes[key.scancode] : 0;
     s_lastScan = event.scan;
-    s_keyCame = true;
     const SDL_Keycode typed = key.key == SDLK_KP_ENTER ? SDLK_RETURN : key.key;
     if (down && virtualKey == nfs::u32(typed) && typed >= SDLK_BACKSPACE && typed < SDLK_SPACE)
-        push(nfs::g_characterEvent, 0, virtualKey, event.scan, 0);
+    {
+        Event character;
+        character.kind = Event::Kind::character;
+        character.character = virtualKey;
+        character.scan = event.scan;
+        character.repeats = 1;
+        s_typed.push_back(character);
+    }
     event.key = key.key >= SDLK_A && key.key <= SDLK_Z ? (key.key & ~0x20u) : virtualKey;
     if (event.key < 256)
         s_keyDown[event.key] = down;
     return event;
 }
 
+/* A text typed, UTF-8, as its characters: a byte each, as the game's fonts have them (Latin-1); what
+ * they have none for is left out (SDLInputConnection.java sends none).  The last has the last key's
+ * scan code, as its key came just before; the others' keys are gone by, and the menus find
+ * their codes by the character. */
+void textTyped(const char* text)
+{
+    const auto* at = reinterpret_cast<const unsigned char*>(text);
+    while (*at != 0)
+    {
+        nfs::u32 character = *at++;
+        if (character >= 0x80)
+        {
+            const bool latin = (character == 0xc2 || character == 0xc3) && (*at & 0xc0) == 0x80;
+            character = latin ? ((character & 3) << 6) | (*at & 0x3f) : 0;
+            while ((*at & 0xc0) == 0x80)
+                ++at;
+        }
+        if (character < 0x20)
+            continue;
+        Event typed;
+        typed.kind = Event::Kind::character;
+        typed.character = character;
+        typed.repeats = 1;
+        s_typed.push_back(typed);
+    }
+    if (!s_typed.empty())
+        s_typed.back().scan = s_lastScan;
+}
+
+/* The next of them; there is one. */
+Event nextTyped()
+{
+    const Event typed = s_typed.front();
+    s_typed.pop_front();
+    return typed;
+}
+
 Event waitImpl()
 {
+    if (!s_typed.empty())
+        return nextTyped();
     SDL_Event event;
     for (;;)
     {
@@ -185,15 +234,6 @@ Event waitImpl()
 #endif
             continue;
         }
-        if (event.type == nfs::g_characterEvent)
-        {
-            Event typed;
-            typed.kind = Event::Kind::character;
-            typed.character = word(event.user.data1);
-            typed.scan = word(event.user.data2);
-            typed.repeats = 1;
-            return typed;
-        }
         switch (event.type)
         {
         case SDL_EVENT_QUIT:
@@ -210,15 +250,10 @@ Event waitImpl()
          * SDL_SetJoystickEventsEnabled(false), which starves SDL3's joystick-to-gamepad event
          * watcher before a single frame is drawn. */
         case SDL_EVENT_TEXT_INPUT:
-        {
-            // The phone's keyboard: the text's first byte, with the last key's scan code.
-            Event typed;
-            typed.kind = Event::Kind::character;
-            typed.character = nfs::u32(event.text.text[0]);
-            typed.scan = s_lastScan;
-            typed.repeats = s_keyCame ? 1 : 0;
-            return typed;
-        }
+            textTyped(event.text.text);
+            if (!s_typed.empty())
+                return nextTyped();
+            break;
         default:
 #ifdef NFS_TRACE_MSG
             ++s_ignoredEvents;
@@ -331,6 +366,12 @@ bool keyDown(nfs::u32 virtualKey)
                       int(virtualKey < 256 && s_keyDown[virtualKey]), hits);
 #endif
     return virtualKey < 256 && s_keyDown[virtualKey];
+}
+
+bool phoneKeyboardUp()
+{
+    SDL_Window* const window = SDL_GetKeyboardFocus();
+    return window && SDL_TextInputActive(window);
 }
 
 }  // namespace window

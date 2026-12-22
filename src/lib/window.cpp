@@ -10,17 +10,15 @@ namespace nfs
 Uint32 g_gameMessageEvent = 0;
 Uint32 g_portEvent        = 0;
 Uint32 g_threadStopEvent  = 0;
-Uint32 g_characterEvent   = 0;
 
 static struct CustomEventRegistrar
 {
     CustomEventRegistrar()
     {
-        Uint32 base = SDL_RegisterEvents(4);
+        Uint32 base = SDL_RegisterEvents(3);
         g_gameMessageEvent = base + 0;
         g_portEvent        = base + 1;
         g_threadStopEvent  = base + 2;
-        g_characterEvent   = base + 3;
     }
 } s_customEventRegistrar;
 

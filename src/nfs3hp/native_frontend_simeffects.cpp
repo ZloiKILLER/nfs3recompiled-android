@@ -27,6 +27,8 @@
 #include <cstring>
 #include <string>
 
+#include "race_float.h"
+
 /* What a race's effects are made from, and a few small pieces that sat among them,
  * decompiled:
  *
@@ -76,7 +78,7 @@ namespace
 
 using fe::Arena;
 using fx::Arith;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u16;
 using nfs::u32;
 using nfs::s32;
@@ -306,10 +308,10 @@ void fogBetween(Arena& arena, u32 zone, u32 otherColour, u32 otherDistance, cons
     const Float blue = fp::add(fp::mul(channel(zone + kZoneMiddleColour), rest), fp::mul(channel(zone + otherColour), Float(stored)));
     const Float distance = fp::add(fp::mul(rest, Float(s32(arena.dword(zone + kZoneMiddleDistance)))),
                                    fp::mul(Float(s32(arena.dword(zone + otherDistance))), Float(stored)));
-    const u32 redNow = u32(x87.truncated(red));
-    const u32 greenNow = u32(x87.truncated(green));
-    const u32 blueNow = u32(x87.truncated(blue));
-    const u32 distanceNow = u32(x87.truncated(distance));
+    const u32 redNow = u32(x87.truncated(double(red)));
+    const u32 greenNow = u32(x87.truncated(double(green)));
+    const u32 blueNow = u32(x87.truncated(double(blue)));
+    const u32 distanceNow = u32(x87.truncated(double(distance)));
     const u32 colour = opaque(redNow, greenNow, blueNow);
     *colourOut = colour;
     *distanceOut = distanceNow;

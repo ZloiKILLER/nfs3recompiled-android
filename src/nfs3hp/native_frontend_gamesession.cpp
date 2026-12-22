@@ -45,7 +45,9 @@
 #include "native_render.h"
 #include "port_timer.h"
 #include <nfs3hp.h>
+#include <game_extended.h>
 #include <game_float.h>
+#include <SDL3/SDL_log.h>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -84,6 +86,9 @@
 
 namespace nfs3hp
 {
+
+// nfs3hp_main.cpp: whether the Network Mode is the Modern Patch's.
+bool networkModern();
 
 /* The port's own, by the patches of the port's race state change and
  * the port's loading screen change: the mark of a race, the end of the 4:3 loading screen
@@ -800,6 +805,32 @@ nfs::u32 frontend::gamesession::raceLoad(App* app)
     return 0;
 }
 
+namespace
+{
+
+/* port: a TCP/IP race in the Modern Patch's Network Mode works at its 64 bits, the loading and the
+ * grid with it, as the Patch has the x87 from the start; every other race at the original's 24. */
+class RacePrecision
+{
+public:
+    explicit RacePrecision(nfs::App* app)
+    {
+        constexpr u32 kConnectionOpen = 0x55e71c, kTcp = 2;  // native_frontend_connect.cpp's
+        constexpr u32 kReplayShown = 2;
+        Arena arena(app);
+        nfs::Tape::s_race.rewind();
+        nfs::ExtendedMode::s_on = s32(gameSettings(arena).playMode) > 1 && gameSettings(arena).replayMode != kReplayShown
+            && arena.dword(kConnectionOpen) == kTcp && networkModern();
+        if (s32(gameSettings(arena).playMode) > 1)
+            SDL_Log("[NET] race at %d bits", nfs::ExtendedMode::s_on ? 64 : 24);
+    }
+    ~RacePrecision() { nfs::ExtendedMode::s_on = false; }
+    RacePrecision(const RacePrecision&) = delete;
+    RacePrecision& operator=(const RacePrecision&) = delete;
+};
+
+}  // namespace
+
 /* 0x4a3690: a whole race.  `mode` 1 starts it as finished unless told otherwise, `replay`
  * nonzero has the config read again after it.  A load stopped puts the settings back from the
  * copy made of them first.  What a callee reads left over from the code before it -- the copy's
@@ -807,6 +838,7 @@ nfs::u32 frontend::gamesession::raceLoad(App* app)
 nfs::u32 frontend::gamesession::raceSession(App* app, u32 mode, u32 replay)
 {
     Arena arena(app);
+    const RacePrecision precision(app);
     u32 saved[kSettingsDwords];
 
     std::memcpy(saved, arena::memory(app, SETTINGS_ADDRESS(fileSize)), sizeof saved);

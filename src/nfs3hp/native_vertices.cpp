@@ -132,7 +132,43 @@ struct SingleMath
     Value mul(Value a, Value b) const { return double(fp::mul(nfs::Float(a), nfs::Float(b))); }
     Value div(Value a, Value b) const { return double(fp::div(nfs::Float(a), nfs::Float(b))); }
     Value sqrt(Value a) const { return double(fp::sqrt(nfs::Float(a))); }
+    // A value handed in by the race's files.
+    Value of(const nfs::Extended& a) const { return a.value; }
 };
+
+/* The arithmetic of a race at the Modern Patch's 64 bits (game_extended.h), nothing rounded until it is
+ * stored. */
+struct RaceMath
+{
+    typedef nfs::Extended Value;
+    Value add(const Value& a, const Value& b) const { return xfp::add(a, b); }
+    Value sub(const Value& a, const Value& b) const { return xfp::sub(a, b); }
+    Value mul(const Value& a, const Value& b) const { return xfp::mul(a, b); }
+    Value div(const Value& a, const Value& b) const { return xfp::div(a, b); }
+    Value sqrt(const Value& a) const { return xfp::sqrt(a); }
+    Value of(const nfs::Extended& a) const { return a; }
+};
+
+/* fistp of either's value. */
+i32 toWhole(double value)
+{
+    return fp::toInteger<i32>(value);
+}
+
+i32 toWhole(const nfs::Extended& value)
+{
+    return xfp::toInteger<i32>(value);
+}
+
+/* `work` by the arithmetic at the race's precision: what the simulation calls below. */
+template <typename Work>
+inline auto atRacePrecision(const Work& work)
+{
+    typedef decltype(work(RaceMath())) Result;
+    if (nfs::ExtendedMode::s_on)
+        return Result(work(RaceMath()));
+    return Result(work(SingleMath()));
+}
 
 /* The bands that keep float arithmetic the x87's.  A float's bits are in one when it is a zero or
  * a normal float within it, never an infinity, a NaN or a denormal.
@@ -1820,6 +1856,12 @@ void dotProductList(i32 count, const float* in, const float* w, float* out)
  * single precision to nearest. */
 void vec::dots(i32 count, const float* in, const float* d, float* out)
 {
+    if (nfs::ExtendedMode::s_on)
+    {
+        for (i32 k = 0; k < count; ++k)
+            out[k] = dotProduct(RaceMath(), in[3 * k], in[3 * k + 1], in[3 * k + 2], d);
+        return;
+    }
     dotProductList(count, in, d, out);
 }
 
@@ -1836,16 +1878,17 @@ void dotProductsOf(App* app, i32 count, u32 in, u32 d, u32 out)
  * nothing runs twice. */
 void vec::multiply(const float* a, const float* b, float* c)
 {
-    const SingleMath M;
-    float left[9], right[9];
-    std::memcpy(left, a, sizeof left);
-    std::memcpy(right, b, sizeof right);
-    float product[9];
-    for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 3; ++j)
-            product[i * 3 + j] = float(M.add(M.add(M.mul(left[i * 3], right[j]), M.mul(left[i * 3 + 1], right[3 + j])),
-                                              M.mul(left[i * 3 + 2], right[6 + j])));
-    std::memcpy(c, product, sizeof product);
+    atRacePrecision([&](const auto& M) {
+        float left[9], right[9];
+        std::memcpy(left, a, sizeof left);
+        std::memcpy(right, b, sizeof right);
+        float product[9];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                product[i * 3 + j] = float(M.add(M.add(M.mul(left[i * 3], right[j]), M.mul(left[i * 3 + 1], right[3 + j])),
+                                                  M.mul(left[i * 3 + 2], right[6 + j])));
+        std::memcpy(c, product, sizeof product);
+    });
 }
 
 void multiplyMatrix(App* app, u32 a, u32 b, u32 c)
@@ -1878,30 +1921,31 @@ void vec::transpose(const float* from, float* to)
  * multiplied matrix: out may be in. */
 void vec::transform(i32 count, const float* in, const float* matrix, const float* move, float* out)
 {
-    const SingleMath M;
-    for (i32 k = 0; k < count; ++k)
-    {
-        const float* v = in;
-        const float v0 = v[0], v1 = v[1], v2 = v[2];
-        const float* m = matrix;
-        const float x = float(M.add(M.add(M.mul(v0, m[0]), M.mul(v1, m[3])), M.mul(v2, m[6])));
-        const float y = float(M.add(M.add(M.mul(v0, m[1]), M.mul(v1, m[4])), M.mul(v2, m[7])));
-        const float z = float(M.add(M.add(M.mul(v0, m[2]), M.mul(v1, m[5])), M.mul(v2, m[8])));
-        float* o = out;
-        o[0] = x;
-        o[1] = y;
-        o[2] = z;
-        const float* t = move;
-        const float t0 = t[0], t1 = t[1], t2 = t[2];
-        const float x2 = float(M.add(o[0], t0));
-        const float y2 = float(M.add(o[1], t1));
-        const float z2 = float(M.add(o[2], t2));
-        o[0] = x2;
-        o[1] = y2;
-        o[2] = z2;
-        in += 3;
-        out += 3;
-    }
+    atRacePrecision([&](const auto& M) {
+        for (i32 k = 0; k < count; ++k)
+        {
+            const float* v = in;
+            const float v0 = v[0], v1 = v[1], v2 = v[2];
+            const float* m = matrix;
+            const float x = float(M.add(M.add(M.mul(v0, m[0]), M.mul(v1, m[3])), M.mul(v2, m[6])));
+            const float y = float(M.add(M.add(M.mul(v0, m[1]), M.mul(v1, m[4])), M.mul(v2, m[7])));
+            const float z = float(M.add(M.add(M.mul(v0, m[2]), M.mul(v1, m[5])), M.mul(v2, m[8])));
+            float* o = out;
+            o[0] = x;
+            o[1] = y;
+            o[2] = z;
+            const float* t = move;
+            const float t0 = t[0], t1 = t[1], t2 = t[2];
+            const float x2 = float(M.add(o[0], t0));
+            const float y2 = float(M.add(o[1], t1));
+            const float z2 = float(M.add(o[2], t2));
+            o[0] = x2;
+            o[1] = y2;
+            o[2] = z2;
+            in += 3;
+            out += 3;
+        }
+    });
 }
 
 void transformPointList(App* app, i32 count, u32 in, u32 matrix, u32 move, u32 out)
@@ -2340,13 +2384,14 @@ float colouredNearestZ(App* app, i32 count, u32 in, u32 out, u32 matrix, u32 pos
 
 /* 0x4e01f0's work: (a0 b0 + a1 b1) + a2 b2 of the vectors at a and b, as wide as the x87 holds
  * it. */
-double vec::dot(const float* u, const float* v)
+nfs::ExtendedResult vec::dot(const float* u, const float* v)
 {
-    const SingleMath M;
-    return M.add(M.add(M.mul(u[0], v[0]), M.mul(u[1], v[1])), M.mul(u[2], v[2]));
+    return atRacePrecision([&](const auto& M) {
+        return M.add(M.add(M.mul(u[0], v[0]), M.mul(u[1], v[1])), M.mul(u[2], v[2]));
+    });
 }
 
-double dotProduct(App* app, u32 a, u32 b)
+nfs::ExtendedResult dotProduct(App* app, u32 a, u32 b)
 {
     return vec::dot(&app->getMemory<float>(a), &app->getMemory<float>(b));
 }
@@ -2355,16 +2400,17 @@ double dotProduct(App* app, u32 a, u32 b)
  * float, 0 for a zero one (of either sign), which stays as it is. */
 float vec::normalise(float* v)
 {
-    const SingleMath M;
-    const float x = v[0], y = v[1], z = v[2];
-    const float length = float(M.sqrt(M.add(M.add(M.mul(y, y), M.mul(x, x)), M.mul(z, z))));
-    if (!(asBits(length) & 0x7fffffff))
-        return 0.0f;
-    const double inverse = M.div(1.0, length);
-    v[0] = float(M.mul(x, inverse));
-    v[1] = float(M.mul(y, inverse));
-    v[2] = float(M.mul(z, inverse));
-    return length;
+    return atRacePrecision([&](const auto& M) {
+        const float x = v[0], y = v[1], z = v[2];
+        const float length = float(M.sqrt(M.add(M.add(M.mul(y, y), M.mul(x, x)), M.mul(z, z))));
+        if (!(asBits(length) & 0x7fffffff))
+            return 0.0f;
+        const auto inverse = M.div(1.0, length);
+        v[0] = float(M.mul(x, inverse));
+        v[1] = float(M.mul(y, inverse));
+        v[2] = float(M.mul(z, inverse));
+        return length;
+    });
 }
 
 float normaliseVector(App* app, u32 vector)
@@ -2424,28 +2470,29 @@ constexpr u32 kToFixed = 0x536d74;  // a double: a float to 16.16
  * [kToFixed] as fistp rounds), the first of the nearest. */
 NearestBlock nearestBlock(App* app, u32 point)
 {
-    const SingleMath M;
-    const double scale = app->getMemory<double>(kToFixed);
-    const float* p = &app->getMemory<float>(point);
-    i32 fixed[3];
-    for (int k = 0; k < 3; ++k)
-        fixed[k] = fp::toInteger<i32>(nfs::Float(M.mul(p[k], scale)));
-    const GroundPoint here{fixed[0], fixed[2]};
-    const i32 count = i32(app->getMemory<u32>(kBlockCount));
-    const u32 blocks = app->getMemory<u32>(kBlocks);
-    i32 best = 0x7fffffff;
-    u32 nearest = 0xffffffff;
-    i32 block = 0;
-    for (; block < count; ++block)
-    {
-        const i32 distance = i32(groundDistance(groundPointAt(app, blocks + u32(block) * kBlockBytes), here));
-        if (distance < best)
+    return atRacePrecision([&](const auto& M) {
+        const double scale = app->getMemory<double>(kToFixed);
+        const float* p = &app->getMemory<float>(point);
+        i32 fixed[3];
+        for (int k = 0; k < 3; ++k)
+            fixed[k] = toWhole(M.mul(p[k], scale));
+        const GroundPoint here{fixed[0], fixed[2]};
+        const i32 count = i32(app->getMemory<u32>(kBlockCount));
+        const u32 blocks = app->getMemory<u32>(kBlocks);
+        i32 best = 0x7fffffff;
+        u32 nearest = 0xffffffff;
+        i32 block = 0;
+        for (; block < count; ++block)
         {
-            best = distance;
-            nearest = u32(block);
+            const i32 distance = i32(groundDistance(groundPointAt(app, blocks + u32(block) * kBlockBytes), here));
+            if (distance < best)
+            {
+                best = distance;
+                nearest = u32(block);
+            }
         }
-    }
-    return {nearest, block, count};
+        return NearestBlock{nearest, block, count};
+    });
 }
 
 namespace
@@ -2512,18 +2559,19 @@ void colouredVerticesOf(App* app, u32 view, u32 count, u32 in, u32 colours, u32 
  * Nothing is written. */
 float groundHeight(const float* m, const float (&o)[3], const float (&p)[3])
 {
-    const SingleMath M;
-    const float d[3] = { float(M.sub(p[0], o[0])), float(M.sub(p[1], o[1])), float(M.sub(p[2], o[2])) };
-    float r[3];
-    for (int j = 0; j < 3; ++j)
-        r[j] = float(M.add(M.add(M.mul(d[0], m[3 * j]), M.mul(d[1], m[3 * j + 1])), M.mul(d[2], m[3 * j + 2])));
-    r[1] = 0.0f;
-    float q[3];
-    for (int j = 0; j < 3; ++j)
-        q[j] = float(M.add(M.add(M.mul(r[0], m[j]), M.mul(r[1], m[3 + j])), M.mul(r[2], m[6 + j])));
-    for (int j = 0; j < 3; ++j)
-        q[j] = float(M.add(q[j], o[j]));
-    return q[1];
+    return atRacePrecision([&](const auto& M) {
+        const float d[3] = { float(M.sub(p[0], o[0])), float(M.sub(p[1], o[1])), float(M.sub(p[2], o[2])) };
+        float r[3];
+        for (int j = 0; j < 3; ++j)
+            r[j] = float(M.add(M.add(M.mul(d[0], m[3 * j]), M.mul(d[1], m[3 * j + 1])), M.mul(d[2], m[3 * j + 2])));
+        r[1] = 0.0f;
+        float q[3];
+        for (int j = 0; j < 3; ++j)
+            q[j] = float(M.add(M.add(M.mul(r[0], m[j]), M.mul(r[1], m[3 + j])), M.mul(r[2], m[6 + j])));
+        for (int j = 0; j < 3; ++j)
+            q[j] = float(M.add(q[j], o[j]));
+        return q[1];
+    });
 }
 
 float groundHeight(App* app, u32 matrix, const float (&o)[3], const float (&p)[3])
@@ -3685,19 +3733,21 @@ u32 objectRecordsOf(App* app, nfs::s32 count, u32 polygon, u32 record, u32 base)
 
 /* 0x4e0050's work: `count` vectors from `in` times `scale` into `out`, each read whole before it
  * is written. */
-void vec::scale(i32 count, const float* in, double scale, float* out)
+void vec::scale(i32 count, const float* in, const nfs::Extended& scale, float* out)
 {
-    const SingleMath M;
-    for (i32 k = 0; k < count; ++k, in += 3, out += 3)
-    {
-        const float x = in[0], y = in[1], z = in[2];
-        out[0] = float(M.mul(x, scale));
-        out[1] = float(M.mul(y, scale));
-        out[2] = float(M.mul(z, scale));
-    }
+    atRacePrecision([&](const auto& M) {
+        const auto by = M.of(scale);
+        for (i32 k = 0; k < count; ++k, in += 3, out += 3)
+        {
+            const float x = in[0], y = in[1], z = in[2];
+            out[0] = float(M.mul(x, by));
+            out[1] = float(M.mul(y, by));
+            out[2] = float(M.mul(z, by));
+        }
+    });
 }
 
-void scaleVectorList(App* app, i32 count, u32 in, double scale, u32 out)
+void scaleVectorList(App* app, i32 count, u32 in, const nfs::Extended& scale, u32 out)
 {
     vec::scale(count, &app->getMemory<float>(in), scale, &app->getMemory<float>(out));
 }
@@ -3707,15 +3757,16 @@ void scaleVectorList(App* app, i32 count, u32 in, double scale, u32 out)
 template <bool Add>
 void vec::offset(i32 count, const float* in, const float* by, float* out)
 {
-    const SingleMath M;
-    for (i32 k = 0; k < count; ++k, in += 3, out += 3)
-    {
-        const float a0 = in[0], a1 = in[1], a2 = in[2];
-        const float b0 = by[0], b1 = by[1], b2 = by[2];
-        out[0] = float(Add ? M.add(a0, b0) : M.sub(a0, b0));
-        out[1] = float(Add ? M.add(a1, b1) : M.sub(a1, b1));
-        out[2] = float(Add ? M.add(a2, b2) : M.sub(a2, b2));
-    }
+    atRacePrecision([&](const auto& M) {
+        for (i32 k = 0; k < count; ++k, in += 3, out += 3)
+        {
+            const float a0 = in[0], a1 = in[1], a2 = in[2];
+            const float b0 = by[0], b1 = by[1], b2 = by[2];
+            out[0] = float(Add ? M.add(a0, b0) : M.sub(a0, b0));
+            out[1] = float(Add ? M.add(a1, b1) : M.sub(a1, b1));
+            out[2] = float(Add ? M.add(a2, b2) : M.sub(a2, b2));
+        }
+    });
 }
 
 template <bool Add>
@@ -3731,13 +3782,14 @@ template void offsetVectorList<true>(App* app, i32 count, u32 in, u32 by, u32 ou
 template void offsetVectorList<false>(App* app, i32 count, u32 in, u32 by, u32 out);
 
 /* 0x4e06a0's work: the length of the vector at `vector`, as wide as the x87 holds it. */
-double vec::length(const float* v)
+nfs::ExtendedResult vec::length(const float* v)
 {
-    const SingleMath M;
-    return M.sqrt(M.add(M.add(M.mul(v[1], v[1]), M.mul(v[0], v[0])), M.mul(v[2], v[2])));
+    return atRacePrecision([&](const auto& M) {
+        return M.sqrt(M.add(M.add(M.mul(v[1], v[1]), M.mul(v[0], v[0])), M.mul(v[2], v[2])));
+    });
 }
 
-double vectorLength(App* app, u32 vector)
+nfs::ExtendedResult vectorLength(App* app, u32 vector)
 {
     return vec::length(&app->getMemory<float>(vector));
 }
@@ -3746,12 +3798,13 @@ double vectorLength(App* app, u32 vector)
  * divides it), read whole before it is written. */
 void vec::unit(const float* from, float* to)
 {
-    const SingleMath M;
-    const double inverse = M.div(1.0, vec::length(from));
-    const float x = from[0], y = from[1], z = from[2];
-    to[0] = float(M.mul(x, inverse));
-    to[1] = float(M.mul(y, inverse));
-    to[2] = float(M.mul(inverse, z));
+    atRacePrecision([&](const auto& M) {
+        const auto inverse = M.div(1.0, vec::length(from));
+        const float x = from[0], y = from[1], z = from[2];
+        to[0] = float(M.mul(x, inverse));
+        to[1] = float(M.mul(y, inverse));
+        to[2] = float(M.mul(inverse, z));
+    });
 }
 
 void makeUnitVector(App* app, u32 from, u32 to)

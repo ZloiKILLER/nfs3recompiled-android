@@ -9,11 +9,10 @@ namespace nfs
 
 /* The port's own SDL events (src/nfs3hp/os_window.cpp): a message the game
  * posts, the port's word to stop or to let a window go, a thread woken to
- * stop, a character a key gave. */
+ * stop. */
 extern Uint32 g_gameMessageEvent;
 extern Uint32 g_portEvent;
 extern Uint32 g_threadStopEvent;
-extern Uint32 g_characterEvent;
 
 /* ---------------------------------------------------------------------------
  * Diagnostic event trace  (cmake -DNFS_TRACE_MSG=ON)

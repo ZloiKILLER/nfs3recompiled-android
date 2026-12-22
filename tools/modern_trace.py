@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Modern Patch's (or the original's) own trace of a replay, on this PC, for tools/replay_compare.py.
+"""Modern Patch's (or the original's) own trace of a replay or a network race, on this PC, for
+tools/replay_compare.py.
 
   python tools/modern_trace.py OUT.bin [--game D:/nfs3android/mpgame]
 
@@ -11,7 +12,10 @@ replayMode 2) and the car just stepped is the local player's, it writes what the
 13 words (+0x1c, +0x98, +0xa4, +0xd8, +0xe4) -- and notes the x87's control word there, which says
 at what precision the race really runs (0x037f: 64 bits; 0x007f/0x027f: 24/53).  It stops writing
 when the clock goes back (the replay going round again).  You start the replay in the game's
-menus yourself; close the game to end.  Nothing is changed on disk but OUT.bin and OUT.cw.txt.
+menus yourself; close the game to end.
+
+A network race (playMode over 1, no replay) is written too, as player one's car is stepped on every
+machine, as the port writes its own; the next race begins the file again.  Nothing is changed on disk but OUT.bin and OUT.cw.txt.
 """
 import argparse
 import collections
@@ -25,6 +29,7 @@ import time
 BREAK_AT = 0x4ae5b9
 SETTINGS = 0x6fbb40
 REPLAY_MODE, LOCAL_PLAYER, ENTRY_COUNT = SETTINGS + 0x1860, SETTINGS + 0x19b4, SETTINGS + 0x19d0
+PLAY_MODE = SETTINGS + 0x1870
 PLAYER_CARS, CARS, CAR_BYTES, CLOCK = 0x5efa48, 0x5e1120, 0x9ac, 0x7d3684
 
 k32 = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -131,7 +136,7 @@ def main():
                               ctypes.byref(si), ctypes.byref(pi)):
         sys.exit('cannot start %s: error %d' % (exe, ctypes.get_last_error()))
     process = pi.hProcess
-    print('started', exe, 'pid', pi.dwProcessId, '- start the replay in the game; close the game to finish')
+    print('started', exe, 'pid', pi.dwProcessId, '- start the replay or the network race in the game; close the game to finish')
 
     def read(address, size):
         buf = ctypes.create_string_buffer(size)
@@ -218,9 +223,16 @@ def main():
                 ctx.ContextFlags = WOW64_CONTEXT_ALL
                 k32.Wow64GetThreadContext(h, ctypes.byref(ctx))
                 car = u32(ctx.Ebp - 8)
-                player = u32(LOCAL_PLAYER)
-                if (not finished and u32(REPLAY_MODE) == 2 and player < 16 and car == u32(PLAYER_CARS + player * 4)):
+                replay = u32(REPLAY_MODE) == 2
+                network = not replay and 1 < u32(PLAY_MODE) <= 4
+                player = 0 if network else u32(LOCAL_PLAYER)
+                if (not finished and (replay or network) and player < 16 and car == u32(PLAYER_CARS + player * 4)):
                     clock = u32(CLOCK)
+                    if network and out is not None and clock < last_clock:
+                        out.close()
+                        print('another race: the file begun again, %d steps dropped' % steps)
+                        out, steps = None, 0
+                        words.clear()
                     if out is not None and clock < last_clock:
                         finished = True
                         out.close()
@@ -229,7 +241,7 @@ def main():
                         if out is None:
                             cars = u32(ENTRY_COUNT)
                             out = open(args.out, 'wb')
-                            out.write(struct.pack('<4I', 0x5254464e, 1, 1, cars))
+                            out.write(struct.pack('<4I', 0x5254464e, 1, 1 if replay else 0, cars))
                             print('writing', args.out, cars, 'cars')
                         last_clock = clock
                         rec_bytes = [struct.pack('<I', clock)]

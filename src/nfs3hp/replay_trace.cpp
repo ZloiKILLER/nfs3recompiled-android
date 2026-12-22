@@ -16,7 +16,11 @@
  * File: "NFTR", u32 version 1, u32 what (0 race, 1 replay), u32 cars; then for
  * each step of player one's car (carPhysics) a u32 race clock [0x7d3684] and for
  * each car its 13 words: track node +0x1c, place +0x98, speed +0xa4, nose +0xd8,
- * spin +0xe4 (floats as the game has them, three each). */
+ * spin +0xe4 (floats as the game has them, three each).
+ *
+ * A network race is taken as player one's car is stepped on every machine, not the
+ * machine's own player's, so that the phone's file and a PC's (tools/modern_trace.py)
+ * hold the same moments. */
 namespace nfs3hp
 {
 namespace
@@ -65,7 +69,8 @@ void openTrace(nfs::App* app)
 
 void carStepped(nfs::App* app, nfs::u32 car)
 {
-    const nfs::u32 player = gameSettings(app).localPlayer;
+    const bool network = nfs::s32(gameSettings(app).playMode) > 1;
+    const nfs::u32 player = network ? 0 : gameSettings(app).localPlayer;
     if (player >= 16 || car != app->getMemory<nfs::u32>(kPlayerCars + player * 4))
         return;
     const nfs::u32 clock = app->getMemory<nfs::u32>(kClock);

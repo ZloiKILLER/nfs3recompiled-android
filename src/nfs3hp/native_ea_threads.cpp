@@ -26,6 +26,8 @@
 #include <optional>
 #include <vector>
 
+#include "race_float.h"
+
 /* EA's threads, events, timers and locks: win\threads.c of EA's platform
  * library over Win32 -- and the small neighbours the linker left with it (the
  * rotation matrices, a random fraction, DirectDraw's surface lock flag, the
@@ -377,7 +379,7 @@ float negated(u32 bits)
 {
     float value;
     std::memcpy(&value, &bits, sizeof value);
-    return float(-nfs::Float(value));
+    return float(-nfs::Extended(value));
 }
 
 /* A turn's sine and cosine, as bits. */
@@ -531,20 +533,20 @@ void rotateAboutAxis(App* app, u32 axis, u32 angle, u32 matrix)
     frontend::simcameras::host::sineCosine(app, vertices::vec::floats(app, angle), &sine, &cosine);
     float unit[3];
     vertices::vec::unit(vertices::vec::floats(app, axis), unit);
-    const nfs::Float s = nfs::Float(sine), c = nfs::Float(cosine);
-    const nfs::Float x = nfs::Float(unit[0]), y = nfs::Float(unit[1]), z = nfs::Float(unit[2]);
-    const nfs::Float sx = fp::mul(s, x);
-    const nfs::Float sy = fp::mul(s, y);
-    const nfs::Float sz = fp::mul(s, z);
-    const nfs::Float t = fp::sub(1.0, c);
-    const nfs::Float tx = fp::mul(t, x);
-    const nfs::Float ty = fp::mul(t, y);
+    const nfs::Extended s = nfs::Extended(sine), c = nfs::Extended(cosine);
+    const nfs::Extended x = nfs::Extended(unit[0]), y = nfs::Extended(unit[1]), z = nfs::Extended(unit[2]);
+    const nfs::Extended sx = fp::mul(s, x);
+    const nfs::Extended sy = fp::mul(s, y);
+    const nfs::Extended sz = fp::mul(s, z);
+    const nfs::Extended t = fp::sub(1.0, c);
+    const nfs::Extended tx = fp::mul(t, x);
+    const nfs::Extended ty = fp::mul(t, y);
     const float txKept = float(tx);
-    const nfs::Float txx = fp::mul(tx, x);
-    const nfs::Float tz = fp::mul(t, z);
+    const nfs::Extended txx = fp::mul(tx, x);
+    const nfs::Extended tz = fp::mul(t, z);
     putFloat(app, matrix, float(fp::add(txx, c)));
-    putFloat(app, matrix + 4, float(fp::add(fp::mul(nfs::Float(txKept), y), sz)));
-    putFloat(app, matrix + 8, float(fp::sub(fp::mul(nfs::Float(txKept), z), sy)));
+    putFloat(app, matrix + 4, float(fp::add(fp::mul(nfs::Extended(txKept), y), sz)));
+    putFloat(app, matrix + 8, float(fp::sub(fp::mul(nfs::Extended(txKept), z), sy)));
     putFloat(app, matrix + 0xc, float(fp::sub(fp::mul(ty, x), sz)));
     putFloat(app, matrix + 0x10, float(fp::add(fp::mul(ty, y), c)));
     putFloat(app, matrix + 0x14, float(fp::add(fp::mul(ty, z), sx)));
@@ -558,10 +560,10 @@ void rotateAboutAxis(App* app, u32 axis, u32 angle, u32 matrix)
 /* A random fraction, 0 to 65535/65536: eaRandom's (0x4e0d88, the SND
  * library's next random number) low word, as a 64-bit integer, times the
  * double 1/65536. */
-nfs::Float randomFractionOf(App* app)
+nfs::ExtendedResult randomFractionOf(App* app)
 {
     const u32 drawn = port::nextRandom(app);
-    return fp::mul(nfs::Float(drawn & 0xffff), nfs::Float(app->getMemory<double>(kOneIn65536)));
+    return fp::mul(nfs::Extended(drawn & 0xffff), nfs::Extended(app->getMemory<double>(kOneIn65536)));
 }
 
 /* A lock made: the port's lock (os::locks) and its token, which the game keeps in its records.

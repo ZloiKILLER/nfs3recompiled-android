@@ -1524,7 +1524,7 @@ void eightLights(App* app, u32 frameBase, u32 look, u8 faceIndex, u32 face, u32 
     /* The spot's direction to the point at frameBase - 0x66, from 0x4e0090's distance: 1 over it to
      * `inverse`, the direction made a unit by 0x4ea920's square root. */
     auto direction = [&](u32 spot, u32 inverse) {
-        double distance = 0.0;
+        nfs::ExtendedResult distance = nfs::Extended(0.0);
         frontend::simcameras::vectorDistance(app, spot + 0x58, frameBase - 0x66, std::ref(distance));
         const double over = M::div(1.0, distance);
         m.store(frameBase - 0x66, M::sub(m.load(spot + 0x58), m.load(frameBase - 0x66)));

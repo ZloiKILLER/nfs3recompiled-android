@@ -41,6 +41,8 @@
 #include <optional>
 #include <string>
 
+#include "race_float.h"
+
 /* The small pieces of the simulation, decompiled:
  *
  *   the race cameras' steps  the modes of 0x426450's table not yet native: behind the
@@ -88,7 +90,7 @@ namespace
 {
 
 using fe::Arena;
-using nfs::Float;
+using Float = nfs::Extended;
 using nfs::u16;
 using nfs::u32;
 using nfs::s32;
@@ -383,8 +385,8 @@ void frontend::simcameras::cameraChase(App* app, u32 camera)
     const u32 rate = chaseRate(arena, camera, car, offset);
 
     const Float lift = fp::mul(integerFrom(arena, arena.dword(car + kCarDriving) + kDrivingLift), Float(kLiftUnit));
-    const double added = jumpsBelow(fp::compare(lift, Float(kMostLift))) ? double(lift) : kLeastLift;
-    offset[1] = float(fp::add(Float(offset[1]), Float(added)));
+    const Float added = jumpsBelow(fp::compare(lift, Float(kMostLift))) ? lift : Float(kLeastLift);
+    offset[1] = float(fp::add(Float(offset[1]), added));
     const Float share = floatFrom(arena, kSizeShare);
     offset[1] = float(fp::add(fp::mul(floatFrom(arena, car + kCarLift), share), Float(offset[1])));
     offset[2] = float(fp::sub(Float(offset[2]), fp::mul(share, floatFrom(arena, car + kCarBack))));
@@ -1251,7 +1253,7 @@ nfs::u32 frontend::simcameras::raceClearB(App* app)
 
 /* 0x4e0090: the length of edx less eax (0x4e06a0), on the x87.  The code leaves in eax the
  * difference's address in its frame, which no caller reads: 0 here. */
-nfs::u32 frontend::simcameras::vectorDistance(App* app, u32 from, u32 to, double& length)
+nfs::u32 frontend::simcameras::vectorDistance(App* app, u32 from, u32 to, nfs::ExtendedResult& length)
 {
     const Arena arena(app);
     float difference[3];
@@ -1311,13 +1313,13 @@ void frontend::simcameras::host::unitCross(const float* a, const float* b, float
 }
 
 /* 0x4ea930, 0x4ea950: the sine, the cosine, of the stack's float, on the x87. */
-double frontend::simcameras::sineValue(App* app, u32 angle)
+nfs::ExtendedResult frontend::simcameras::sineValue(App* app, u32 angle)
 {
     constexpr u32 kSineUnit = 0x54b6b0;
     return fp::sin(fp::mul(Float(floatOf(angle)), Float(app->getMemory<double>(kSineUnit))));
 }
 
-double frontend::simcameras::cosineValue(App* app, u32 angle)
+nfs::ExtendedResult frontend::simcameras::cosineValue(App* app, u32 angle)
 {
     constexpr u32 kCosineUnit = 0x54b6b8;
     return fp::cos(fp::mul(Float(floatOf(angle)), Float(app->getMemory<double>(kCosineUnit))));
@@ -1340,7 +1342,7 @@ nfs::u32 frontend::simcameras::sineCosine(App* app, u32 angleAt, u32 sineAt, u32
 }
 
 /* 0x4ea9c0: the angle of the stack's two floats in the game's units, on the x87. */
-double frontend::simcameras::angleOfFloatsValue(App* app, u32 first, u32 second)
+nfs::ExtendedResult frontend::simcameras::angleOfFloatsValue(App* app, u32 first, u32 second)
 {
     constexpr u32 kUnitsPerRadian = 0x54b6c0;
     Arena arena(app);

@@ -28,6 +28,8 @@
 #include <optional>
 #include <utility>
 
+#include "race_float.h"
+
 /* The track: its geometry read from the .frd file into an arena of its own,
  * its colours tinted, its blocks and objects drawn in each view with the
  * headlights' light on them, its ambient sounds, the files that go with it
@@ -89,7 +91,7 @@ using nfs::u32;
 using nfs::u8;
 using nfs::s32;
 using App = nfs::App;
-using Float = nfs::Float;
+using Float = nfs::Extended;
 using i32 = std::int32_t;
 
 // The track's blocks, the views, the objects' list, the view being drawn.
