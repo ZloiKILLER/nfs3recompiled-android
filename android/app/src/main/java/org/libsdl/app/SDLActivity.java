@@ -485,7 +485,13 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
 
         setContentView(mLayout);
 
-        setWindowStyle(false);
+        /* nfs3hp: the first style is the one the game's window will ask for, so that the surface has its full size
+         * from its first layout and that request finds nothing to wait for (sendCommand, up to half a second).
+         * Posted straight to the handler: sendCommand would wait here, on the thread that does the layout. */
+        Message style = commandHandler.obtainMessage();
+        style.arg1 = COMMAND_CHANGE_WINDOW_STYLE;
+        style.obj = startsFullscreen() ? 1 : 0;
+        commandHandler.sendMessage(style);
 
         getWindow().getDecorView().setOnSystemUiVisibilityChangeListener(this);
 
@@ -505,6 +511,11 @@ public class SDLActivity extends Activity implements View.OnSystemUiVisibilityCh
      * that rely on process termination after main returns. */
     protected boolean allowActivityRecreation() {
         return SDLActivity.nativeAllowRecreateActivity();
+    }
+
+    /** nfs3hp: whether the window is full screen from the start.  SDL's own answer is no: its window asks later. */
+    protected boolean startsFullscreen() {
+        return false;
     }
 
     protected void pauseNativeThread() {

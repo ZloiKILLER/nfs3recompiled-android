@@ -33,6 +33,7 @@
 #include "port_sound_speech.h"
 
 #include "native_load_cardb.h"
+#include "native_load_saves.h"
 #include "crt.h"
 #include "port_buttons.h"
 #include "port_dialogs.h"
@@ -1610,6 +1611,16 @@ int32_t menuLoopCore(Game& g, u32 name, const u32* history)
                     drawHelpCore(g);
                 }
                 graphics::flipAndWait(g.app);
+                // port: what the player changed saved soon after: an app swiped away never leaves the menus.  Not
+                // while a dialog is up or an item has the keys: a control that waits for its new key stands at 0 in
+                // the settings, and a name asked for at its default.  Nor while connected to a network game.
+                const int16_t chosen = screen(app, kCurrentMenu(app)).selected;
+                const bool halfDone =
+                    (dialogs::dialogShownOf(g.app) & 0xff) != 0
+                    || (chosen != kNoItem
+                        && (item(app, menuItem(app, kCurrentMenu(app), chosen)).stateWord() & kHasKeys) != 0);
+                if (!halfDone && kInRace(app) == 0 && kNetworkConnected(app) == 0)
+                    load::configSavedIfChanged(g.app);
             }
             if (action == 0)
             {
@@ -2020,6 +2031,7 @@ bool nearestWorkingItem(App* app, int32_t x, int32_t y, int32_t reach, int32_t& 
 
 u32 carouselList(App* app)
 {
+    Game g{app};
     const u32 menu = screenFreeForFinger(app);
     if (menu == 0)
         return 0;
@@ -2033,7 +2045,8 @@ u32 carouselList(App* app)
             continue;
         if (it.type == menu::kObject3d)
             model = true;
-        else if (it.type == menu::kDropList && list == 0 && record<menu::DropItem>(app, at).open == 0)
+        else if (it.type == menu::kDropList && list == 0 && record<menu::DropItem>(app, at).open == 0
+                 && itemUsableCore(g, at) != 0)
             list = at;
     }
     return model ? list : 0;

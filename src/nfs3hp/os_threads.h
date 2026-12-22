@@ -42,7 +42,7 @@ nfs::u32 make();
 nfs::u32 remove(nfs::u32 token);
 
 /* The lock `section` (a token) taken: at once when nobody else holds it, else the context let go
- * while it waits. */
+ * while it waits.  A thread asked to stop while it waited goes no further, and does not hold it. */
 void enter(App* app, nfs::u32 section);
 
 /* The lock `section` given back, then the context let go and taken back: a thread that waits
@@ -88,7 +88,8 @@ void stop(App* app, Handle thread);
 bool close(Handle thread);
 
 /* Every thread start made and still held asked to stop and waited for, in the order they were
- * made: the game's end, before anything the threads use is let go. */
+ * made: the game's end, before anything the threads use is let go.  With one still running after 3 s
+ * the process ends there. */
 void shutdown();
 
 /* A handle of the thread that asks, a new one each time (the game lets each go). */

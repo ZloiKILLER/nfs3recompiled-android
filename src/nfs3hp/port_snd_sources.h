@@ -46,6 +46,9 @@ int32_t sirenTicked(App* app, int32_t siren, int32_t volume, int32_t pitch, u32 
 /* Siren `siren` off, faded out, its state as it starts. */
 int32_t sirenSwitchedOff(App* app, int32_t siren);
 
+/* port: every siren's state as it starts, no sound touched: as a race starts, its slots just emptied. */
+void sirensReset(App* app);
+
 /* A car's knock in slot `slot` (below 0: a crash) of kind `kind` on material
  * `material` at force `force`, `distance` and `pan` away: the crash's effect
  * picked and played in slot 0x1f, or the scrape played in the slot as loud and

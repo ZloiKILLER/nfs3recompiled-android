@@ -18,6 +18,9 @@ Result raceSoundInitOf(App* app);
 // The game's 0x412b50: the race's sound ended (the master volume faded out, everything stopped and freed, the
 // music stopped, the menus' volumes back): the music's setting kept.
 int32_t raceSoundEndOf(App* app);
+// The port's: what a stopped load had of the race's sound let go of: the banks removed and their copies freed, the
+// speech's script freed.
+void raceSoundLoadStopped(App* app);
 
 }  // namespace port
 }  // namespace nfs3hp

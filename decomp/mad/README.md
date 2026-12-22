@@ -59,7 +59,8 @@ mask + a vector — block by block. Coefficients: DC 8 bits, MPEG-1 codes (B.14)
 ## What the player calls outside itself
 
 In C all of these are fields of `MadPlayerHost` / `MadMovieHost`, one for each of the original's
-calls.
+calls. `MadPlayerHost::wait` is the port's own: a moment slept each time round a loop that has
+nothing to show yet, where the original asked the clock again at once.
 
 | Address | What | Arguments in the original |
 |---|---|---|
@@ -110,7 +111,11 @@ Only where the original corrupts memory or reads garbage; on valid data the beha
 same:
 
 - `mad_decode_block`: on a damaged stream the original writes coefficients past the block, by the
-  garbage after the scan table. Here it is the `overflow` flag and an exit from the block.
+  garbage after the scan table. Here it is the `overflow` flag and an exit from the block; the
+  flag is cleared at each frame's start.
+- `mad_queue_open`: a damaged film's motion vectors at the picture's edge point outside the frame.
+  A vector is 16 pixels at most each way, so 17 rows of zeros kept before and after each frame
+  hold whatever it reads.
 - `mad_player_play`: if a film does not start with a key frame, the original reads the reference
   frame through an uninitialised pointer. Here the frame itself is taken.
 - Little-endian only (x86, arm64): the decoder, like the original, addresses bytes inside 32-bit

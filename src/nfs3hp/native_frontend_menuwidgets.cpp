@@ -5,11 +5,11 @@
 #include "native_ea_memory.h"
 #include "native_frontend_ealibrary.h"
 #include "native_graphics.h"
-#include "native_raceload.h"
 #include "port_fields.h"
 #include "port_shapes.h"
 
 #include "crt.h"
+#include <SDL3/SDL.h>
 #include <cstring>
 #include <string>
 #include "native_arena.h"
@@ -380,9 +380,11 @@ void frontend::menuwidgets::drawArtTiles(App* app, u32 art, std::int32_t x, std:
     const std::int32_t first = int16At(arena, record + kArtFirstTile);
     if (first == -1)
     {
-        // By address: the log's hook takes nothing, but the game's code pushes its format and the record.
-        raceload::noHook(app);
-        ea::waitKey(app);
+        // port: said in the log, once for each time it changes; the original waits for a key at every frame.
+        static u32 s_said = ~0u;
+        if (s_said != art)
+            SDL_Log("[FE] art record %u has no tiles", unsigned(art));
+        s_said = art;
         return;
     }
     placeDepth(arena);

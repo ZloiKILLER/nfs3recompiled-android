@@ -43,6 +43,7 @@
 #include "port_text.h"
 #include <nfs3hp.h>
 #include <SDL3/SDL.h>
+#include <cstring>
 #include <iterator>
 #include "native_arena.h"
 #include "native_vertices.h"
@@ -620,6 +621,9 @@ nfs::u32 frontend::menulists::drawBinding(App* app, u32, u32 binding, u32 left, 
             }
             quad.texture = arena.dword(kButtonsTexture);
             quad.colour = 0xffffffff;
+            // port: the picture in its own shape, at its left.
+            quad.shape = { float(s32(x)), float(s32(x)), float(s32(y)) + float(s32(picture.height)) * 0.5f,
+                           port::draw2d::pauseArtScale(arena.app()) };
             return u(port::draw2d::host::texturedQuad(arena.app(), quad));
         }
         const u32 name = languageText(arena, 0x57);
@@ -857,6 +861,9 @@ nfs::u32 frontend::menulists::warnDigitalBinding(App* app, u32 slot, u32 binding
     const s32 row = s32(slot) < kRowsEachPlayer ? s32(slot) : minus(s32(slot), kRowsEachPlayer);
     if (u32(row) > 3)
         return binding;
+    // port: but for a race between machines the steering goes by its binding all through the race (steeringTick).
+    if (row < 2 && gameSettings(arena).playMode < 2)
+        return binding;
     static const std::uint8_t kDigitalFlags[4] = { 0, 0, 1, 2 };
     const u32& flag = gameSettings(arena).players[s32(slot) < kRowsEachPlayer ? 0 : 1].digital[kDigitalFlags[row]];
     const u32 digital = frontend::glue::bindingIsDigital(app, binding);
@@ -870,6 +877,10 @@ nfs::u32 frontend::menulists::warnDigitalBinding(App* app, u32 slot, u32 binding
 
 namespace
 {
+
+u32 s_waitingSlot = 0;  // port: the setting that waits for its new key, 0 for none
+u32 s_controlsKept = 0;  // port: controlsKeptAt
+u32 s_controlsKeptNote[3][4] = {};
 
 /* A binding being changed: Escape puts it back, any other key is the new one.
  * What the game's code leaves in edx's second byte and in ebx goes with it. */
@@ -894,6 +905,7 @@ void listKeyChanging(Arena& arena, u32 item, u32 controls, std::uint16_t key)
         settingsAt<u32>(arena.app(), slot) = binding;
     }
     list.changing = -1;
+    s_waitingSlot = 0;
 }
 
 /* The arrows over the rows: the pointer put on the row they reach; whether they
@@ -976,6 +988,45 @@ bool listKeyArrows(Arena& arena, u32 item, std::uint16_t key, s32& row)
 
 }  // namespace
 
+/* port: a controls screen closes, or the pause or the race it is open in ends.  The network can do that while a control
+ * waits for its new key, which stands at 0 in the settings then: the old one back. */
+void frontend::menulists::waitingBindingPutBack(App* app)
+{
+    if (s_waitingSlot != 0 && settingsAt<u32>(app, s_waitingSlot) == 0)
+        settingsAt<u32>(app, s_waitingSlot) = Arena(app).dword(kBindingBefore);
+    s_waitingSlot = 0;
+    s_controlsKept = 0;
+}
+
+bool frontend::menulists::bindingWaits()
+{
+    return s_waitingSlot != 0;
+}
+
+void frontend::menulists::controlsKeptAt(App* app, u32 address)
+{
+    s_controlsKept = address;
+    std::memcpy(s_controlsKeptNote, gameSettings(app).portDriving, sizeof(s_controlsKeptNote));
+}
+
+nfs::u32 (&frontend::menulists::controlsKeptNote())[3][4]
+{
+    return s_controlsKeptNote;
+}
+
+void frontend::menulists::controlsPutBack(App* app)
+{
+    GameSettings& settings = gameSettings(app);
+    const bool splitScreen = settings.playMode == 1;
+    for (u32 set = splitScreen ? 1 : 0; set <= (splitScreen ? 2u : 0u); ++set)
+        std::memcpy(settings.portDriving[set], s_controlsKeptNote[set], sizeof(settings.portDriving[set]));
+}
+
+nfs::u32 frontend::menulists::controlsKept()
+{
+    return s_controlsKept;
+}
+
 /* 0x43cf80: the list's keys.  Nothing being changed: the arrows move the
  * pointer over the rows and Enter starts changing a binding. */
 nfs::u32 frontend::menulists::listKey(App* app, u32 item, u32, std::uint16_t key)
@@ -1004,6 +1055,7 @@ nfs::u32 frontend::menulists::listKey(App* app, u32 item, u32, std::uint16_t key
             const u32 before = settingsAt<u32>(app, slot);
             settingsAt<u32>(app, slot) = 0;
             arena.setDword(kBindingBefore, before);
+            s_waitingSlot = slot;
             const std::uint8_t flags = std::uint8_t(list.flags | kCapturingKeys);
             list.changing = std::int16_t(row);
             arena.setDword(kHeardBinding, 0);

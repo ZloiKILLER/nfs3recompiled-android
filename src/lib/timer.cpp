@@ -29,6 +29,11 @@ void suspendTime(bool suspended)
     }
 }
 
+bool timeSuspended()
+{
+    return s_suspended.load();
+}
+
 /* NFS_TIME_SCALE (debug mode, Traces: replay_fast): the game's time runs this many
  * times as fast, for a replay to be checked sooner.  A replay's steps come from the
  * recording, not from the clock, so what it comes to is the same. */

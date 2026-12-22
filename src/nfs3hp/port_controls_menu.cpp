@@ -19,10 +19,11 @@
 /* The port's buttons on the game's controls screens; they come from
  * menu_data.cpp, without them nothing here does anything.
  *
- * - Touchscreen, on the Controllers screens, the front end's (control1) and the
- *   pause menu's (pscntl1): it opens the launcher's touch settings over the
- *   game (NFS3Activity.openTouchSettings), and the game reads them back as it
- *   comes to the front again.
+ * - Touchscreen and Gamepads, on the Controllers screens, the front end's
+ *   (control1) and the pause menu's (pscntl1): they open the launcher's touch
+ *   settings and its Gamepads screen over the game (NFS3Activity's
+ *   openTouchSettings, openGamepadSettings), and the game reads the settings
+ *   back as it comes to the front again.
  * - Vibration, on the Force Feedback screens (force, psforce): where the
  *   effects are felt, the launcher's own setting (GamePreferences.FORCE_FEEDBACK)
  *   and its three choices in its order -- off, the phone, the gamepad -- read
@@ -44,7 +45,7 @@ namespace
 using App = nfs::App;
 using nfs::u32;
 
-menu::ButtonClickId s_touchClicked{0}, s_vibrationClicked{0};
+menu::ButtonClickId s_touchClicked{0}, s_gamepadsClicked{0}, s_vibrationClicked{0};
 menu::Fn<menu::Kind::ScreenEnter> s_controlsEnter, s_pauseControlsEnter, s_forceEnter;
 
 /* The launcher's choices (GamePreferences.FORCE_FEEDBACK_OUTPUTS), in its
@@ -131,11 +132,26 @@ u32 touchClicked(App*, u32)
     return fe::kDialogHandled;
 }
 
-void giveHandler(App* app, u32 screen)
+/* The Gamepads button's, likewise. */
+u32 gamepadsClicked(App*, u32)
 {
-    const u32 button = findItem(app, screen, "CTRL1_TOUCH");
+#ifdef __ANDROID__
+    callActivity("openGamepadSettings", "()V", nullptr);
+#endif
+    return fe::kDialogHandled;
+}
+
+void giveHandler(App* app, u32 screen, const char* codelink, menu::ButtonClickId handler)
+{
+    const u32 button = findItem(app, screen, codelink);
     if (button != 0)
-        port::record<menu::ButtonItem>(app, button).onClick = s_touchClicked;
+        port::record<menu::ButtonItem>(app, button).onClick = handler;
+}
+
+void giveHandlers(App* app, u32 screen)
+{
+    giveHandler(app, screen, "CTRL1_TOUCH", s_touchClicked);
+    giveHandler(app, screen, "CTRL1_GAMEPADS", s_gamepadsClicked);
 }
 
 void showOutput(App* app)
@@ -185,14 +201,14 @@ u32 forceEnter(App* app, u32 screen)
 u32 controlsEnter(App* app, u32 screen)
 {
     const u32 result = s_controlsEnter != nullptr ? s_controlsEnter(app, screen) : 0;
-    giveHandler(app, screen);
+    giveHandlers(app, screen);
     return result;
 }
 
 u32 pauseControlsEnter(App* app, u32 screen)
 {
     const u32 result = s_pauseControlsEnter != nullptr ? s_pauseControlsEnter(app, screen) : 0;
-    giveHandler(app, screen);
+    giveHandlers(app, screen);
     return result;
 }
 
@@ -205,6 +221,7 @@ void installControlsButtons(App* app)
     s_pauseControlsEnter = menu::replace(menu::id::pscntl1Enter, &pauseControlsEnter);
     s_forceEnter = menu::replace(menu::id::forceEnter, &forceEnter);
     s_touchClicked = menu::add<menu::Kind::ButtonClick>("port::controls::touchClicked", &touchClicked);
+    s_gamepadsClicked = menu::add<menu::Kind::ButtonClick>("port::controls::gamepadsClicked", &gamepadsClicked);
     s_vibrationClicked = menu::add<menu::Kind::ButtonClick>("port::controls::vibrationClicked", &vibrationClicked);
 }
 

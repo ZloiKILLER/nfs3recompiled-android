@@ -5,9 +5,8 @@ plugins {
 
 android {
     namespace = "dev.nfs3hp.port"
-    // AGP 9.1's max supported/default is compileSdk 36 + build-tools 36.0.0
-    // (both installed); 35 still builds but 36 is the version it targets.
-    compileSdk = 36
+    // Android 17, which AGP takes from 9.1.1 on; the build-tools stay its default, 36.0.0.
+    compileSdk = 37
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
@@ -22,10 +21,14 @@ android {
          * side asks nothing of the platform that NDK 28 does not cover from
          * API 21 on, as SDL3 itself does. */
         minSdk = 26
-        targetSdk = 36
-        // Kept in step with versionName so the two can never disagree: 0.82 -> 82, 0.821 -> 821, 0.83 -> 830, 0.84 -> 840, 0.85 -> 850, 0.86 -> 860, 0.87 -> 870, 0.88 -> 880, 0.89 -> 890.
-        versionCode = 890
-        versionName = "0.89"
+        /* Android 17: the local network -- every race on the Wi-Fi, IPX and TCP --
+         * is closed until the player allows it (ACCESS_LOCAL_NETWORK, asked for as
+         * the game's Connect Players opens: NFS3Activity.onConnectPlayers), and a
+         * tablet keeps to landscape only for a game (appCategory in the manifest). */
+        targetSdk = 37
+        // Kept in step with versionName so the two can never disagree: 0.82 -> 82, 0.821 -> 821, 0.83 -> 830, 0.84 -> 840, 0.85 -> 850, 0.86 -> 860, 0.87 -> 870, 0.88 -> 880, 0.89 -> 890, 0.90 -> 900.
+        versionCode = 900
+        versionName = "0.90"
         testInstrumentationRunner "dev.nfs3hp.port.TouchOverlayInstrumentation"
         // Both packed in one APK; the installer takes the device's first ABI it
         // finds here, so a 64-bit Android always gets arm64-v8a and only a 32-bit
@@ -53,8 +56,6 @@ android {
                     // CPU. "release" keeps the cheap assertions and drops that one.
                     "-DSDL_ASSERTIONS=release"
                 )
-                // Only nfs3hp is wired up for Android (see the NFS_BUILD_NFS2SE
-                // guard in the root CMakeLists.txt); the default is already OFF.
                 abiFilters 'arm64-v8a', 'armeabi-v7a'
             }
         }
@@ -67,7 +68,10 @@ android {
          * game starts as a player has it.  Signed afterwards: zipalign -p 4,
          * then apksigner (APK/README.md). */
         release {
-            minifyEnabled = false
+            // The Java and Kotlin code and the resources nothing reaches are left out: most of Compose.
+            minifyEnabled = true
+            shrinkResources = true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
 
@@ -79,6 +83,16 @@ android {
     buildFeatures {
         compose = true
         buildConfig = false
+    }
+
+    androidResources {
+        /* The languages of res/values-*, and no others: Compose brings its own
+         * texts in some eighty, and a phone whose first language is one of those
+         * would get the launcher in English instead of its second language.  A
+         * new values-xx folder has to be added here, or it is left out of the
+         * APK.  pt alone would leave out Compose's pt-rBR and pt-rPT. */
+        localeFilters += ["en", "cs", "de", "el", "es", "fr", "hr", "hu", "it", "kk", "nl", "pl",
+                          "pt", "pt-rBR", "pt-rPT", "ro", "ru", "sr", "sv", "tr", "uk"]
     }
 
     externalNativeBuild {

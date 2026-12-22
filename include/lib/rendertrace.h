@@ -7,16 +7,26 @@
 /* NFS_RENDER_TRACE (the Advanced screen's trace_render): what a frame costs the
  * GL thread and the GPU, in a [RENDER] line every three seconds -- the scene
  * (the THRASH renderer's clears and draws), the present (the blit to the
- * window), the wait in the swap, the texture uploads, and the passes, clears and
- * draws a frame takes.  The GPU's own times come from timer queries
- * (GL_EXT_disjoint_timer_query) where the driver has them.  Off, every call is
- * one test of a flag.  Everything here runs on the GL thread. */
+ * window), the wait in the swap, the texture uploads, the wait for the
+ * finisher's thread, and the passes, clears and draws a frame takes.  The GPU's
+ * own times come from timer queries (GL_EXT_disjoint_timer_query) where the
+ * driver has them; without them the thread's CPU time beside the scene's tells
+ * its work from its waits for the GPU, which some drivers (Adreno 3xx, 5xx) make
+ * inside the scene.  Off, every call is one test of a flag.  Everything here
+ * runs on the GL thread, but for on, threadCpuNs and contextGone. */
 namespace nfs
 {
 namespace rendertrace
 {
 
 bool on();
+
+// The CPU time the calling thread has had, in nanoseconds; 0 where the system does not say.
+std::uint64_t threadCpuNs();
+
+/* `context` is about to be destroyed, the GL thread done with it: its queries go with it.  Its address alone
+ * does not tell the next one from it, which often gets the same. */
+void contextGone(SDL_GLContext context);
 
 enum class Span
 {
@@ -28,7 +38,7 @@ enum class Span
 void begin(Span span);
 void end(Span span);
 
-// The GL thread's own time, added up by kind.
+// The GL thread's own time, added up by kind: by the clock, waits inside it and all.
 enum class Cpu
 {
     Scene,
@@ -36,23 +46,30 @@ enum class Cpu
     SwapWait,
     Upload,
     Frame2D,
+    FinishWait,  // for the finisher's thread, before a draw it has not finished (ThrashRenderer)
 };
-void addCpu(Cpu kind, std::uint64_t ns);
+constexpr int kCpuKinds = 6;
+// `onCpu` how much of it the thread was running, where the caller knows (CpuScope).
+void addCpu(Cpu kind, std::uint64_t ns, std::uint64_t onCpu = 0);
 
 /* The GL thread's time from here to the end of the scope, added to `kind`. */
 class CpuScope
 {
 public:
-    explicit CpuScope(Cpu kind) : m_kind(kind), m_start(on() ? SDL_GetTicksNS() : 0) {}
+    explicit CpuScope(Cpu kind)
+        : m_kind(kind), m_start(on() ? SDL_GetTicksNS() : 0), m_cpuStart(m_start ? threadCpuNs() : 0) {}
     ~CpuScope()
     {
-        if (m_start)
-            addCpu(m_kind, SDL_GetTicksNS() - m_start);
+        if (!m_start)
+            return;
+        const std::uint64_t onCpu = threadCpuNs() - m_cpuStart;
+        addCpu(m_kind, SDL_GetTicksNS() - m_start, onCpu);
     }
 
 private:
     Cpu m_kind;
     std::uint64_t m_start;
+    std::uint64_t m_cpuStart;
 };
 
 void pass();                       // a drawPending: one more go at the off-screen target
@@ -80,6 +97,10 @@ enum Cut : std::uint32_t
 };
 constexpr int kCutKinds = 12;
 void cut(std::uint32_t reasons);
+/* A draw, in the order drawn: `opaque` one drawn as solid, which the game's near buckets hold nearly all of,
+ * `page` its page of textures.  Counts the opaque ones, and those whose page an earlier one had with nothing
+ * but opaque draws between: at most so many would go if the near buckets went by page. */
+void opaqueDraw(bool opaque, std::uint32_t page);
 void frameDone();                  // after the swap: the frame counted, the line written now and then
 
 }  // namespace rendertrace

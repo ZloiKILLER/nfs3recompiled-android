@@ -10,6 +10,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Locale;
 
@@ -18,11 +19,13 @@ import java.util.Locale;
  * fedata/config/config.dat.
  *
  * The game binds exactly one input to each function, in each of three tables:
- * one player, and the two players of split screen.  The port needs those
- * inputs to be what its gamepad and touch layers send, whatever game image the
- * player installed and whatever was bound in it before, so it writes them.
- * config.dat is a plain 8432-byte copy of the game's settings block with no
- * checksum.
+ * one player, and the two players of split screen.  Pads and on-screen controls
+ * say what they do and the port finds what is bound to that (gamepad.cpp), so
+ * whatever a player binds goes on working.  But the game steers a key and an
+ * axis differently, so which of the two the steering and the pedals are on is
+ * the port's to keep after how the players drive: as the game starts, and while
+ * it runs (lay).  config.dat is a plain 8432-byte copy of the game's settings
+ * block with no checksum.
  *
  * The one thing the game verifies is the device list kept in the same file.
  * At every start it compares the saved list with the devices DirectInput
@@ -32,20 +35,35 @@ import java.util.Locale;
  */
 public final class ControlProfile
 {
-    /** GAMEPADS: the pads drive, steering and pedals on their axes, and the
-     *  on-screen controls reach those axes through the port.  TOUCH: player one
-     *  drives on keys -- the on-screen controls, as the keyboard they really
-     *  are, and a first pad set to Digital, which sends the same keys.  Either
-     *  way split screen's second player drives on Gamepad 2: on its axes, or on
-     *  keys of its own (SECOND_DRIVING) while that pad is set to Digital.
-     *  KEYBOARD: the game's own defaults, for a player who wants them. */
-    public enum Kind { GAMEPADS, TOUCH, KEYBOARD }
-
-    /** There is no settings file to write into: the game creates it the first
-     *  time it runs. */
-    static final class NoSettingsException extends IOException
+    /** How the players are to drive.  Player one on the first pad's axes, or on
+     *  keys: with no pad, on the touch controls, which are the keyboard they
+     *  really are to the game, and with a pad set to Digital.  Split screen's
+     *  second player on Gamepad 2 either way: on its axes, or on keys of its own
+     *  (SECOND_DRIVING) while that pad is set to Digital. */
+    static final class Wanted
     {
-        NoSettingsException() { super("config.dat not found"); }
+        final boolean onKeys;
+        final Key[] keys;  // player one's: steer right, steer left, accelerate, brake
+        final boolean secondDigital;
+
+        Wanted(boolean onKeys, Key[] keys, boolean secondDigital)
+        {
+            this.onKeys = onKeys;
+            this.keys = keys;
+            this.secondDigital = secondDigital;
+        }
+
+        @Override public String toString()
+        {
+            return (onKeys ? "player one on keys" : "player one on Gamepad 1's axes")
+                + (secondDigital ? ", player two on keys" : "");
+        }
+    }
+
+    static Wanted wanted(SharedPreferences preferences, boolean padForPlayerOne)
+    {
+        return new Wanted(!padForPlayerOne || GamepadButtons.digital(preferences, 0), touchDriving(preferences),
+            GamepadButtons.digital(preferences, 1));
     }
 
     static final int FILE_SIZE = 0x20F0;
@@ -56,12 +74,41 @@ public final class ControlProfile
     private static final int FORCE_FEEDBACK_DEVICES = 0x16C8;
     /** One player, split screen player 1, split screen player 2. */
     static final int[] TABLES = { 0x16CC, 0x1700, 0x1734 };
+    /* The two ways to play, each with tables of its own: the game's Controllers
+     * screen shows, changes and resets one of them at a time. */
+    private static final int ONE_PLAYER = 0, SPLIT_SCREEN = 1;
+    private static final int[][] MODES = { { 0 }, { 1, 2 } };
     static final int FUNCTIONS = 13;
+    /* Where the port notes the steering and pedals it laid last in each table, a
+     * place the game keeps in the file and uses for nothing (portDrivingMark in
+     * game_settings.h): a mark, then three times four bindings.  A table whose
+     * four are no longer those is the player's own (ours). */
+    private static final int LAID_MARK = 0xC8C, LAID = 0xC90, LAID_MARK_VALUE = 0x3144524E;  // "NRD1"
 
     /* Where each function sits in a table. */
     static final int STEER_RIGHT = 0, STEER_LEFT = 1, ACCELERATE = 2, BRAKE = 3,
         HANDBRAKE = 4, GEAR_UP = 5, GEAR_DOWN = 6, CAMERA = 7, HORN = 8,
         LOOK_BEHIND = 9, RECOVER = 10, SPIKE_STRIP = 11, HEADLIGHTS = 12;
+    /* The first four are the driving. */
+    private static final int DRIVING = 4;
+    /** The same as the launcher names the actions, of a pad's button and of an
+     *  on-screen control alike. */
+    private static final String[] FUNCTION_IDS = {
+        "steer_right", "steer_left", "accelerate", "brake", "handbrake", "gear_up", "gear_down",
+        "camera", "horn", "look_behind", "recover", "spike_strip", "headlights",
+    };
+
+    /** The function an action is, -1 for one that is no part of driving. */
+    static int function(String action)
+    {
+        return Arrays.asList(FUNCTION_IDS).indexOf(action);
+    }
+
+    /** Whether a function is the steering or a pedal. */
+    static boolean drives(int function)
+    {
+        return function >= 0 && function < DRIVING;
+    }
 
     /* A slot as the game records it: a plain joystick (type 1) with force
      * feedback (flag 8), no buttons and no hats, axes X and Y -- what
@@ -86,19 +133,17 @@ public final class ControlProfile
     static final int DEFAULT_GAIN = 75;
     private static final int[] DEFAULT_AXIS_SETTINGS = { 0, 0, 0, 0 };
 
-    /** A keyboard key as a table stores it -- DirectInput scan code, and the
-     *  character if it has one -- and as SDL names it for the pad layer. */
+    /** A keyboard key as a table stores it: DirectInput scan code, and the
+     *  character if it has one. */
     static final class Key
     {
         final int scanCode;
         final int character;
-        final String sdlName;
 
-        Key(int scanCode, int character, String sdlName)
+        Key(int scanCode, int character)
         {
             this.scanCode = scanCode;
             this.character = character;
-            this.sdlName = sdlName;
         }
 
         int record()
@@ -109,43 +154,37 @@ public final class ControlProfile
 
     private static Key letter(char name, int scanCode)
     {
-        return new Key(scanCode, name, String.valueOf(name));
+        return new Key(scanCode, name);
     }
 
-    private static Key special(int scanCode, String sdlName)
+    private static Key special(int scanCode)
     {
-        return new Key(scanCode, 0, sdlName);
+        return new Key(scanCode, 0);
     }
 
-    static final Key SPACE = new Key(0x39, ' ', "Space");
-    static final Key RIGHT = special(0x4D, "Right"), LEFT = special(0x4B, "Left"),
-        UP = special(0x48, "Up"), DOWN = special(0x50, "Down");
-    static final Key A = letter('A', 0x1E), B = letter('B', 0x30), C = letter('C', 0x2E),
+    private static final Key SPACE = new Key(0x39, ' ');
+    private static final Key RIGHT = special(0x4D), LEFT = special(0x4B), UP = special(0x48), DOWN = special(0x50);
+    private static final Key A = letter('A', 0x1E), B = letter('B', 0x30), C = letter('C', 0x2E),
         D = letter('D', 0x20), E = letter('E', 0x12), F = letter('F', 0x21),
         G = letter('G', 0x22), H = letter('H', 0x23), K = letter('K', 0x25),
         L = letter('L', 0x26), M = letter('M', 0x32), P = letter('P', 0x19),
         Q = letter('Q', 0x10), R = letter('R', 0x13), S = letter('S', 0x1F),
         W = letter('W', 0x11), X = letter('X', 0x2D), Y = letter('Y', 0x15),
         Z = letter('Z', 0x2C);
-    /* The game's split-screen defaults put player one on the numeric keypad. */
-    private static final Key KEYPAD_0 = special(0x52, "Keypad 0"), KEYPAD_1 = special(0x4F, "Keypad 1"),
-        KEYPAD_3 = special(0x51, "Keypad 3"), KEYPAD_7 = special(0x47, "Keypad 7"),
-        KEYPAD_9 = special(0x49, "Keypad 9");
-    /* The same four keypad keys as the game sees them from the keys beside
-     * them -- it reads the scan code alone, and End is the keypad's 1 without
-     * the extended bit -- but named for SDL by the key it never confuses with
-     * anything else. */
-    private static final Key END = special(0x4F, "End"), PAGE_DOWN = special(0x51, "PageDown"),
-        HOME = special(0x47, "Home"), PAGE_UP = special(0x49, "PageUp");
+    /* The numeric keypad, where the game's split-screen defaults put player one.
+     * It reads the scan code alone, and End is the keypad's 1 without the
+     * extended bit: Home, End and the Page keys are these too. */
+    private static final Key KEYPAD_0 = special(0x52), KEYPAD_1 = special(0x4F), KEYPAD_3 = special(0x51),
+        KEYPAD_7 = special(0x47), KEYPAD_9 = special(0x49);
+
+    private static final Key[] ARROWS = { RIGHT, LEFT, UP, DOWN };
 
     /** What split screen's second player steers and works the pedals with when
-     *  Gamepad 2 is set to Digital -- the keys that pad's D-pad and triggers
-     *  then send -- in the order the tables want them: right, left,
-     *  accelerate, brake.  No other set binds them for a car, nor does the
-     *  touch overlay send them, so the two players never share a key.  And all
-     *  four are keys the game itself hands out in its own split-screen
-     *  defaults, so none is special to it. */
-    static final Key[] SECOND_DRIVING = { PAGE_DOWN, END, PAGE_UP, HOME };
+     *  Gamepad 2 is set to Digital, in the order the tables want them: right,
+     *  left, accelerate, brake.  Nothing of player one's is bound to them, so
+     *  the two players never share a key.  And all four are keys the game itself
+     *  hands out in its own split-screen defaults, so none is special to it. */
+    private static final Key[] SECOND_DRIVING = { KEYPAD_3, KEYPAD_1, KEYPAD_9, KEYPAD_7 };
 
     /* The key behind each of the nine functions that stay keys, HANDBRAKE to
      * HEADLIGHTS, per player.  Player one keeps the game's own defaults, which
@@ -160,7 +199,7 @@ public final class ControlProfile
 
     private ControlProfile() {}
 
-    static Key playerKey(int player, int function)
+    private static Key playerKey(int player, int function)
     {
         return PLAYER_KEYS[player][function - HANDBRAKE];
     }
@@ -173,17 +212,12 @@ public final class ControlProfile
         return 1 | (upperHalf ? 0xFF << 8 | 0x80 << 16 : 0x7F << 16) | (device << 4 | axis) << 24;
     }
 
-    private static int[] gamepadTable(int device, int player)
+    /* The steering and the pedals on a pad's axes.  X grows to the right; Y grows
+     * towards the player, so up is its lower half. */
+    private static int[] axes(int device)
     {
-        int[] table = new int[FUNCTIONS];
-        // X grows to the right; Y grows towards the player, so up is its lower half.
-        table[STEER_RIGHT] = axis(device, 0, true);
-        table[STEER_LEFT] = axis(device, 0, false);
-        table[ACCELERATE] = axis(device, 1, false);
-        table[BRAKE] = axis(device, 1, true);
-        for (int function = HANDBRAKE; function < FUNCTIONS; ++function)
-            table[function] = playerKey(player, function).record();
-        return table;
+        return new int[] { axis(device, 0, true), axis(device, 0, false),
+            axis(device, 1, false), axis(device, 1, true) };
     }
 
     private static int[] keys(Key... keys)
@@ -194,33 +228,15 @@ public final class ControlProfile
         return table;
     }
 
-    /** What the on-screen controls steer and work the pedals with when they are
-     *  what drives: the four keys they send, as the player set them in
-     *  Controls -> Touch -> Keys, in the order the tables want them. */
-    static Key[] touchDriving(SharedPreferences preferences)
+    /* What player one steers and works the pedals with on keys: the four of the
+     * on-screen controls, as the player set them in Controls -> Touch -> Keys, in
+     * the order the tables want them. */
+    private static Key[] touchDriving(SharedPreferences preferences)
     {
-        return new Key[] {
-            touchDrivingKey(preferences, "steer_right", RIGHT),
-            touchDrivingKey(preferences, "steer_left", LEFT),
-            touchDrivingKey(preferences, "accelerate", UP),
-            touchDrivingKey(preferences, "brake", DOWN),
-        };
-    }
-
-    /** The four keys a pad set to Digital drives its player's car with, in the
-     *  same order: player one's are the touch controls' own, so the first pad
-     *  and the screen stay one player; player two's are SECOND_DRIVING. */
-    static Key[] drivingKeys(SharedPreferences preferences, int player)
-    {
-        return player == 0 ? touchDriving(preferences) : SECOND_DRIVING.clone();
-    }
-
-    /** Whether player one drives on keys rather than on the first pad's axes:
-     *  with no pad of their own, on the touch controls, and with a pad set to
-     *  Digital. */
-    static Kind wantedKind(SharedPreferences preferences, boolean padForPlayerOne)
-    {
-        return padForPlayerOne && !GamepadButtons.digital(preferences, 0) ? Kind.GAMEPADS : Kind.TOUCH;
+        Key[] keys = new Key[DRIVING];
+        for (int function = 0; function < DRIVING; ++function)
+            keys[function] = touchDrivingKey(preferences, FUNCTION_IDS[function], ARROWS[function]);
+        return keys;
     }
 
     private static Key touchDrivingKey(SharedPreferences preferences, String action, Key fallback)
@@ -254,191 +270,295 @@ public final class ControlProfile
         }
     }
 
-    /** The three tables of a set, as the four-byte records the file holds. */
-    static int[][] tables(Kind kind)
+    /** Whether a key, by its name in GamePreferences.keyName, can steer or work
+     *  a pedal.  The others the launcher offers -- none, Enter and Escape --
+     *  cannot: the game has no such key for a car. */
+    static boolean canDriveWith(String key)
     {
-        return tables(kind, new Key[] { RIGHT, LEFT, UP, DOWN });
+        for (int code : GamePreferences.KEY_VALUES)
+            if (GamePreferences.keyName(code).equals(key))
+                return androidKey(code) != null;
+        return false;
     }
 
-    static int[][] tables(Kind kind, Key[] touchDriving)
+    private static ByteBuffer block(byte[] config)
     {
-        return tables(kind, touchDriving, false);
+        return ByteBuffer.wrap(config).order(ByteOrder.LITTLE_ENDIAN);
     }
 
-    /* A player's table with the four that drive on keys instead of on a pad's
-     * axes. */
-    private static int[] drivingOnKeys(int[] table, Key[] driving)
+    private static int bound(ByteBuffer config, int table, int function)
     {
-        table[STEER_RIGHT] = driving[0].record();
-        table[STEER_LEFT] = driving[1].record();
-        table[ACCELERATE] = driving[2].record();
-        table[BRAKE] = driving[3].record();
-        return table;
+        return config.getInt(TABLES[table] + 4 * function);
     }
 
-    /** `secondDigital`: split screen's second player drives on SECOND_DRIVING,
-     *  which Gamepad 2 sends while it is set to Digital, rather than on that
-     *  pad's axes.  The game's own defaults (KEYBOARD) are the same either way. */
-    static int[][] tables(Kind kind, Key[] touchDriving, boolean secondDigital)
+    private static void bind(ByteBuffer config, int table, int function, int binding)
     {
-        /* Split screen's second player keeps the second pad either way: two
-         * players on one screen means a pad.  On keys it is driven the way the
-         * game drives a keyboard, as player one is on keys below. */
-        int[] two = secondDigital ? drivingOnKeys(gamepadTable(1, 1), SECOND_DRIVING) : gamepadTable(1, 1);
-        if (kind == Kind.TOUCH)
-        {
-            /* The on-screen controls as the keyboard they are: the four that
-             * drive are bound to the keys those buttons send, so the game
-             * steers them the way it steers a keyboard -- turning towards the
-             * lock rather than snapping to it -- because it can see that is
-             * what they are.  Nothing needs telling it afterwards, and a race
-             * driven on them is a race the game can replay, which one driven
-             * through a pad's axes by a port holding a flag up is not.  The
-             * nine that are not driving stay the player's keys, which the
-             * buttons send as they are.  A first pad set to Digital sends the
-             * same four keys (drivingKeys), and is driven the same way. */
-            int[] one = drivingOnKeys(gamepadTable(0, 0), touchDriving);
-            return new int[][] { one, one.clone(), two };
-        }
-        if (kind == Kind.GAMEPADS)
-        {
-            /* Split screen player one is exactly the one-player set, so the
-             * first player's controls do not change between the two modes. */
-            return new int[][] { gamepadTable(0, 0), gamepadTable(0, 0), two };
-        }
-        // The game's own keyboard defaults, as nfs3.exe carries them from 0x490430.
-        return new int[][] {
-            keys(RIGHT, LEFT, UP, DOWN, SPACE, A, Z, C, H, B, R, S, L),
-            keys(RIGHT, LEFT, UP, DOWN, KEYPAD_0, KEYPAD_9, KEYPAD_3, K, M, KEYPAD_7, KEYPAD_1, P, L),
-            keys(G, D, R, F, SPACE, A, Z, Q, W, E, X, S, Y),
-        };
+        config.putInt(TABLES[table] + 4 * function, binding);
     }
 
-    /** Which of the sets the game's settings file holds: null for any other
-     *  bindings -- the player's own, made in the game's Controls screen -- and
-     *  for no settings file at all. */
-    static Kind installedKind(File dataRoot)
+    private static boolean drivesOn(ByteBuffer config, int table, int[] driving)
     {
-        return installedKind(dataRoot, new Key[] { RIGHT, LEFT, UP, DOWN });
-    }
-
-    static Kind installedKind(File dataRoot, Key[] touchDriving)
-    {
-        Installed installed = installed(dataRoot, touchDriving);
-        return installed == null ? null : installed.kind;
-    }
-
-    /** One of the sets as the settings file holds it: which kind, and whether
-     *  split screen's second player drives on keys. */
-    static final class Installed
-    {
-        final Kind kind;
-        final boolean secondDigital;
-
-        Installed(Kind kind, boolean secondDigital)
-        {
-            this.kind = kind;
-            this.secondDigital = secondDigital;
-        }
-    }
-
-    static Installed installed(File dataRoot, Key[] touchDriving)
-    {
-        try
-        {
-            File file = settingsFile(dataRoot);
-            if (file == null)
-                return null;
-            byte[] config = Files.readAllBytes(file.toPath());
-            if (!isSettingsFile(config))
-                return null;
-            ByteBuffer buffer = ByteBuffer.wrap(config).order(ByteOrder.LITTLE_ENDIAN);
-            for (Kind kind : Kind.values())
-                for (boolean secondDigital : new boolean[] { false, true })
-                {
-                    int[][] tables = tables(kind, touchDriving, secondDigital);
-                    boolean same = true;
-                    for (int table = 0; table < TABLES.length && same; ++table)
-                        for (int function = 0; function < FUNCTIONS && same; ++function)
-                            same = buffer.getInt(TABLES[table] + 4 * function) == tables[table][function];
-                    if (same)
-                        return new Installed(kind, secondDigital);
-                }
-        }
-        catch (IOException ignored)
-        {
-            // Unreadable is as good as unknown here.
-        }
-        return null;
-    }
-
-    /** Whether the tables are the game's own remake of them over the port's
-     *  two pads rather than a player's: when the game finds the device list
-     *  changed (or Reset To Defaults is chosen) it rebuilds the sets itself
-     *  (sub_4904f0), and over two pads its split screen comes out with the
-     *  second pad's axes under the one player's keys -- player one's keys,
-     *  which the touch overlay sends -- while player one keeps whatever keys
-     *  the split set had (the keypad, from an earlier remake with no pad).
-     *  The touch buttons then work player two's camera and look-behind.  No
-     *  set of ours, and no player, binds the second pad that way. */
-    static boolean remadeByGame(byte[] config)
-    {
-        if (!isSettingsFile(config))
-            return false;
-        ByteBuffer buffer = ByteBuffer.wrap(config).order(ByteOrder.LITTLE_ENDIAN);
-        int[] second = gamepadTable(1, 1);
-        for (int function = STEER_RIGHT; function <= BRAKE; ++function)
-            if (buffer.getInt(TABLES[2] + 4 * function) != second[function])
-                return false;
-        for (int function = HANDBRAKE; function < FUNCTIONS; ++function)
-            if (buffer.getInt(TABLES[2] + 4 * function) != playerKey(0, function).record())
+        for (int function = 0; function < DRIVING; ++function)
+            if (bound(config, table, function) != driving[function])
                 return false;
         return true;
     }
 
-    static boolean remadeByGame(File dataRoot)
+    /* The player of a table, who is also the slot of their pad. */
+    private static int player(int table)
     {
-        try
+        return table == 2 ? 1 : 0;
+    }
+
+    /* Whether a table's steering and pedals are as the port laid them last,
+     * rather than bound by the player in the game's Controllers screen.  An older
+     * version's file and a PC's have no note of that: they are the port's then if
+     * they are what it lays, now or for keys chosen in the launcher before these,
+     * but for player one's keys beside the other way to play on the pad's axes,
+     * since both were always laid together. */
+    private static boolean ours(ByteBuffer config, int table, Wanted wanted)
+    {
+        if (config.getInt(LAID_MARK) == LAID_MARK_VALUE)
         {
-            File file = settingsFile(dataRoot);
-            return file != null && remadeByGame(Files.readAllBytes(file.toPath()));
+            for (int function = 0; function < DRIVING; ++function)
+                if (bound(config, table, function) != config.getInt(LAID + 4 * (DRIVING * table + function)))
+                    return false;
+            return true;
         }
-        catch (IOException unreadable)
+        if (drivesOn(config, table, axes(player(table))))
+            return true;
+        if (player(table) == 1)
+            return drivesOn(config, table, keys(SECOND_DRIVING));
+        return (drivesOn(config, table, keys(ARROWS)) || drivesOn(config, table, keys(wanted.keys)) || onLauncherKeys(config))
+            && !drivesOn(config, table == 0 ? 1 : 0, axes(0));
+    }
+
+    /* Whether player one steers and works the pedals with the same four keys in both
+     * ways to play, each of them one the launcher offers for the on-screen controls. */
+    private static boolean onLauncherKeys(ByteBuffer config)
+    {
+        for (int function = 0; function < DRIVING; ++function)
+            if (bound(config, 0, function) != bound(config, 1, function) || !offered(bound(config, 0, function)))
+                return false;
+        return true;
+    }
+
+    private static boolean offered(int binding)
+    {
+        for (int code : GamePreferences.KEY_VALUES)
         {
+            Key key = androidKey(code);
+            if (key != null && key.record() == binding)
+                return true;
+        }
+        return false;
+    }
+
+    /* Whether two bindings are one input: a key by its scan code, which is all
+     * the game goes by, or one way along an axis. */
+    private static boolean same(int one, int other)
+    {
+        if ((one & 0xFF) != (other & 0xFF) || (one & 0xFF) == 0)
             return false;
+        if ((one & 0xFF) != 1)
+            return (one & 0xFFFF00) == (other & 0xFFFF00);
+        return one >>> 24 == other >>> 24
+            && ((one >> 8 & 0xFF) > (one >> 16 & 0xFF)) == ((other >> 8 & 0xFF) > (other >> 16 & 0xFF));
+    }
+
+    /* Whether a table can take these four: no two alike, and none that another
+     * function of this way to play has. */
+    private static boolean fits(ByteBuffer config, int mode, int table, int[] driving)
+    {
+        for (int function = 0; function < DRIVING; ++function)
+        {
+            for (int other = 0; other < function; ++other)
+                if (same(driving[function], driving[other]))
+                    return false;
+            for (int with : MODES[mode])
+                for (int other = with == table ? DRIVING : 0; other < FUNCTIONS; ++other)
+                    if (same(driving[function], bound(config, with, other)))
+                        return false;
         }
+        return true;
+    }
+
+    /* The steering and pedals a table is to have, the likelier first: the keys
+     * chosen in the launcher may be taken in the game. */
+    private static int[][] driving(int table, Wanted wanted)
+    {
+        if (player(table) == 1)
+            return new int[][] { wanted.secondDigital ? keys(SECOND_DRIVING) : axes(1) };
+        return wanted.onKeys ? new int[][] { keys(wanted.keys), keys(ARROWS) } : new int[][] { axes(0) };
+    }
+
+    /* A way to play brought after how the players drive: the steering and the
+     * pedals where they are the port's, and nothing else -- or with `whole`
+     * everything, a new player's. */
+    private static void lay(ByteBuffer config, int mode, Wanted wanted, boolean whole, boolean[] ours)
+    {
+        if (whole)
+            for (int table : MODES[mode])
+                for (int function = 0; function < FUNCTIONS; ++function)
+                    bind(config, table, function,
+                        function < DRIVING ? 0 : playerKey(player(table), function).record());
+        for (int table : MODES[mode])
+        {
+            if (!whole && !ours[table])
+                continue;
+            for (int[] driving : driving(table, wanted))
+                if (fits(config, mode, table, driving))
+                {
+                    for (int function = 0; function < DRIVING; ++function)
+                    {
+                        bind(config, table, function, driving[function]);
+                        config.putInt(LAID + 4 * (DRIVING * table + function), driving[function]);
+                    }
+                    break;
+                }
+        }
+    }
+
+    private static boolean[] ours(ByteBuffer config, Wanted wanted)
+    {
+        boolean[] ours = new boolean[TABLES.length];
+        for (int table = 0; table < TABLES.length; ++table)
+            ours[table] = ours(config, table, wanted);
+        return ours;
+    }
+
+    /* From here on the port's own are told from the player's by the note, which
+     * starts as what is the port's now. */
+    private static void mark(ByteBuffer config, boolean[] ours)
+    {
+        if (config.getInt(LAID_MARK) == LAID_MARK_VALUE)
+            return;
+        config.putInt(LAID_MARK, LAID_MARK_VALUE);
+        for (int table = 0; table < TABLES.length; ++table)
+            for (int function = 0; function < DRIVING; ++function)
+                config.putInt(LAID + 4 * (DRIVING * table + function),
+                    ours[table] ? bound(config, table, function) : -1);
+    }
+
+    /** The settings a running game keeps, or a settings file in memory, brought
+     *  after how the players drive now.  Returns whether anything changed. */
+    static boolean lay(byte[] config, Wanted wanted)
+    {
+        if (!isSettingsFile(config))
+            return false;
+        byte[] before = config.clone();
+        ByteBuffer buffer = block(config);
+        boolean[] ours = ours(buffer, wanted);
+        boolean remade = remadeByGame(config);
+        if (remade && drivesOn(buffer, 0, axes(0)))
+            ours[0] = true;
+        mark(buffer, ours);
+        lay(buffer, ONE_PLAYER, wanted, false, ours);
+        lay(buffer, SPLIT_SCREEN, wanted, remade || keyboardDefaults(buffer), ours);
+        return !Arrays.equals(before, config);
+    }
+
+    /* Whether split screen has the game's own keyboard defaults, as nfs3.exe
+     * carries them from 0x490430.  The launcher wrote them on request up to 0.89. */
+    private static boolean keyboardDefaults(ByteBuffer config)
+    {
+        int[][] split = {
+            keys(RIGHT, LEFT, UP, DOWN, KEYPAD_0, KEYPAD_9, KEYPAD_3, K, M, KEYPAD_7, KEYPAD_1, P, L),
+            keys(G, D, R, F, SPACE, A, Z, Q, W, E, X, S, Y),
+        };
+        for (int table : MODES[SPLIT_SCREEN])
+            for (int function = 0; function < FUNCTIONS; ++function)
+                if (bound(config, table, function) != split[player(table)][function])
+                    return false;
+        return true;
+    }
+
+    /** Whether split screen's tables are the game's own remake of them over the
+     *  port's two pads rather than a player's: when the game finds the device
+     *  list changed it rebuilds the sets itself (sub_4904f0), and over two pads
+     *  its split screen comes out with the second pad's axes under the one
+     *  player's keys -- player one's keys, which the touch overlay sends --
+     *  while player one keeps whatever keys the split set had (the keypad, from
+     *  an earlier remake with no pad).  The touch buttons then work player two's
+     *  camera and look-behind.  No set of ours, and no player, binds the second
+     *  pad that way.  Before 0.90 Reset To Defaults left the same (reset).  Its
+     *  one player's remake has the first pad's axes. */
+    static boolean remadeByGame(byte[] config)
+    {
+        if (!isSettingsFile(config))
+            return false;
+        ByteBuffer buffer = block(config);
+        for (int function = HANDBRAKE; function < FUNCTIONS; ++function)
+            if (bound(buffer, 2, function) != playerKey(0, function).record())
+                return false;
+        return drivesOn(buffer, 2, axes(1));
     }
 
     static boolean isSettingsFile(byte[] config)
     {
-        return config.length == FILE_SIZE
-            && ByteBuffer.wrap(config).order(ByteOrder.LITTLE_ENDIAN).getInt(0) == FILE_SIZE;
+        return config.length == FILE_SIZE && block(config).getInt(0) == FILE_SIZE;
     }
 
-    /** Writes the set into a settings file held in memory. */
-    static void apply(byte[] config, Kind kind)
-    {
-        apply(config, kind, new Key[] { RIGHT, LEFT, UP, DOWN });
-    }
-
-    static void apply(byte[] config, Kind kind, Key[] touchDriving)
-    {
-        apply(config, kind, touchDriving, false);
-    }
-
-    static void apply(byte[] config, Kind kind, Key[] touchDriving, boolean secondDigital)
+    /** The port's two pads and a new player's controls, into a settings file held
+     *  in memory. */
+    static void apply(byte[] config, Wanted wanted)
     {
         if (!isSettingsFile(config))
             throw new IllegalArgumentException("not a config.dat");
-        ByteBuffer buffer = ByteBuffer.wrap(config).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer buffer = block(config);
+        describeSlots(buffer);
+        boolean[] ours = ours(buffer, wanted);
+        mark(buffer, ours);
+        for (int mode = 0; mode < MODES.length; ++mode)
+            lay(buffer, mode, wanted, true, ours);
+    }
+
+    /** The game's Reset to Defaults, over the settings the running game keeps:
+     *  the port's set into the tables its Controllers screen shows, one
+     *  player's or split screen's, and nothing else -- Cancel puts back those
+     *  alone.  Returns whether it was a settings block to change at all. */
+    static boolean reset(byte[] config, Wanted wanted, boolean splitScreen)
+    {
+        if (!isSettingsFile(config))
+            return false;
+        ByteBuffer buffer = block(config);
+        boolean[] ours = ours(buffer, wanted);
+        mark(buffer, ours);
+        lay(buffer, splitScreen ? SPLIT_SCREEN : ONE_PLAYER, wanted, true, ours);
+        return true;
+    }
+
+    /* Whether the device list is the port's two pads, as the game compares it
+     * with what it finds (loadDevices). */
+    private static boolean describesSlots(ByteBuffer config)
+    {
         for (int slot = 0; slot < GamepadSlots.COUNT; ++slot)
-            describeSlot(buffer, slot);
-        buffer.putInt(DEVICE_COUNT, GamepadSlots.COUNT);
-        buffer.putInt(FORCE_FEEDBACK_DEVICES, GamepadSlots.COUNT);
-        int[][] tables = tables(kind, touchDriving, secondDigital);
-        for (int table = 0; table < TABLES.length; ++table)
-            for (int function = 0; function < FUNCTIONS; ++function)
-                buffer.putInt(TABLES[table] + 4 * function, tables[table][function]);
+            if (!describesSlot(config, slot))
+                return false;
+        return config.getInt(DEVICE_COUNT) == GamepadSlots.COUNT;
+    }
+
+    private static void describeSlots(ByteBuffer config)
+    {
+        for (int slot = 0; slot < GamepadSlots.COUNT; ++slot)
+            describeSlot(config, slot);
+        config.putInt(DEVICE_COUNT, GamepadSlots.COUNT);
+        config.putInt(FORCE_FEEDBACK_DEVICES, GamepadSlots.COUNT);
+    }
+
+    private static byte[] slotName(int slot)
+    {
+        return ("NFS Gamepad " + (slot + 1)).getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static boolean describesSlot(ByteBuffer config, int slot)
+    {
+        int base = DEVICE_RECORDS + slot * DEVICE_RECORD_SIZE;
+        return config.getInt(base) == PAD_TYPE
+            && config.getInt(base + BUTTONS_OFFSET) == 0
+            && config.getInt(base + HATS_OFFSET) == 0
+            && config.getInt(base + AXES_OFFSET) == PAD_AXES
+            && nameIs(config, base + NAME_OFFSET, slotName(slot));
     }
 
     /* The records of devices 2 and up are left alone: the game clears them
@@ -446,12 +566,8 @@ public final class ControlProfile
     private static void describeSlot(ByteBuffer config, int slot)
     {
         int base = DEVICE_RECORDS + slot * DEVICE_RECORD_SIZE;
-        byte[] name = ("NFS Gamepad " + (slot + 1)).getBytes(StandardCharsets.US_ASCII);
-        boolean described = config.getInt(base) == PAD_TYPE
-            && config.getInt(base + BUTTONS_OFFSET) == 0
-            && config.getInt(base + HATS_OFFSET) == 0
-            && config.getInt(base + AXES_OFFSET) == PAD_AXES
-            && nameIs(config, base + NAME_OFFSET, name);
+        byte[] name = slotName(slot);
+        boolean described = describesSlot(config, slot);
         int gain = described ? config.getInt(base + GAIN_OFFSET) : DEFAULT_GAIN;
         int[] axisSettings = new int[DEFAULT_AXIS_SETTINGS.length];
         for (int i = 0; i < axisSettings.length; ++i)
@@ -481,65 +597,35 @@ public final class ControlProfile
         return name.length < NAME_LENGTH && config.get(offset + name.length) == 0;
     }
 
-    /** Writes the set into the active game data and returns the name of the
-     *  backup taken of the file first. */
-    static String writeToGame(File dataRoot, Kind kind) throws IOException
+    /** The settings file brought after how the players are about to drive, before
+     *  the game reads it (lay): what the running game does itself when that
+     *  changes.  A file that describes other devices than the port's two pads, a
+     *  PC's, gets the port's set whole: the game would make all of its sets anew
+     *  over it (loadDevices). */
+    static void driveWith(File dataRoot, Wanted wanted)
     {
-        return writeToGame(dataRoot, kind, new Key[] { RIGHT, LEFT, UP, DOWN });
-    }
-
-    static String writeToGame(File dataRoot, Kind kind, Key[] touchDriving) throws IOException
-    {
-        return writeToGame(dataRoot, kind, touchDriving, false);
-    }
-
-    static String writeToGame(File dataRoot, Kind kind, Key[] touchDriving, boolean secondDigital) throws IOException
-    {
-        File file = settingsFile(dataRoot);
-        if (file == null)
-            throw new NoSettingsException();
-        byte[] config = Files.readAllBytes(file.toPath());
-        if (!isSettingsFile(config))
-            throw new NoSettingsException();
-        String backup = backup(dataRoot, config);
-        apply(config, kind, touchDriving, secondDigital);
-        replace(file, config);
-        return backup;
-    }
-
-    /** The set that belongs in the settings file for how the players are about
-     *  to drive, written there if it is not what the file already holds.  A pad
-     *  assigned to player one steers on its axes (GAMEPADS); with no pad, or a
-     *  pad set to Digital, player one drives on keys (TOUCH), which is what lets
-     *  the game steer them as it steers a keyboard and record and replay a race
-     *  driven on them (wantedKind).  Split screen's second player drives on
-     *  keys of their own while Gamepad 2 is set to Digital.  Settings the player
-     *  made themselves, in the game's own Controls screen, are not one of the
-     *  sets and are left exactly as they are.  Returns the set in force. */
-    static Kind driveWith(File dataRoot, SharedPreferences preferences, boolean padForPlayerOne)
-    {
-        Key[] touchDriving = touchDriving(preferences);
-        Installed installed = installed(dataRoot, touchDriving);
-        // The game's own remake of the sets is not the player's: ours goes back (remadeByGame).
-        boolean remade = installed == null && remadeByGame(dataRoot);
-        if (!remade && (installed == null || installed.kind == Kind.KEYBOARD))
-            return installed == null ? null : installed.kind;
-        Kind wanted = wantedKind(preferences, padForPlayerOne);
-        boolean secondDigital = GamepadButtons.digital(preferences, 1);
-        if (!remade && installed.kind == wanted && installed.secondDigital == secondDigital)
-            return wanted;
-        if (remade)
-            AppLog.i("ControlProfile", "the game had remade the control sets itself; the port's set goes back");
+        byte[] config = settings(dataRoot);
+        if (config == null)
+            return;
+        byte[] changed = config.clone();
+        if (!describesSlots(block(config)))
+        {
+            AppLog.i("ControlProfile", "the settings are for other devices than the port's pads; the port's sets go in");
+            apply(changed, wanted);
+        }
+        else if (lay(changed, wanted))
+            describeSlots(block(changed));
+        else
+            return;
         try
         {
-            writeToGame(dataRoot, wanted, touchDriving, secondDigital);
+            backup(dataRoot, config);
+            replace(settingsFile(dataRoot), changed);
         }
         catch (IOException couldNotWrite)
         {
             AppLog.w("ControlProfile", "Could not set the controls up for this race", couldNotWrite);
-            return installed == null ? null : installed.kind;
         }
-        return wanted;
     }
 
     /* View Distance, Full to Close as 0 to 3 ([0x6fbc28] in the game). */
@@ -562,7 +648,7 @@ public final class ControlProfile
      *  map as a minimap in split screen too (copMinimap).  Written once, as the last step of an
      *  import, into the settings file that came with the data -- and never
      *  again: from then on the file is the player's, whatever they change in
-     *  the game or write from the Controls screen.  Last, because the game
+     *  the game.  Last, because the game
      *  throws away a settings file older than its executable, and the
      *  executable is in place before any import starts.  A file that is not a
      *  settings file is left for the game, which starts it over itself --
@@ -575,7 +661,7 @@ public final class ControlProfile
         byte[] config = Files.readAllBytes(file.toPath());
         if (!isSettingsFile(config))
             return;
-        newGame(config, Kind.GAMEPADS, new Key[] { RIGHT, LEFT, UP, DOWN }, false);
+        newGame(config, new Wanted(false, ARROWS, false));
         replace(file, config);
         // Done as part of the import: the launcher's one-off pass leaves it be.
         copMinimapDone(file.getParentFile());
@@ -586,13 +672,13 @@ public final class ControlProfile
      *  settings as it first starts and chooses what suits the machine
      *  (sub_472d10), and this goes over them before the game saves them
      *  (NFS3Activity.onFirstSettings).  The controls are the set for how the
-     *  players are about to drive, as the launch decided.  Returns whether the
+     *  players drive.  Returns whether the
      *  block was a settings block to change at all. */
-    static boolean firstStart(byte[] config, Kind kind, Key[] touchDriving, boolean secondDigital, File dataRoot)
+    static boolean firstStart(byte[] config, Wanted wanted, File dataRoot)
     {
         if (!isSettingsFile(config))
             return false;
-        newGame(config, kind, touchDriving, secondDigital);
+        newGame(config, wanted);
         File fedata = dataRoot == null ? null : child(dataRoot, "fedata");
         File folder = fedata == null ? null : child(fedata, "config");
         if (folder != null)
@@ -601,9 +687,9 @@ public final class ControlProfile
     }
 
     /* What a new game starts with, into a settings block held in memory. */
-    private static void newGame(byte[] config, Kind kind, Key[] touchDriving, boolean secondDigital)
+    private static void newGame(byte[] config, Wanted wanted)
     {
-        apply(config, kind, touchDriving, secondDigital);
+        apply(config, wanted);
         ByteBuffer buffer = ByteBuffer.wrap(config).order(ByteOrder.LITTLE_ENDIAN);
         buffer.putInt(VIEW_DISTANCE, 0);
         buffer.putInt(SCREEN_WIDTH, IMPORT_SCREEN_WIDTH);
@@ -611,18 +697,18 @@ public final class ControlProfile
         copMinimap(config);
     }
 
-    /** Whether the game will find settings of its own to start with: a
-     *  settings file it can read, where the game keeps it. */
-    static boolean hasSettings(File dataRoot)
+    /* The settings file, null without one the game would read. */
+    private static byte[] settings(File dataRoot)
     {
         try
         {
             File file = settingsFile(dataRoot);
-            return file != null && isSettingsFile(Files.readAllBytes(file.toPath()));
+            byte[] config = file == null ? null : Files.readAllBytes(file.toPath());
+            return config != null && isSettingsFile(config) ? config : null;
         }
         catch (IOException unreadable)
         {
-            return false;
+            return null;
         }
     }
 

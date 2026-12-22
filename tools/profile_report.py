@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Reads functions.bin, written by debug mode's "Live functions log"
-(src/nfs3hp/func_log.cpp), and says which functions of the game ran: generated
-code, natives (native_*.cpp) and the typed port (port_*.cpp), in all and by
-stretch of the session.
+(src/nfs3hp/func_log.cpp), and says which functions of the game ran:
+natives (native_*.cpp) and the typed port (port_*.cpp), in all and by stretch
+of the session.
 
-  adb pull /sdcard/Android/data/dev.nfs3hp.port/files/functions.bin
+  adb pull /sdcard/Android/data/dev.nfs3hp.port/files/logs/functions.bin
   python tools/profile_report.py functions.bin [libmain.so] [report.md]
 
 The log is a sample of what the game was doing (every 4 ms of CPU time, with

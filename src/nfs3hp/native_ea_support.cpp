@@ -94,13 +94,15 @@ constexpr u32 kComplain = 0x56440c, kLoadedSize = 0x5643f8;
 constexpr u32 kLoadHook = 0x567868;
 constexpr u32 kWhere = 0x552190, kWhereFunction = 0x552194, kWhereLine = 0x552198;
 constexpr u32 kLoadFile = 0x549928, kLoadFunction = 0x549938, kLoadLine = 0x4b;
-// The archive's: fopen's mode "rb", the block's name ""; the header's words
-// (its size at 0xc, the files' count at 8, the entries from 0x10, each its
-// offset, size and name); the block's slack and its allocation's flags;
-// fseek's SEEK_SET; the name's length looked for.
-constexpr u32 kReadBinary = 0x5376e4, kNoName = 0x537690;
+// The archive's: fopen's mode "rb", the block's name ""; its mark 'BIGF', the
+// header's words (its size at 0xc, the files' count at 8, the entries from
+// 0x10, each its offset, size and name); the block's slack (0x20 in the block
+// port_obj3d.cpp reads a header into) and its allocation's flags; fseek's
+// SEEK_SET and SEEK_END; the name's length looked for.
+constexpr u32 kReadBinary = 0x5376e4, kNoName = 0x537690, kVivMark = 0x42494746;
 constexpr u32 kVivCount = 8, kVivHeaderSize = 0xc, kVivEntries = 0x10, kVivEntryName = 8;
-constexpr u32 kVivSlack = 0x30, kVivBlockFlags = 0x10, kSeekSet = 0, kVivNameBytes = 0x1d;
+constexpr u32 kVivSlack = 0x30, kVivLeastSlack = 0x20, kVivBlockFlags = 0x10;
+constexpr u32 kSeekSet = 0, kSeekEnd = 2, kVivNameBytes = 0x1d;
 
 /* The trace's lock, made the first time it is wanted (native_ea_threads.h's
  * newLock). */
@@ -135,7 +137,9 @@ u32 bigEndian(u32 word)
  * size (big-endian at 0xc) read into the code's frame, a block of it and
  * 0x30 more allocated and cleared, the header read into it whole and its
  * first word, the files' count and the header's size byte-swapped.  The
- * block, or 0 -- the file closed and *file 0 when there is no block. */
+ * block, or 0 -- the file closed and *file 0 when there is no block.  The
+ * port's own: 0 too for a file without the mark or shorter than its header,
+ * which the code would take a size for its block from. */
 u32 host::vivOpened(App* app, u32 name, u32* file)
 {
     return host::vivOpened(app, arena::text(app, name), file);
@@ -148,9 +152,21 @@ u32 host::vivOpened(App* app, const char* name, u32* file)
     *file = stream;
     if (stream == 0)
         return 0;
+    crt::fseek(app, stream, 0, kSeekEnd);
+    const u32 length = crt::ftell(app, stream);
+    crt::fseek(app, stream, 0, kSeekSet);
+    u32 mark = 0;
+    crt::host::fread(app, &mark, 4, 1, *file);
     crt::fseek(app, stream, kVivHeaderSize, kSeekSet);
     u32 size = 0;
     crt::host::fread(app, &size, 4, 1, *file);
+    if (bigEndian(mark) != kVivMark || bigEndian(size) < kVivEntries || bigEndian(size) > length)
+    {
+        SDL_Log("[VIV] %s is no archive, or is cut short", name);
+        crt::fclose(app, *file);
+        *file = 0;
+        return 0;
+    }
     const u32 bytes = bigEndian(size) + kVivSlack;
     const auto block = ea::reserved(app, kNoName, bytes, kVivBlockFlags);
     if (block == 0)
@@ -207,11 +223,14 @@ u32 namesDiffer(const char* a, const char* b)
 
 /* The file named `wanted` (case aside, _stricmp) looked for among the
  * entries of the archive's header `header`.  Found, its offset byte-swapped
- * to *offsetTo and its size to *sizeTo; else both 0. */
+ * to *offsetTo and its size to *sizeTo; else both 0, as for no archive (a
+ * header of 0).  A damaged archive's count may be more than its names: the
+ * header's block ends the look-up too. */
 VivSearch vivEntry(App* app, u32 header, const char* wanted, u32* offsetTo, u32* sizeTo)
 {
     u32 entry = header + kVivEntries;
-    for (u32 index = 0; index < at(app, header + kVivCount); ++index)
+    const u32 end = header != 0 ? header + at(app, header + kVivHeaderSize) + kVivLeastSlack : 0;
+    for (u32 index = 0; entry + kVivEntryName < end && index < at(app, header + kVivCount); ++index)
     {
         const u32 name = entry + kVivEntryName;
         if (namesDiffer(wanted, arena::text(app, name)) == 0)
@@ -222,7 +241,7 @@ VivSearch vivEntry(App* app, u32 header, const char* wanted, u32* offsetTo, u32*
             return VivSearch{entry, true, sizeWord};
         }
         entry = name;
-        while (byte(app, entry) != 0)
+        while (entry < end && byte(app, entry) != 0)
             ++entry;
         ++entry;
     }

@@ -7,6 +7,7 @@
 #include "native_load_carmodels.h"
 #include "native_load_track.h"
 #include "port_thrash.h"
+#include "port_frames.h"
 #include "thrash.h"
 #include "port_sound_calls.h"
 #include "native_render.h"
@@ -2827,10 +2828,10 @@ void bouncersOf(App* app)
  * where it falls, +0x10 its colour, +0x14 for 0x420bf0, +0x18 its size,
  * +0x1c the car or 0, +0x20 its direction kept): unless the detail
  * [0x6fbc30] is 2, [0x6fd4cc] is clear, 0x420bf0 refuses it or the view is
- * 1, the point snapped to the track (0x420650, 0x4207e0, 0x4dcdd0; only
- * on surface 10), its distance from the view (0x4972f0) shortened by the
- * car's facing, a square of the size held to [size, 30] across the road's
- * normal (0x4e0160, 0x4e0050), its corners raised to the road by
+ * 1 (the mirror's, counted as the main view's, a port), the point snapped to
+ * the track (0x420650, 0x4207e0, 0x4dcdd0; only on surface 10), its distance
+ * from the view (0x4972f0) shortened by the car's facing, a square of the
+ * size held to [size, 30] across the road's normal (0x4e0160, 0x4e0050), its corners raised to the road by
  * 0x4968a0 when the track has heights there; projected (0x4bf4c0) and,
  * unless all off one side or (in front of the near plane) facing the wrong
  * way for [0x554e4c], a quad record (0x4bbde0, 0xa0 bytes, flags 1,
@@ -2872,7 +2873,8 @@ u32 roadLightOf(App* app, u32 view, const u32 (&words)[8])
     if (gameSettings(app).effectsLevel == 2 || gameSettings(app).weather == 0)
         return 0;
     const u32 tunnel = wordCall<trackdata::placeInTunnel>(app, point, refusal);
-    if (tunnel || m.word(view) == 1)
+    // port (apply_mirror_detail): the mirror as the main view
+    if (tunnel || mirrorAsMain(m.word(view)) == 1)
         return 0;
     {
         // To the track's fixed point and back (0x420650).
@@ -3382,6 +3384,19 @@ void streaksOf(App* app, u32 view, u32 count, u32* liveCount, u32* list)
     u32 colour = effectGrey(app);
     u32 first = 0, last = 0, quads = 0;
     *liveCount = 0;
+    /* port: in a frame between ticks (Unlimited) the last place kept is not half way to the new one: it keeps
+     * 1 / (1 + d) of itself, d the ticks since this view's streaks were last drawn.  A steady motion's streak is then
+     * one tick long at any frame rate; a d of 1 is the game's half. */
+    const bool between = port::frames::drawing();
+    double keeps = 0.5;
+    if (between)
+    {
+        static double s_drawnAt[2] = {};
+        double& drawnAt = s_drawnAt[group & 1];
+        const double now = port::frames::stepsDrawn();
+        keeps = 1.0 / (1.0 + std::max(0.0, now - drawnAt));
+        drawnAt = now;
+    }
     const u32 here = frontend::rendercars::host::arenaHere(app, &records);
     if (here)
     {
@@ -3426,21 +3441,31 @@ void streaksOf(App* app, u32 view, u32 count, u32* liveCount, u32* list)
             const u32 x = m.word(v), y = m.word(v + 4);
             const double k = m.loadDouble(0x54982c);
             u32 fromX = x, fromY = y;
-            if (m.byte(state + 9))
+            if (between && m.byte(state + 9))
             {
-                fromY = asBits(float(M::mul(M::add(loaded(y), m.load(state + 4)), k)));
-                fromX = asBits(float(M::mul(k, M::add(loaded(x), m.load(state)))));
+                fromX = asBits(float(m.load(state) * keeps + loaded(x) * (1.0 - keeps)));
+                fromY = asBits(float(m.load(state + 4) * keeps + loaded(y) * (1.0 - keeps)));
+                m.word(state, fromX);
+                m.word(state + 4, fromY);
             }
             else
             {
-                m.word(state, x);
-                m.word(state + 4, y);
+                if (m.byte(state + 9))
+                {
+                    fromY = asBits(float(M::mul(M::add(loaded(y), m.load(state + 4)), k)));
+                    fromX = asBits(float(M::mul(k, M::add(loaded(x), m.load(state)))));
+                }
+                else
+                {
+                    m.word(state, x);
+                    m.word(state + 4, y);
+                }
+                const double toX = M::mul(M::add(loaded(x), m.load(state)), k);
+                const double toY = M::mul(k, M::add(loaded(y), m.load(state + 4)));
+                m.byte(state + 9, 1);
+                m.store(state, toX);
+                m.store(state + 4, toY);
             }
-            const double toX = M::mul(M::add(loaded(x), m.load(state)), k);
-            const double toY = M::mul(k, M::add(loaded(y), m.load(state + 4)));
-            m.byte(state + 9, 1);
-            m.store(state, toX);
-            m.store(state + 4, toY);
             app->getMemory<nfs::u16>(record + 4) = 1;
             m.word(record + 0x18, 0x8ca200);
             app->getMemory<nfs::u16>(record + 6) = 1;
@@ -6155,9 +6180,29 @@ void pictureTextureOf(App* app)
  * width and height (the format 2 with flag 4 and the palette [0x563a84]),
  * THRASH_tupdate; the handle to eax, and at ebx the texture's corners inset
  * by half a texel ([0x549438] times its size): s, t at +8..+0x24, +0x28 0.
- * ret 4. */
+ * ret 4.
+ * port: 32-bit art asked for in 4444 (the lights, the sky's, the HUD's sheet) stays 8888. */
 namespace
 {
+
+/* port: the `count` pixels at `pixels`, 32-bit art kept in 8888 where the game makes it 4444, given what that change
+ * (port_shapes' argb4444) does to them beside dropping low bits: the key colours clear, and an alpha of 16 made 17, for
+ * the alpha test cuts 16.  Whether they have alpha, as it has it: any pixel's under 0xf0. */
+bool keptAs8888(const Memory& m, u32 pixels, u32 count)
+{
+    bool alpha = false;
+    for (u32 at = pixels; count != 0; --count, at += 4)
+    {
+        u32 pixel = m.word(at);
+        if (pixel == 0xff00f800 || pixel == 0xff00fb00)
+            pixel = 0;
+        else if ((pixel >> 24) == 0x10)
+            pixel += 0x01000000;
+        m.word(at, pixel);
+        alpha = alpha || pixel < 0xf0000000;
+    }
+    return alpha;
+}
 
 /* 0x4d3f50's work: the picture `picture`, `palette` the word its conversion sets, the corners to `corners`, `asked` the side asked
  * for, `formatWord` the format's stack word; the handle. */
@@ -6165,18 +6210,20 @@ u32 squareTextureOf(App* app, u32 picture, u32* palette, u32 corners, u32 asked,
                                    u32 formatWord)
 {
     const Memory m{app};
+    const bool whole = formatWord == 7 && m.byte(picture) == 0x7d;
     // The format's word, which port_shapes' shapeToPixelsOf writes.
-    u32 format = formatWord;
+    u32 format = whole ? 6 : formatWord;
     // port: a picture of 512 a side or more at 512 (port_thrash.h)
     const u32 side = u32(port::driver::texture512Side(i32(asked), nfs::s16(app->getMemory<nfs::u16>(picture + 4))));
     port::driver::about(app);
     const u32 block = wordCall<ea::reserved>(app, 0x549434, ((side * side) << 2) + 0x14, 0);
     const u32 buffer = block;
     port::shapes::shapeToPixelsOf(app, buffer, picture, palette, i32(side), &format);
+    const u32 width = u32(i32(m.word(buffer + 2)) >> 16), height = u32(i32(m.word(buffer + 4)) >> 16);
+    if (whole && format == 6)
+        *palette = keptAs8888(m, buffer + 0x10, width * height) ? 1 : 0;
     const bool paletted = format == 2;
-    const u32 allocated = port::driver::tAlloc(
-        app, u32(i32(m.word(buffer + 2)) >> 16), u32(i32(m.word(buffer + 4)) >> 16), format,
-        paletted ? 4u : 0u, 0u);
+    const u32 allocated = port::driver::tAlloc(app, width, height, format, paletted ? 4u : 0u, 0u);
     const u32 handle = allocated;
     port::driver::tUpdate(app, handle, buffer + 0x10, paletted ? m.word(0x563a84) : 0);
     // the corners half a texel in, each a float
@@ -6464,7 +6511,8 @@ u32 pieceTextureOf(App* app, u32 picture, u32 record, u32 format, u32 x, u32 y,
  * rest of the cabin's strip ([0x8b441c] up to [0x8b4418], [0x8b4414] high) is
  * packed, as bars at 0x792090 (0x4d4440), into one square texture of the
  * least power of two that holds it: THRASH_talloc, THRASH_tupdate.  eax the
- * number of records used, 0 when a texture could not be had.  ret 8. */
+ * number of records used, 0 when a texture could not be had.  ret 8.
+ * port: two 32-bit pictures asked for in 4444 stay 8888. */
 namespace
 {
 
@@ -6505,6 +6553,9 @@ u32 cabinTexturesOf(App* app, u32 compressed, u32 plain, u32 plainSecond, u32 re
         second = plainSecond;
         *first = plain;
     }
+    const bool whole = formatWord == 7 && m.byte(*first) == 0x7d && m.byte(second) == 0x7d;
+    if (whole)
+        format = 6;
     // the cabin
     m.word(0x792300, half(m.word(second + 6)));
     m.word(0x79230c, half(m.word(second + 8)));
@@ -6512,14 +6563,24 @@ u32 cabinTexturesOf(App* app, u32 compressed, u32 plain, u32 plainSecond, u32 re
     m.word(0x792308, u32(i32(m.word(second + 0xc) << 4) >> 20));
     // buffers for both pictures, unpacked
     const u32 shape = *first;
+    /* port: the bars can run past the strip's last row and past the square's: the game's blocks, of 4 bytes a pixel,
+     * hold its 16-bit pixels twice over, and 32-bit ones are given as much. */
+    const u32 room = whole ? 3 : 2;
     const u32 piecesBlock =
         wordCall<ea::reserved>(app, 0x549434, ((half(m.word(shape + 2)) * half(m.word(shape + 4))) << 2) + 0x14, 0);
     const u32 pieces = piecesBlock;
-    const u32 stripBlock =
-        wordCall<ea::reserved>(app, 0x549434, ((half(m.word(second + 2)) * half(m.word(second + 4))) << 2) + 0x14, 0);
+    const u32 stripBlock = wordCall<ea::reserved>(
+        app, 0x549434, ((half(m.word(second + 2)) * half(m.word(second + 4))) << room) + 0x14, 0);
     const u32 strip = stripBlock;
     port::shapes::shapeToPixelsOf(app, pieces, *first, &flag, 0, &format);
     port::shapes::shapeToPixelsOf(app, strip, second, &flag, 0, &format);
+    for (const u32 made : { pieces, strip })
+    {
+        if (whole && format == 6)
+            keptAs8888(m, made + 0x10, half(m.word(made + 2)) * half(m.word(made + 4)));
+        // Its kind, by which copyCabinBar copies its pixels: the change to pixels leaves it unwritten.
+        m.byte(made, format == 6 ? 0x7d : 0x7e);
+    }
     m.word(0x792310, 0);
     m.word(0x8b441c, 0);
     m.word(0x8b4418, half(m.word(second + 2)));
@@ -6547,7 +6608,7 @@ u32 cabinTexturesOf(App* app, u32 compressed, u32 plain, u32 plainSecond, u32 re
     u32 side = 0x10;
     while (less(side * side, area))
         side += side;
-    const u32 squareBlock = wordCall<ea::reserved>(app, 0x549434, (side * side) << 2, 0);
+    const u32 squareBlock = wordCall<ea::reserved>(app, 0x549434, (side * side) << room, 0);
     const u32 square = squareBlock;
     // the part 256 high above: bars down each column of the square
     const u32 step = least(side, m.word(0x8b4418));

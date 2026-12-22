@@ -844,6 +844,15 @@ u32 infoOf(App* app, u32 handle, u32* howOut, u32* blockOut, u32* lengthOut, u32
     return told;
 }
 
+/* The other threads' turn between two blocks, as a sleep of 0 ms gives it, but for the stop: a thread asked
+ * to stop ends at the drive's lock given back, not here, where it would keep the lock for good. */
+void letOthersRun(App* app)
+{
+    app->unlockContext();
+    SDL_Delay(0);
+    app->lockContext();
+}
+
 /* readHandleBytes (0x4e3ae0): `count` bytes of handle `handle` read to
  * `buffer` -- no more than are left of it -- a block at a time, from its
  * memory if it is mapped (memmove), under its drive's lock (+2 set while;
@@ -880,7 +889,7 @@ u32 readBytes(App* app, u32 handle, u8* buffer, u32 count)
         {
             std::memmove(buffer, arena::memory(app, at(app, slot + kPlace) + memory), block);
             got = block;
-            ea::sleepFor(app, 0u);
+            letOthersRun(app);
         }
         else if (!os::files::read(app, at(app, slot + kFile), buffer, block, got))
         {
@@ -937,7 +946,7 @@ u32 writeBytes(App* app, u32 handle, const u8* buffer, u32 count)
         {
             std::memmove(arena::memory(app, memory + at(app, slot + kPlace)), buffer, block);
             wrote = block;
-            ea::sleepFor(app, 0u);
+            letOthersRun(app);
         }
         else if (!os::files::write(app, at(app, slot + kFile), buffer, block, wrote))
         {

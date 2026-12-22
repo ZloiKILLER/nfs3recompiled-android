@@ -61,8 +61,8 @@ bool worksUnderFinger(int32_t type);
 // item has the keys.
 bool nearestWorkingItem(App* app, int32_t x, int32_t y, int32_t reach, int32_t& toX, int32_t& toY);
 // The port's: on a screen with a 3D model (the car's, the opponent's, the track's screens), its first closed drop
-// list -- the one a finger's swipe steps, as left and right do -- its item's address; 0 for none, and as for
-// nearestWorkingItem.
+// list that can be used now (none in a locked lobby) -- the one a finger's swipe steps, as left and right do -- its
+// item's address; 0 for none, and as for nearestWorkingItem.
 u32 carouselList(App* app);
 // The game's 0x44a8b0: a pass of the items of the screen at `menu`.
 void passItemsOf(App* app, u32 menu);

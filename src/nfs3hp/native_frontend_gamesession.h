@@ -26,6 +26,8 @@ u32 itemFrame(App* app, u32 item, u32 colour);
 u32 freeLoadedBlock(App* app);
 // The game's 0x4777d0: the ghost's recording written to the file `name`, by one player alone.
 u32 saveGhost(App* app, u32 name);
+// The port's: that failed after the last race: ghost.gst, if there is one, is an older race's.
+bool ghostNotSaved();
 // The game's 0x477830: a pose's rotation from a matrix (nine 16.16 words).
 void poseSetRotation(App* app, u32 pose, const u32* matrix);
 // The game's 0x477850: a pose's position, three 16.16 words, into `out`.
@@ -44,8 +46,9 @@ void recordingStart(App* app);
 u32 loadGhost(App* app, const char* name);
 // The game's 0x477c20: a car's pose recorded at this tick.
 void recordCar(App* app, u32 car);
-// The game's 0x477d90: the loaded ghost's pose at this tick; 1, or 0 with none loaded.
-u32 playbackPose(App* app, u32* positionOut, u32* matrixOut);
+// The game's 0x477d90: the loaded ghost's pose at this tick, or `ticksBehind` ticks before it; 1, or 0 with none
+// loaded.
+u32 playbackPose(App* app, u32* positionOut, u32* matrixOut, float ticksBehind = 0.0f);
 // The game's 0x495190: the loading bar's four corners scaled by the view's size.
 void barScale(App* app, u32 corner0, u32 corner1, u32 corner2, u32 corner3);
 // The game's 0x4a3390: the game's start.

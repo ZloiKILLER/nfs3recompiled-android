@@ -22,6 +22,7 @@
 #endif
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
@@ -85,8 +86,8 @@ static std::string moveToRoot(const std::string& path)
  * 10000+ opendir+readdir scans/sec on one missing file) or the game simply
  * probing for optional content that never showed up.  Cache the miss per
  * (directory, lowercased component) pair so a repeat is a hash lookup instead
- * of a directory scan.  Every File::File()/File::remove() call -- the only
- * callers of resolvePathCaseInsensitive() -- runs with the arena execution
+ * of a directory scan.  Everything here that looks a path up -- the callers
+ * of resolvePathCaseInsensitive() -- does so with the arena execution
  * context locked (only one arena thread is ever inside the port's file code at a
  * time), so this needs no locking of its own; the rest of this file's statics
  * (s_currentDirectory etc.) already rely on that same guarantee. */
@@ -189,6 +190,19 @@ static std::string resolvePathCaseInsensitive(const std::string& path)
     return resolved;
 }
 
+/* Whether `a` comes before `b` as Windows lists a folder: by the names' capitals. */
+static bool listedBefore(const FileEntry& a, const FileEntry& b)
+{
+    const auto before = [](char x, char y) {
+        return ::toupper(static_cast<unsigned char>(x)) < ::toupper(static_cast<unsigned char>(y));
+    };
+    if (std::lexicographical_compare(a.name.begin(), a.name.end(), b.name.begin(), b.name.end(), before))
+        return true;
+    if (std::lexicographical_compare(b.name.begin(), b.name.end(), a.name.begin(), a.name.end(), before))
+        return false;
+    return a.name < b.name;
+}
+
 FileEnumerator::FileEnumerator(const char* filename)
     :   m_pattern(moveToRoot(filename))
     ,   m_index(-1)
@@ -244,6 +258,9 @@ FileEnumerator::FileEnumerator(const char* filename)
             }
         }
         closedir(d);
+        /* The game shows and numbers what it finds in the order found, and Windows gives the names in
+         * order; the phone's file systems give any. */
+        std::sort(m_files.begin(), m_files.end(), listedBefore);
         /* An empty result is normal for the optional file sets the game probes
          * for at startup, but it is also exactly what a save list that refuses
          * to show anything looks like -- and with the directory present there
@@ -608,6 +625,81 @@ nfs::u32 File::remove(const char *filename)
 #endif
         return 1;
     }
+}
+
+/* Whether `error` says that the disk cannot take the bytes, whatever file they are for. */
+static bool diskAtFault(int error)
+{
+    return error == ENOSPC || error == EDQUOT || error == EIO || error == EROFS;
+}
+
+/* The `count` bytes at `data` written to the file at `path`, made or emptied first, and brought to the
+ * disk.  0, or the errno of what failed. */
+static int writeWhole(const std::string& path, const void* data, nfs::u32 count)
+{
+    const int openFlags = O_WRONLY | O_CREAT | O_TRUNC | O_BINARY;
+    int file = _open(path.c_str(), openFlags, 0664);
+    /* The first save there is may have no folder yet, as in File::File. */
+    if (file == -1 && errno == ENOENT && createParentDirectories(path))
+        file = _open(path.c_str(), openFlags, 0664);
+    if (file == -1)
+        return errno;
+    const nfs::u8* const bytes = static_cast<const nfs::u8*>(data);
+    int error = 0;
+    for (nfs::u32 done = 0; done < count && error == 0;)
+    {
+        const ssize_t n = ::_write(file, bytes + done, count - done);
+        if (n > 0)
+            done += nfs::u32(n);
+        else if (n == 0)
+            error = ENOSPC;  // nothing taken, and no word why
+        else if (errno != EINTR)
+            error = errno;
+    }
+    /* A file system that has no fsync is not a failure: the bytes are written. */
+    if (error == 0 && ::fsync(file) != 0 && diskAtFault(errno))
+        error = errno;
+    if (_close(file) != 0 && error == 0 && diskAtFault(errno))
+        error = errno;
+    return error;
+}
+
+nfs::u32 File::replaceWith(App* app, const char* path, const void* data, nfs::u32 count)
+{
+    std::string target = moveToRoot(path);
+    std::transform(target.begin(), target.end(), target.begin(), ::tolower);
+    std::replace(target.begin(), target.end(), '\\', '/');
+    target = resolvePathCaseInsensitive(target);
+    const std::string part = target + ".part";
+    /* Only the disk's work is done without the context: the name cache is the context's to guard. */
+    app->unlockContext();
+    int error = writeWhole(part, data, count);
+    bool removePart = error != 0;
+    if (error == 0 && ::rename(part.c_str(), target.c_str()) != 0)
+    {
+        error = errno;
+        removePart = true;
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "unable to move %s into place (errno %d)", part.c_str(),
+                    error);
+        /* A folder that refuses the move alone: the file written over, as the game did.  Not when the
+         * disk is at fault: that would empty the one good copy. */
+        if (!diskAtFault(error))
+        {
+            error = writeWhole(target, data, count);
+            removePart = error == 0;  // else it is the only whole copy left
+        }
+    }
+    if (removePart)
+        _unlink(part.c_str());
+    app->lockContext();
+    invalidateCaseInsensitiveCache();
+    if (error != 0)
+    {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "unable to save %s (errno %d)", target.c_str(), error);
+        return 0;
+    }
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "saved %s, %u bytes", target.c_str(), unsigned(count));
+    return 1;
 }
 
 /* The game's path as the host writes it, its case kept. */

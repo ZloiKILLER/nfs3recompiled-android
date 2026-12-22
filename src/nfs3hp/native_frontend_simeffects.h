@@ -21,7 +21,7 @@ namespace simeffects
 using App = nfs::App;
 using u32 = nfs::u32;
 
-// The game's 0x43bcf0: the cars' folders named by a number removed.
+// The game's 0x43bcf0: the folders of the cars that came over the network removed.
 u32 removeNumberedFolders(App* app);
 // The game's 0x478e10: the fog's colour and distance at a view's camera.
 void fogAtCamera(App* app, u32 view, u32* colourOut, u32* distanceOut);

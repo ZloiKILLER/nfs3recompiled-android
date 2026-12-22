@@ -41,6 +41,7 @@ constexpr Var<int32_t> kSpeedClamp{0x57126c}, kNoiseScale{0x55260c};
 
 // The slot of the player's siren, and the cops' from this on.
 constexpr int32_t kPlayerSirenIndex = 4, kPlayerSirenSlot = 0x10, kCopSirenSlots = 0x1b;
+constexpr int32_t kSirenCount = 5;
 
 // A noise's loudness is nothing from this distance on (a car's from 0x15f).
 constexpr int32_t kFar = 0x15f9, kCarFar = 0x15f;
@@ -90,6 +91,16 @@ int32_t toneFaded(App* app, int32_t siren, int32_t next)
     return fadeSound(app, sirenSound(app, siren), 5, -1);
 }
 
+/* Siren `siren` off, its tone the first, its ticks as the game has them to begin with. */
+void sirenStateReset(App* app, int32_t siren)
+{
+    kSirenOn.set(app, siren, 0);
+    kSirenTone.set(app, siren, 0);
+    kSirenFirst.set(app, siren, 0xf0);
+    kSirenSecond.set(app, siren, 0x78);
+    kSirenTicks.set(app, siren, 0);
+}
+
 /* The warble's turn: a random number of ticks, `base` and up to `range` more. */
 int32_t randomTicks(App* app, uint32_t range, int32_t base) { return int32_t(nextRandom(app) % range) + base; }
 
@@ -128,12 +139,14 @@ int32_t sirenSwitchedOn(App* app, int32_t siren, bool steady)
 /* 0x417f60's. */
 int32_t sirenSwitchedOff(App* app, int32_t siren)
 {
-    kSirenOn.set(app, siren, 0);
-    kSirenTone.set(app, siren, 0);
-    kSirenFirst.set(app, siren, 0xf0);
-    kSirenSecond.set(app, siren, 0x78);
-    kSirenTicks.set(app, siren, 0);
+    sirenStateReset(app, siren);
     return fadeSound(app, sirenSound(app, siren), 5, -1);
+}
+
+void sirensReset(App* app)
+{
+    for (int32_t siren = 0; siren < kSirenCount; ++siren)
+        sirenStateReset(app, siren);
 }
 
 /* 0x417fd0's. */

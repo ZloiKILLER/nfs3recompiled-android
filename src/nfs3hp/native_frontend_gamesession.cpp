@@ -48,6 +48,7 @@
 #include <game_extended.h>
 #include <game_float.h>
 #include <SDL3/SDL_log.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -572,20 +573,33 @@ void frontend::gamesession::recordCar(App* app, u32 car)
 }
 
 /* 0x477d90: the loaded ghost's pose at this tick, between the two recorded round it: 1, or
- * 0 when no ghost is loaded. */
-nfs::u32 frontend::gamesession::playbackPose(App* app, u32* positionOut, u32* matrixOut)
+ * 0 when no ghost is loaded.
+ * port: `ticksBehind` ticks before it, for a frame drawn between two ticks (port::frames). */
+nfs::u32 frontend::gamesession::playbackPose(App* app, u32* positionOut, u32* matrixOut, float ticksBehind)
 {
     Arena arena(app);
-    const u32 index = poseIndex(arena.dword(kTick));
+    // The place in the recording, 16.16: a pose every eight ticks.
+    const s64 at = std::max<s64>(0, (s64(arena.dword(kTick)) << 13) - s64(ticksBehind * 8192.0f));
+    const u32 index = u32(at >> 16);
     if (arena.dword(kGhostLoaded) != 1)
     {
         return 0;
     }
     const u32 from = loadedAt(app, index);
     const u32 to = loadedAt(app, index + 1);
-    const u32 fraction = (arena.dword(kTick) & 7) << 13;
+    const u32 fraction = u32(at & 0xffff);
     poseBetween(app, from, to, fraction, positionOut, matrixOut);
     return 1;
+}
+
+namespace
+{
+bool s_ghostNotSaved = false;  // port: the last race's ghost could not be saved
+}
+
+bool frontend::gamesession::ghostNotSaved()
+{
+    return s_ghostNotSaved;
 }
 
 /* 0x4777d0: the recording written to a file, only by one player alone in the kinds of
@@ -593,15 +607,18 @@ nfs::u32 frontend::gamesession::playbackPose(App* app, u32* positionOut, u32* ma
 nfs::u32 frontend::gamesession::saveGhost(App* app, u32 name)
 {
     Arena arena(app);
+    s_ghostNotSaved = false;
     if (name == 0)
         return 0;
     const u32 ticks = arena.dword(kRecordedTicks);
-    if (gameSettings(arena).playMode != 0)
+    // port: nothing recorded, as when the load of a race against a ghost was stopped: the race before's ghost, which
+    // the screens still offer, was written over.
+    if (ticks == 0 || gameSettings(arena).playMode != 0)
         return 0;
     const u32 kind = gameSettings(arena).raceType;
     if (kind == 1 || kind == 2)
         return 0;
-    load::blockSaved(app, name, kRecording, ticks * kPoseBytes + kGhostHeaderBytes);
+    s_ghostNotSaved = load::blockSaved(app, name, kRecording, ticks * kPoseBytes + kGhostHeaderBytes) == 0;
     return 0;
 }
 
@@ -809,7 +826,8 @@ namespace
 {
 
 /* port: a TCP/IP race in the Modern Patch's Network Mode works at its 64 bits, the loading and the
- * grid with it, as the Patch has the x87 from the start; every other race at the original's 24. */
+ * grid with it, as the Patch has the x87 from the start, and so does a replay of such a race; every
+ * other race at the original's 24. */
 class RacePrecision
 {
 public:
@@ -818,13 +836,26 @@ public:
         constexpr u32 kConnectionOpen = 0x55e71c, kTcp = 2;  // native_frontend_connect.cpp's
         constexpr u32 kReplayShown = 2;
         Arena arena(app);
-        nfs::Tape::s_race.rewind();
-        nfs::ExtendedMode::s_on = s32(gameSettings(arena).playMode) > 1 && gameSettings(arena).replayMode != kReplayShown
-            && arena.dword(kConnectionOpen) == kTcp && networkModern();
+        nfs::Tape& tape = nfs::Tape::s_race;
+        tape.rewind();
+        tape.replayed = 0;
+        tape.lost = 0;
+        nfs::ExtendedMode::s_on = gameSettings(arena).replayMode == kReplayShown
+            ? load::replayAt64Bits()
+            : s32(gameSettings(arena).playMode) > 1 && arena.dword(kConnectionOpen) == kTcp && networkModern();
         if (s32(gameSettings(arena).playMode) > 1)
             SDL_Log("[NET] race at %d bits", nfs::ExtendedMode::s_on ? 64 : 24);
     }
-    ~RacePrecision() { nfs::ExtendedMode::s_on = false; }
+    ~RacePrecision()
+    {
+        // One lost was taken from the double, which the PC's may differ from: the race may have parted there.
+        const nfs::Tape& tape = nfs::Tape::s_race;
+        if (nfs::ExtendedMode::s_on)
+            SDL_LogMessage(SDL_LOG_CATEGORY_APPLICATION,
+                           tape.lost != 0 ? SDL_LOG_PRIORITY_ERROR : SDL_LOG_PRIORITY_INFO,
+                           "[NET] 64-bit race: %u answers from the tape, %u lost", tape.replayed, tape.lost);
+        nfs::ExtendedMode::s_on = false;
+    }
     RacePrecision(const RacePrecision&) = delete;
     RacePrecision& operator=(const RacePrecision&) = delete;
 };
@@ -854,6 +885,7 @@ nfs::u32 frontend::gamesession::raceSession(App* app, u32 mode, u32 replay)
     arena.setDword(kRaceAbort, stopped);
     if (stopped != 0)
     {
+        port::raceSoundLoadStopped(app);
         graphics::raceTakenDown(app, 1);
         std::memcpy(arena::memory(app, SETTINGS_ADDRESS(fileSize)), saved, sizeof saved);
         if (s32(gameSettings(arena).playMode) > 1 && arena.dword(kNetworkHost) != 0)

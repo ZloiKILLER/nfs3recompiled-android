@@ -21,10 +21,14 @@ import androidx.compose.animation.core.tween
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.platform.LocalContext
 import kotlin.math.PI
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.InteractionSource
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -48,6 +52,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -60,6 +65,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
@@ -78,10 +84,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -265,8 +287,9 @@ fun ScreenFrame(
             .padding(horizontal = 20.dp, vertical = 12.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack, enabled = backEnabled) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = GameColors.MenuBlue)
+            IconButton(onClick = onBack, modifier = Modifier.focusRim(0.dp, corner = ROUND), enabled = backEnabled) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back_to_launcher),
+                    tint = GameColors.MenuBlue)
             }
             Text(
                 title.uppercase(),
@@ -294,8 +317,44 @@ fun ScreenFrame(
 
 private val PillShape = RoundedCornerShape(50)
 
+/* What a gamepad or a keyboard has chosen wears a rim: bright, and on gold a
+ * dark one a little inside the edge.  Never with touch, where a button takes
+ * no focus; a slider does, so focusRim asks for itself. */
+private val FOCUS_RIM = 3.dp
+val ROUND = 100.dp
+
+/** The border of a button: `resting`, or the bright rim while it is chosen. */
+@Composable
+fun focusBorder(source: InteractionSource, resting: BorderStroke): BorderStroke {
+    val focused by source.collectIsFocusedAsState()
+    return if (focused) BorderStroke(FOCUS_RIM, GameColors.Silver) else resting
+}
+
+/** The rim for all that has no border of its own, drawn over it, `x` and `y`
+ *  inside its edges: it takes no room.  A row's text begins at its edge, so
+ *  there the rim lies a little outside.  Put before what takes the focus. */
+@Composable
+fun Modifier.focusRim(x: Dp = (-6).dp, y: Dp = 0.dp, corner: Dp = 12.dp, color: Color = GameColors.Silver): Modifier {
+    var focused by remember { mutableStateOf(false) }
+    val input = LocalInputModeManager.current
+    return onFocusChanged { focused = it.hasFocus }.drawWithContent {
+        drawContent()
+        if (!focused || input.inputMode == InputMode.Touch) return@drawWithContent
+        val line = FOCUS_RIM.toPx()
+        val at = Offset(x.toPx() + line / 2, y.toPx() + line / 2)
+        val rim = Size(size.width - 2 * at.x, size.height - 2 * at.y)
+        drawRoundRect(color, at, rim, CornerRadius(minOf(corner.toPx(), rim.minDimension / 2)), Stroke(line))
+    }
+}
+
+/** A label's size on a button that may be short of room for it: as it was, or as
+ *  much smaller as makes it fit. */
+@Composable
+fun shrinkToFit(): TextAutoSize =
+    TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = LocalTextStyle.current.fontSize)
+
 /** A button as the game's menus draw theirs: an indigo pill with a lighter
- *  rim and pale blue lettering. */
+ *  rim and pale blue lettering.  `shrink`: a label too long for it is set smaller, not cut. */
 @Composable
 fun MenuButton(
     text: String,
@@ -303,19 +362,23 @@ fun MenuButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     height: Dp = 52.dp,
+    shrink: Boolean = false,
 ) {
+    val source = remember { MutableInteractionSource() }
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
         modifier = modifier.heightIn(min = height),
         shape = PillShape,
-        border = BorderStroke(1.dp, if (enabled) GameColors.PillEdge else GameColors.PillEdge.copy(alpha = 0.3f)),
+        border = focusBorder(source, BorderStroke(1.dp, if (enabled) GameColors.PillEdge else GameColors.PillEdge.copy(alpha = 0.3f))),
         colors = ButtonDefaults.filledTonalButtonColors(
             containerColor = GameColors.Pill,
             contentColor = GameColors.MenuBlue,
         ),
+        interactionSource = source,
     ) {
-        Text(text, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(text, autoSize = if (shrink) shrinkToFit() else null, fontWeight = FontWeight.SemiBold, maxLines = 1,
+            overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -331,7 +394,7 @@ fun GoldButton(
     Button(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.heightIn(min = height),
+        modifier = modifier.heightIn(min = height).focusRim(3.dp, 3.dp, color = GameColors.Night),
         shape = RoundedCornerShape(16.dp),
         colors = ButtonDefaults.buttonColors(containerColor = GameColors.MenuYellow),
     ) {
@@ -349,12 +412,14 @@ fun GoldButton(
 /** A quieter button beside a pill: a rim and nothing inside. */
 @Composable
 fun QuietButton(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
+    val source = remember { MutableInteractionSource() }
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
         modifier = modifier.heightIn(min = 48.dp),
         shape = PillShape,
-        border = BorderStroke(1.dp, GameColors.PillEdge),
+        border = focusBorder(source, BorderStroke(1.dp, GameColors.PillEdge)),
+        interactionSource = source,
     ) {
         Text(text, color = GameColors.MenuBlue, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
@@ -390,6 +455,7 @@ fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit, note:
         Row(
             Modifier
                 .fillMaxWidth()
+                .focusRim()
                 .alpha(if (enabled) 1f else 0.45f)
                 .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
                 .padding(vertical = 4.dp),
@@ -421,14 +487,36 @@ fun SliderRow(
     format: (Int) -> String,
     onChange: (Int) -> Unit,
 ) {
-    Column {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    val focus = LocalFocusManager.current
+    val shown = format(value)
+    Column(Modifier.focusRim()) {
+        // Read out with the slider itself.
+        Row(Modifier.clearAndSetSemantics {}, verticalAlignment = Alignment.CenterVertically) {
             Text(text, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = GameColors.Silver)
-            Text(format(value), color = GameColors.Gold, fontWeight = FontWeight.Bold)
+            Text(shown, color = GameColors.Gold, fontWeight = FontWeight.Bold)
         }
         Slider(
             value = value.toFloat(),
-            onValueChange = { onChange(it.toInt().coerceIn(range)) },
+            onValueChange = { onChange(it.roundToInt().coerceIn(range)) },
+            modifier = Modifier
+                .semantics {
+                    contentDescription = text
+                    if (shown.isNotEmpty()) stateDescription = shown
+                }
+                /* A press of a key is one step: the slider's own is a hundredth
+                 * of the range, less than one.  Up and down go to the next
+                 * control, where the slider would keep them for itself. */
+                .onPreviewKeyEvent { event ->
+                    val down = event.type == KeyEventType.KeyDown
+                    when (event.key) {
+                        Key.DirectionLeft -> if (down) onChange((value - 1).coerceIn(range))
+                        Key.DirectionRight -> if (down) onChange((value + 1).coerceIn(range))
+                        Key.DirectionUp -> if (down) focus.moveFocus(FocusDirection.Up)
+                        Key.DirectionDown -> if (down) focus.moveFocus(FocusDirection.Down)
+                        else -> return@onPreviewKeyEvent false
+                    }
+                    true
+                },
             valueRange = range.first.toFloat()..range.last.toFloat(),
             steps = 0,
             colors = SliderDefaults.colors(
@@ -448,6 +536,7 @@ fun ChoiceList(options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
             Row(
                 Modifier
                     .fillMaxWidth()
+                    .focusRim()
                     .selectable(selected = index == selected, role = Role.RadioButton, onClick = { onSelect(index) })
                     .padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -467,10 +556,12 @@ fun SegmentedChoice(options: List<String>, selected: Int, onSelect: (Int) -> Uni
     Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         options.forEachIndexed { index, option ->
             val chosen = index == selected
+            val rim = if (chosen) 3.dp else 0.dp
             Box(
                 Modifier
                     .weight(1f)
                     .heightIn(min = 44.dp)
+                    .focusRim(rim, rim, ROUND, if (chosen) GameColors.Night else GameColors.Silver)
                     .clip(PillShape)
                     .background(if (chosen) GameColors.Gold else GameColors.Pill)
                     .border(1.dp, if (chosen) GameColors.Gold else GameColors.PillEdge, PillShape)
@@ -490,15 +581,21 @@ fun SegmentedChoice(options: List<String>, selected: Int, onSelect: (Int) -> Uni
     }
 }
 
-/** One of many choices, behind a pill that opens the list. */
+/** One of many choices, behind a pill that opens the list.  `label` names the
+ *  choice to a screen reader; the same text shown beside the pill is kept from
+ *  it, or it would be read twice. */
 @Composable
-fun DropdownPill(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+fun DropdownPill(label: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
     var open by remember { mutableStateOf(false) }
+    val chosen = options.getOrElse(selected) { "" }
     Box(modifier) {
         MenuButton(
-            text = options.getOrElse(selected) { "" } + "  ▾",
+            text = "$chosen  ▾",
             onClick = { open = true },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = label
+                stateDescription = chosen
+            },
             height = 44.dp,
         )
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {

@@ -3,10 +3,13 @@ package dev.nfs3hp.port;
 import android.content.Context;
 import android.net.Uri;
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.zip.*;
 
@@ -33,6 +36,13 @@ final class SaveGameManager {
      *  other contents come with the game data. */
     private static final String STATS = "stats";
     private static final String[] STATS_FILES = {"records.dat","carspecs/player1.spc","carspecs/player2.spc"};
+    private static final String BACKUPS = ".save-backups";
+    /** In each backup's folder: the id of the data set the saves are of, and
+     *  when the backup was made, a line each.  All sets' backups lie together,
+     *  and those of older versions, without this file, cannot be told apart. */
+    private static final String BACKUP_OF = "data-set.txt";
+    /** How many of a set's backups stay; one is made at every import and restore. */
+    private static final int KEPT_BACKUPS = 10;
 
     static int exportZip(Context context,Uri uri,File dataRoot)throws IOException {
         return exportZip(context,uri,dataRoot,false);
@@ -88,21 +98,11 @@ final class SaveGameManager {
     }
 
     static String importZip(Context context,InputStream raw,File dataRoot,boolean withSettings)throws IOException {
-        File temporary=new File(dataRoot,".save-import.part");DataImporter.deleteRecursively(temporary);
-        if(!temporary.mkdirs())throw new IOException("Could not prepare save import");
-        return importZip(context,raw,dataRoot,temporary,withSettings);
-    }
-
-    private static String importZip(Context context,InputStream raw,File dataRoot,File temporary,boolean withSettings)throws IOException {
-        File fedata=findChild(dataRoot,"fedata");
-        if(fedata==null||!fedata.isDirectory())throw new IOException(context.getString(R.string.saves_no_active_data));
-        int files=0;
-        try {
-            /* Everything lands in the staging area first, so a truncated or
-             * hostile archive cannot leave the data set half replaced. */
-            try(ZipInputStream zip=new ZipInputStream(new BufferedInputStream(raw))){
+        return replaceSaves(context,dataRoot,0,temporary->{
+            int files=0;
+            try(ZipInputStream zip=new ZipInputStream(new BufferedInputStream(raw),StandardCharsets.ISO_8859_1)){
                 ZipEntry entry;
-                while((entry=zip.getNextEntry())!=null){
+                while((entry=DataImporter.nextEntry(zip))!=null){
                     String relative=stagedPath(entry.getName(),withSettings);
                     if(relative==null||entry.isDirectory()){zip.closeEntry();continue;}
                     File out=checkedChild(temporary,relative);File parent=out.getParentFile();
@@ -112,6 +112,49 @@ final class SaveGameManager {
                 }
             }
             if(files==0)throw new IOException(context.getString(R.string.saves_zip_empty));
+        });
+    }
+
+    /** When the active data set's newest backup was made, or 0 if it has none:
+     *  what restoreBackup would bring back. */
+    static long backupTime(Context context,File dataRoot){
+        List<Backup> backups=backups(dataRoot,activeSet(context));
+        return backups.isEmpty()?0:backups.get(0).time;
+    }
+
+    /** Puts the active data set's newest backup back in place, as an import
+     *  would: what it replaces is backed up first, so a second restore undoes
+     *  the first.  One cut short can be done again; what it had taken out by
+     *  then stays in a backup of its own, which is not offered.  Files the
+     *  import added, where there were none, stay. */
+    static void restoreBackup(Context context,File dataRoot)throws IOException {
+        List<Backup> backups=backups(dataRoot,activeSet(context));
+        if(backups.isEmpty())throw new IOException(context.getString(R.string.saves_not_found));
+        File from=backups.get(0).folder;
+        replaceSaves(context,dataRoot,backups.get(0).time,temporary->{
+            for(String name:new String[]{STAGED_SAVES,STAGED_STATS})
+                copyTree(new File(from,name),new File(temporary,name));
+            File loose=new File(temporary,STAGED_LOOSE);
+            for(String name:LOOSE_SAVES)copyTree(new File(from,name),new File(loose,name));
+            copyTree(new File(from,SETTINGS_NAME),new File(loose,SETTINGS_NAME));
+        });
+    }
+
+    /** Fills the staging area with the saves to put in place, laid out as STAGED_*. */
+    private interface Staging { void fill(File temporary)throws IOException; }
+
+    /** The name of the backup made of what was replaced, or "" if nothing was.
+     *  `restored`: the time of the backup being put back, 0 for an import. */
+    private static String replaceSaves(Context context,File dataRoot,long restored,Staging staging)throws IOException {
+        File temporary=new File(dataRoot,".save-import.part");DataImporter.deleteRecursively(temporary);
+        if(!temporary.mkdirs())throw new IOException("Could not prepare save import");
+        String set=activeSet(context);
+        try {
+            File fedata=findChild(dataRoot,"fedata");
+            if(fedata==null||!fedata.isDirectory())throw new IOException(context.getString(R.string.saves_no_active_data));
+            /* Everything lands in the staging area first, so a truncated or
+             * hostile archive cannot leave the data set half replaced. */
+            staging.fill(temporary);
 
             File[] backup={null};
             File staledSaves=new File(temporary,STAGED_SAVES);
@@ -120,7 +163,7 @@ final class SaveGameManager {
                 File destination=current!=null?current:new File(fedata,"save");
                 File saved=null;
                 if(current!=null&&current.exists()){
-                    saved=new File(backupFolder(dataRoot,backup),STAGED_SAVES);
+                    saved=new File(backupFolder(dataRoot,set,backup,restored),STAGED_SAVES);
                     Files.move(current.toPath(),saved.toPath(),StandardCopyOption.ATOMIC_MOVE);
                 }
                 final File restore=saved;
@@ -142,7 +185,7 @@ final class SaveGameManager {
                 File parent=destination.getParentFile();
                 if(parent!=null&&!parent.isDirectory()&&!parent.mkdirs())throw new IOException("Could not create "+parent);
                 if(destination.exists())
-                    Files.move(destination.toPath(),new File(backupFolder(dataRoot,backup),file.getName()).toPath(),
+                    Files.move(destination.toPath(),new File(backupFolder(dataRoot,set,backup,restored),file.getName()).toPath(),
                                StandardCopyOption.ATOMIC_MOVE);
                 Files.move(file.toPath(),destination.toPath(),StandardCopyOption.ATOMIC_MOVE);
             }
@@ -157,14 +200,22 @@ final class SaveGameManager {
                 File parent=destination.getParentFile();
                 if(parent!=null&&!parent.isDirectory()&&!parent.mkdirs())throw new IOException("Could not create "+parent);
                 if(destination.exists()){
-                    File saved=new File(backupFolder(dataRoot,backup),STAGED_STATS+File.separatorChar+name.replace('/',File.separatorChar));
+                    File saved=new File(backupFolder(dataRoot,set,backup,restored),STAGED_STATS+File.separatorChar+name.replace('/',File.separatorChar));
                     File savedParent=saved.getParentFile();
                     if(savedParent!=null&&!savedParent.isDirectory()&&!savedParent.mkdirs())throw new IOException("Could not create "+savedParent);
                     Files.move(destination.toPath(),saved.toPath(),StandardCopyOption.ATOMIC_MOVE);
                 }
                 Files.move(file.toPath(),destination.toPath(),StandardCopyOption.ATOMIC_MOVE);
             }
-            return backup[0]==null?"":backup[0].getName();
+            if(backup[0]==null)return "";
+            // Until here the backup being restored was the newest: a restore cut short can be done again.
+            if(restored!=0&&!set.isEmpty())mark(backup[0],set,Math.max(System.currentTimeMillis(),restored+1));
+            // Only now that the saves are in place, and only this set's.
+            List<Backup> backups=backups(dataRoot,set);
+            for(int i=KEPT_BACKUPS;i<backups.size();i++)
+                try { DataImporter.deleteRecursively(backups.get(i).folder); }
+                catch(IOException e){AppLog.w("SaveGameManager","Could not delete an old backup",e);}
+            return backup[0].getName();
         } finally { DataImporter.deleteRecursively(temporary); }
     }
 
@@ -183,15 +234,60 @@ final class SaveGameManager {
         return null;
     }
 
+    private static String activeSet(Context context){
+        return GamePreferences.get(context).getString(GamePreferences.ACTIVE_DATA_SET_ID,"");
+    }
+
+    private static final class Backup {
+        final File folder;final long time;
+        Backup(File folder,long time){this.folder=folder;this.time=time;}
+    }
+
+    /** The set's backups that hold something, the newest first. */
+    private static List<Backup> backups(File dataRoot,String set){
+        List<Backup> found=new ArrayList<>();
+        File[] folders=new File(dataRoot,BACKUPS).listFiles();
+        if(folders!=null&&!set.isEmpty())for(File folder:folders){
+            String[] inside=folder.list();
+            if(inside==null||inside.length<2||!new File(folder,BACKUP_OF).isFile())continue;
+            try {
+                List<String> lines=Files.readAllLines(new File(folder,BACKUP_OF).toPath());
+                if(lines.size()>1&&lines.get(0).equals(set))found.add(new Backup(folder,Long.parseLong(lines.get(1))));
+            } catch(IOException|NumberFormatException e){AppLog.w("SaveGameManager","Not a backup: "+folder,e);}
+        }
+        found.sort((a,b)->Long.compare(b.time,a.time));
+        return found;
+    }
+
+    /** The set is deleted: its backups stay where they are, but are no longer
+     *  offered to a set that gets the same id. */
+    static void forgetBackups(File dataRoot,String set){
+        for(Backup backup:backups(dataRoot,set))
+            if(!new File(backup.folder,BACKUP_OF).delete())
+                AppLog.w("SaveGameManager","Still marked as "+set+"'s: "+backup.folder);
+    }
+
+    private static void mark(File folder,String set,long time)throws IOException {
+        Files.write(new File(folder,BACKUP_OF).toPath(),(set+"\n"+time+"\n").getBytes(StandardCharsets.UTF_8));
+    }
+
     /** Creates the timestamped backup folder on first use, and only then. */
-    private static File backupFolder(File dataRoot,File[] holder)throws IOException {
+    private static File backupFolder(File dataRoot,String set,File[] holder,long restored)throws IOException {
         if(holder[0]==null){
-            File backups=new File(dataRoot,".save-backups");
+            File backups=new File(dataRoot,BACKUPS);
             if(!backups.isDirectory()&&!backups.mkdirs())throw new IOException("Could not create save backup folder");
             String stamp=new SimpleDateFormat("yyyyMMdd-HHmmss",Locale.ROOT).format(new Date());
             File candidate=new File(backups,stamp);
             for(int suffix=1;candidate.exists();++suffix)candidate=new File(backups,stamp+"-"+suffix);
             if(!candidate.mkdirs())throw new IOException("Could not create "+candidate);
+            /* Before the first file is moved in, so an import that is cut short
+             * can be undone too.  Later than any other whatever the clock says, but
+             * just before the backup being restored until that is done. */
+            if(!set.isEmpty()){
+                List<Backup> others=backups(dataRoot,set);
+                mark(candidate,set,restored!=0?restored-1
+                    :Math.max(System.currentTimeMillis(),others.isEmpty()?0:others.get(0).time+1));
+            }
             holder[0]=candidate;
         }
         return holder[0];
@@ -214,8 +310,20 @@ final class SaveGameManager {
         return current;
     }
     private static File findChild(File parent,String name){File exact=new File(parent,name);if(exact.exists())return exact;File[] files=parent.listFiles();if(files!=null)for(File f:files)if(f.getName().equalsIgnoreCase(name))return f;return null;}
-    private static void writeTree(ZipOutputStream zip,File dir,String prefix,int[] count)throws IOException {File[] files=dir.listFiles();if(files==null)throw new IOException("Could not list "+dir);for(File f:files){String name=prefix+f.getName();if(f.isDirectory())writeTree(zip,f,name+"/",count);else{zip.putNextEntry(new ZipEntry(name));try(InputStream in=new BufferedInputStream(new FileInputStream(f))){copy(in,zip);}zip.closeEntry();count[0]++;}}}
+    private static void writeTree(ZipOutputStream zip,File dir,String prefix,int[] count)throws IOException {File[] files=dir.listFiles();if(files==null)throw new IOException("Could not list "+dir);for(File f:files){if(f.getName().toLowerCase(Locale.ROOT).endsWith(".part"))continue;String name=prefix+f.getName();if(f.isDirectory())writeTree(zip,f,name+"/",count);else{zip.putNextEntry(new ZipEntry(name));try(InputStream in=new BufferedInputStream(new FileInputStream(f))){copy(in,zip);}zip.closeEntry();count[0]++;}}}
     private static void copy(InputStream in,OutputStream out)throws IOException{byte[] buffer=new byte[64*1024];int n;while((n=in.read(buffer))>=0){if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();out.write(buffer,0,n);}}
+    private static void copyTree(File from,File to)throws IOException {
+        if(!from.exists())return;
+        if(from.isDirectory()){
+            File[] files=from.listFiles();
+            if(files==null||(!to.isDirectory()&&!to.mkdirs()))throw new IOException("Could not copy "+from);
+            for(File file:files)copyTree(file,new File(to,file.getName()));
+            return;
+        }
+        File parent=to.getParentFile();
+        if(parent!=null&&!parent.isDirectory()&&!parent.mkdirs())throw new IOException("Could not create "+parent);
+        try(InputStream in=new FileInputStream(from);OutputStream out=new FileOutputStream(to)){copy(in,out);}
+    }
     private static void writeFile(ZipOutputStream zip,File file,String name,int[] count)throws IOException {
         zip.putNextEntry(new ZipEntry(name));
         try(InputStream in=new BufferedInputStream(new FileInputStream(file))){copy(in,zip);}

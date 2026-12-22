@@ -4,8 +4,8 @@
  *
  * Everything the player calls outside itself -- EA's stream and sound
  * libraries, memory, the timer, the display -- goes through MadPlayerHost, one
- * function per original call, named after it.  The decoder (mad_decoder.c) is
- * called directly.
+ * function per original call, named after it (and `wait`, the port's own).  The
+ * decoder (mad_decoder.c) is called directly.
  *
  * Time is milliseconds (sub_4f2790 is GetTickCount).
  *
@@ -66,6 +66,7 @@ typedef struct MadPlayerHost
     /* time, input, display */
     uint32_t (*ticks)(void *user);                                   /* sub_4f2790 GetTickCount             */
     void (*pump)(void *user);                                        /* sub_4e7630(0)                       */
+    void (*wait)(void *user);                                        /* the port's: a moment slept, nothing due yet */
     int32_t (*display_mode)(void *user);                             /* sub_4df340: 2 = software (always, here) */
     int32_t (*key_pressed)(void *user);                              /* sub_451960(1)                       */
     void (*display_open)(void *user, int32_t x, int32_t y, int32_t w, int32_t h,
@@ -80,7 +81,7 @@ typedef struct MadPlayerHost
 typedef struct MadQueueEntry
 {
     int32_t time;     /* when to show it, ms since the clock started */
-    uint8_t *frame;   /* a w*h*2 buffer */
+    uint8_t *frame;   /* a w*h*2 picture, in a block with a margin on both sides (mad_queue_open) */
 } MadQueueEntry;
 
 /* The player's globals, 0x79f290..0x79f364 in the game, in this order. */

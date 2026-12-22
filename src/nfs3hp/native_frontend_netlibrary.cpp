@@ -23,6 +23,7 @@
 #include "os_window.h"
 #include "native_frontend_appwindow.h"
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -502,7 +503,8 @@ void frontend::netlibrary::sessionMessage(App* app, u32 session, u32 from, u32 t
     {
         if (g.dword(net + 0x14) == 0)
             break;
-        // Answered with the player asked for, or the host himself for -1.
+        // Answered with the player asked for, or the host himself for -1; a number past the game's places
+        // (counted as addNewPlayer counts them) is nobody's.
         replyType = kMsgPly;
         std::memcpy(&reply[1], arena(message + 4), 5 * sizeof(u32));
         u32 size = 0x78;
@@ -513,7 +515,8 @@ void frontend::netlibrary::sessionMessage(App* app, u32 session, u32 from, u32 t
         {
             std::memcpy(&reply[7], arena(net + 0x30), 0x17 * sizeof(u32));
         }
-        else if ((g.dword(g.dword(net + 0x14) + kPlayerMask) & (u32(1) << (which & 31))) == 0)
+        else if (which >= g.dword(g.dword(net + 0x14) + 0x84) - 1
+                 || (g.dword(g.dword(net + 0x14) + kPlayerMask) & (u32(1) << (which & 31))) == 0)
         {
             size -= 0x5c;
             replyType = kMsgBad;
@@ -1197,12 +1200,14 @@ constexpr u32 kConnFunctions = 4, kConnBuffer = 0x10, kConnReady = 0x14, kConnCl
 constexpr u32 kConnAddress = 0x34, kConnSocket = 0x48, kConnNet = 0x4c;
 
 /* The errors with which a connection gives up for good, of those a socket that has not yet
- * connected may say; any other leaves it to try on. */
+ * connected may say; any other leaves it to try on.  accessDenied is the port's: what the
+ * system refuses now it refuses the next time too.  (The local network Android 17 keeps from an app does
+ * not end here: a TCP connection there only times out.) */
 bool connectFailed(Error error)
 {
     switch (error)
     {
-    case Error::fault: case Error::invalid:
+    case Error::fault: case Error::invalid: case Error::accessDenied:
     case Error::familyNotSupported: case Error::addressInUse: case Error::addressNotAvailable:
     case Error::networkDown: case Error::networkUnreachable:
     case Error::isConnected: case Error::connectionRefused: case Error::hostDown: case Error::hostUnreachable:
@@ -1304,10 +1309,12 @@ u32 frontend::netlibrary::tcpListenSocket(App* app, u32 port)
     return os::net::kNoSocket;
 }
 
-/* 0x4f6510: a socket made non-blocking, reusable and without Nagle's delay. */
+/* 0x4f6510: a socket made non-blocking, reusable and without Nagle's delay; and, the port's own, one that
+ * fails soon after its other end has gone without a word, where the race would stand still for minutes. */
 u32 frontend::netlibrary::tcpSetSocketOptions(App* app, u32 socket)
 {
     os::net::setWaits(app, socket, false);
+    os::net::setLiveness(app, socket);
     // The code asks for the address to be reused too: the port's TCP sockets always are, and a
     // port in use is never shared.
     return os::net::setNoDelay(app, socket, true) == Error::none ? 0 : 0xffffffff;
@@ -1504,7 +1511,13 @@ void frontend::netlibrary::tcpServerThread(App* app)
                 g.setDword(listener + kAccepted, accepted ? accepted->socket : os::net::kNoSocket);
                 if (!accepted)
                 {
-                    g.setByte(listener + kStop, 1);
+                    // A listener that is gone ends the thread, and with it the open connections.  Any other
+                    // failure is of the one connecting, or of room for one more: tried again.
+                    const Error why = os::net::lastError();
+                    if (why == Error::notSocket || why == Error::invalid)
+                        g.setByte(listener + kStop, 1);
+                    else
+                        ea::sleepFor(app, 10);
                 }
                 else
                 {
@@ -1571,7 +1584,8 @@ u32 frontend::netlibrary::tcpOpenConnection(App* app, u32 connection, u32 room)
     const u32 maximum = g.word(kMaxPacket);
     g.setWord(buffer + 6, 0);
     g.setDword(buffer + 8, 0);
-    g.setWord(buffer + 4, std::uint16_t(maximum != 0 ? maximum - 2 : 0x400));
+    // The most a packet may be, sent or received, is what the buffer has room for.
+    g.setWord(buffer + 4, std::uint16_t(maximum != 0 ? std::min(maximum - 2, room) : room));
     const u32 listener = g.dword(g.dword(connection + kConnNet) + 0xc);
     g.setDword(connection + kConnUp, 0);
     const std::uint16_t family = g.word(connection + kConnAddress);
@@ -1699,6 +1713,8 @@ u32 frontend::netlibrary::tcpOpenConnection(App* app, u32 connection, u32 room)
             os::net::close(app, socket);
             if (g.dword(listener + kConnecting) == 0)
                 break;
+            // port: an attempt may fail at once, and the next one begins at once; the original went straight round.
+            ea::sleepFor(app, 1);
         }
     }
 
@@ -1801,8 +1817,8 @@ u32 frontend::netlibrary::tcpSameAddressParts(App* app, u32 first, u32 second)
 }
 
 /* 0x4f7280: a game hosted over a network: `player` the player's address, `address` what it is opened
- * with, `gameName` the game's name and `playerName` the player's. */
-u32 frontend::netlibrary::tcpHostGame(App* app, u32 net, u32 player, u32 address, u32 gameName, u32 playerName)
+ * with, `port` the port it listens on, `gameName` the game's name and `playerName` the player's. */
+u32 frontend::netlibrary::tcpHostGame(App* app, u32 net, u32 player, u32 address, u32 port, u32 gameName, u32 playerName)
 {
     Arena g(app);
     constexpr u32 kOpenResult = 0x566f44, kAddressBytes = 0x10;
@@ -1814,8 +1830,8 @@ u32 frontend::netlibrary::tcpHostGame(App* app, u32 net, u32 player, u32 address
     g.setDword(kOpenResult, opened);
     if (opened == 0)
         return 0;
-    // Its port and its third word are 0: the game's code hands it nothing there.
-    const u32 game = ealibrary::tcpOpen(app, 0u, net, 0u);
+    // The port is the one handed (ecx): on port 0 the system picks one, which nobody joining knows.  The third word is 0.
+    const u32 game = ealibrary::tcpOpen(app, port, net, 0u);
     g.setDword(net + 0xc, game);
     if (game == 0)
         return 0;

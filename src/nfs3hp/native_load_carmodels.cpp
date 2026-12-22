@@ -4,6 +4,7 @@
 #include "native_frontend_eadisplay.h"
 #include "native_frontend_raceloading.h"
 #include "native_frontend_text.h"
+#include "native_game.h"
 #include "native_graphics.h"
 #include "native_arena.h"
 #include "native_load_cardb.h"
@@ -15,6 +16,7 @@
 #include "port_thrash.h"
 #include "crt.h"
 #include "os_system.h"
+#include <SDL3/SDL.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -228,7 +230,7 @@ constexpr u32 kReceiverDone = 0, kReceiverSize = 4, kReceiverBuffer = 8, kReceiv
 
 /* 0x49b540's core: the receiver's record made ready for `bytes` bytes: into `buffer`, or with
  * none into the data path's Carp.txt, opened to write (0x4edfe8).  0, or -1 when it would not
- * open. */
+ * open: the record is done then, as there is nowhere to put what comes. */
 u32 beginReceive(App* app, u32 record, u32 bytes, u32 buffer)
 {
     put(app, record + kReceiverIn, 0);
@@ -245,7 +247,13 @@ u32 beginReceive(App* app, u32 record, u32 bytes, u32 buffer)
     appendText(app, kCarpFile, kCarpName);
     const u32 file = crt::fopen(app, kCarpFile, kWriteMode);
     put(app, record + kReceiverFile, file);
-    return file == 0 ? 0xffffffff : 0;
+    if (file == 0)
+    {
+        put(app, record + kReceiverBuffer, 0);
+        put(app, record + kReceiverDone, 1);
+        return 0xffffffff;
+    }
+    return 0;
 }
 
 // receiveCarpChunk's frame: four registers pushed, then 0x260 bytes -- the car's folder at -0x134
@@ -258,7 +266,9 @@ constexpr u32 kBackslash = 0x5c;
  * buffer.  All in, the file closed and the receiver made ready for the next 0x12c bytes, into
  * the transfer's name; or, from the buffer, the record done and the car put together in its
  * folder (the data path's, made): its carp.txt copied in, car.viv made of it and the others, the
- * cars' data and the transfer's state brought up to date.  0. */
+ * cars' data and the transfer's state brought up to date.  0.  The port's own: more bytes than
+ * the size awaited are refused (the file closed, the record done, -1), and a car that loadCars
+ * did not take is an Error. */
 u32 receiveChunk(App* app, u32 record, u32 data, u32 count)
 {
     if (at(app, record + kReceiverDone) != 0)
@@ -266,6 +276,17 @@ u32 receiveChunk(App* app, u32 record, u32 data, u32 count)
     const arena::Locals frame(app, kChunkFrame, kChunkPushed);
     const u32 folder = frame - kChunkFolder, carp = frame - kChunkCarp;
     const u32 file = at(app, record + kReceiverFile);
+    const u32 left = at(app, record + kReceiverSize) - at(app, record + kReceiverIn);
+    if (count > left || (file == 0 && at(app, record + kReceiverBuffer) == 0))
+    {
+        // The game's own sender ends at the size it gave: what goes past it has no place here.
+        SDL_Log("[NET] a car's file refused: %u bytes more, %u awaited", unsigned(count), unsigned(left));
+        if (file != 0)
+            crt::fclose(app, file);
+        put(app, record + kReceiverFile, 0);
+        put(app, record + kReceiverDone, 1);
+        return 0xffffffff;
+    }
     if (file != 0)
     {
         const u32 written = crt::fwrite(app, data, count, 1u, file);
@@ -296,6 +317,7 @@ u32 receiveChunk(App* app, u32 record, u32 data, u32 count)
     endPath(app, folder);
     const u32 last = crt::strrchr(app, folder, kBackslash);
     freePlayerFolder(app, last + 1);
+    const std::string made = arena::text(app, last + 1);
     crt::mkdir(app, folder);
     endPath(app, folder);
     appendText(app, folder, kCarpName);
@@ -307,6 +329,14 @@ u32 receiveChunk(App* app, u32 record, u32 data, u32 count)
     copyFile(app, carp, viv);
     appendCarp(app, carp);
     loadCars(app);
+    if (!lastCarIn(app, made.c_str()))
+    {
+        // No place left for it, or its files were not written.  The last car loaded is another then, the
+        // player's own: with the flag of a received car its folder would be removed as the game quits.
+        const arena::LocalText text(app, "Another player's car could not be added: too many cars, or no free space.");
+        ea::error(app, text.address(), arena::Words({}));
+        return 0xffffffff;
+    }
     setLastId(app, kTransferTitle);
     nameLastCar(app, kTransferName);
     setLastFlags(app, at(app, kTransferWord));
@@ -697,6 +727,8 @@ void coloursRead(App* app, const char* name, u32 colors, u32 wanted, u32* count,
     *count = 0;
     const std::string vivName = std::string(name) + ".viv";
     const u32 viv = ea::host::vivOpened(app, vivName.c_str(), &file);
+    if (viv == 0)
+        return;
     ea::host::vivFile(app, viv, arena::text(app, kFceName), &place, &found);
     if (found == 0)
     {
@@ -845,16 +877,16 @@ u32 textureBytes(u32 most)
  * most each way, in the colour `color` -- and the model's second colours' first, if it has them:
  * each picture fitted into a block of the game's memory (fitInto), allocated as a texture
  * (0x49c600, its handle to the model's +0x1e04 on) and given the pixels (0x49c620); a picture of
- * no size has no texture (0).  Only for a model of more than one picture -- the block freed only
- * then. */
+ * no size has no texture (0).  Only for a model of more than one picture -- the block, which the
+ * code allocated and lost for the others, allocated only then (a port). */
 void loadArt(App* app, u32 model, u32 picture, u32 most, const u32* color)
 {
-    const u32 block = ea::reserved(app, kNoName, textureBytes(most), kBlockAlign);
-    const u32 seconds = at(app, model + kModelSeconds);
-    const u32 second = seconds != 0 ? model + kModelSecond : 0;
     const u32 count = at(app, model + kModelPictures);
     if (s32(count) <= 1)
         return;
+    const u32 block = ea::reserved(app, kNoName, textureBytes(most), kBlockAlign);
+    const u32 seconds = at(app, model + kModelSeconds);
+    const u32 second = seconds != 0 ? model + kModelSecond : 0;
     for (u32 index = 0; s32(index) < s32(count); ++index)
     {
         const u32 handle = model + index * 4 + kModelTexture;

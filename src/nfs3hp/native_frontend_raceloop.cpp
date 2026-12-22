@@ -19,6 +19,7 @@
 #include "native_frontend_raceloading.h"
 #include "native_frontend_gamesession.h"
 #include "native_frontend_menuawards.h"
+#include "native_frontend_menulists.h"
 #include "native_frontend_menupointer.h"
 #include "native_frontend_menustart.h"
 #include "native_frontend_moviedisplay.h"
@@ -32,6 +33,7 @@
 #include "native_graphics.h"
 #include "port_snd.h"
 #include "port_thrash.h"
+#include "port_text.h"
 #include <nfs3hp.h>
 #include <game_float.h>
 #include <cstdint>
@@ -78,6 +80,7 @@ float widescreenVerticalExact(nfs::App* app, nfs::u32 half, nfs::u32 vertical);
 nfs::u32 widescreenVertical(nfs::App* app, nfs::u32 half, nfs::u32 vertical);
 nfs::u32 letterboxHeight(nfs::u32 width, nfs::u32 height, nfs::u32 half);
 bool raceIsRunning();
+bool wideCorrections(nfs::App* app);
 void wideFogProjection(nfs::App* app);  // below: the port's wide fog change
 
 namespace
@@ -307,6 +310,7 @@ nfs::u32 frontend::raceloop::pauseDraw(App* app, u32 menu)
         {
             arena.setDword(kPaused, 1);
             frontend::menustart::pauseMenuAgain(app);
+            port::text::host::clicksForgotten(app);  // port: a replay's last tap would press an item of the menu
         }
         graphics::windowSynced(app);
         collide::picturesStated(arena.app());
@@ -650,8 +654,10 @@ namespace
  * is bound to (the race's slot 4 stays empty) and the car never reads.  The port changes
  * that flag in the middle of a race as the touch buttons or a pad's stick steer
  * (nfs3hp_main.cpp's steeringTick), while the game kept it from the start; a replay
- * played back with the flag the race ended on drove the rest of the race differently.  A
- * record made before keeps 0 there: played back analog, as a fresh start played it. */
+ * played back with the flag the race ended on drove the rest of the race differently.  Only
+ * a record marked as keeping the bit (load::replayKeepsSteering) has it read: any other --
+ * the PC game's, 0 there, or one of the port's 0.83 to 0.89, 1 at every tick -- is played
+ * with the flag its race ended on, as the game plays it. */
 constexpr u32 kCarSteeringRecord = 0x220, kRecordDigital = 0x24;
 constexpr u8 kDigitalBit = 0x01;
 
@@ -680,7 +686,7 @@ void frontend::raceloop::replayCarTask(App* app, u32 car)
     const u32 mode = arena.dword(kReplayMode);
     if (mode == 0 || mode == 1)
     {
-        const u8 digital = flag != 0 && arena.dword(flag) != 0 ? kDigitalBit : 0;
+        const u8 digital = flag != 0 && settingsAt<u32>(app, flag) != 0 ? kDigitalBit : 0;
         recordControls(app, arena.dword(car + kCarPlayer), digital);
         recordEvents(app);
         return;
@@ -690,8 +696,8 @@ void frontend::raceloop::replayCarTask(App* app, u32 car)
     if (arena.dword(kReplayMode) == 2)
     {
         const u8 buttons = arena.byte(kControls + 3);
-        if (flag != 0)
-            arena.setDword(flag, (buttons & kDigitalBit) != 0 ? 1 : 0);
+        if (flag != 0 && load::replayKeepsSteering())
+            settingsAt<u32>(app, flag) = (buttons & kDigitalBit) != 0 ? 1 : 0;
         arena.setByte(kControls + 3, u8(buttons & ~kDigitalBit));
     }
 }
@@ -890,15 +896,17 @@ nfs::u32 frontend::raceloop::viewsLayout(App* app, u32 form)
     return frontend::pause::fillViewQuads(app);
 }
 
-/* Port (the wide fog change): at View Distance Full a race's fog by the distance from the eye.  The
+/* Port (the wide fog change): a race's fog by the distance from the eye, at View Distance Full and,
+ * on a view wider than 4:3, at any View Distance (nfs3hp_main.cpp's wideCorrections).  The
  * track ends where a block's centre passes the view's reach, the same distance all round, while the
  * fog goes by depth alone: straight ahead the end lies deep in the fog, but towards the sides of a
  * wide view, where depth is the distance times the cosine of the angle (0.53 at a 20:9 view's edge),
  * the blocks ended in plain sight.  The renderer is handed the projection as it stands ([0x56009c..
- * 0x5600a8]), so the fog it looks up is the distance's; outside a race, or below Full, the game's. */
+ * 0x5600a8]), so the fog it looks up is the distance's; outside a race, or below Full on a view no
+ * wider than 4:3, the game's. */
 void wideFogProjection(nfs::App* app)
 {
-    if (raceIsRunning() && gameSettings(app).viewDistance == 0)
+    if (raceIsRunning() && wideCorrections(app))
         port::driver::fogProjection(app->getMemory<float>(u32(0x5600a4)), app->getMemory<float>(u32(0x5600a8)),
                                     app->getMemory<float>(u32(0x56009c)), app->getMemory<float>(u32(0x5600a0)));
     else
@@ -1052,6 +1060,7 @@ nfs::u32 frontend::raceloop::teardown(App* app)
     frontend::racetick::blockFree(app, arena.dword(kEndListB));
     frontend::racetick::blockFree(app, arena.dword(kEndList));
     replayModeOff(app);
+    menulists::waitingBindingPutBack(app);  // port: the race can end with the pause's controls' screen open
     saveConfig(app);
     collide::screenStates(app);
     return 1;

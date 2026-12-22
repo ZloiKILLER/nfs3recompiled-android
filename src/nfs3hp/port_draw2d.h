@@ -101,12 +101,31 @@ int32_t turnedText(App* app, u32 text, int32_t x, int32_t y, uint32_t scale, int
  * once it is through and on a card with alpha; `start` starts it again. */
 int32_t titleText(App* app, u32 text, int32_t x, int32_t y, u32 start);
 
+/* port: what a pause screen's art keeps its own shape by.  The 640 by 480 of those screens go over the whole of the
+ * race's picture, stretched across and down apart, while their text keeps the shape of a 4:3 screen: `across` is
+ * what a width is taken by on a picture wider than 4:3, `down` what a height is on a narrower one.  1 on a 4:3
+ * picture and on the screens with no race behind them. */
+struct ArtScale
+{
+    float across = 1.0f, down = 1.0f;
+};
+ArtScale pauseArtScale(App* app);
+
+/* port: how a quad keeps it, in the 640 by 480 measure: its corners left of `left` and those right of `right` go
+ * nearer to them, by `across`, and all of them nearer to the row `middle`, by `down`. */
+struct ArtShape
+{
+    float left = 0.0f, right = 0.0f, middle = 0.0f;
+    ArtScale scale;
+};
+
 /* A quad of the menus' art in 640 by 480 measure, scaled to the screen. */
 struct ArtQuad
 {
     int32_t x[4], y[4];
     uint32_t u[4], v[4];  // floats' bits
     uint32_t texture, colour;
+    ArtShape shape = {};
 };
 int32_t texturedQuad(App* app, const ArtQuad& quad);
 /* A quad in 640 by 480 measure, a colour at each corner. */
@@ -114,6 +133,7 @@ struct ShadedQuad
 {
     int32_t x[4], y[4];
     uint32_t colour[4];
+    ArtShape shape = {};
 };
 int32_t shadedQuad(App* app, const ShadedQuad& quad);
 /* The menus' pointer, its picture moved on with the clock. */

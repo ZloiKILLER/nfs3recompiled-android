@@ -12,6 +12,11 @@ namespace load
 
 // The game's 0x4385a0: the first "P%03d" folder not there in the carmodel folder, its name to `name`.
 void freePlayerFolder(nfs::App* app, nfs::u32 name);
+// Whether `name` is one of the names freePlayerFolder gives, P000 to P049.
+bool receivedFolderName(const char* name);
+// Whether the folder `name` of the carmodel folder holds a car that came over the network: one of those names, and
+// the carp.txt left loose in it.
+bool isReceivedFolder(nfs::App* app, const char* name);
 // The game's 0x438ad0: the id of the number `number` into the 16 bytes at `id`.
 void makeId(nfs::App* app, char* id, nfs::u32 number);
 // The game's 0x439250: the address of the car's name.
@@ -34,12 +39,14 @@ nfs::u32 placeById(nfs::App* app, const char* id);
 nfs::u32 recordAt(nfs::App* app, nfs::u32 place);
 // The game's 0x439d90: the cars' list loaded, sorted and checked; 0, or -1 where memory fails.
 nfs::u32 loadCars(nfs::App* app);
+// Whether the last car the last loadCars read is the one in the folder `folder`.
+bool lastCarIn(nfs::App* app, const char* folder);
 // The game's 0x43baa0: the carp.txt beside the .viv at `vivPath` appended to it; fclose's answer.
 nfs::u32 appendCarp(nfs::App* app, nfs::u32 vivPath);
 // The game's 0x43bc00: the 16 bytes at `id` made the last car loaded's id; the count copied, or 0.
 nfs::u32 setLastId(nfs::App* app, nfs::u32 id);
-// The game's 0x43bc40: the last car loaded's name printed with `format`: sprintf's answer, or 0.
-nfs::u32 nameLastCar(nfs::App* app, nfs::u32 format);
+// The game's 0x43bc40: the string at `name` made the last car loaded's name; 0.
+nfs::u32 nameLastCar(nfs::App* app, nfs::u32 name);
 // The game's 0x43bc70: `flags` made the last car loaded's flags; the car.
 nfs::u32 setLastFlags(nfs::App* app, nfs::u32 flags);
 // The game's 0x43bc90: the last car loaded given flag 8 (after the others); the car.

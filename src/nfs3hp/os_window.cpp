@@ -265,6 +265,14 @@ Event waitImpl()
 
 }  // namespace
 
+int sdlKeyOf(nfs::u32 scan)
+{
+    for (int key = 0; scan != 0 && key < 100; ++key)
+        if (kScanCodes[key] == scan)
+            return key;
+    return 0;
+}
+
 Area clientArea(Handle window)
 {
     NFS2_USE(window);

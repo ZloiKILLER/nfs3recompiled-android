@@ -31,6 +31,7 @@
 #include "native_frontend_racetick.h"
 #include "native_frontend_appwindow.h"
 #include "native_raceload.h"
+#include "port_snd_sources.h"
 #include "port_snd_stream_calls.h"
 #include "port_sound_calls.h"
 #include "port_sound_effects.h"
@@ -39,6 +40,7 @@
 #include <SDL3/SDL.h>
 #include <nfs3hp.h>
 #include <lib/app.h>
+#include <lib/timer.h>
 #include <optional>
 
 /* The race's main loop and what hangs off it, decompiled:
@@ -363,7 +365,7 @@ void replayFrame(Arena& arena)
     {
         arena.setDword(kCamerasOnly, 1);
         frontend::simopponents::camerasStep(arena.app());
-        port::frames::ticked(arena.app());
+        port::frames::ticked(arena.app(), 0);
     }
 }
 
@@ -394,6 +396,7 @@ void runFrames(nfs::App* app, Arena& arena)
         {
             // Into the replay: its frames count from nothing, and this pass draws none.
             port::slotsStoppedOf(arena.app());
+            port::sources::sirensReset(arena.app());  // port: their sounds are gone; they begin anew at once
             frontend::gamesession::raceRestart(app);
             port::frames::forget();
             arena.setDword(kFramesQueued, 0);
@@ -556,14 +559,16 @@ void frontend::racemain::runRaceLoop(App* app)
     /* port: a pass that ran no half frame and drew nothing sleeps a millisecond before the next,
      * where the PC's loop went straight round.  Going round asked the clock some 9000 times a
      * second between ticks and kept the phone's biggest core from its rest; a millisecond is a
-     * sixteenth of a tick, less than a slow PC's pass took. */
+     * sixteenth of a tick, less than a slow PC's pass took.  With the app in the background the clock
+     * stands still, and there is nothing to look for more often than every 50 ms. */
     bool idle = false;
     for (;;)
     {
         app->unlockContext();
-        SDL_Delay(idle ? 1 : 0);
+        SDL_Delay(nfs::timeSuspended() ? 50 : idle ? 1 : 0);
         app->lockContext();
         safepoint(app);
+        port::frames::passBegins();
         nfs::Tape::s_race.rewind();  // port: nothing worked out in the last pass is still held
         if (arena.dword(kLeaving) != 0)
             break;

@@ -827,6 +827,8 @@ nfs::u32 frontend::menustart::frontEndStart(App* app)
     }
 
     arena.setDword(kFirstTime, 0);
+    // port: a load stopped with Escape left it set until the next race, and no settings were saved meanwhile
+    arena.setDword(kLoadingOff, 0);
     gameSettings(arena).raceSeed = frontend::appwindow::tickCount(app);
     // port: a size saved before Screen Size had shapes taken as the nearest shape (screen_shapes.h)
     const u32 found = savedScreenModeAtStart(graphics::screenModeFor(app, gameSettings(arena).screenWidth),

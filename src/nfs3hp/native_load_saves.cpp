@@ -21,8 +21,11 @@
 #include "crt.h"
 #include "port_snd_stream_calls.h"
 #include "port_text.h"
+#include "os_files.h"
 #include "os_system.h"
 
+#include <game_extended.h>
+#include <SDL3/SDL.h>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -39,7 +42,8 @@
  * 0x20f0 (the race's settings) copied to its head at 0x7a3e50, its version
  * (2) at 0x7a56b0, whether the frames' log follows (0x7a5f40, the race's
  * [0x55d000] being 1) and the seed at 0x7a5f44, checksummed (0x478010,
- * 0x4781b0) and written whole, the log appended through stdio (0x477ac0).
+ * 0x4781b0) and written whole, the log appended through stdio (0x477ac0),
+ * and after it the port's mark of a race at 64 bits (kAt64BitsMark).
  * Loading reads it back the same way (0x477b00 the log) and checks it
  * (0x478090, 0x478100).  A replay kept is a copy of it under a name of the
  * player's in the replays' folder ([0x7a2f34], "<name>.rp3"; a ghost,
@@ -60,7 +64,8 @@
  * another version ([0x6fbc10] against [0x7a3a58]) -- and saved as the menus
  * leave it, unless the game runs from a demo's command line ([0x55eb2e] 0x20)
  * or a replay is shown.  The language, [0x6fbb4c], is read from its name
- * at 0x7a2634.
+ * at 0x7a2634.  The port saves it in the menus too, soon after a change: an app
+ * swiped away never leaves them.
  *
  * EA's library under them: cmn\locatbig.c's BIG archives, of two kinds --
  * 0xc0fb (a 16-bit header's length at 2, each entry a 24-bit offset and size
@@ -76,6 +81,10 @@
  * file's own (std::string, C++ words), handed to the callees' host versions. */
 namespace nfs3hp
 {
+
+// nfs3hp_main.cpp: the game's controls to be brought after how the players drive.
+void controlsChanged();
+
 namespace load
 {
 
@@ -102,8 +111,7 @@ constexpr u32 kRecordsBlockName = 0x539588, kLanguageNames = 0x53afd8, kConfigBl
 constexpr u32 kConfigFormat = 0x53b00c, kRaceReplayName = 0x540168, kReadWrite = 0x540174;
 constexpr u32 kLocatbigC = 0x54b5a4, kTypeOfBigFileName = 0x54b5b4, kNoBigFile = 0x54b5c4;
 constexpr u32 kNotBigFile = 0x54b5f4, kLocateBigEntryName = 0x54b620, kEntryNotFound = 0x54b630;
-constexpr u32 kIndexNotFound = 0x54b658, kSavefileC = 0x54c240, kSavefileadrName = 0x54c250;
-constexpr u32 kOpenFailed = 0x54c25c, kWriteFailed = 0x54c288;
+constexpr u32 kIndexNotFound = 0x54b658;
 // The replays' screen's four lines; the replays' and the saves' folders.
 constexpr u32 kReplayTrackLine = 0x558d0c, kReplayLapsLine = 0x558d84, kReplayKindLine = 0x558dfc;
 constexpr u32 kReplayCarLine = 0x558e74, kReplayFolder = 0x7a2f34, kSaveFolder = 0x7a3034;
@@ -367,7 +375,7 @@ u32 showReplayInfo(App* app, const char* given)
 
 /* A file kept in the replays' folder: `from` (fileExists, loadFile) written
  * as "<the replays' folder><name>.<extension>" (sprintf'd; savefileadr) and
- * freed.  1 if it was there, else what fileExists or loadFile gave. */
+ * freed.  1 if it was there and is written, else 0. */
 u32 keepAs(App* app, u32 name, u32 extension, u32 from)
 {
     const std::string path = printed(app, kKeptFormat, {kReplayFolder, name, extension});
@@ -378,18 +386,17 @@ u32 keepAs(App* app, u32 name, u32 extension, u32 from)
     if (block == 0)
         return block;
     const u32 size = blockSize(app, block);
-    saveFile(app, path.c_str(), block, size);
+    const u32 written = saveFile(app, path.c_str(), block, size);
     freeBlock(app, block);
-    return 1;
+    return written != 0 ? 1 : 0;
 }
 
 u32 saveSettings(App* app);
 
 /* A replay picked from the list made the race's replay and loaded: an empty
  * name is the last race's (replay.rp3 itself); another file's loaded whole
- * (loadFileQuietly), replay.rp3 deleted and written anew from it
- * (savefileadr).  Then config.dat saved (saveSettings) and the replay loaded
- * (0x4bcb00).  1 if it was. */
+ * (loadFileQuietly), replay.rp3 written anew from it (savefileadr).  Then
+ * config.dat saved (saveSettings) and the replay loaded (0x4bcb00).  1 if it was. */
 u32 loadKept(App* app, const char* name)
 {
     if (name[0] != 0)
@@ -397,7 +404,6 @@ u32 loadKept(App* app, const char* name)
         const u32 replay = loadQuietly(app, name, kLoadFlags);
         if (replay == 0)
             return 0;
-        crt::unlink(app, kReplayName);
         const u32 size = blockSize(app, replay);
         const u32 written = saveFile(app, kReplayName, replay, size);
         freeBlock(app, replay);
@@ -542,8 +548,9 @@ namespace
 constexpr u32 kRecordsFirstAt = 0x16e0, kRecordsSecondAt = 4, kWritable = 0x180;
 
 /* records.dat ("<[0x7a2fb4]>records.dat", sprintf'd) loaded, if it is not
- * already ([0x559408]): kept if its first word is the version (0x10), else
- * freed; none there, a table made empty (0x4197c bytes, the version first).
+ * already ([0x559408]): kept if it is whole -- an empty or a short file would
+ * be read past its end -- and its first word is the version (0x10), else
+ * freed; none kept, a table made empty (0x4197c bytes, the version first).
  * Its two parts' addresses to 0x55940c and 0x559410. */
 void loadRecordsTable(App* app)
 {
@@ -555,12 +562,15 @@ void loadRecordsTable(App* app)
     {
         // Loaded with flags 0.
         const u32 table = loadFile(app, path.c_str(), 0);
-        const u32 version = at(app, table);
-        put(app, kRecords, table);
-        if (version != kRecordsVersion)
+        const u32 bytes = table != 0 ? blockSize(app, table) : 0;
+        if (bytes >= kRecordsBytes && at(app, table) == kRecordsVersion)
+            put(app, kRecords, table);
+        else
         {
-            freeBlock(app, table);
-            put(app, kRecords, 0);
+            SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "%s, %u bytes, is no records' table: an empty one made",
+                        path.c_str(), unsigned(bytes));
+            if (table != 0)
+                freeBlock(app, table);
         }
     }
     if (at(app, kRecords) == 0)
@@ -575,9 +585,19 @@ void loadRecordsTable(App* app)
     put(app, kRecordsSecond, table + kRecordsSecondAt);
 }
 
+/* The records' table, if loaded, freed. */
+void freeRecordsTable(App* app)
+{
+    if (at(app, kRecords) == 0)
+        return;
+    freeBlock(app, at(app, kRecords));
+    put(app, kRecords, 0);
+}
+
 /* The records' table, if loaded, saved as records.dat (sprintf'd; made
  * writable first if it is there; savefileadr) and freed.  The length of the
- * path printed (0 when no table was loaded). */
+ * path printed (0 when no table was loaded, or it was not saved: it stays then,
+ * for the next save to try again). */
 u32 saveRecordsTable(App* app)
 {
     if (at(app, kRecords) == 0)
@@ -586,9 +606,9 @@ u32 saveRecordsTable(App* app)
     const bool there = fileExists(app, path.c_str());
     if (there)
         crt::host::chmod(app, path.c_str(), kWritable);
-    saveFile(app, path.c_str(), at(app, kRecords), kRecordsBytes);
-    freeBlock(app, at(app, kRecords));
-    put(app, kRecords, 0);
+    if (saveFile(app, path.c_str(), at(app, kRecords), kRecordsBytes) == 0)
+        return 0;
+    freeRecordsTable(app);
     return u32(path.size());
 }
 
@@ -806,6 +826,21 @@ namespace
 // config.dat not to be saved, when set; the copy's word cleared before it is.
 constexpr u32 kConfigNotSaved = 0x55e88c, kConfigCleared = 0x1860;
 
+// The settings as config.dat was last read or saved -- or was to be saved, so that configSavedIfChanged does
+// not try the same ones over and over on a full phone; as it last saw them, and since when (SDL's
+// milliseconds); how long they stand still before it saves them, for a slider held changes them all the time.
+GameSettings s_savedSettings, s_seenSettings;
+nfs::u64 s_seenSince = 0;
+constexpr nfs::u64 kSettledMs = 500;
+
+/* The settings to compare: without the race's seed, a new one each time the menus open. */
+GameSettings comparedSettings(App* app)
+{
+    GameSettings settings = gameSettings(app);
+    settings.raceSeed = 0;
+    return settings;
+}
+
 /* config.dat saved: a copy of the settings (allocated), its +0x1860
  * cleared, written as "<[0x7a3034]>config.dat" (sprintf'd; savefileadr) and
  * freed -- unless the game runs from a demo's command line, a replay is
@@ -823,6 +858,7 @@ u32 saveSettings(App* app)
     for (u32 i = 0; i < kConfigBytes; i += 4)
         put(app, copy + i, settingsAt<u32>(app, SETTINGS_ADDRESS(fileSize) + i));
     put(app, copy + kConfigCleared, 0);
+    s_savedSettings = comparedSettings(app);
     const std::string path = printed(app, kConfigFormat, {kSaveFolder});
     saveFile(app, path.c_str(), copy, kConfigBytes);
     freeBlock(app, copy);
@@ -951,6 +987,7 @@ void loadSettings(App* app)
         controls::loadDevices(app);
         put(app, kControllersKnown, 0);
     }
+    s_savedSettings = comparedSettings(app);
 }
 
 }  // namespace
@@ -963,18 +1000,30 @@ namespace
 // replay was read; whether the frames' log is kept (1); the replay's version.
 constexpr u32 kReplayRead = 0x7cda58, kReplaySeedKept = 0x55fe40, kRaceFrames = 0x7d3684;
 constexpr u32 kReplayLogKept = 0x55d000, kReplayVersion = 2;
+bool s_replayNotSaved = false;  // port: the last race's replay could not be saved
+// port: the mark of a replay whose record has the steering's flag of every tick (raceloop::replayCarTask), at the
+// place in its head of a setting that is always 1 and that the game reads nowhere.
+constexpr u32 kReplaySteering = kRaceReplay + u32(offsetof(GameSettings, unknown19ac));
+constexpr u32 kSteeringNotKept = 1, kSteeringKept = 2;
+bool s_replayKeepsSteering = false;  // port: the replay read last has the mark
+// port: what ends the file of a race run at the Modern Patch's 64 bits (gamesession's RacePrecision), whose replay
+// has to run at them too.  The PC game reads as far as the log, and nothing after it.
+constexpr char kAt64BitsMark[8] = "NFSP64";
+bool s_replayAt64Bits = false;  // port: the replay read last has it
 
 /* The race just run saved as replay.rp3 (sprintf'd) -- if there was one
  * ([0x6fd3ac]), the race not a network's with its own players only, and no
  * network game on (0x4cf040): config.dat's settings copied to its head, its
  * version, whether the frames' log follows and the seed set, checksummed
- * (0x478010, 0x4781b0) and written (savefileadr); the log appended (0x477ac0)
- * to the file opened "rb+".  The last call's answer (0 when nothing was
- * saved: the network answer when it excluded the replay, the names' check when no log follows,
- * fclose's otherwise). */
+ * (0x478010, 0x4781b0) and written (savefileadr); the log appended (0x477ac0),
+ * and after it the port's mark of a race at 64 bits, to the file opened "rb+" --
+ * not where the save failed, for an older replay stays there then.  The last
+ * call's answer (0 when nothing was saved: the network answer when it excluded
+ * the replay, the names' check when nothing is appended, fclose's otherwise). */
 u32 saveReplayFile(App* app)
 {
     const GameSettings& settings = gameSettings(app);
+    s_replayNotSaved = false;
     if (settings.lastTickRaced == 0 || (s32(settings.playMode) > 1 && settings.networkGame != 0))
         return 0;
     const u32 network = frontend::menuscreens::postgameReplayExcluded(app);
@@ -988,25 +1037,40 @@ u32 saveReplayFile(App* app)
     put(app, kRaceReplayVersion, kReplayVersion);
     put(app, kRaceReplayLogged, at(app, kReplayLogKept) == 1 ? 1 : 0);
     put(app, kRaceReplaySeed, at(app, kReplaySeedKept));
+    put(app, kReplaySteering, kSteeringKept);  // port
     frontend::pause::checkSaveable(app, kRaceReplay);
     const u32 namesChecked = frontend::raceloading::savedNameEntries(app, kRaceReplay);
-    saveFile(app, path.c_str(), kRaceReplay, kReplayBytes);
-    if (at(app, kReplayLogKept) != 1)
+    if (saveFile(app, path.c_str(), kRaceReplay, kReplayBytes) == 0)
+    {
+        s_replayNotSaved = true;
+        return 0;
+    }
+    const bool logged = at(app, kReplayLogKept) == 1;
+    const bool at64Bits = nfs::ExtendedMode::s_on;  // the race's still: its session is not over yet
+    if (!logged && !at64Bits)
         return namesChecked;
     const u32 file = crt::host::fopen(app, path.c_str(),
                                                                                     arena::text(app, kReadWrite));
     if (file == 0)
         return 0;
-    writeGhostTo(app, file, kReplayBytes);
+    if (logged)
+        writeGhostTo(app, file, kReplayBytes);
+    if (at64Bits)
+    {
+        crt::fseek(app, file, 0, 2);  // the file's end
+        crt::host::fwrite(app, kAt64BitsMark, 1, sizeof kAt64BitsMark, file);
+    }
     return crt::fclose(app, file);
 }
 
 /* replay.rp3 (sprintf'd) read into the race's replay (0x7a3e50) -- its
- * frames' log too (0x477b00) if it says one follows -- and checked (0x478090,
- * 0x478100): 1 if it was there and checks out, else 0 (and [0x7cda58] cleared
- * when it is not there). */
+ * frames' log too (0x477b00) if it says one follows, and the port's mark after
+ * them -- and checked (0x478090, 0x478100): 1 if it was there and checks out,
+ * else 0 (and [0x7cda58] cleared when it is not there). */
 u32 readReplayFile(App* app)
 {
+    s_replayKeepsSteering = false;
+    s_replayAt64Bits = false;
     // The open's handle and the other two words it gives.
     u32 handle = 0, size, where = 0;
     const std::string path = printed(app, kRaceReplayName, {});
@@ -1020,9 +1084,17 @@ u32 readReplayFile(App* app)
     readHandle(app, file, kRaceReplay, kReplayBytes);
     if (at(app, kRaceReplayLogged) != 0)
         readGhostFrom(app, file);
+    char mark[sizeof kAt64BitsMark];
+    s_replayAt64Bits = ea::host::readChecked(app, file, mark, sizeof mark) == sizeof mark
+        && std::memcmp(mark, kAt64BitsMark, sizeof mark) == 0;
     closeHandle(app, file);
     const u32 valid = frontend::raceloading::savedResolvePlayers(app, kRaceReplay);
     const u32 checked = frontend::raceloading::savedResolveEntries(app, kRaceReplay);
+    // port: the mark is kept here and taken out of the head, which becomes the settings: config.dat, and the
+    // replays saved from them, are not to have it.
+    s_replayKeepsSteering = at(app, kReplaySteering) == kSteeringKept;
+    if (s_replayKeepsSteering)
+        put(app, kReplaySteering, kSteeringNotKept);
     return valid != 0 && checked != 0 ? 1 : 0;
 }
 
@@ -1202,41 +1274,37 @@ BigEntry host::locateEntryNamed(App* app, u32 archive, const char* name, u32 ind
 namespace
 {
 
-// The lines of savefileadr's two Errors.
-constexpr u32 kOpenFailedLine = 0x60, kWriteFailedLine = 0x6a;
-
-/* EA's savefileadr (cmn\savefile.c): `count` bytes at `bytes` written to
- * the file named `name`, made anew (openhandlew -- the handle and its two
- * words this function's own -- writehandle, closehandle); how many were
- * written, 0 if it did not open -- either failure an Error while [0x56440c]
- * is set.  The name's text, and where the
- * game's memory holds it: 0 for a host string, which the Errors' words, all
- * that take it by address, have in the arena (LocalText). */
-u32 saveBlock(App* app, const char* name, u32 nameAt, u32 bytes, u32 count)
+/* The player told that a file was not saved (the log names it): once while the game runs, for on a full
+ * phone every save after it fails too. */
+void tellNotSaved(App* app)
 {
-    u32 handle, start, length;
-    const u32 opened =
-        ea::host::openedToWrite(app, name, &handle, &start, &length);
-    if (opened == 0)
-    {
-        if (at(app, kErrorsFatal) == 0)
-            return 0;
-        const arena::LocalText named(app, name, nameAt);
-        error(app, kSavefileC, kSavefileadrName, kOpenFailedLine, {kOpenFailed, named.address()});
-        return 0;
-    }
-    const u32 written =
-        ea::writeChecked(app, handle, bytes, count);
-    closeHandle(app, handle);
-    if (written != 0 || at(app, kErrorsFatal) == 0)
-        return written;
-    const arena::LocalText named(app, name, nameAt);
-    error(app, kSavefileC, kSavefileadrName, kWriteFailedLine, {kWriteFailed, named.address()});
+    static bool s_told = false;
+    if (s_told)
+        return;
+    s_told = true;
+    // The box waits for the player: the other threads, the sound's above all, run meanwhile.
+    app->unlockContext();
+    os::messageBox("The game could not save a file. The phone's storage may be full.\n\n"
+                   "You can play on, but new settings, records and replays may be lost until there is free space.",
+                   "File not saved", os::Box::warning);
+    app->lockContext();
+}
+
+/* EA's savefileadr (cmn\savefile.c): `count` bytes at `bytes` made the file
+ * named `name`; how many, 0 if it was not saved -- the file that was there is
+ * kept then (but see File::replaceWith).  The code emptied that one first and ended the game with an Error
+ * at a failure; the port's goes on, the player told while [0x56440c] is set. */
+u32 saveBlock(App* app, const char* name, u32 bytes, u32 count)
+{
+    if (os::files::save(app, name, arena::memory(app, bytes), count))
+        return count;
+    if (at(app, kErrorsFatal) != 0)
+        tellNotSaved(app);
     return 0;
 }
 
-/* `save`, savefileadr called directly, with its Errors off: [0x56440c] cleared
- * about it.  How many bytes it wrote. */
+/* `save`, savefileadr called directly, the player not told of a failure: [0x56440c]
+ * cleared about it.  How many bytes it wrote. */
 template <typename Save>
 u32 savedQuietly(App* app, Save save)
 {
@@ -1249,7 +1317,7 @@ u32 savedQuietly(App* app, Save save)
 
 }  // namespace
 
-/* savefileadr with its Errors off (savedQuietly). */
+/* savefileadr, a failure not told (savedQuietly). */
 u32 saveBlockQuietly(App* app, u32 name, u32 bytes, u32 count)
 {
     return savedQuietly(app, [&] { return saveFile(app, name, bytes, count); });
@@ -1322,6 +1390,11 @@ u32 recordsTableSaved(App* app)
     return saveRecordsTable(app);
 }
 
+void recordsTableFreed(App* app)
+{
+    freeRecordsTable(app);
+}
+
 u32 keptReplayLoaded(App* app, const char* name)
 {
     return loadKept(app, name);
@@ -1342,9 +1415,35 @@ void configSaved(App* app)
     saveSettings(app);
 }
 
+void configSavedIfChanged(App* app)
+{
+    // Not a replay's settings, nor a block that config.dat would be refused with.
+    if (gameSettings(app).fileSize != kConfigBytes || gameSettings(app).replayMode != 0
+        || at(app, kConfigNotSaved) != 0)
+        return;
+    const GameSettings now = comparedSettings(app);
+    if (std::memcmp(&now, &s_savedSettings, sizeof now) == 0)
+        return;
+    const nfs::u64 time = SDL_GetTicks();
+    if (std::memcmp(&now, &s_seenSettings, sizeof now) != 0)
+    {
+        s_seenSettings = now;
+        s_seenSince = time;
+        return;
+    }
+    if (time - s_seenSince >= kSettledMs)
+        saveSettings(app);
+}
+
 void configLoaded(App* app)
 {
     loadSettings(app);
+    controlsChanged();
+}
+
+bool replayNotSaved()
+{
+    return s_replayNotSaved;
 }
 
 void replaySaved(App* app)
@@ -1355,6 +1454,16 @@ void replaySaved(App* app)
 u32 replayRead(App* app)
 {
     return readReplayFile(app);
+}
+
+bool replayKeepsSteering()
+{
+    return s_replayKeepsSteering;
+}
+
+bool replayAt64Bits()
+{
+    return s_replayAt64Bits;
 }
 
 u32 cameraViewsSet(App* app)
@@ -1369,12 +1478,12 @@ u32 bigFileKindOf(App* app, u32 archive)
 
 u32 blockSaved(App* app, u32 name, u32 bytes, u32 count)
 {
-    return saveBlock(app, arena::text(app, name), name, bytes, count);
+    return saveBlock(app, arena::text(app, name), bytes, count);
 }
 
 u32 host::blockSaved(App* app, const char* name, u32 bytes, u32 count)
 {
-    return saveBlock(app, name, 0, bytes, count);
+    return saveBlock(app, name, bytes, count);
 }
 
 }  // namespace load

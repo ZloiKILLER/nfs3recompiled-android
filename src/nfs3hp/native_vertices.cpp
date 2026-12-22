@@ -9,6 +9,7 @@
 #include "native_thrash.h"
 #include "native_track.h"
 #include "native_vertices.h"
+#include "port_frames.h"
 #include "port_thrash.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -2658,7 +2659,9 @@ u32 sortedBucketsOf(App* app, u32 list, u32 start)
  * its texture names at +0x29 (0x7d575c); the rest into one of the 2000 far
  * buckets (0x7d5f5c) by its mean depth, ((sum * [0x540254] or [0x540264]) -
  * start + [0x7dcfdc]) * [0x54025c], held to 0..1999.  With [0x7a3a60] clear,
- * 0x4c7480 does it instead. */
+ * 0x4c7480 does it instead.
+ * port: a bucket is a quarter of a unit deep, so they end some 490 away and Full reaches 700: at Full those from
+ * 1799 (440 away) on are 2 units deep each, and reach 840. */
 void depthBucketsOf(App* app, u32 list, u32 start)
 {
     const SingleMath M;
@@ -2669,6 +2672,7 @@ void depthBucketsOf(App* app, u32 list, u32 start)
         frontend::rendereffects::depthBucketsAdd(app, list, start);
         return;
     }
+    const bool full = gameSettings(app).viewDistance == 0;
     nfs::u32 polygon = list;
     while (polygon != 0)
     {
@@ -2706,6 +2710,8 @@ void depthBucketsOf(App* app, u32 list, u32 start)
         const double mean = M.mul(sum, app->getMemory<double>(nfs::u32(kind == 0 ? 0x540254 : 0x540264)));
         const double shifted = M.add(M.sub(mean, asFloat(start)), floatAt(0x7dcfdc));
         nfs::s32 index = fp::toInteger<nfs::s32>(nfs::Float(M.mul(shifted, floatAt(0x54025c))));
+        if (full && index > 1799)
+            index = 1799 + ((index - 1799) >> 3);
         if (index < 0)
             index = 0;
         else if (index > 0x7cf)
@@ -3135,7 +3141,9 @@ u32 trimmedParticle(App* app, u32 quad, u32 alpha)
  * +0x78 per player and pass says it was) -- with the kind's flags, the
  * texture at +0x50 and every corner's clip code.  The flag byte is cleared
  * for every particle not drawn this way.  The list's head and tail to `list`
- * (0x4bbe70's empty one for none). */
+ * (0x4bbe70's empty one for none).
+ * port: in a frame drawn between two ticks (port::frames) each particle stands as far behind its newest place as
+ * the cars do, and a streak keeps its length whatever the display's rate. */
 void particlesOf(App* app, u32 view, u32 matrix, u32* list)
 {
     const SingleMath M;
@@ -3153,6 +3161,19 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
         nfs::Float(M.mul(gameSettings(app).alphaIntensity, app->getMemory<double>(nfs::u32(0x540448))))));
     const nfs::u32 player = word(view + 4);
 
+    /* port: how much of a streak's last place is kept.  The game's half is for a frame a tick; `d` ticks after the
+     * last frame, 1 / (1 + d) leaves the streak as long as that. */
+    const bool betweenTicks = port::frames::drawing();
+    double kept = 0.5;
+    if (betweenTicks)
+    {
+        static double s_drawnAt[2][2];  // by player and pass
+        double& drawnAt = s_drawnAt[player & 1][word(view) == 1 ? 1 : 0];
+        const double now = port::frames::stepsDrawn();
+        kept = 1.0 / (1.0 + std::max(0.0, now - drawnAt));
+        drawnAt = now;
+    }
+
     u32 slot = 0;  // Render_GetTm's
     const u32 room = arenaHereTo(app, slot);
     if (room == 0)
@@ -3166,6 +3187,9 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
     // View Distance's factors by setting (nfs3.exe 0x4ca480): 1, 1, 0.85, 0.7; a setting past them reads 0.
     constexpr nfs::u32 kViewFactors[4] = { 0x3f800000, 0x3f800000, 0x3f59999a, 0x3f333333 };
     const float viewFactor = viewLevel < 4 ? asFloat(kViewFactors[viewLevel]) : 0.0f;
+    // port: how long before the newest tick this frame stands, in seconds (0 in a frame of a tick's own): a tick moves
+    // a particle by its velocity (moveParticlesOf), so that far back along it.
+    const float back = port::frames::ticksBehind() * float(app->getMemory<double>(nfs::u32(0x540420)));
     for (nfs::u32 i = 0; i < 0x258; ++i)
     {
         const nfs::u32 particle = 0x7ddfd0 + i * 0x80;
@@ -3177,8 +3201,16 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
             app->getMemory<nfs::u8>(flag) = 0;
             continue;
         }
+        const float* centreAt = &app->getMemory<float>(particle + 0xc);
+        float between[3];
+        if (back != 0.0f)
+        {
+            for (nfs::u32 axis = 0; axis < 3; ++axis)
+                between[axis] = centreAt[axis] - floatAt(particle + 0x18 + axis * 4) * back;
+            centreAt = between;
+        }
         float place[3];
-        toView(&app->getMemory<float>(particle + 0xc), place);
+        toView(centreAt, place);
         const float x = place[0], y = place[1];
         float z = place[2];
         if (0.0 >= z || !(M.mul(floatAt(0x560bc4 + (kind << 7)), viewFactor) >= z))
@@ -3266,18 +3298,31 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
             const float height = float(clamp(sizeY));
             if (byte(flag) != 0)
             {
-                const float px = floatAt(previous);
-                app->getMemory<u32>(corners[0]) = asBits(px);
-                app->getMemory<u32>(corners[1]) = asBits(px);
-                app->getMemory<u32>(corners[0] + 4) = word(previous + 4);
-                app->getMemory<u32>(corners[1] + 4) = word(previous + 4);
+                float tailX = floatAt(previous), tailY = floatAt(previous + 4);
+                if (betweenTicks)
+                {
+                    // The place kept lies one tick's way behind, the tail as far again.
+                    const double keptX = tailX * kept + cx * (1.0 - kept);
+                    const double keptY = tailY * kept + cy * (1.0 - kept);
+                    tailX = float(2.0 * keptX - cx);
+                    tailY = float(2.0 * keptY - cy);
+                    putFloat(previous, keptX);
+                    putFloat(previous + 4, keptY);
+                }
+                else
+                {
+                    const double half = floatAt(0x540458);
+                    putFloat(previous, M.mul(M.add(cx, tailX), half));
+                    putFloat(previous + 4, M.mul(M.add(cy, tailY), half));
+                }
+                app->getMemory<u32>(corners[0]) = asBits(tailX);
+                app->getMemory<u32>(corners[1]) = asBits(tailX);
+                app->getMemory<u32>(corners[0] + 4) = asBits(tailY);
+                app->getMemory<u32>(corners[1] + 4) = asBits(tailY);
                 putFloat(corners[2], M.add(cx, width));
                 putFloat(corners[2] + 4, M.add(cy, height));
                 putFloat(corners[3], M.sub(cx, width));
                 putFloat(corners[3] + 4, M.sub(cy, height));
-                const double half = floatAt(0x540458);
-                putFloat(previous, M.mul(M.add(cx, floatAt(previous)), half));
-                putFloat(previous + 4, M.mul(M.add(cy, floatAt(previous + 4)), half));
             }
             else
             {

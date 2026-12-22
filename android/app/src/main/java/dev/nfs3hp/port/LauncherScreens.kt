@@ -17,6 +17,8 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -49,6 +51,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.text.KeyboardOptions
@@ -64,6 +67,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -73,9 +77,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -95,8 +103,10 @@ import androidx.compose.ui.viewinterop.AndroidView
  *  from the right, going back returns from the left, each fading as it goes. */
 @Composable
 fun LauncherScreens(a: LauncherActivity) {
+    val working by remember { derivedStateOf { a.busy || a.dataSetWorking != null || a.updatePercent >= 0 } }
     AnimatedContent(
         targetState = a.screen,
+        modifier = if (working) Modifier.keepScreenOn() else Modifier,
         transitionSpec = {
             val forward = depth(targetState) >= depth(initialState)
             val shift = { width: Int -> width / 10 }
@@ -105,7 +115,7 @@ fun LauncherScreens(a: LauncherActivity) {
         },
         label = "screen",
     ) { screen -> Screen(a, screen) }
-    a.dialog?.let { DialogFor(a, it) }
+    a.dialog?.let { DialogFor(it) { a.dialog = null } }
     a.renaming?.let { RenameDialog(a, it) }
 }
 
@@ -145,31 +155,53 @@ private fun Screen(a: LauncherActivity, screen: LauncherActivity.Screen) {
     }
 }
 
+/** A question of the activity's; `dismiss` takes it off the screen. */
 @Composable
-private fun DialogFor(a: LauncherActivity, d: LauncherActivity.Dialog) {
+fun DialogFor(d: LauncherActivity.Dialog, dismiss: () -> Unit) {
     val close: () -> Unit = {
-        a.dialog = null
+        dismiss()
         d.onClose?.invoke()
     }
     AlertDialog(
         onDismissRequest = close,
         confirmButton = {
             TextButton(onClick = {
-                a.dialog = null
+                dismiss()
                 d.onConfirm?.invoke()
                 d.onClose?.invoke()
-            }) { Text(d.confirm, color = GameColors.Gold, fontWeight = FontWeight.Bold) }
+            }, modifier = Modifier.focusRim(0.dp, corner = ROUND)) {
+                Text(d.confirm, color = GameColors.Gold, fontWeight = FontWeight.Bold)
+            }
         },
         dismissButton = if (d.onConfirm == null) null else {
-            { TextButton(onClick = close) { Text(stringResource(android.R.string.cancel), color = GameColors.MenuBlue) } }
+            {
+                TextButton(onClick = close, modifier = Modifier.focusRim(0.dp, corner = ROUND)) {
+                    Text(stringResource(android.R.string.cancel), color = GameColors.MenuBlue)
+                }
+            }
         },
         title = { Text(d.title, color = GameColors.Gold, fontWeight = FontWeight.Black) },
         text = {
             val messageScroll = rememberScrollState()
-            Text(d.message, color = GameColors.Silver, modifier = Modifier.scrollBar(messageScroll).verticalScroll(messageScroll))
+            Column(Modifier.scrollBar(messageScroll).verticalScroll(messageScroll)) {
+                // Line by line, for the keys that scroll a long message; a short one is no stop before its buttons.
+                for (line in d.message.split('\n'))
+                    Text(line, color = GameColors.Silver,
+                        modifier = if (line.isBlank()) Modifier.clearAndSetSemantics {}
+                            else Modifier.readable { messageScroll.maxValue in 1 until Int.MAX_VALUE })
+            }
         },
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
     )
+}
+
+/* Text that scrolls: a gamepad or a keyboard walks over it a piece at a time,
+ * each brought into view as it takes the focus.  Never with touch, which
+ * scrolls by itself.  `long`: whether there is anything to scroll. */
+@Composable
+private fun Modifier.readable(long: () -> Boolean = { true }): Modifier {
+    val input = LocalInputModeManager.current
+    return focusRim().focusProperties { canFocus = input.inputMode != InputMode.Touch && long() }.focusable()
 }
 
 /* The width a column of menu buttons keeps on a wide screen. */
@@ -358,14 +390,16 @@ private fun UpdatesPanel(a: LauncherActivity, modifier: Modifier) {
  * short row. */
 @Composable
 private fun SmallPill(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val source = remember { MutableInteractionSource() }
     OutlinedButton(
         onClick = onClick,
         modifier = modifier.heightIn(min = 36.dp),
         shape = RoundedCornerShape(50),
-        border = BorderStroke(1.dp, GameColors.PillEdge),
+        border = focusBorder(source, BorderStroke(1.dp, GameColors.PillEdge)),
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        interactionSource = source,
     ) {
-        Text(text, color = GameColors.MenuBlue, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(text, color = GameColors.MenuBlue, autoSize = shrinkToFit(), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -417,6 +451,7 @@ private fun LanguageScreen(a: LauncherActivity) {
                 if (tags[index] != current) {
                     // commit, not apply: recreate() reads this back in attachBaseContext.
                     preferences.edit().putString(GamePreferences.UI_LANGUAGE, tags[index]).commit()
+                    a.go(LauncherActivity.Screen.Main)
                     a.recreate()
                 }
             }
@@ -536,7 +571,7 @@ private fun DataSetsScreen(a: LauncherActivity) {
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            IconButton({ a.renaming = set }, enabled = working != set.id) {
+                            IconButton({ a.renaming = set }, Modifier.focusRim(0.dp, corner = ROUND), enabled = working != set.id) {
                                 Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.data_rename_title),
                                     tint = GameColors.MenuBlue, modifier = Modifier.size(20.dp))
                             }
@@ -586,12 +621,14 @@ private fun RenameDialog(a: LauncherActivity, set: DataSetManager.DataSet) {
     AlertDialog(
         onDismissRequest = close,
         confirmButton = {
-            TextButton(onClick = confirm, enabled = field.text.isNotBlank()) {
+            TextButton(onClick = confirm, modifier = Modifier.focusRim(0.dp, corner = ROUND), enabled = field.text.isNotBlank()) {
                 Text(stringResource(android.R.string.ok), color = GameColors.Gold, fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
-            TextButton(onClick = close) { Text(stringResource(android.R.string.cancel), color = GameColors.MenuBlue) }
+            TextButton(onClick = close, modifier = Modifier.focusRim(0.dp, corner = ROUND)) {
+                Text(stringResource(android.R.string.cancel), color = GameColors.MenuBlue)
+            }
         },
         title = { Text(stringResource(R.string.data_rename_title), color = GameColors.Gold, fontWeight = FontWeight.Black) },
         text = {
@@ -640,6 +677,7 @@ private fun SavesScreen(a: LauncherActivity) {
     val preferences = remember { GamePreferences.get(a) }
     var withSettings by remember { mutableStateOf(preferences.getBoolean(GamePreferences.SAVES_INCLUDE_SETTINGS, false)) }
     val available = !a.busy && a.activeSet != null
+    val backupTime = remember(a.busy, a.activeSet) { a.savesBackupTime() }
     ScreenFrame(stringResource(R.string.saves_title), onBack = { a.go(LauncherActivity.Screen.Data) }, backEnabled = !a.busy) {
         ActiveSetLine(a, stringResource(R.string.saves_of_set, a.activeSet?.name ?: ""))
         Hint(stringResource(R.string.saves_hint), Modifier.widthIn(max = 640.dp))
@@ -654,6 +692,9 @@ private fun SavesScreen(a: LauncherActivity) {
             MenuButton(stringResource(R.string.import_saves), { a.launchSaveImport() }, Modifier.weight(1f), enabled = available)
             MenuButton(stringResource(R.string.export_saves), { a.launchSaveExport() }, Modifier.weight(1f), enabled = available)
         }
+        if (backupTime != 0L)
+            MenuButton(stringResource(R.string.saves_restore), { a.confirmRestoreSaves(backupTime) },
+                Modifier.widthIn(max = 640.dp).fillMaxWidth(), enabled = available)
         Column(Modifier.widthIn(max = 640.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             OperationStatus(a)
         }
@@ -754,7 +795,7 @@ private fun ForceFeedbackScreen(a: LauncherActivity) {
 private fun TouchScreen(a: LauncherActivity) {
     val preferences = remember { GamePreferences.get(a) }
     fun refresh() = a.touchPreview?.refreshSettings()
-    ScreenFrame(stringResource(R.string.touch_settings), onBack = { a.leaveTouch() }, scroll = false) {
+    ScreenFrame(stringResource(R.string.touch_settings), onBack = { a.leaveToControls() }, scroll = false) {
         TwoPanes(
             secondWidth = 300.dp,
             first = { modifier, narrow ->
@@ -780,8 +821,9 @@ private fun TouchScreen(a: LauncherActivity) {
                             .border(1.dp, GameColors.PillEdge.copy(alpha = 0.5f), RoundedCornerShape(20.dp)),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        MenuButton(stringResource(R.string.edit_touch_layout), { a.openEditor() }, Modifier.weight(1f), height = 48.dp)
-                        MenuButton(stringResource(R.string.touch_keys_button), { a.go(LauncherActivity.Screen.TouchKeys) }, Modifier.weight(1f), height = 48.dp)
+                        MenuButton(stringResource(R.string.edit_touch_layout), { a.openEditor() }, Modifier.weight(1f),
+                            height = 48.dp, shrink = true)
+                        MenuButton(stringResource(R.string.touch_keys_button), { a.go(LauncherActivity.Screen.TouchKeys) }, height = 48.dp)
                     }
                 }
             },
@@ -797,26 +839,30 @@ private fun TouchScreen(a: LauncherActivity) {
                         stringResource(R.string.pref_touch_enabled),
                         if (gameRunning) stringResource(R.string.touch_enabled_game_running) else null,
                         enabled = !gameRunning) { refresh() }
-                    Label(stringResource(R.string.touch_layout_label))
+                    val layoutLabel = stringResource(R.string.touch_layout_label)
+                    Label(layoutLabel, Modifier.clearAndSetSemantics {})
                     val layouts = arrayOf(GamePreferences.TOUCH_LAYOUT_STANDARD, GamePreferences.TOUCH_LAYOUT_MIRRORED)
                     var layout by remember {
                         mutableIntStateOf(GamePreferences.indexOf(layouts,
                             preferences.getString(GamePreferences.TOUCH_LAYOUT, GamePreferences.TOUCH_LAYOUT_STANDARD)))
                     }
                     DropdownPill(
+                        layoutLabel,
                         listOf(stringResource(R.string.layout_right_handed), stringResource(R.string.layout_left_handed)),
                         layout, { index ->
                             layout = index
                             GamePreferences.setTouchLayout(preferences, layouts[index])
                             refresh()
                         }, Modifier.fillMaxWidth())
-                    Label(stringResource(R.string.touch_pointer_label))
+                    val pointerLabel = stringResource(R.string.touch_pointer_label)
+                    Label(pointerLabel, Modifier.clearAndSetSemantics {})
                     val pointers = arrayOf(GamePreferences.TOUCH_POINTER_TAP, GamePreferences.TOUCH_POINTER_TOUCHPAD)
                     var pointer by remember {
                         mutableIntStateOf(GamePreferences.indexOf(pointers,
                             preferences.getString(GamePreferences.TOUCH_POINTER, GamePreferences.TOUCH_POINTER_TAP)))
                     }
                     DropdownPill(
+                        pointerLabel,
                         listOf(stringResource(R.string.touch_pointer_tap), stringResource(R.string.touch_pointer_touchpad)),
                         pointer, { index ->
                             pointer = index
@@ -912,54 +958,64 @@ private fun IntSetting(
     }
 }
 
-/* The key each on-screen control sends.  The overlay speaks to the game
- * through keys, so these have to match the game's settings -- which the
- * gamepad control set written from Controls -> Gamepads does out of the box. */
+/* The key each on-screen control is.  The game's controls take the four that
+ * drive by themselves, in a running game as well (ControlProfile.lay); another
+ * one changed here sends the key chosen, whatever the game has it for. */
 @Composable
 private fun TouchKeysScreen(a: LauncherActivity) {
     val preferences = remember { GamePreferences.get(a) }
     val actions = remember { GamePreferences.actionLabels(a) }
-    val keys = remember { GamePreferences.keyLabels(a).toList() }
+    val keys = remember { GamePreferences.keyLabels(a) }
     ScreenFrame(stringResource(R.string.touch_keys_title), onBack = { a.go(LauncherActivity.Screen.Touch) }) {
         Hint(stringResource(R.string.touch_keys_hint))
         Panel(Modifier.widthIn(max = 720.dp)) {
             GamePreferences.ACTION_IDS.forEachIndexed { i, action ->
-                var key by remember {
-                    mutableIntStateOf(GamePreferences.indexOf(GamePreferences.KEY_VALUES,
-                        GamePreferences.getTouchKey(preferences, action)))
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(actions[i], Modifier.weight(1f), color = GameColors.Silver, style = MaterialTheme.typography.bodyLarge)
-                    DropdownPill(keys, key, { index ->
-                        key = index
-                        preferences.edit().putInt(GamePreferences.touchKey(action), GamePreferences.KEY_VALUES[index]).apply()
-                    }, Modifier.width(240.dp))
+                val drives = i < DRIVING_ACTIONS
+                key(action) {
+                    val offered = remember {
+                        GamePreferences.KEY_VALUES.indices.filter {
+                            !drives || ControlProfile.canDriveWith(GamePreferences.keyName(GamePreferences.KEY_VALUES[it]))
+                        }
+                    }
+                    var chosen by remember {
+                        mutableIntStateOf(GamePreferences.indexOf(GamePreferences.KEY_VALUES,
+                            GamePreferences.getTouchKey(preferences, action)))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(actions[i], Modifier.weight(1f).clearAndSetSemantics {}, color = GameColors.Silver,
+                            style = MaterialTheme.typography.bodyLarge)
+                        // A key that cannot drive, set before it was left out, shows as none chosen.
+                        DropdownPill(actions[i], offered.map { keys[it] }, offered.indexOf(chosen), { index ->
+                            chosen = offered[index]
+                            preferences.edit().putInt(GamePreferences.touchKey(action), GamePreferences.KEY_VALUES[chosen]).apply()
+                        }, Modifier.width(240.dp))
+                    }
                 }
             }
         }
     }
 }
 
+/* Steering and the pedals, the first of GamePreferences.ACTION_IDS. */
+private const val DRIVING_ACTIONS = 4
+
 /* Which physical pad is Gamepad 1 and which is Gamepad 2, how each drives a
- * race -- Analog or Digital -- what their buttons do, and writing the port's
- * controls into the game.  A pad is picked by pressing a button on it rather
- * than from a list, because two pads of the same model share a name and a list
- * could not tell them apart. */
+ * race -- Analog or Digital -- and what their buttons do.  The controls that go
+ * with it get into the game by themselves (ControlProfile).  A pad is
+ * picked by pressing a button on it rather than from a list, because two pads of
+ * the same model share a name and a list could not tell them apart. */
 @Composable
 private fun GamepadsScreen(a: LauncherActivity) {
     val preferences = remember { GamePreferences.get(a) }
     var edits by remember { mutableIntStateOf(0) }  // Automatic chosen here
     val changes = a.padsChanged + edits  // read, so pads coming and going redraw this
-    val pads = remember(changes, a.capturingSlot) { GamepadSlots.resolve(preferences) }
-    val keyboard = remember(changes) { a.keyboardControlsInstalled() }
+    val pads = remember(changes, a.capturingSlot) { a.pads() }
     ScreenFrame(
         stringResource(R.string.gamepads_title),
-        onBack = { a.go(LauncherActivity.Screen.Controls) },
+        onBack = { a.leaveToControls() },
         action = { QuietButton(stringResource(R.string.controls_help), { a.go(LauncherActivity.Screen.ControlsHelp) }) },
     ) {
         Hint(stringResource(R.string.gamepads_hint))
-        if (keyboard)
-            Hint(stringResource(R.string.gamepads_keyboard_note), color = GameColors.Gold)
         val slots = @Composable { modifier: Modifier ->
             for (slot in 0 until GamepadSlots.COUNT) {
                 val pinned = GamepadSlots.assigned(preferences, slot).isNotEmpty()
@@ -1007,15 +1063,12 @@ private fun GamepadsScreen(a: LauncherActivity) {
             else
                 Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) { slots(Modifier.weight(1f)) }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            MenuButton(stringResource(R.string.controls_write_gamepads), { a.confirmWriteControls(ControlProfile.Kind.GAMEPADS) }, Modifier.weight(1f))
-            MenuButton(stringResource(R.string.controls_write_keyboard), { a.confirmWriteControls(ControlProfile.Kind.KEYBOARD) }, Modifier.weight(1f))
-        }
     }
 }
 
 /* What each button of one pad does.  Stored as it is chosen, like the touch
- * keys; NFS3Activity hands it all to the native side when the game starts. */
+ * keys; NFS3Activity hands it all to the native side when the game starts, and
+ * again on going back to a game this was opened over. */
 @Composable
 private fun GamepadButtonsScreen(a: LauncherActivity) {
     val slot = a.buttonsSlot
@@ -1048,13 +1101,14 @@ private fun GamepadButtonsScreen(a: LauncherActivity) {
                      * its rows say so instead of offering a choice. */
                     val drives = if (digital) GamepadButtons.digitalAction(button) else null
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(buttons[button], Modifier.weight(1f), color = GameColors.Silver, style = MaterialTheme.typography.bodyLarge)
+                        Text(buttons[button], Modifier.weight(1f).then(if (drives == null) Modifier.clearAndSetSemantics {} else Modifier),
+                            color = GameColors.Silver, style = MaterialTheme.typography.bodyLarge)
                         if (drives != null)
                             Text(actions[GamePreferences.indexOf(GamepadButtons.ACTION_IDS, drives)],
                                 Modifier.width(240.dp).padding(horizontal = 16.dp), color = GameColors.Gold,
                                 style = MaterialTheme.typography.bodyLarge, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                         else
-                            DropdownPill(actions, action, { index ->
+                            DropdownPill(buttons[button], actions, action, { index ->
                                 action = index
                                 GamepadButtons.setAction(preferences, slot, button, GamepadButtons.ACTION_IDS[index])
                             }, Modifier.width(240.dp))
@@ -1067,7 +1121,7 @@ private fun GamepadButtonsScreen(a: LauncherActivity) {
 
 /** Order of the split-screen help page: one resource per step, like the FAQ. */
 private val CONTROLS_HELP_SECTIONS = intArrayOf(
-    R.string.help_split_setup, R.string.help_split_write, R.string.help_split_race,
+    R.string.help_split_setup, R.string.help_split_race,
     R.string.help_split_driving, R.string.help_split_digital, R.string.help_split_notes,
 )
 
@@ -1083,9 +1137,21 @@ private val FAQ_SECTIONS = intArrayOf(
 
 @Composable
 private fun ControlsHelpScreen(a: LauncherActivity) {
-    val text = remember { helpText(a, CONTROLS_HELP_SECTIONS) }
     ScreenFrame(stringResource(R.string.controls_help_title), onBack = { a.go(LauncherActivity.Screen.Gamepads) }) {
-        Panel { Text(text, color = GameColors.Silver, style = MaterialTheme.typography.bodyLarge, lineHeight = 24.sp) }
+        HelpSections(remember { CONTROLS_HELP_SECTIONS.map { helpText(a, it) } }, emptyMap())
+    }
+}
+
+/* The sections one after another, about a blank line apart: a text each, so
+ * keys walk the page and a screen reader reads it section by section. */
+@Composable
+private fun HelpSections(sections: List<AnnotatedString>, icons: Map<String, InlineTextContent>) {
+    Panel {
+        Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
+            for (section in sections)
+                Text(section, Modifier.readable(), color = GameColors.Silver, style = MaterialTheme.typography.bodyLarge,
+                    lineHeight = 24.sp, inlineContent = icons)
+        }
     }
 }
 
@@ -1102,27 +1168,19 @@ private val CONTROL_ICONS = mapOf(
 
 @Composable
 private fun FaqScreen(a: LauncherActivity) {
-    val text = remember { withControlIcons(helpText(a, FAQ_SECTIONS)) }
     val icons = CONTROL_ICONS.map { (marker, drawable) ->
         marker.toString() to InlineTextContent(Placeholder(1.4.em, 1.4.em, PlaceholderVerticalAlign.Center)) {
             Icon(painterResource(drawable), contentDescription = null, tint = GameColors.Gold, modifier = Modifier.fillMaxSize())
         }
     }.toMap()
     ScreenFrame(stringResource(R.string.faq_title), onBack = { a.go(LauncherActivity.Screen.Main) }) {
-        Panel {
-            Text(text, color = GameColors.Silver, style = MaterialTheme.typography.bodyLarge,
-                lineHeight = 24.sp, inlineContent = icons)
-        }
+        HelpSections(remember { FAQ_SECTIONS.map { withControlIcons(helpText(a, it)) } }, icons)
     }
 }
 
-/* The sections one after another with a blank line between, their <b>
- * markup kept as bold. */
-private fun helpText(context: Context, sections: IntArray): AnnotatedString = buildAnnotatedString {
-    sections.forEachIndexed { i, id ->
-        if (i > 0) append("\n\n")
-        appendSpanned(context.getText(id))
-    }
+/* A section, its <b> markup kept as bold. */
+private fun helpText(context: Context, section: Int): AnnotatedString = buildAnnotatedString {
+    appendSpanned(context.getText(section))
 }
 
 private fun AnnotatedString.Builder.appendSpanned(text: CharSequence) {

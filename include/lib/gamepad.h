@@ -3,6 +3,9 @@
 
 #include <lib/app.h>
 #include <SDL3/SDL.h>
+#include <array>
+#include <string>
+#include <vector>
 
 
 namespace nfs
@@ -114,11 +117,12 @@ public:
     static const nfs::u32 kSlotCount = 2;
     /* A slot is two axes and nothing else: X steers, Y carries both pedals --
      * up accelerates, down brakes -- the classic joystick layout the game binds
-     * on its own.  A pad's buttons never reach the game as buttons: each one
-     * sends a key, chosen per slot in the launcher, and the control profile the
-     * launcher writes into config.dat binds those keys.  Slot 0 also carries
-     * the touch overlay's steering and pedals, so the overlay and the first pad
-     * are one player as far as the game is concerned. */
+     * on its own.  A pad's buttons never reach the game as buttons: in a race
+     * each one is one of the car's controls, chosen per slot in the launcher, and
+     * works whatever its player has that control on (setControls): the key is
+     * pressed, or the slot's axis pushed.  The touch overlay's controls work player
+     * one's the same way, so the overlay and the first pad are one player as far as
+     * the game is concerned. */
     static const nfs::u32 kAxisSteer = 0;
     static const nfs::u32 kAxisPedals = 1;
 
@@ -137,6 +141,39 @@ public:
      * Until it has been called at all -- the desktop build never calls it --
      * slots fill in the order pads are found. */
     static void setSlotDescriptors(const char* first, const char* second);
+    /* What a slot's pad does in a race, one value for each button, trigger and
+     * way of the stick in the order of the launcher's table
+     * (GamepadButtons.raceValues), as NFS_GAMEPAD<n>_<BUTTON> says it at the
+     * start: chosen anew while the game runs.  Called from the Android UI
+     * thread and applied on the next frame. */
+    static void setRaceButtons(nfs::u32 slot, std::vector<std::string> values);
+
+    /* What a player drives with, in the order of the game's control sets: the
+     * steering's two ways, right first, the pedals, then the handbrake, the
+     * gears, the camera, the horn, look behind, recover, the spike strip and the
+     * headlights. */
+    static const nfs::u32 kFunctionCount = 13;
+    static const nfs::u32 kSteerRight = 0, kSteerLeft = 1, kAccelerate = 2, kBrake = 3;
+    /* What the game has bound to one of them: a key, or one way along a slot's
+     * axis, or nothing. */
+    struct Control
+    {
+        SDL_Scancode key = SDL_SCANCODE_UNKNOWN;
+        int          device = -1;       // the slot whose axis it is, -1 for no axis
+        nfs::u32     axis = 0;          // kAxisSteer or kAxisPedals
+        int          direction = 0;     // -1 or +1 along it
+    };
+    using Controls = std::array<Control, kFunctionCount>;
+    /* A player's controls as the game has them now, from the game layer on the
+     * thread that draws, as they change; the second player's nothing but in
+     * split screen.  A pad's button and an on-screen control say what they do,
+     * not which key: the key or the axis comes from here, so one bound to
+     * another key in the game's Controllers screen, or moved between keys and
+     * axes while the game runs, goes on working. */
+    static void setControls(nfs::u32 player, const Controls& controls);
+    /* An on-screen control of player one's pressed or let go.  From the Android
+     * UI thread; the key it is goes out at once. */
+    static void touchControl(nfs::u32 function, bool down);
 
     bool hasForceFeedback() const;
     /* The parts a device's force feedback is made of, beside the one level it
@@ -183,13 +220,9 @@ public:
     void setAxisResponse(nfs::u32 axis, const AxisResponse& response);
     GamepadState getState() const;
     /* Once a frame, from the renderer: follows pads as they come and go, turns
-     * their buttons into the keys the launcher assigned, runs the
+     * their buttons into the keys the game has their controls on, runs the
      * force-feedback mixer and sends the pads' two motors. */
     static void update();
-    /* While set, a pad's buttons send no key but Escape, and keys they already
-     * hold are let go.  Set from the game layer, once a frame, for the time the
-     * pads' keys would work somebody else's car (nfs3hp_main.cpp). */
-    static void muteGameKeys(bool muted);
     /** What is on the screen, which decides what a pad's buttons mean: while a
      *  race is being driven they are the racing set the launcher put on them,
      *  and everywhere else -- the menus, the pause screen, a replay being
@@ -201,12 +234,12 @@ public:
      *  racing set's Escape, Start out of the box -- closes it again. */
     enum class Context { Race, Menu, Pause };
     static void context(Context context);
-    /* Whether the touch overlay's steering buttons are what steers player
-     * one: true from the moment one is held, false once the first pad steers
-     * the slot's axis itself (its stick, or a button bound to the axis), and
-     * unchanged while nothing steers.  Kept up to date as the game reads the
-     * first slot; the game layer gives those buttons the game's own keyboard
-     * steering by it (nfs3hp_main.cpp). */
+    /* Whether the touch overlay's steering buttons, or a keyboard's arrows, are
+     * what steers player one on the first slot's axis: true from the moment one
+     * is held, false once the first pad steers that axis itself (its stick, or a
+     * button set to steer), and unchanged while nothing steers.  Kept up to date
+     * as the game reads the first slot; the game layer gives those buttons the
+     * game's own keyboard steering by it (nfs3hp_main.cpp). */
     static bool touchSteering();
     /* About every 40 ms while a race is drawn, from the game layer: how hard
      * player one's car is cornering, 0 to 1, for the phone's own vibration
@@ -221,6 +254,9 @@ public:
      * the game's Force Feedback screens (port_controls_menu.cpp); NFS_PAD_RUMBLE
      * says it at the start. */
     static void setRumbleOn(bool on);
+    /* The app to the background and back: the pads' motors stopped, and kept
+     * still until it is back.  From an event watch (nfs3hp_main.cpp). */
+    static void suspendRumble(bool away);
 private:
     /* Which physical joystick backs this slot is resolved on every read, not
      * captured here: SDL's device order shifts as pads come and go, and a

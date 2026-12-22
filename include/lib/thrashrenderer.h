@@ -45,8 +45,9 @@ struct DrawCounters
 };
 
 /* 36 bytes: position and Glide's depth, the colour, s/w, t/w and 1/w, the
- * colour and alpha combine factors (0 or 1) and whether it is fogged, and the
- * layer of its texture's page (finishTriangle). */
+ * colour and alpha combine factors (0 or 1; the shaders read neither), its fog
+ * and whether it is fogged, and the layer of its texture's page
+ * (finishTriangle). */
 struct ThrashVertex
 {
     float           x, y, z;
@@ -106,18 +107,22 @@ public:
     void setFogProjection(float centreX, float centreY, float scaleX, float scaleY);
     /* The alpha the fragment must pass (the game compares GREATER). */
     void setAlphaTestRef(nfs::u32 value);
-    /* The texture downloaded to `address`. */
+    /* The texture downloaded to `address`.  Every triangle is drawn with one: with the combine factors at 0,
+     * a white one is to be selected. */
     void setTexture(nfs::u32 tmu, nfs::u32 address);
+    /* `track` a texture of the track's: if it is one of 1555 with holes, its whole polygons are drawn with
+     * hard edges (Batch::cutOut). */
     void setTextureData(nfs::u32 tmu, nfs::u32 address, const void* data,
-                        nfs::u32 largeMipmap, nfs::u32 smallMimmap, TextureFormat format);
+                        nfs::u32 largeMipmap, nfs::u32 smallMimmap, TextureFormat format, bool track = false);
     /* A picture of the port's, `width` by `height` texels at `address`: one
      * level, any size, the texels in the format's own layout row after row (a
      * shape's, as an FSH file holds it).  Drawn as the game's textures are,
      * selected by the address, and given up with them (resetTextures). */
     void setPictureData(nfs::u32 address, const void* data, nfs::u32 width, nfs::u32 height,
                         TextureFormat format);
-    /* THRASH_treset: every texture given up. */
+    /* THRASH_treset: every texture given up, but those at addresses below kOwnAddresses, the window's own. */
     void resetTextures();
+    static constexpr nfs::u32 kOwnAddresses = 8;
 
     /* A triangle: room for it in the batch, which the driver fills -- x, y, z
      * (Glide's 1/z), the colour as bytes, r | g << 8 | b << 16 | a << 24, u
@@ -167,9 +172,14 @@ public:
         int fogTable;
         // Of its triangles, not of the state: one may be cut by the alpha test; one is fogged (program).
         bool mayKill = true, fogged = true;
+        // The colour of the fogged ones' fog, 0xrrggbb: each view of a split screen may have its own.
+        nfs::u32 fogColor = 0;
         /* Opaque, drawn without blending, which gives each pixel the colour blending gave it (finishTriangle):
          * a state of its own, as it turns blending off. */
         bool solid = false;
+        /* Cut-outs of the track's (leaves, fences, lattices: finishCorners), each pixel drawn whole or not at all:
+         * the program's part for them, kCut or kCut | kLift, and no blending; 0 for the rest.  A state as well. */
+        int cutOut = 0;
     };
 
     /* A triangle's or a quad's (kQuad, four corners) work left to the finisher's thread (finishDraw): from its
@@ -199,7 +209,8 @@ public:
         virtual void released(const std::vector<nfs::u32>& indices) = 0;
     };
     static void watch(Watcher* watcher) { s_watcher = watcher; }
-    /* The game thread's side of the renderer, every word of it: what is
+    /* The game thread's side of the renderer, but for the fog's projection (setFogProjection) and what is worked
+     * out from the rest (solid, the cut-outs, the textures' pages, the batches' fog colour): what is
      * pending, the textures as it keeps them, the state it draws with -- for a
      * check to compare after each call of the driver. */
     void snapshot(std::vector<nfs::u32>& out) const;
@@ -218,20 +229,22 @@ private:
         nfs::u32 levels;
         nfs::u32 useStamp;
         int format;
-        // Where it lives: its page (kNoPage before its first download) and layer, and whether every texel
-        // of it is opaque.
+        // Where it lives: its page (kNoPage before its first download) and layer, whether every texel of it is
+        // opaque, and how its whole polygons are cut (Batch::cutOut).
         nfs::u32 page = kNoPage;
         nfs::u32 layer = 0;
         bool opaque = false;
+        int cutOut = 0;
     };
 
     /* A page: an array texture of OpenGL's, of textures of one size, level count and format, each a
      * layer.  Textures on one page draw in one batch, the layer the vertex's own; the game thread keeps
-     * which layers are taken. */
+     * which layers are taken.  The port's pictures (setPictureData) have pages of their own. */
     struct Page
     {
         nfs::u32 width, height, levels;
         TextureFormat format;
+        bool picture;
         nfs::u32 shape;      // the first page of this size, level count and format: its own index, or an earlier one
         nfs::u32 capacity;
         std::vector<nfs::u32> free;  // layers to hand out, the lowest last
@@ -240,10 +253,11 @@ private:
     {
         nfs::u32 page, layer;
     };
-    Slot takeSlot(nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format);
+    Slot takeSlot(nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format, bool picture);
     void giveSlot(Texture& texture);
     // A texture's place made ready for its new shape: kept when the page fits it, else another taken.
-    void placeTexture(Texture& texture, nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format);
+    void placeTexture(Texture& texture, nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format,
+                      bool picture);
 
     /* A compiled variant of the fragment shader (g_fragmentShader), with the uniforms' places and the
      * values this program was last given. */
@@ -255,8 +269,9 @@ private:
         unsigned serial = 0;  // the draw its per-draw uniforms were set for
         float depthBiasSet = -1.f, gammaSet = -1.f, levelsSet = -1.f, wrapSSet = -1.f, wrapTSet = -1.f;
         int formatSet = -1;
+        nfs::u32 fogColorSet = 0xffffffffu;  // no colour
     };
-    static constexpr int kKill = 1, kFog = 2, kGamma = 4, kChroma = 8, kVariants = 16;
+    static constexpr int kKill = 1, kFog = 2, kGamma = 4, kChroma = 8, kCut = 16, kLift = 32, kVariants = 64;
     Program& program(int variant);
 
     void initGl();
@@ -265,7 +280,7 @@ private:
     void clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clipMinY,
                     nfs::u32 clipMaxX, nfs::u32 clipMaxY);
     void flush();
-    void finishCorners(ThrashVertex* corners, nfs::u32 count, bool opaque);
+    void finishCorners(ThrashVertex* corners, nfs::u32 count, bool full);
     void renderPending();
     void drawPending(const ThrashDraw& draw);
     std::size_t placeIndices(const ThrashDraw& draw, nfs::u32 base);
@@ -300,6 +315,8 @@ private:
     std::vector<unsigned int> m_glPages;  // by page; 0 until its first upload
     // GL thread: the frame began by clearing all of the depth, so it need not be kept past the frame.
     bool                    m_depthClearedWhole = false;
+    bool                    m_invalidateDepth = true;  // whether the driver may be told so (initGl)
+    std::size_t             m_pageBytes = 0;  // of all the pages made (upload)
 
     // The game thread's.
     ThrashVertex*           m_vertices;
@@ -310,18 +327,20 @@ private:
     nfs::u32              m_texture;
     nfs::u32              m_textureLevels;
     int                     m_textureFormat;
-    // The current texture's page and layer, and whether it is opaque.
+    // The current texture's page and layer, whether it is opaque, and how it is cut (Batch::cutOut).
     nfs::u32              m_texturePage = kNoPage;
     nfs::u32              m_textureLayer = 0;
     bool                    m_textureOpaque = false;
+    int                     m_textureCutOut = 0;
     std::vector<Page>       m_pages;
     // Layers given up while triangles that may use them are pending: free at the next renderPending.
     std::vector<Slot>       m_heldSlots;
     // Of the triangles since the last flush: one may be cut by the alpha test; one is fogged.
     bool                    m_pendingKill = false;
     bool                    m_pendingFog = false;
-    // Whether the triangles since the last flush are solid (Batch::solid).
+    // Whether the triangles since the last flush are solid (Batch::solid), and how they are cut (Batch::cutOut).
     bool                    m_solid = false;
+    int                     m_cutOut = 0;
     nfs::u32              m_renderStamp;
     std::vector<std::array<float, 64>> m_fogTables;
     std::vector<Finish>     m_finishes;
@@ -332,7 +351,7 @@ private:
     nfs::u8               m_fogTableRaw[64];
     bool                    m_fogTableValid;
     nfs::u32              m_fogMode;
-    float                   m_fogColor[3];
+    nfs::u32              m_fogColor;  // 0xrrggbb
     float                   m_alphaTestRef;
     float                   m_colorFactor;
     float                   m_alphaFactor;
@@ -362,7 +381,6 @@ struct ThrashDraw
     std::vector<ThrashRenderer::Batch>  batches;
     std::vector<std::array<float, 64>>  fogTables;
     std::vector<std::array<float, 4>>   fogViews;
-    float                               fogColor[3];
     float                               alphaTestRef;
     nfs::u32                          chromaKeyColor;
     nfs::u32                          width;

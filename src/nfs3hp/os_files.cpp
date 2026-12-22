@@ -146,6 +146,11 @@ bool write(App* app, Handle file, const void* buffer, nfs::u32 length, nfs::u32&
     return written;
 }
 
+bool save(App* app, const char* path, const void* data, nfs::u32 length)
+{
+    return nfs::File::replaceWith(app, path, data, length) != 0;
+}
+
 std::optional<nfs::u32> seek(App* app, Handle file, nfs::s32 offset, From from)
 {
     NFS2_USE(app);

@@ -1,6 +1,6 @@
 #include "native_game.h"
-#include "native_ea_threads.h"
 #include "crt.h"
+#include "crt_internal.h"
 #include "port_snd.h"
 #include "port_snd_calls.h"
 #include "port_snd_mixer.h"
@@ -16,6 +16,7 @@
 #include <cstring>
 #include <iterator>
 #include <strings.h>
+#include <unistd.h>
 
 namespace nfs3hp::port
 {
@@ -108,8 +109,9 @@ nfs::u32 printed(nfs::App* app, nfs::u32 format, const arena::Words& words)
 }
 
 /* Error (0x401010): the game's abort -- `format` with `words` the text, where it came from added, a
- * message box, and the game ended: by its own exit on its main thread, ExitProcess on any other.  Only
- * one at a time.
+ * message box, and the game ended: by its own exit on its main thread.  On any other that exit would end
+ * the one thread and leave the main one waiting behind a black screen, so the process is ended there and
+ * then: the game has one of its own for each run, and nothing is left to save.  Only one at a time.
  * `ifBusy` what Error gives back when another error is under way already; otherwise what it gives back when it
  * returns (it does not: the game ends in it). */
 nfs::u32 errorOf(nfs::App* app, nfs::u32 ifBusy, nfs::u32 format,
@@ -141,6 +143,8 @@ nfs::u32 errorOf(nfs::App* app, nfs::u32 ifBusy, nfs::u32 format,
         if (at(app, kCalledFrom) != 0)
             addWhere(app, kCalledFrom, kCalledFromFormat);
     }
+    // Before the hooks: closing the driver may not come back.
+    SDL_LogCritical(SDL_LOG_CATEGORY_APPLICATION, "[ERROR] %s", arena::text(app, kErrorText));
     nfs::u32 lock = 0;
     // The hooks it keeps: the lock's (what the graphics' start puts there, called as C++, none reads a register; what it
     // gives back is the lock to leave after the box), then the timer's, which clears its callbacks.
@@ -162,9 +166,11 @@ nfs::u32 errorOf(nfs::App* app, nfs::u32 ifBusy, nfs::u32 format,
     os::messageBox(arena::text(app, kErrorText), arena::text(app, kErrorCaption), os::Box::error);
     if (lock != 0)
         os::locks::leave(app, lock);
-    if (ea::isThreadNow(app, 0u))
+    // SDL's word for it: SDL's timer thread, which the game's clock ticks on, has the main thread's os::threads::hostId.
+    if (SDL_IsMainThread())
         crt::exit(app, 0u);
-    os::exitProcess(app, 0);
+    crt::closeStreams(app);
+    _exit(0);
 }
 
 }  // namespace

@@ -34,18 +34,24 @@ import java.util.Set;
 /**
  * The launcher's own updates, from the project's releases on GitHub.
  *
- * <p>The latest release is asked of GitHub's API at most once a day (its answer
- * kept with its ETag, so asking again costs nothing against the limit GitHub
- * sets on unsigned-in callers).  A release is newer when its tag, "v0.81", is a
- * larger number than this build's versionName: the project's versions are
- * decimals, 0.799 coming before 0.80.  Its one .apk is downloaded into the
- * cache and checked -- this package, signed by this app's key, a larger
- * version code, the size GitHub gave -- before Android's installer is handed
- * it (PackageInstaller; the player confirms, and Android asks once for leave
- * to install).  The same key keeps every data set and save where it is.
+ * <p>Once a day at most, or when the player asks, github.com/.../releases/latest
+ * is asked which release is the latest: it answers with the address of that
+ * release's own page, which ends in its tag.  A release is newer when its tag,
+ * "v0.81", is a larger number than this build's versionName: the project's
+ * versions are decimals, 0.799 coming before 0.80.  Only then, or when that page
+ * does not answer, GitHub's API is asked, for the notes and the file: it allows
+ * 60 requests an hour to all who share one address, a whole mobile network at
+ * times.
+ *
+ * <p>The release's one .apk is downloaded into the cache and checked -- this
+ * package, signed by this app's key, a larger version code, the size GitHub
+ * gave -- before Android's installer is handed it (PackageInstaller; the player
+ * confirms, and Android asks once for leave to install).  The same key keeps
+ * every data set and save where it is.
  *
  * <p>So the releases have to go on as they are: a tag "vX.YY", not a
- * pre-release, one .apk among the files, the version code growing.
+ * pre-release, one .apk among the files, called nfs3hp-release-X.YY.apk, the
+ * version code growing.
  */
 public final class AppUpdater
 {
@@ -53,11 +59,22 @@ public final class AppUpdater
 
     /** The repository the releases come from. */
     static final String REPOSITORY = "ZloiKILLER/nfs3recompiled-android";
+    private static final String RELEASES = "https://github.com/" + REPOSITORY + "/releases/";
     private static final String LATEST = "https://api.github.com/repos/" + REPOSITORY + "/releases/latest";
     /** How long an answer counts before GitHub is asked again. */
     private static final long CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000;
     private static final int TIMEOUT_MS = 15000;
     private static final String UPDATES_DIR = "updates";
+
+    /* What the checks keep: when GitHub last answered, and the API's last answer.
+     * In a file of its own: the checks write it from their thread, and the
+     * settings' file, written so, would lose what the game changed in it
+     * meanwhile. */
+    private static final String STATE_FILE = "launcher_updates";
+    private static final String CHECKED_AT = "checked_at";
+    private static final String RELEASE = "release";
+    /* The same in the settings' file, where earlier versions kept it. */
+    private static final String[] OLD_KEYS = { "update_checked_at", "update_release", "update_etag" };
 
     /** A release newer than this build. */
     public static final class Release
@@ -93,6 +110,11 @@ public final class AppUpdater
         void onProgress(long done, long total);
     }
 
+    private static SharedPreferences state(Context context)
+    {
+        return context.getSharedPreferences(STATE_FILE, Context.MODE_PRIVATE);
+    }
+
     /** This build's version, as the launcher shows it: 0.80. */
     static String installedVersion(Context context)
     {
@@ -111,10 +133,9 @@ public final class AppUpdater
      *  last answer older than a day. */
     static boolean checkDue(Context context)
     {
-        SharedPreferences preferences = GamePreferences.get(context);
-        if (!preferences.getBoolean(GamePreferences.UPDATE_CHECK_AT_START, true))
+        if (!GamePreferences.get(context).getBoolean(GamePreferences.UPDATE_CHECK_AT_START, true))
             return false;
-        long last = preferences.getLong(GamePreferences.UPDATE_CHECKED_AT, 0);
+        long last = state(context).getLong(CHECKED_AT, 0);
         long now = System.currentTimeMillis();
         return now < last || now - last >= CHECK_INTERVAL_MS;
     }
@@ -123,7 +144,7 @@ public final class AppUpdater
      *  launcher shows at once while the day is not up.  Null for none. */
     static Release known(Context context)
     {
-        String body = GamePreferences.get(context).getString(GamePreferences.UPDATE_RELEASE, "");
+        String body = state(context).getString(RELEASE, "");
         try
         {
             return body.isEmpty() ? null : newer(context, body);
@@ -138,39 +159,105 @@ public final class AppUpdater
      *  build is the latest.  Runs on the calling thread. */
     static Release check(Context context) throws IOException
     {
-        SharedPreferences preferences = GamePreferences.get(context);
+        SharedPreferences state = state(context);
+        String tag = null;
+        try
+        {
+            tag = latestTag();
+        }
+        catch (IOException e)
+        {
+            AppLog.w("AppUpdater", "GitHub's page of releases did not answer", e);
+        }
+        if (tag != null)
+        {
+            String version = versionOf(tag);
+            if (!isNewer(context, version))
+            {
+                // The kept answer goes too: a newer release in it was taken back since.
+                state.edit().remove(RELEASE).putLong(CHECKED_AT, System.currentTimeMillis()).apply();
+                return null;
+            }
+            Release kept = known(context);
+            if (kept != null && kept.version.equals(version))
+            {
+                state.edit().putLong(CHECKED_AT, System.currentTimeMillis()).apply();
+                return kept;
+            }
+        }
+        try
+        {
+            String body = askApi();
+            Release release = newer(context, body);
+            state.edit().putString(RELEASE, body).putLong(CHECKED_AT, System.currentTimeMillis()).apply();
+            return release;
+        }
+        catch (IOException | JSONException e)
+        {
+            if (tag == null)
+                throw e instanceof IOException ? (IOException) e
+                    : new IOException("GitHub's answer could not be read", e);
+            // The tag is enough to download by.  Not kept: the next start asks the API again, for the notes.
+            AppLog.w("AppUpdater", "GitHub's API did not describe " + tag, e);
+            String apk = "nfs3hp-release-" + versionOf(tag) + ".apk";
+            return new Release(versionOf(tag), "", apk, RELEASES + "download/" + tag + "/" + apk, -1);
+        }
+    }
+
+    /** The latest release's tag, "v0.81", or null if GitHub's page does not lead
+     *  to one. */
+    private static String latestTag() throws IOException
+    {
+        HttpURLConnection connection = open(RELEASES + "latest");
+        connection.setInstanceFollowRedirects(false);
+        try
+        {
+            connection.getResponseCode();
+            return tagIn(connection.getHeaderField("Location"));
+        }
+        finally
+        {
+            connection.disconnect();
+        }
+    }
+
+    /** The tag the address of a release's page ends in, or null if it is not
+     *  such an address or the tag is not a version. */
+    static String tagIn(String address)
+    {
+        String page = RELEASES + "tag/";
+        if (address == null || !address.regionMatches(true, 0, page, 0, page.length()))
+            return null;
+        String tag = address.substring(page.length());
+        return versionOf(tag).matches("[0-9.]+") && number(versionOf(tag)) != null ? tag : null;
+    }
+
+    private static String versionOf(String tag)
+    {
+        return tag.replaceFirst("^[vV]", "");
+    }
+
+    private static boolean isNewer(Context context, String version)
+    {
+        BigDecimal theirs = number(version);
+        BigDecimal ours = number(installedVersion(context));
+        return theirs != null && ours != null && theirs.compareTo(ours) > 0;
+    }
+
+    /** What GitHub's API says of the latest release. */
+    private static String askApi() throws IOException
+    {
         HttpURLConnection connection = open(LATEST);
         connection.setRequestProperty("Accept", "application/vnd.github+json");
-        String tag = preferences.getString(GamePreferences.UPDATE_ETAG, "");
-        String kept = preferences.getString(GamePreferences.UPDATE_RELEASE, "");
-        if (!tag.isEmpty() && !kept.isEmpty())
-            connection.setRequestProperty("If-None-Match", tag);
         try
         {
             int code = connection.getResponseCode();
-            String body;
-            if (code == HttpURLConnection.HTTP_NOT_MODIFIED)
-                body = kept;
-            else if (code == HttpURLConnection.HTTP_OK)
-            {
-                try (InputStream in = connection.getInputStream())
-                {
-                    body = new String(readAll(in), StandardCharsets.UTF_8);
-                }
-                String etag = connection.getHeaderField("ETag");
-                preferences.edit()
-                    .putString(GamePreferences.UPDATE_RELEASE, body)
-                    .putString(GamePreferences.UPDATE_ETAG, etag != null ? etag : "")
-                    .apply();
-            }
-            else
+            if (code != HttpURLConnection.HTTP_OK)
                 throw new IOException("GitHub answered " + code);
-            preferences.edit().putLong(GamePreferences.UPDATE_CHECKED_AT, System.currentTimeMillis()).apply();
-            return newer(context, body);
-        }
-        catch (JSONException e)
-        {
-            throw new IOException("GitHub's answer could not be read", e);
+            try (InputStream in = connection.getInputStream())
+            {
+                return new String(readAll(in), StandardCharsets.UTF_8);
+            }
         }
         finally
         {
@@ -185,10 +272,8 @@ public final class AppUpdater
         JSONObject release = new JSONObject(body);
         if (release.optBoolean("draft") || release.optBoolean("prerelease"))
             return null;
-        String version = release.optString("tag_name", "").replaceFirst("^[vV]", "");
-        BigDecimal theirs = number(version);
-        BigDecimal ours = number(installedVersion(context));
-        if (theirs == null || ours == null || theirs.compareTo(ours) <= 0)
+        String version = versionOf(release.optString("tag_name", ""));
+        if (!isNewer(context, version))
             return null;
         JSONArray assets = release.optJSONArray("assets");
         if (assets == null)
@@ -243,14 +328,18 @@ public final class AppUpdater
         if (!folder.mkdirs())
             throw new IOException("Could not create " + folder);
         String safeName = release.apkName.replaceAll("[^A-Za-z0-9._-]", "_");
-        File part = new File(folder, safeName + ".part");
+        // A name of its own: a download cancelled just before may still be running, and deletes its file as it ends.
+        File part = File.createTempFile("update", ".part", folder);
         File apk = new File(folder, safeName);
         HttpURLConnection connection = open(release.apkUrl);
         try
         {
             int code = connection.getResponseCode();
             if (code != HttpURLConnection.HTTP_OK)
+            {
+                forgetAnswer(context);
                 throw new IOException("GitHub answered " + code);
+            }
             long total = release.apkSize > 0 ? release.apkSize : connection.getContentLengthLong();
             long done = 0;
             try (InputStream in = connection.getInputStream(); OutputStream out = new FileOutputStream(part))
@@ -272,7 +361,10 @@ public final class AppUpdater
                 }
             }
             if (release.apkSize > 0 && done != release.apkSize)
+            {
+                forgetAnswer(context);
                 throw new IOException("The download stopped short: " + done + " of " + release.apkSize + " bytes");
+            }
             if (!part.renameTo(apk))
                 throw new IOException("Could not keep the download");
             if (progress != null)
@@ -287,9 +379,20 @@ public final class AppUpdater
         }
     }
 
+    /** The release's file may have been put there anew since the API's answer: the
+     *  next start asks again. */
+    private static void forgetAnswer(Context context)
+    {
+        state(context).edit().clear().apply();
+    }
+
     /** What download left behind, gone: at the launcher's start. */
     static void clearDownloads(Context context)
     {
+        SharedPreferences settings = GamePreferences.get(context);
+        for (String key : OLD_KEYS)
+            if (settings.contains(key))
+                settings.edit().remove(key).apply();
         try
         {
             DataImporter.deleteRecursively(new File(context.getCacheDir(), UPDATES_DIR));
@@ -305,7 +408,12 @@ public final class AppUpdater
     static void verify(Context context, File apk) throws IOException
     {
         PackageManager manager = context.getPackageManager();
-        int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+        // Android 9, 10 and the first 13 read an APK file's certificates only when
+        // GET_SIGNATURES is asked for; without it signingInfo comes back null and
+        // a good update was refused as signed by another key.
+        int flags = PackageManager.GET_SIGNATURES;
+        if (Build.VERSION.SDK_INT >= 28)
+            flags |= PackageManager.GET_SIGNING_CERTIFICATES;
         PackageInfo theirs = manager.getPackageArchiveInfo(apk.getPath(), flags);
         String wrong = context.getString(R.string.update_wrong_file);
         if (theirs == null)
@@ -372,38 +480,57 @@ public final class AppUpdater
     }
 
     /** Hands the APK to Android's installer.  The answer -- the confirmation
-     *  to show, or why it failed -- comes to UpdateInstallReceiver. */
+     *  to show, or why it failed -- comes to UpdateInstallReceiver.  Copies the
+     *  whole file, so not for the main thread; interrupting the thread cancels
+     *  it. */
     static void install(Context context, File apk) throws IOException
     {
+        long started = System.nanoTime();
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams params =
             new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
         params.setAppPackageName(context.getPackageName());
         params.setSize(apk.length());
-        int id = installer.createSession(params);
-        try (PackageInstaller.Session session = installer.openSession(id))
+        int id = -1;
+        try
         {
-            try (InputStream in = new FileInputStream(apk);
-                 OutputStream out = session.openWrite("update.apk", 0, apk.length()))
+            id = installer.createSession(params);
+            try (PackageInstaller.Session session = installer.openSession(id))
             {
-                byte[] buffer = new byte[64 * 1024];
-                int n;
-                while ((n = in.read(buffer)) >= 0)
-                    out.write(buffer, 0, n);
-                session.fsync(out);
+                try (InputStream in = new FileInputStream(apk);
+                     OutputStream out = session.openWrite("update.apk", 0, apk.length()))
+                {
+                    byte[] buffer = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buffer)) >= 0)
+                        out.write(buffer, 0, n);
+                    session.fsync(out);
+                }
+                if (Thread.currentThread().isInterrupted())
+                    throw new InterruptedIOException("Install cancelled");
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= 31)
+                    flags |= PendingIntent.FLAG_MUTABLE;  // the installer adds its status to it
+                Intent answer = new Intent(context, UpdateInstallReceiver.class);
+                PendingIntent pending = PendingIntent.getBroadcast(context, id, answer, flags);
+                session.commit(pending.getIntentSender());
             }
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= 31)
-                flags |= PendingIntent.FLAG_MUTABLE;  // the installer adds its status to it
-            Intent answer = new Intent(context, UpdateInstallReceiver.class);
-            PendingIntent pending = PendingIntent.getBroadcast(context, id, answer, flags);
-            session.commit(pending.getIntentSender());
         }
         catch (IOException | RuntimeException e)
         {
-            installer.abandonSession(id);
+            try
+            {
+                if (id >= 0)
+                    installer.abandonSession(id);
+            }
+            catch (RuntimeException gone)
+            {
+                e.addSuppressed(gone);
+            }
             throw e;
         }
+        AppLog.i("AppUpdater", "Handed to the installer in " + (System.nanoTime() - started) / 1000000
+            + " ms, on the thread " + Thread.currentThread().getName());
     }
 
     private static HttpURLConnection open(String address) throws IOException

@@ -87,6 +87,10 @@ public:
     /* Broadcasts let through, and sends without waiting to gather small ones. */
     int setBroadcast(bool on);
     int setNoDelay(bool on);
+    /* A stream whose other end has gone without a word -- out of the network's reach, its power
+     * off -- made to fail within about 15 seconds, whether anything was being sent or not: by
+     * itself the system tries on for many minutes.  Does nothing on Windows. */
+    int setLiveness();
 
     /* The events of `want` (Event bits) each socket has, waiting up to
      * `milliseconds` (0: none, -1: no limit) for any: the number of sockets
@@ -123,6 +127,16 @@ public:
      * where a broadcast to all of them goes. */
     static uint32_t localAddress();
     static std::vector<uint32_t> broadcastAddresses();
+
+    /* The network the address below is on: none, only the mobile one, or one the others can be on too. */
+    enum class Network { None, Mobile, Local };
+    /* The address to tell the player, for the others to join at: localAddress(), or a VPN's where that is
+     * mobile data's, which nobody can join at. */
+    static Network addressToShow(uint32_t* address);
+    /* Android's handle of the Wi-Fi (Network.getNetworkHandle) while it is not the default network, else 0:
+     * connections to machines on it are then made over it.  Any thread calls it; it is for Android alone. */
+    static void setWifiNetwork(uint64_t handle);
+
     /* A host name or a dotted address; waits on the network for a name. */
     static bool resolve(const char* name, uint32_t* address);
     /* A dotted address, or 0xffffffff. */

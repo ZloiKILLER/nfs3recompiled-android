@@ -1,16 +1,19 @@
 package dev.nfs3hp.port
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.text.format.Formatter
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
@@ -28,6 +31,7 @@ import androidx.documentfile.provider.DocumentFile
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.text.DateFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -60,10 +64,22 @@ class LauncherActivity : ComponentActivity() {
     var screen by mutableStateOf(Screen.Main)
         private set
 
-    /** Opened by the game's Touchscreen button (NFS3Activity.openTouchSettings):
-     *  the touch settings alone, over the game; leaving them goes back to it. */
-    var touchOnly = false
+    /** Opened by the game's Touchscreen or Gamepads button (NFS3Activity.openSettings):
+     *  this screen and those under it alone, over the game; leaving it goes back
+     *  to it.  Null: the launcher itself. */
+    var overGame: Screen? = null
         private set
+
+    // The running game's pads then: which slot each one has.
+    private var gamePads: GamepadSlots.InGame? = null
+
+    /** The pad in each slot: over the game, as it has them or will on going back. */
+    internal fun pads(): Array<GamepadSlots.Pad?> {
+        val preferences = GamePreferences.get(this)
+        val inGame = gamePads ?: return GamepadSlots.resolve(preferences)
+        return GamepadSlots.InGame(inGame).update(GamepadSlots.assigned(preferences), GamepadSlots.attached(),
+            intent.getBooleanExtra(EXTRA_GAME_SPLIT_SCREEN, false))
+    }
 
     /** Counts the times the launcher came to the front: a screen showing what
      *  the game may have changed meanwhile reads it again then. */
@@ -106,13 +122,15 @@ class LauncherActivity : ComponentActivity() {
     var updatePercent by mutableIntStateOf(-1)
         private set
     /* Its APK, downloaded and checked, while the install waits for Android's
-     * leave to install. */
+     * leave to install.  Kept with that wait over a new start of the launcher:
+     * Android 11 ends the app as it gives the leave. */
     private var updateFile: File? = null
 
     /* The press that answered a waiting slot is swallowed on its way back up
      * as well: otherwise its key-up would click whatever had focus. */
     private var swallowKeyUp = KeyEvent.KEYCODE_UNKNOWN
     private var worker: Thread? = null
+    /* The one download or install that runs: no second one starts beside it. */
     private var updateWorker: Thread? = null
     private var updateCheck: Thread? = null
     /* Sent to Android's settings for leave to install: the install goes on
@@ -146,7 +164,15 @@ class LauncherActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         hideStatusBar(this)
         autoReplayPending = savedInstanceState == null && intent.getBooleanExtra("auto_replay", false)
-        touchOnly = intent.getBooleanExtra(EXTRA_TOUCH_ONLY, false)
+        overGame = when (intent.getStringExtra(EXTRA_OVER_GAME)) {
+            OVER_GAME_TOUCH -> Screen.Touch
+            OVER_GAME_GAMEPADS -> Screen.Gamepads
+            else -> null
+        }
+        if (overGame != null) {
+            @Suppress("DEPRECATION")  // the typed one is Android 13's
+            gamePads = intent.getSerializableExtra(EXTRA_GAME_PADS) as? GamepadSlots.InGame
+        }
         val preferences = GamePreferences.get(this)
         // Removed in 0.75: fixed/editable positions supersede this global offset.
         preferences.edit().remove("touch_raise_controls").apply()
@@ -163,17 +189,50 @@ class LauncherActivity : ComponentActivity() {
         }
         debugMode = DebugOptions.enabled(this)
         refreshDataSets()
-        if (touchOnly) {
-            if (savedInstanceState == null) go(Screen.Touch)
+        val kept = savedInstanceState?.let { restore(it) }
+        overGame?.let { first ->
+            // The screen under it that was up, if the activity is made anew.
+            val under = if (first == Screen.Touch) setOf(Screen.TouchKeys)
+                else setOf(Screen.GamepadButtons, Screen.ControlsHelp)
+            go(if (kept != null && kept in under) kept else first)
             showScreens()
             return
         }
+        if (kept != null) go(kept)
         showScreens()
-        if (savedInstanceState == null)
+        if (savedInstanceState == null) {
             AppUpdater.clearDownloads(this)
+            dataSetManager?.let { Thread({ it.removeInterruptedImports() }, "nfs3-import-leftovers").start() }
+        }
         showUpdate(AppUpdater.known(this))
         if (AppUpdater.checkDue(this))
             checkForUpdate(false)
+    }
+
+    /* Moved to a desktop or back from it: no new activity is made for that. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        requestedOrientation = launcherOrientation()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // The editor is a View of its own, opened from the Touch screen.
+        outState.putString(STATE_SCREEN, (if (screen == Screen.Editor) Screen.Touch else screen).name)
+        outState.putString(STATE_DATA_SETS_FROM, dataSetsFrom.name)
+        outState.putInt(STATE_BUTTONS_SLOT, buttonsSlot)
+        if (awaitingInstallLeave)
+            outState.putString(STATE_UPDATE_FILE, updateFile?.path)
+    }
+
+    /* What onSaveInstanceState kept; the screen that was up. */
+    private fun restore(state: Bundle): Screen? {
+        fun kept(key: String) = Screen.entries.firstOrNull { it.name == state.getString(key) }
+        dataSetsFrom = kept(STATE_DATA_SETS_FROM) ?: Screen.GameData
+        buttonsSlot = state.getInt(STATE_BUTTONS_SLOT).coerceIn(0, GamepadSlots.COUNT - 1)
+        updateFile = state.getString(STATE_UPDATE_FILE)?.let { File(it) }?.takeIf { it.isFile }
+        awaitingInstallLeave = updateFile != null
+        return kept(STATE_SCREEN)
     }
 
     /** Asks GitHub for a newer release, in the background.  `manual`, from the
@@ -184,10 +243,10 @@ class LauncherActivity : ComponentActivity() {
         if (manual) status = getString(R.string.update_checking)
         val thread = Thread({
             var release: AppUpdater.Release? = null
-            var failure: IOException? = null
+            var failure: Exception? = null
             try {
                 release = AppUpdater.check(this)
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 failure = e
             }
             runOnUiThread {
@@ -195,7 +254,7 @@ class LauncherActivity : ComponentActivity() {
                 if (isDestroyed) return@runOnUiThread
                 if (failure != null) {
                     AppLog.w(TAG, "Update check failed", failure)
-                    if (manual) status = getString(R.string.update_check_failed, failure.message)
+                    if (manual) status = getString(R.string.update_check_failed, reason(failure))
                     return@runOnUiThread
                 }
                 if (manual) {
@@ -238,32 +297,47 @@ class LauncherActivity : ComponentActivity() {
             Toast.makeText(this, R.string.update_game_running, Toast.LENGTH_LONG).show()
             return
         }
-        updatePercent = 0
+        // The download deletes the one before it.
+        updateFile = null
+        awaitingInstallLeave = false
+        startUpdate("nfs3-update-download", 0) { running ->
+            AppUpdater.download(this, release) { done, total ->
+                val percent = if (total > 0) (done * 100 / total).toInt() else 0
+                runOnUiThread { if (updateWorker === running) updatePercent = percent }
+            }
+        }
+    }
+
+    /* Checks the APK that `source` gives and hands it to Android's installer,
+     * once Android allows the launcher to install.  All of it off the main
+     * thread: the installer takes a copy of the whole file. */
+    private fun startUpdate(name: String, percent: Int, source: (Thread) -> File) {
+        updatePercent = percent
         val thread = Thread({
             val running = Thread.currentThread()
             try {
-                val apk = AppUpdater.download(this, release) { done, total ->
-                    val percent = if (total > 0) (done * 100 / total).toInt() else 0
-                    runOnUiThread { if (updateWorker === running) updatePercent = percent }
-                }
+                val apk = source(running)
                 AppUpdater.verify(this, apk)
-                runOnUiThread {
-                    if (updateWorker !== running || isDestroyed) return@runOnUiThread
-                    updateWorker = null
-                    updatePercent = -1
-                    installUpdate(apk)
-                }
-            } catch (e: IOException) {
+                val allowed = AppUpdater.mayInstall(this)
                 if (running.isInterrupted) return@Thread
-                AppLog.w(TAG, "Update download failed", e)
+                if (allowed) AppUpdater.install(this, apk)
                 runOnUiThread {
                     if (updateWorker !== running || isDestroyed) return@runOnUiThread
                     updateWorker = null
                     updatePercent = -1
-                    Toast.makeText(this, getString(R.string.update_failed, e.message), Toast.LENGTH_LONG).show()
+                    if (!allowed) askInstallLeave(apk)
+                }
+            } catch (e: Exception) {
+                if (running.isInterrupted) return@Thread
+                AppLog.w(TAG, "Update failed", e)
+                runOnUiThread {
+                    if (updateWorker !== running || isDestroyed) return@runOnUiThread
+                    updateWorker = null
+                    updatePercent = -1
+                    Toast.makeText(this, getString(R.string.update_failed, reason(e)), Toast.LENGTH_LONG).show()
                 }
             }
-        }, "nfs3-update-download")
+        }, name)
         updateWorker = thread
         thread.start()
     }
@@ -275,29 +349,20 @@ class LauncherActivity : ComponentActivity() {
         updatePercent = -1
     }
 
-    /* Hands the checked APK to Android's installer, once Android allows the
-     * launcher to install: the first time it asks the player for that. */
-    private fun installUpdate(apk: File) {
+    /* The first update asks the player for Android's leave to install; onResume
+     * goes on once it is given. */
+    private fun askInstallLeave(apk: File) {
         updateFile = apk
-        if (!AppUpdater.mayInstall(this)) {
-            dialog = Dialog(getString(R.string.update_permission_title), getString(R.string.update_permission_message),
-                getString(R.string.update_permission_open), {
-                    awaitingInstallLeave = true
-                    try {
-                        startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
-                    } catch (e: ActivityNotFoundException) {
-                        awaitingInstallLeave = false
-                        Toast.makeText(this, getString(R.string.update_failed, e.message), Toast.LENGTH_LONG).show()
-                    }
-                })
-            return
-        }
-        try {
-            AppUpdater.install(this, apk)
-        } catch (e: IOException) {
-            AppLog.w(TAG, "Update install failed", e)
-            Toast.makeText(this, getString(R.string.update_failed, e.message), Toast.LENGTH_LONG).show()
-        }
+        dialog = Dialog(getString(R.string.update_permission_title), getString(R.string.update_permission_message),
+            getString(R.string.update_permission_open), {
+                awaitingInstallLeave = true
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                } catch (e: ActivityNotFoundException) {
+                    awaitingInstallLeave = false
+                    Toast.makeText(this, getString(R.string.update_failed, e.message), Toast.LENGTH_LONG).show()
+                }
+            })
     }
 
     fun launcherOrientation(): Int = orientationFor(this)
@@ -330,8 +395,7 @@ class LauncherActivity : ComponentActivity() {
     }
 
     fun go(next: Screen) {
-        if (next == Screen.Gamepads || next == Screen.GamepadButtons)
-            capturingSlot = -1
+        capturingSlot = -1
         if (next == Screen.GameData || next == Screen.DataSets || next == Screen.Main)
             refreshDataSets()
         if (next != Screen.GameData && next != Screen.Saves && next != Screen.LauncherSettings && next != Screen.DataSets &&
@@ -344,9 +408,16 @@ class LauncherActivity : ComponentActivity() {
         screen = next
     }
 
-    /** Back from the touch settings: to Controls, or opened by the game, back to it. */
-    fun leaveTouch() {
-        if (touchOnly) finish() else go(Screen.Controls)
+    /** Back from the touch settings or the Gamepads screen: to Controls, or
+     *  opened by the game, back to it. */
+    fun leaveToControls() {
+        if (overGame == null) {
+            go(Screen.Controls)
+            return
+        }
+        // Written out before the game reads them: apply() alone does it a little later.
+        GamePreferences.get(this).edit().commit()
+        finish()
     }
 
     /** Where the Data sets screen's back leads: the screen that opened it. */
@@ -390,44 +461,6 @@ class LauncherActivity : ComponentActivity() {
     fun releasePreview() {
         touchPreview?.releaseAll()
         touchPreview = null
-    }
-
-    /* Only while the game is not running: the game keeps config.dat in memory
-     * and writes the whole file back, which would quietly undo this. */
-    fun confirmWriteControls(kind: ControlProfile.Kind) {
-        val gamepads = kind == ControlProfile.Kind.GAMEPADS
-        dialog = Dialog(
-            getString(if (gamepads) R.string.controls_write_gamepads else R.string.controls_write_keyboard),
-            getString(if (gamepads) R.string.controls_write_gamepads_message else R.string.controls_write_keyboard_message),
-            getString(android.R.string.ok),
-            { writeControls(kind) },
-        )
-    }
-
-    private fun writeControls(kind: ControlProfile.Kind) {
-        if (GameProcess.running(this)) {
-            Toast.makeText(this, R.string.controls_write_game_running, Toast.LENGTH_LONG).show()
-            return
-        }
-        try {
-            val backup = ControlProfile.writeToGame(dataRoot(), kind)
-            Toast.makeText(this, getString(R.string.controls_write_done, backup), Toast.LENGTH_LONG).show()
-            padsChanged++
-        } catch (missing: ControlProfile.NoSettingsException) {
-            Toast.makeText(this, R.string.controls_write_no_config, Toast.LENGTH_LONG).show()
-        } catch (e: IOException) {
-            AppLog.e(TAG, "Writing controls failed", e)
-            Toast.makeText(this, getString(R.string.controls_write_failed, e.message), Toast.LENGTH_LONG).show()
-        }
-    }
-
-    /** The game's own keyboard controls keep the pads quiet in a split-screen
-     *  race, where their keys would work the other player's car -- said on the
-     *  Gamepads screen, where Gamepad ON is. */
-    fun keyboardControlsInstalled(): Boolean = try {
-        ControlProfile.installedKind(dataRoot()) == ControlProfile.Kind.KEYBOARD
-    } catch (e: IOException) {
-        false
     }
 
     /* The game plays from the active set's folders, and writes its settings,
@@ -475,10 +508,10 @@ class LauncherActivity : ComponentActivity() {
         val manager = dataSetManager ?: return
         dataSetWorking = set.id
         Thread({
-            var failure: IOException? = null
+            var failure: Exception? = null
             try {
                 work(manager)
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 failure = e
             }
             runOnUiThread {
@@ -492,23 +525,29 @@ class LauncherActivity : ComponentActivity() {
 
     private fun showDataError(e: Exception) {
         AppLog.e(TAG, "Data-set operation failed", e)
-        Toast.makeText(this, getString(R.string.data_error, e.message), Toast.LENGTH_LONG).show()
+        Toast.makeText(this, getString(R.string.data_error, reason(e)), Toast.LENGTH_LONG).show()
     }
 
     // ---- The system's file pickers, and what comes back from them ----
+
+    private fun pick(intent: Intent, request: Int) {
+        if (!startPicker(this, intent, request))
+            dialog = Dialog(getString(R.string.app_name), getString(R.string.error_no_file_picker),
+                getString(android.R.string.ok), null)
+    }
 
     fun launchFolderPicker() {
         if (busy) return
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_PICK_FOLDER)
+        pick(intent, REQUEST_PICK_FOLDER)
     }
 
     fun launchZipPicker() {
         if (busy) return
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("application/zip").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_PICK_ZIP)
+        pick(intent, REQUEST_PICK_ZIP)
     }
 
     /** A CD image: an .iso, or the .bin of a BIN/CUE pair (DataImporter.importFromDiscImage). */
@@ -518,7 +557,7 @@ class LauncherActivity : ComponentActivity() {
             // Any file: providers give .bin and .iso no one type; the importer
             // reads what it is from the file itself.
             .setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_PICK_IMAGE)
+        pick(intent, REQUEST_PICK_IMAGE)
     }
 
     fun launchSaveImport() {
@@ -531,7 +570,32 @@ class LauncherActivity : ComponentActivity() {
         }
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("application/zip").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_IMPORT_SAVES)
+        pick(intent, REQUEST_IMPORT_SAVES)
+    }
+
+    /** When the active set's newest backup of saves was made, or 0 if there is
+     *  none to put back. */
+    fun savesBackupTime(): Long = try {
+        SaveGameManager.backupTime(this, dataRoot())
+    } catch (e: IOException) {
+        0
+    }
+
+    fun confirmRestoreSaves(backupTime: Long) {
+        if (busy || dataSetWorking != null || gameHoldsData()) return
+        val made = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, resources.configuration.locales[0])
+            .format(Date(backupTime))
+        dialog = Dialog(
+            getString(R.string.saves_restore),
+            getString(R.string.saves_restore_message, made),
+            getString(R.string.saves_restore),
+            {
+                startOperation {
+                    SaveGameManager.restoreBackup(applicationContext, dataRoot())
+                    getString(R.string.saves_restored)
+                }
+            },
+        )
     }
 
     fun launchSaveExport() {
@@ -539,14 +603,14 @@ class LauncherActivity : ComponentActivity() {
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("application/zip").putExtra(Intent.EXTRA_TITLE, "nfs3-saves-" + stamp() + ".zip")
             .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_EXPORT_SAVES)
+        pick(intent, REQUEST_EXPORT_SAVES)
     }
 
     fun launchLauncherImport() {
         if (busy) return
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_IMPORT_LAUNCHER)
+        pick(intent, REQUEST_IMPORT_LAUNCHER)
     }
 
     fun launchLauncherExport() {
@@ -554,7 +618,7 @@ class LauncherActivity : ComponentActivity() {
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("application/json").putExtra(Intent.EXTRA_TITLE, "nfs3-launcher-" + stamp() + ".json")
             .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_EXPORT_LAUNCHER)
+        pick(intent, REQUEST_EXPORT_LAUNCHER)
     }
 
     fun launchLogExport() {
@@ -562,7 +626,7 @@ class LauncherActivity : ComponentActivity() {
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("application/zip").putExtra(Intent.EXTRA_TITLE, "nfs3-logs-" + stamp() + ".zip")
             .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_EXPORT_LOGS)
+        pick(intent, REQUEST_EXPORT_LOGS)
     }
 
     /** The logs as a zip in the cache, handed to another app: the share menu,
@@ -696,7 +760,7 @@ class LauncherActivity : ComponentActivity() {
                 if (worker !== running || isDestroyed) return@runOnUiThread
                 val percent = DataImporter.ProgressListener.percent(done, total)
                 importPercent = percent
-                status = importStatus(this, percent, currentPath)
+                status = importStatus(this, percent, done, currentPath)
             }
         }
     }
@@ -715,13 +779,13 @@ class LauncherActivity : ComponentActivity() {
                     status = ""
                     Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                 }
-            } catch (failure: IOException) {
+            } catch (failure: Exception) {
                 AppLog.e(TAG, "Save operation failed", failure)
                 runOnUiThread {
                     if (worker !== running || isDestroyed) return@runOnUiThread
                     worker = null
                     busy = false
-                    status = getString(R.string.data_error, failure.message)
+                    status = getString(R.string.data_error, reason(failure))
                     Toast.makeText(this, status, Toast.LENGTH_LONG).show()
                 }
             }
@@ -748,14 +812,14 @@ class LauncherActivity : ComponentActivity() {
                     refreshDataSets()
                     Toast.makeText(this, R.string.import_complete, Toast.LENGTH_SHORT).show()
                 }
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 if (running.isInterrupted) return@Thread
                 AppLog.e(TAG, "Data import failed", e)
                 runOnUiThread {
                     if (worker !== running || isDestroyed) return@runOnUiThread
                     worker = null
                     busy = false
-                    status = getString(R.string.import_failed, e.message)
+                    status = getString(R.string.import_failed, reason(e))
                     Toast.makeText(this, status, Toast.LENGTH_LONG).show()
                 }
             }
@@ -770,9 +834,9 @@ class LauncherActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         val waiting = updateFile
-        if (awaitingInstallLeave && waiting != null && AppUpdater.mayInstall(this)) {
+        if (awaitingInstallLeave && waiting != null && updateWorker == null && AppUpdater.mayInstall(this)) {
             awaitingInstallLeave = false
-            installUpdate(waiting)
+            startUpdate("nfs3-update-install", 100) { waiting }
         }
         // What the game wrote while it was in front is read back here.
         GamePreferences.get(this)
@@ -784,8 +848,20 @@ class LauncherActivity : ComponentActivity() {
     }
 
     fun startGame() {
+        // Over a race already on: back to it, never a second one.
+        if (overGame != null) {
+            finish()
+            return
+        }
         if (dataSetManager?.active() == null || dataSetWorking != null)
             return
+        // An APK installed by hand is not held to the manifest's OpenGL ES 3.0.  0: the device does not say.
+        val gles = getSystemService(ActivityManager::class.java).deviceConfigurationInfo.reqGlEsVersion
+        if (gles in 1 until 0x30000) {
+            dialog = Dialog(getString(R.string.app_name), getString(R.string.error_no_gles3),
+                getString(android.R.string.ok), null)
+            return
+        }
         /* Game data imported before the cop's map came as a minimap gets it
          * now, once -- while the game is not running to save over it. */
         if (!GameProcess.running(this)) {
@@ -840,13 +916,13 @@ class LauncherActivity : ComponentActivity() {
             }
             Screen.Editor -> closeEditor()
             Screen.TouchKeys -> go(Screen.Touch)
-            Screen.Touch -> leaveTouch()
-            Screen.Gamepads, Screen.ForceFeedback -> go(Screen.Controls)
+            Screen.Touch, Screen.Gamepads -> leaveToControls()
+            Screen.ForceFeedback -> go(Screen.Controls)
             // Split screen help and a pad's buttons both open from the Gamepads screen.
             Screen.GamepadButtons, Screen.ControlsHelp -> go(Screen.Gamepads)
             // The Data screens are a level deeper than the rest.
             Screen.GameData, Screen.Saves, Screen.LauncherSettings, Screen.Logs -> go(Screen.Data)
-            Screen.DataSets -> go(Screen.GameData)
+            Screen.DataSets -> go(dataSetsFrom)
             else -> go(Screen.Main)
         }
     }
@@ -864,7 +940,13 @@ class LauncherActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "NFS3Launcher"
-        const val EXTRA_TOUCH_ONLY = "touch_only"
+        /** Which screen the game opens over itself (overGame). */
+        const val EXTRA_OVER_GAME = "over_game"
+        const val OVER_GAME_TOUCH = "touch"
+        const val OVER_GAME_GAMEPADS = "gamepads"
+        /** With it, how the game has the pads: GamepadSlots.InGame, and whether a split-screen race is on. */
+        const val EXTRA_GAME_PADS = "game_pads"
+        const val EXTRA_GAME_SPLIT_SCREEN = "game_split_screen"
         const val REQUEST_PICK_FOLDER = 10
         const val REQUEST_PICK_ZIP = 11
         private const val REQUEST_IMPORT_SAVES = 12
@@ -872,6 +954,34 @@ class LauncherActivity : ComponentActivity() {
         private const val REQUEST_IMPORT_LAUNCHER = 14
         private const val REQUEST_EXPORT_LAUNCHER = 15
         const val REQUEST_PICK_IMAGE = 16
+        private const val STATE_SCREEN = "screen"
+        private const val STATE_DATA_SETS_FROM = "data_sets_from"
+        private const val STATE_BUTTONS_SLOT = "buttons_slot"
+        private const val STATE_UPDATE_FILE = "update_file"
+
+        /** Opens one of the system's file pickers; false if nothing on the
+         *  device answers, as on some TV boxes.  In place of a missing file
+         *  picker any app that hands over a file will do: its leave to read
+         *  ends with the app, and an import copies the file at once. */
+        @Suppress("DEPRECATION")
+        fun startPicker(activity: Activity, intent: Intent, request: Int): Boolean {
+            try {
+                activity.startActivityForResult(intent, request)
+                return true
+            } catch (e: ActivityNotFoundException) {
+                AppLog.w(TAG, "No picker for " + intent.action, e)
+            }
+            if (intent.action != Intent.ACTION_OPEN_DOCUMENT) return false
+            val content = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            try {
+                activity.startActivityForResult(content, request)
+                return true
+            } catch (e: ActivityNotFoundException) {
+                AppLog.w(TAG, "No app to give a file", e)
+            }
+            return false
+        }
 
         /** What a picked folder, ZIP or image is called, to name its data set
          *  by: the folder's or the file's name, or a word for its kind. */
@@ -891,6 +1001,11 @@ class LauncherActivity : ComponentActivity() {
         }
         private const val REQUEST_EXPORT_LOGS = 17
 
+        /** What went wrong, as the player is told it.  The workers catch every
+         *  Exception: file providers, the ZIP reader and Android's installer
+         *  throw others than IOException, and one let through closes the app. */
+        fun reason(e: Exception): String = e.message ?: e.javaClass.simpleName
+
         /** Full screen, as the theme asks, said to the window as well: with the
          *  status bar gone from the start, nothing arrives later to move the
          *  screen that was already drawn. */
@@ -908,12 +1023,14 @@ class LauncherActivity : ComponentActivity() {
             else GamePreferences.screenOrientation(GamePreferences.get(context))
 
         /** One step of an import, the same on the first run's screen and on
-         *  Game data: the file it is on and how far, or that the folder is
-         *  still being measured. */
-        fun importStatus(context: Context, percent: Int, path: String): String {
-            if (percent < 0)
+         *  Game data: the file it is on and how far -- in bytes while the whole
+         *  is not known -- or that the folder is still being measured. */
+        fun importStatus(context: Context, percent: Int, done: Long, path: String): String {
+            if (path.isEmpty())
                 return context.getString(R.string.checking_game_data)
             val name = path.substring(path.lastIndexOf(File.separatorChar) + 1)
+            if (percent < 0)
+                return name + "\n" + Formatter.formatShortFileSize(context, done)
             return context.getString(R.string.importing_percent, name, percent)
         }
 

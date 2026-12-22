@@ -317,6 +317,7 @@ Result speechSetUp(App* app)
         kRadioOn.set(app, p, 0);
         kQueued.set(app, p, 0);
         kToClear.set(app, p, 0);
+        kLineKind.set(app, p, 0);  // port: one left from the race before refused the race voice's lines
     }
     const u32 track = u32(gameSettings(app).track);
     kLineLock.set(app, 0);

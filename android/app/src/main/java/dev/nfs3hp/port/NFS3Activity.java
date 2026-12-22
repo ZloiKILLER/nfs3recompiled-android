@@ -3,6 +3,7 @@ package dev.nfs3hp.port;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
 import android.os.Bundle;
 import android.system.Os;
@@ -45,9 +46,14 @@ public class NFS3Activity extends SDLActivity
      * touch mouse (GamePreferences.TOUCH_ENABLED).  Read once in onCreate --
      * only the launcher changes it. */
     private boolean touchEnabled = true;
-    private boolean touchSettingsOpen;
+    /* The launcher's touch settings or its Gamepads screen is open over the
+     * game (openSettings): onResume reads what they changed. */
+    private boolean settingsOpen;
+    /* How the players drive as things are: by the pads there are and the
+     * launcher's settings.  The game's thread reads it too (onControlsChanged). */
+    private volatile ControlProfile.Wanted driving;
     /* A finger works the game's pointer as a touchpad rather than putting it
-     * where it lands (GamePreferences.TOUCH_POINTER).  Read once, likewise. */
+     * where it lands (GamePreferences.TOUCH_POINTER). */
     private boolean touchpadPointer;
     /* The frame rate mode the player chose (NFS_FPS_CAP): GamePreferences.FPS_NORMAL, 64 a second,
      * or FPS_UNLIMITED, 0, the display's refresh. */
@@ -55,10 +61,10 @@ public class NFS3Activity extends SDLActivity
     /* Lets the Wi-Fi hand the game broadcasts: how an IPX race is found. */
     private android.net.wifi.WifiManager.MulticastLock multicastLock;
 
-    /* The port tears its Application down and calls SDL_Quit before main
-     * returns, so it can safely be launched again.  Without this opt-in SDL's
-     * stock glue calls System.exit(0) on the next launch and takes the launcher
-     * down with it. */
+    /* The game is safely launched again because its process ends with it
+     * (onDestroy): a second SDL main in one process dies in SDLThread.  Without
+     * this opt-in SDL's stock glue would call System.exit(0) as the next
+     * activity starts, were there ever one in the same process. */
     @Override
     protected boolean allowActivityRecreation()
     {
@@ -87,68 +93,40 @@ public class NFS3Activity extends SDLActivity
         AppLog.useFile(this, "game-java.log", true);
         haptics=new GameHaptics(this);
         touchEnabled = preferences.getBoolean(GamePreferences.TOUCH_ENABLED, true);
-        touchpadPointer = GamePreferences.TOUCH_POINTER_TOUCHPAD.equals(
-            preferences.getString(GamePreferences.TOUCH_POINTER, GamePreferences.TOUCH_POINTER_TAP));
-        /* The four on-screen controls that steer and work the pedals.  The
-         * control profile puts those on the first slot's axes rather than on
-         * keys, so the native side recognises what the overlay is doing by the
-         * key each of the four sends and folds it into the axes.  The overlay's
-         * other controls are keys the profile binds as they are. */
-        for(int i=0;i<4;i++) {
-            String action=GamePreferences.ACTION_IDS[i];
-            setEnv("NFS_TOUCH_"+action.toUpperCase(java.util.Locale.ROOT),
-                GamePreferences.keyName(GamePreferences.getTouchKey(preferences,action)));
-        }
-        /* What every pad button sends, for both slots: the right player's key,
-         * an axis, or nothing -- on a pad set to Digital, the D-pad's driving
-         * keys.  Resolved here, so the native side only ever sees final
-         * values. */
+        touchpadPointer = touchpadChosen(preferences);
+        /* How the players are about to drive, into the settings before the game
+         * reads them: it notes there whether the steering is on keys or on a
+         * pad's axes.  Changed as the game runs, they go in then
+         * (onControlsChanged). */
+        boolean padForPlayerOne = GamepadSlots.resolve(preferences)[0] != null;
+        driving = ControlProfile.wanted(preferences, padForPlayerOne);
+        java.io.File dataRoot = getExternalFilesDir(null);
+        if (dataRoot != null)
+            ControlProfile.driveWith(dataRoot, driving);
+        AppLog.i(TAG, driving + (padForPlayerOne ? ", pad in slot 1" : ", no pad"));
+
+        /* What every pad button does, for both slots: an action of its player's,
+         * a key, or nothing -- on a pad set to Digital, the D-pad's driving. */
         for(int slot=0;slot<GamepadSlots.COUNT;slot++)
         {
+            String[] race=GamepadButtons.raceValues(preferences,slot);
+            int at=0;
             for(int button=0;button<GamepadButtons.BUTTON_IDS.length;button++)
             {
-                setEnv(GamepadButtons.environmentName(slot,GamepadButtons.BUTTON_IDS[button]),
-                    GamepadButtons.raceValue(preferences,slot,button));
+                setEnv(GamepadButtons.environmentName(slot,GamepadButtons.BUTTON_IDS[button]),race[at++]);
                 /* And what the same button sends while a menu or a replay is on
                  * the screen, where driving actions mean nothing. */
                 setEnv(GamepadButtons.menuEnvironmentName(slot,GamepadButtons.BUTTON_IDS[button]),
                     GamepadButtons.menuEnvironmentValue(button));
             }
-            /* The triggers: the pedals' axis, and in a race on a pad set to
-             * Digital the pedals' keys too.  Nothing in the menus. */
-            for(int trigger=0;trigger<GamepadButtons.TRIGGER_IDS.length;trigger++)
-            {
-                setEnv(GamepadButtons.environmentName(slot,GamepadButtons.TRIGGER_IDS[trigger]),
-                    GamepadButtons.triggerRaceValue(preferences,slot,trigger));
-                setEnv(GamepadButtons.menuEnvironmentName(slot,GamepadButtons.TRIGGER_IDS[trigger]),"");
-            }
+            // The triggers and the stick: nothing in the menus.
+            for(String[] ids:new String[][]{GamepadButtons.TRIGGER_IDS,GamepadButtons.STICK_IDS})
+                for(String id:ids)
+                {
+                    setEnv(GamepadButtons.environmentName(slot,id),race[at++]);
+                    setEnv(GamepadButtons.menuEnvironmentName(slot,id),"");
+                }
         }
-        /* How player one is about to drive, decided before the game reads its
-         * settings.  With a pad in the first slot the game steers on that pad's
-         * axes and the on-screen controls reach them through the port; with no
-         * pad, or a pad set to Digital, the on-screen controls and the pad are
-         * bound as the keyboard they are, and the game steers them itself --
-         * which is what makes a race driven on them one the game can replay.
-         * The native side is told which it is, because in the second case it
-         * must keep out of the way: no folding those keys into axes, and no
-         * holding the game's steering flag up. */
-        boolean padForPlayerOne = GamepadSlots.resolve(preferences)[0] != null;
-        java.io.File dataRoot = getExternalFilesDir(null);
-        ControlProfile.Kind driving = dataRoot == null ? null
-            : ControlProfile.driveWith(dataRoot, preferences, padForPlayerOne);
-        /* No settings file yet -- data straight off the disc: the game makes
-         * one as it starts, and the set chosen here goes into it then
-         * (onFirstSettings). */
-        final boolean firstStart = driving == null && dataRoot != null && !ControlProfile.hasSettings(dataRoot);
-        if (firstStart)
-            driving = ControlProfile.wantedKind(preferences, padForPlayerOne);
-        firstStartKind = driving == ControlProfile.Kind.TOUCH ? driving : ControlProfile.Kind.GAMEPADS;
-        setEnv("NFS_TOUCH_DRIVE", driving == ControlProfile.Kind.TOUCH ? "keys" : "axes");
-        AppLog.i(TAG, "driving with " + (driving == null ? "the player's own controls" : driving)
-            + (firstStart ? ", into the settings the game is about to make" : "")
-            + (padForPlayerOne ? ", pad in slot 1" : ", no pad")
-            + (GamepadButtons.digital(preferences,0) ? ", Gamepad 1 digital" : "")
-            + (GamepadButtons.digital(preferences,1) ? ", Gamepad 2 digital" : ""));
 
         String orientation = preferences.getString(GamePreferences.ORIENTATION,
             GamePreferences.ORIENTATION_AUTO);
@@ -216,7 +194,7 @@ public class NFS3Activity extends SDLActivity
         }
         // The native side's log and SDL's (nfs3hp_main.cpp, sdl_quiet.h).
         setEnv("NFS_LOG", debug ? "1" : "0");
-        // Named in debug mode's crash records (port_log_file.cpp).
+        // Named in the crash records (port_log_file.cpp).
         try
         {
             android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
@@ -234,6 +212,10 @@ public class NFS3Activity extends SDLActivity
                             setEnv(option.environment[i], option.environment[i + 1]);
             if (getIntent().getBooleanExtra("auto_replay", false))
                 setEnv("NFS_AUTO_REPLAY", "1");
+            // The sound device's buffer in frames, to measure how short it can be: --ei audio_frames 480.
+            int audioFrames = getIntent().getIntExtra("audio_frames", 0);
+            if (audioFrames > 0)
+                setEnv("NFS_AUDIO_FRAMES", Integer.toString(audioFrames));
         }
 
         /* The Display screen's choice (GamePreferences.screenOrientation).
@@ -244,8 +226,20 @@ public class NFS3Activity extends SDLActivity
         setRequestedOrientation(GamePreferences.screenOrientation(preferences));
 
         desktopWindow();
+        /* The picture beside the camera's cutout too: Android 9 and 10 leave a black strip there unless asked.
+         * From Android 11 on SDL asks for it itself (SDLActivity, COMMAND_CHANGE_WINDOW_STYLE), but the window's
+         * first layout is made without it: asked for here, that one has its full size. */
+        if (android.os.Build.VERSION.SDK_INT >= 28)
+        {
+            android.view.WindowManager.LayoutParams attributes = getWindow().getAttributes();
+            attributes.layoutInDisplayCutoutMode = android.os.Build.VERSION.SDK_INT >= 30
+                ? android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                : android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(attributes);
+        }
         super.onCreate(savedInstanceState);
         running = true;
+        densityDpi = getResources().getConfiguration().densityDpi;
         // Android would end the game's process in the background, and the race with it.
         GameKeepAlive.start(this);
         attachTouchControls();
@@ -253,6 +247,7 @@ public class NFS3Activity extends SDLActivity
         pushGamepadSlots();
         ((InputManager) getSystemService(Context.INPUT_SERVICE))
             .registerInputDeviceListener(gamepadListener, null);
+        ((DisplayManager) getSystemService(Context.DISPLAY_SERVICE)).registerDisplayListener(displayListener, null);
         // Called at once with the outputs there are, then on every change.
         if (audio != null)
             audio.registerAudioDeviceCallback(audioOutputs, null);
@@ -276,19 +271,95 @@ public class NFS3Activity extends SDLActivity
         GameKeepAlive.stop(this);
         ((InputManager) getSystemService(Context.INPUT_SERVICE))
             .unregisterInputDeviceListener(gamepadListener);
+        ((DisplayManager) getSystemService(Context.DISPLAY_SERVICE)).unregisterDisplayListener(displayListener);
         android.media.AudioManager audio = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
         if (audio != null)
             audio.unregisterAudioDeviceCallback(audioOutputs);
+        unwatchWifi();
         if (multicastLock != null && multicastLock.isHeld())
             multicastLock.release();
+        /* The game's process ends with its activity, whatever ended that: the
+         * game left, swiped away, or the activity made anew by Android.  SDL
+         * and the machine under it are set up once per process; a second race
+         * in the same one died in SDLThread before it drew anything.  Ending
+         * here means the next race starts in a process of its own, as the first
+         * one did, and the launcher -- another process since this was split off
+         * -- stays up.
+         *
+         * With the game's main still running it ends before SDL's onDestroy,
+         * which asks that thread to quit and waits a second for it: in the
+         * background the game's time stands still, so it never answers.  In a
+         * network game the time runs on: the game answers, and tells the other
+         * machines that it leaves. */
+        if (!mSDLMainFinished && !gameAnswers())
+            endProcess();
         super.onDestroy();
-        /* The game's process ends with the game.  SDL and the machine under it
-         * are set up once per process; a second race in the same one died in
-         * SDLThread before it drew anything.  Ending here means the next race
-         * starts in a process of its own, as the first one did, and the
-         * launcher -- another process since this was split off -- stays up. */
-        if (isFinishing())
+        endProcess();
+    }
+
+    private static boolean gameAnswers()
+    {
+        try
+        {
+            return !nativeTimeStands();
+        }
+        catch (UnsatisfiedLinkError e)
+        {
+            return false;  // the native side was never loaded
+        }
+    }
+
+    /* System.exit where it ends the process there and then, and is on Android's
+     * record as the app's own exit.  Before Android 11 it ran the native side's
+     * destructors first, under threads still using what they destroy. */
+    private static void endProcess()
+    {
+        if (android.os.Build.VERSION.SDK_INT >= 30)
             System.exit(0);
+        else
+            android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /* A new display size can leave the window its pixels, and then nothing else
+     * tells the on-screen controls that their scale has changed. */
+    private int densityDpi;
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig)
+    {
+        super.onConfigurationChanged(newConfig);
+        tellDisplayRate();  // the window may be on another display now
+        if (densityDpi == newConfig.densityDpi)
+            return;
+        densityDpi = newConfig.densityDpi;
+        if (touchControlsOverlay != null)
+            touchControlsOverlay.refreshSettings();
+    }
+
+    /* The rate the game's display runs at, told to the game whenever it changes: SDL reads it once, as the
+     * surface comes, and the display takes up the rate asked for (GameSurface.surfaceChanged) only later.  On
+     * the UI thread. */
+    private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener()
+    {
+        @Override public void onDisplayAdded(int id) {}
+        @Override public void onDisplayRemoved(int id) {}
+        @Override public void onDisplayChanged(int id) { tellDisplayRate(); }
+    };
+
+    private void tellDisplayRate()
+    {
+        android.view.Display display = android.os.Build.VERSION.SDK_INT >= 30
+            ? getDisplay() : getWindowManager().getDefaultDisplay();
+        if (display == null)
+            return;  // just taken away: the window goes to another one, and is told
+        try
+        {
+            nativeDisplayRate(display.getRefreshRate());
+        }
+        catch (UnsatisfiedLinkError notLoaded)
+        {
+            // SDLActivity could not load the game library, and says so itself.
+        }
     }
 
     /* The game over, its activity stays until the launcher is on the screen.
@@ -361,21 +432,34 @@ public class NFS3Activity extends SDLActivity
      * resolved here, by the launcher's rules, rather than natively, so the pad
      * the game reads and the pad GameHaptics vibrates are always the same one:
      * both come from GamepadSlots.  Sent again on every attach and detach, so a
-     * pad switched on mid-race joins its slot on the next frame. */
+     * pad switched on mid-race joins its slot on the next frame, and the game's
+     * controls move onto its axes, or back onto keys (onControlsChanged). */
     private void pushGamepadSlots()
     {
-        GamepadSlots.Pad[] pads = GamepadSlots.resolve(GamePreferences.get(this));
+        GamepadSlots.Pad[] pads = gamepadSlots.update(GamepadSlots.assigned(GamePreferences.get(this)),
+            GamepadSlots.attached(), splitScreenRacing);
         firstPlayersPad = pads[0] == null ? -1 : pads[0].id;
+        driving = ControlProfile.wanted(GamePreferences.get(this), pads[0] != null);
         try
         {
             nativeSetGamepadSlots(pads[0] == null ? "" : pads[0].descriptor,
                                   pads[1] == null ? "" : pads[1].descriptor);
+            nativeControlsChanged();
         }
         catch (UnsatisfiedLinkError notLoaded)
         {
             // SDLActivity could not load the game library, and says so itself.
         }
     }
+
+    private static boolean touchpadChosen(SharedPreferences preferences)
+    {
+        return GamePreferences.TOUCH_POINTER_TOUCHPAD.equals(
+            preferences.getString(GamePreferences.TOUCH_POINTER, GamePreferences.TOUCH_POINTER_TAP));
+    }
+
+    private final GamepadSlots.InGame gamepadSlots = new GamepadSlots.InGame();
+    private boolean splitScreenRacing;  // onSplitScreenRacing
 
     private final InputManager.InputDeviceListener gamepadListener =
         new InputManager.InputDeviceListener()
@@ -488,6 +572,13 @@ public class NFS3Activity extends SDLActivity
         super.setOrientationBis(w, h, resizable, hint);
     }
 
+    /* On a desktop the window has a size and a frame of its own. */
+    @Override
+    protected boolean startsFullscreen()
+    {
+        return !DesktopMode.active(this);
+    }
+
     @Override
     protected SDLSurface createSDLSurface(Context context)
     {
@@ -513,11 +604,15 @@ public class NFS3Activity extends SDLActivity
         }
         if(haptics!=null)haptics.resume();
         attachTouchControls();
-        if(touchSettingsOpen){
-            touchSettingsOpen=false;
+        if(settingsOpen){
+            settingsOpen=false;
             // The settings were written in the launcher's process: read again here.
-            GamePreferences.get(this);
+            SharedPreferences preferences=GamePreferences.get(this);
+            touchpadPointer=touchpadChosen(preferences);
             if(touchControlsOverlay!=null)touchControlsOverlay.refreshSettings();
+            for(int slot=0;slot<GamepadSlots.COUNT;slot++)
+                nativeSetGamepadButtons(slot,GamepadButtons.raceValues(preferences,slot));
+            pushGamepadSlots();
         }
     }
 
@@ -617,6 +712,7 @@ public class NFS3Activity extends SDLActivity
      * volume keys, and not the on-screen keyboard's keys either. */
     private static boolean isRealKeyboard(android.view.InputDevice device) {
         return device!=null&&!device.isVirtual()&&!GamepadSlots.isGamepad(device)
+            &&!GamepadSlots.isFingerprintSensor(device.getName())
             &&device.getKeyboardType()==android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC;
     }
 
@@ -746,7 +842,18 @@ public class NFS3Activity extends SDLActivity
             systemBack(event);
             return true;
         }
-        return super.dispatchKeyEvent(event);
+        boolean handled=super.dispatchKeyEvent(event);
+        typeCharacter(event);
+        return handled;
+    }
+
+    /* What a real keyboard types, after its key.  SDL drops the character unless
+     * its text input is on, and that is on only while the phone's own keyboard
+     * is asked for; SDL then sends the character itself. */
+    private static void typeCharacter(android.view.KeyEvent event) {
+        if(event.getAction()==android.view.KeyEvent.ACTION_DOWN&&isRealKeyboard(event.getDevice())
+           &&SDLActivity.isTextInputEvent(event)&&!nativeKeyboardActive())
+            nativeTypedCharacter(event.getUnicodeChar());
     }
 
     /* The system's back -- the gesture, or the navigation bar's button -- is the
@@ -762,7 +869,9 @@ public class NFS3Activity extends SDLActivity
     }
 
     /* With the keyboard up, back puts it away, as it does everywhere else, and
-     * leaves the screen being typed into where it is.
+     * leaves the screen being typed into where it is.  One put away with its own
+     * key is gone, though SDL is not told and still takes text: back only ends
+     * that, and is Esc at once.
      *
      * Esc stays down for ESCAPE_HOLD_MS at least.  The back gesture reports its
      * key going down and up together, once the gesture is over, and a race does
@@ -779,8 +888,10 @@ public class NFS3Activity extends SDLActivity
         switch(event.getAction()) {
         case android.view.KeyEvent.ACTION_DOWN:
             if(event.getRepeatCount()>0)return;
-            backClosesKeyboard=nativeKeyboardActive();
+            boolean takingText=nativeKeyboardActive();
+            backClosesKeyboard=takingText&&keyboardShown();
             if(!backClosesKeyboard) {
+                if(takingText)nativeToggleKeyboard();
                 backHandler.removeCallbacks(escapeUp);
                 escapeDownAt=android.os.SystemClock.uptimeMillis();
                 SDLActivity.onNativeKeyDown(android.view.KeyEvent.KEYCODE_ESCAPE);
@@ -798,6 +909,14 @@ public class NFS3Activity extends SDLActivity
         default:
             break;
         }
+    }
+
+    /* Whether the phone's keyboard is on the screen.  A floating one takes no
+     * height, so from Android 11 on Android is asked, not its height. */
+    private boolean keyboardShown() {
+        if(android.os.Build.VERSION.SDK_INT<30)return keyboardHeight>0;
+        android.view.WindowInsets insets=getWindow().getDecorView().getRootWindowInsets();
+        return insets!=null&&insets.isVisible(android.view.WindowInsets.Type.ime());
     }
 
     private static final int[] GAMEPAD_AXES={
@@ -858,10 +977,6 @@ public class NFS3Activity extends SDLActivity
         AppLog.i(TAG,"external pointer "+kind+" action="+event.getActionMasked()+" buttons="+event.getButtonState());
     }
 
-    @Override public void onWindowFocusChanged(boolean focus) {
-        super.onWindowFocusChanged(focus);
-        if(haptics!=null){if(focus)haptics.resume();else haptics.pause();}
-    }
     /** JNI entry point, invoked only for effects issued by the game.  `slot` is
      *  the DirectInput device the effect was created on: 0 is player one, 1
      *  the second pad.  Only the phone plays them here (GameHaptics, slot 0);
@@ -897,16 +1012,25 @@ public class NFS3Activity extends SDLActivity
             .commit();
     }
 
-    /** JNI entry point: the TCP/IP port chosen on the connection screen
-     *  (port_connect.cpp).  Written at once, as this process ends with the game. */
     /** The Controllers screens' Touchscreen button (port_controls_menu.cpp): the
      *  launcher's touch settings over the game, by themselves; Back there comes
      *  back here, and onResume reads what was changed. */
     public void openTouchSettings() {
+        openSettings(LauncherActivity.OVER_GAME_TOUCH);
+    }
+
+    /** Their Gamepads button: the launcher's Gamepads screen, likewise. */
+    public void openGamepadSettings() {
+        openSettings(LauncherActivity.OVER_GAME_GAMEPADS);
+    }
+
+    private void openSettings(String screen) {
         runOnUiThread(()->{
-            touchSettingsOpen=true;
+            settingsOpen=true;
             startActivity(new android.content.Intent(this,LauncherActivity.class)
-                .putExtra(LauncherActivity.EXTRA_TOUCH_ONLY,true));
+                .putExtra(LauncherActivity.EXTRA_OVER_GAME,screen)
+                .putExtra(LauncherActivity.EXTRA_GAME_PADS,gamepadSlots)
+                .putExtra(LauncherActivity.EXTRA_GAME_SPLIT_SCREEN,splitScreenRacing));
         });
     }
 
@@ -927,8 +1051,146 @@ public class NFS3Activity extends SDLActivity
             runOnUiThread(()->{if(haptics!=null)haptics.stop();});
     }
 
+    /** JNI entry point: the TCP/IP port chosen on the connection screen
+     *  (port_connect.cpp).  Written at once, as this process ends with the game. */
     public void onNetworkPortChosen(int port) {
         GamePreferences.get(this).edit().putInt(GamePreferences.NETWORK_PORT, port).commit();
+    }
+
+    /* Android 17 keeps an app from every address of the Wi-Fi it is on, TCP and
+     * UDP, to and from it, until the player allows that: no race with a phone or
+     * a PC beside this one, only over the internet.  Earlier Androids have no
+     * such permission. */
+    private static final String LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK";
+    private static final int LOCAL_NETWORK_REQUEST = 0x4c4e;
+    private static final int LOCAL_NETWORK_API = 37;
+    private boolean askingLocalNetwork, localNetworkExplained;
+
+    /** Whether the Wi-Fi's own addresses are open to the game (port_connect.cpp). */
+    public boolean localNetworkAllowed() {
+        return android.os.Build.VERSION.SDK_INT < LOCAL_NETWORK_API
+            || checkSelfPermission(LOCAL_NETWORK) == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** The game's Connect Players opened (port_connect.cpp): the local network is
+     *  asked for here, where it is clear what for, and never of a player who
+     *  races alone. */
+    public void onConnectPlayers() {
+        runOnUiThread(()->{
+            if(!isFinishing())watchWifi();
+            if(askingLocalNetwork||isFinishing()||localNetworkAllowed())return;
+            askingLocalNetwork=true;
+            requestPermissions(new String[]{LOCAL_NETWORK},LOCAL_NETWORK_REQUEST);
+        });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if(requestCode!=LOCAL_NETWORK_REQUEST){
+            super.onRequestPermissionsResult(requestCode,permissions,grantResults);
+            return;
+        }
+        askingLocalNetwork=false;
+        boolean allowed=localNetworkAllowed();
+        AppLog.i(TAG,"local network "+(allowed?"allowed":"refused"));
+        /* Refused twice, Android answers for the player without asking, so what
+         * is lost and where to allow it is said here -- once a game: a race over
+         * the internet needs none of it. */
+        if(allowed||localNetworkExplained||isFinishing())return;
+        localNetworkExplained=true;
+        new android.app.AlertDialog.Builder(this,android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(R.string.local_network_title)
+            .setMessage(R.string.local_network_message)
+            .setNegativeButton(android.R.string.cancel,null)
+            .setPositiveButton(R.string.update_permission_open,(dialog,which)->{
+                try {
+                    startActivity(new android.content.Intent(
+                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:"+getPackageName())));
+                } catch(android.content.ActivityNotFoundException e) {
+                    AppLog.w(TAG,"no settings screen: "+e);
+                }
+            }).show();
+    }
+
+    /* The Wi-Fi, for a connection to a machine on it (nativeSetWifiNetwork).
+     * Ordinarily Android sends all the game's traffic over it and there is
+     * nothing to tell.  But a Wi-Fi without the internet -- a router by itself,
+     * another phone's hotspot -- is passed over for the mobile network, and a
+     * machine on that Wi-Fi is not found from there.  Watched only from the
+     * first Connect Players on; nothing here changes a network. */
+    private android.net.ConnectivityManager.NetworkCallback wifiWatch, defaultWatch;
+    private android.net.Network wifi;
+    private boolean defaultIsWifi;  // or a cable, which reaches the same machines; a VPN over either as well
+    private long wifiTold;
+
+    private static boolean overWifi(android.net.NetworkCapabilities capabilities) {
+        return capabilities!=null&&(capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+            ||capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET));
+    }
+
+    private void watchWifi() {
+        android.net.ConnectivityManager networks=getSystemService(android.net.ConnectivityManager.class);
+        if(networks==null||wifiWatch!=null)return;
+        defaultWatch=new android.net.ConnectivityManager.NetworkCallback() {
+            @Override public void onCapabilitiesChanged(android.net.Network network,
+                                                        android.net.NetworkCapabilities capabilities) {
+                defaultIsWifi=overWifi(capabilities);
+                tellWifi();
+            }
+            @Override public void onLost(android.net.Network network) {
+                defaultIsWifi=false;
+                tellWifi();
+            }
+        };
+        wifiWatch=new android.net.ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(android.net.Network network) {
+                wifi=network;
+                tellWifi();
+            }
+            @Override public void onLost(android.net.Network network) {
+                if(!network.equals(wifi))return;
+                wifi=null;
+                tellWifi();
+            }
+        };
+        try {
+            // Known before the first callback, or the Wi-Fi's own would be taken for one passed over.
+            defaultIsWifi=overWifi(networks.getNetworkCapabilities(networks.getActiveNetwork()));
+            networks.registerDefaultNetworkCallback(defaultWatch,backHandler);
+            networks.registerNetworkCallback(new android.net.NetworkRequest.Builder()
+                .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),
+                wifiWatch,backHandler);
+        } catch(RuntimeException refused) {
+            AppLog.w(TAG,"the Wi-Fi not watched: "+refused);
+        }
+    }
+
+    private void tellWifi() {
+        long handle=wifi==null||defaultIsWifi?0:wifi.getNetworkHandle();
+        if(handle==wifiTold)return;
+        wifiTold=handle;
+        AppLog.i(TAG,handle!=0?"network: a Wi-Fi that is not the default network":"network: no Wi-Fi passed over");
+        try {
+            nativeSetWifiNetwork(handle);
+        } catch(UnsatisfiedLinkError notLoaded) {
+            // SDLActivity could not load the game library, and says so itself.
+        }
+    }
+
+    private void unwatchWifi() {
+        if(wifiWatch==null)return;
+        android.net.ConnectivityManager networks=getSystemService(android.net.ConnectivityManager.class);
+        for(android.net.ConnectivityManager.NetworkCallback watch:
+                new android.net.ConnectivityManager.NetworkCallback[]{defaultWatch,wifiWatch}) {
+            try {
+                networks.unregisterNetworkCallback(watch);
+            } catch(IllegalArgumentException notRegistered) {
+                // Refused in watchWifi.
+            }
+        }
+        wifiWatch=defaultWatch=null;
     }
 
     /** Whether the player is driving, from the game itself (nfs3hp_main.cpp):
@@ -937,6 +1199,18 @@ public class NFS3Activity extends SDLActivity
      *  front end, and while a menu stands over a race. */
     public void onGameDriving(boolean driving) {
         runOnUiThread(()->{if(touchControlsOverlay!=null)touchControlsOverlay.setMenuMode(!driving);});
+    }
+
+    /** Two players race on one screen, from the game itself (nfs3hp_main.cpp),
+     *  its pause included: meanwhile each pad keeps its player
+     *  (GamepadSlots.InGame).  The race over, the slots go by the usual rule
+     *  again, so a player who is left with one pad drives with it. */
+    public void onSplitScreenRacing(boolean on) {
+        runOnUiThread(()->{
+            if(splitScreenRacing==on)return;
+            splitScreenRacing=on;
+            if(!on)pushGamepadSlots();
+        });
     }
 
     /** The game is taking text (nfs3hp_main.cpp, textEntryTick): a name, an
@@ -972,10 +1246,6 @@ public class NFS3Activity extends SDLActivity
         });
     }
 
-    /* The control set a game making its settings from nothing gets: the one
-     * onCreate told the native side it drives with. */
-    private ControlProfile.Kind firstStartKind=ControlProfile.Kind.GAMEPADS;
-
     /** The game has made a new player's settings (nfs3hp_main.cpp): it found
      *  no settings file, or none it would take, and has chosen what suits the
      *  machine.  The phone's go over them here, in the block the game keeps,
@@ -983,11 +1253,30 @@ public class NFS3Activity extends SDLActivity
      *  the game then saves the file itself.  On the game's thread, before its
      *  first menu is drawn.  Returns whether the block was changed. */
     public boolean onFirstSettings(byte[] config) {
-        SharedPreferences preferences=GamePreferences.get(this);
-        boolean laid=ControlProfile.firstStart(config,firstStartKind,ControlProfile.touchDriving(preferences),
-            GamepadButtons.digital(preferences,1),getExternalFilesDir(null));
-        AppLog.i(TAG,laid?"a new player's settings: the phone's, with "+firstStartKind
+        boolean laid=ControlProfile.firstStart(config,driving,getExternalFilesDir(null));
+        AppLog.i(TAG,laid?"a new player's settings: the phone's, "+driving
             :"a new player's settings: not a settings block, left as the game made it");
+        return laid;
+    }
+
+    /** The game's Reset to Defaults (native_frontend_options.cpp): its own
+     *  defaults for two pads suit neither the touch controls nor the second
+     *  player, so the port's go over them in the block the game keeps, for one
+     *  player or for split screen, whichever its Controllers screen shows.  On
+     *  the game's thread.  Returns whether the block was changed. */
+    public boolean onControlsReset(byte[] config,boolean splitScreen) {
+        boolean laid=ControlProfile.reset(config,driving,splitScreen);
+        AppLog.i(TAG,(splitScreen?"split screen's controls":"the controls")+" reset to the port's, "+driving);
+        return laid;
+    }
+
+    /** How the players drive has changed since the game's controls were laid, or
+     *  may have (controlsTick in nfs3hp_main.cpp): they are brought after it in
+     *  the block the game keeps, or in what an open Controllers screen would put
+     *  back.  On the game's thread.  Returns whether the block was changed. */
+    public boolean onControlsChanged(byte[] config) {
+        boolean laid=ControlProfile.lay(config,driving);
+        if(laid)AppLog.i(TAG,"the game's controls: "+driving);
         return laid;
     }
 
@@ -1020,6 +1309,7 @@ public class NFS3Activity extends SDLActivity
      * under it, and moves its own pointer there -- see nfs3hp_main.cpp. */
     private static native void nativeScreenTouch(int action, float x, float y);
     private static native boolean nativeMoviePlaying();
+    private static native boolean nativeTimeStands();
     private static native boolean nativeSkipMovie();
     /* The finger on the touchpad instead: how far it slid, in window pixels,
      * and whether it holds the button (bit 0). */
@@ -1030,8 +1320,25 @@ public class NFS3Activity extends SDLActivity
     private static native void nativeToggleKeyboard();
     private static native boolean nativeKeyboardActive();
     private static native void nativeKeyboardHeight(int pixels);
+    /* The game's window has the focus, or has lost it to the notification
+     * shade, a system window or another app beside it. */
+    private static native void nativeWindowFocus(boolean focus);
+    /* A character typed on a real keyboard, as Unicode has it. */
+    private static native void nativeTypedCharacter(int character);
     private static native void nativeSetGamepadSlots(String first, String second);
+    /* What a slot's pad does in a race (GamepadButtons.raceValues), chosen anew over the running game. */
+    private static native void nativeSetGamepadButtons(int slot, String[] values);
+    /* How the players drive may have changed: the game asks onControlsChanged on one of its next frames. */
+    private static native void nativeControlsChanged();
+    /* One of the racing layout's controls, by what it is for (ControlProfile.function), pressed or let go:
+     * the game has it as whatever is bound to that. */
+    static native void nativeTouchControl(int function, boolean down);
     private static native void nativeSetHeadphones(boolean on);
+    /* The display's refresh rate as it is now, in Hz. */
+    private static native void nativeDisplayRate(float hz);
+    /* Network.getNetworkHandle() of the Wi-Fi while it is not the default
+     * network, else 0. */
+    private static native void nativeSetWifiNetwork(long handle);
 
     /* Whether sound can be going out over Bluetooth: Android sends media there
      * whenever such an output is connected. */
@@ -1105,14 +1412,20 @@ public class NFS3Activity extends SDLActivity
              * so SDL does not turn it into a mouse of its own either. */
             if(!touchEnabled)
                 return true;
-            int tool=event.getToolType(0);
-            if(tool==android.view.MotionEvent.TOOL_TYPE_FINGER||tool==android.view.MotionEvent.TOOL_TYPE_UNKNOWN)
-                return touchpadPointer?touchpad.onTouch(event):pointer.onTouch(event);
-            return super.onTouch(v,event);
+            if(event.getToolType(0)==android.view.MotionEvent.TOOL_TYPE_MOUSE)
+                return super.onTouch(v,event);
+            // A finger, or a stylus, which works the pointer as a finger does.
+            return touchpadPointer?touchpad.onTouch(event):pointer.onTouch(event);
         }
 
+        /* Told here, not to the activity: Samsung's Android keeps from an activity
+         * in front that the notification shade has taken its window's focus
+         * (DecorView), and tells the views. */
         @Override public void onWindowFocusChanged(boolean focus) {
-            super.onWindowFocusChanged(focus);if(!focus)cancelPointer();
+            super.onWindowFocusChanged(focus);
+            if(!focus)cancelPointer();
+            if(haptics!=null){if(focus)haptics.resume();else haptics.pause();}
+            nativeWindowFocus(focus);
         }
 
         @Override
@@ -1147,6 +1460,7 @@ public class NFS3Activity extends SDLActivity
                     AppLog.w(TAG, "display rate not set: " + e);
                 }
             }
+            tellDisplayRate();  // as it is till the one asked for is there (displayListener)
         }
     }
 }

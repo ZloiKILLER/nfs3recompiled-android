@@ -26,6 +26,10 @@ struct DisplayAdjustment
 DisplayAdjustment displayAdjustment();
 void setDisplayAdjustment(const DisplayAdjustment& adjustment);
 
+/* The rate the display runs at now, in Hz, whenever Android has a new one (NFS3Activity's display listener, on
+ * the UI thread): what the swap interval and the performance hint go by. */
+void setDisplayRate(float hz);
+
 class Renderer
 {
 
@@ -47,7 +51,8 @@ public:
 
     /* The on-screen rectangle the game's framebuffer is letterboxed into --
      * recomputed by present() only when the window's pixel size actually
-     * changes (see m_lastWindowW/H).  Touch input needs exactly this rect to
+     * changes (see m_lastWindowW/H).  It may reach a few pixels past the
+     * window's edges (presentFrame).  Touch input needs exactly this rect to
      * map a tap's window coordinates back into game framebuffer coordinates,
      * so it is exposed here rather than kept private to present().
      *
@@ -88,12 +93,15 @@ public:
     static void setKeyboardLine(float fraction);
 
     /* This renderer's context current on the calling thread, and let go of --
-     * glthread's business, and the constructor's. */
-    void setCurrent();
+     * glthread's business, and the constructor's.  On the window: false when
+     * the window has no surface to draw to.  Off it (setCurrentAway): on a
+     * surface nobody sees, for the time there is no window. */
+    bool setCurrent();
+    void setCurrentAway();
     void clearCurrent();
 
 private: // friend class ThrashRenderer
-    void present();
+    void present(bool movie = false);
     /* present()'s GL work: the letterboxed blit of the frame and the swap. */
     void presentFrame(nfs::u32 width, nfs::u32 height);
     void followSwapWait(Uint64 now, Uint64 waited);

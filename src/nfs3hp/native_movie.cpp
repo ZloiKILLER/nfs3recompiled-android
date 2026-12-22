@@ -1,5 +1,6 @@
 #include <nfs3hp.h>
 #include "audio_probe.h"
+#include "native_ea_threads.h"
 #include "native_frontend.h"
 #include "native_frontend_ealibrary.h"
 #include "native_frontend_moviedisplay.h"
@@ -9,6 +10,7 @@
 #include "port_text.h"
 #include <lib/file.h>
 #include <lib/renderer.h>
+#include <lib/timer.h>
 #include <SDL3/SDL.h>
 #include <cerrno>
 #include <cstddef>
@@ -213,13 +215,17 @@ struct Game
     }
 
     /* The waits of the original are loops, where the game's other threads
-     * get their turn (safepoints); these are the same waits. */
+     * get their turn (safepoints); these are the same waits.  In the
+     * background the clock and the sound they wait for stand still, and a
+     * loop would only keep the processor busy: it sleeps. */
     void letOthersRun()
     {
         if (dead)
             return;
         try
         {
+            if (nfs::timeSuspended())
+                ea::sleepFor(app, 50);
             app->safepoint();
         }
         catch (const nfs::Stopped&)
@@ -414,6 +420,7 @@ struct Sound
 {
     Channel* channel = nullptr;
     SDL_AudioStream* stream = nullptr;
+    float ratio = 1.f;  // what the stream runs at (movieSoundDevice)
     i32 rate = 22050;
     i32 level = 0;      // the mixer's: the master volume, << 8
     Predictors predictors{};
@@ -421,6 +428,8 @@ struct Sound
     uint64_t framesPut = 0;
     u32 dataChunks = 0, cutChunks = 0;
     bool badShiftSeen = false;
+    u32 lastPlayed = 0, movedAt = 0;  // the ms played last seen, and the game's clock when they changed
+    bool stoodStill = false;
     std::vector<i16> pcm;
 
     ~Sound()
@@ -563,6 +572,19 @@ struct Sound
         SDL_FlushAudioStream(stream);
     }
 
+    /* The ratio asked for again: the game's sound may find the device's true
+     * rate, or that of another one connected, with the movie playing. */
+    void followDevice()
+    {
+        SDL_AudioSpec output{};
+        float now = ratio;
+        if (!movieSoundDevice(output, now) || now == ratio)
+            return;
+        ratio = now;
+        SDL_SetAudioStreamFrequencyRatio(stream, ratio);
+        SDL_Log("[MAD] sound: the device's ratio %.4f from now", double(ratio));
+    }
+
     /* The stream topped up to half a second ahead, from the sound's chunks as
      * they come. */
     void feed()
@@ -582,7 +604,10 @@ struct Sound
             movie.waitingBytes -= chunk.length;
             const u32 tag = le32(chunk.bytes.get());
             if (tag == tagOf('S', 'C', 'D', 'l'))
+            {
+                followDevice();
                 data(chunk.bytes.get(), chunk.length);
+            }
             else if (tag == tagOf('S', 'C', 'E', 'l'))
                 endHere();
         }
@@ -727,8 +752,7 @@ int32_t hostSoundStart(void* u, void* player, void*)
     if (!sound.header(chunk.bytes.get(), chunk.length))
         return -1;
     SDL_AudioSpec output{};
-    float ratio = 1.f;
-    const SDL_AudioDeviceID device = movieSoundDevice(output, ratio);
+    const SDL_AudioDeviceID device = movieSoundDevice(output, sound.ratio);
     if (!device || SDL_AudioDevicePaused(device))
     {
         SDL_Log("[MAD] sound: the game's sound device is %s; no sound", device ? "paused" : "not open");
@@ -741,7 +765,7 @@ int32_t hostSoundStart(void* u, void* player, void*)
         SDL_Log("[MAD] sound: no stream: %s", SDL_GetError());
         return -1;
     }
-    SDL_SetAudioStreamFrequencyRatio(sound.stream, ratio);
+    SDL_SetAudioStreamFrequencyRatio(sound.stream, sound.ratio);
     const u8* m = memoryOf(G.app);
     for (u32 p = 0; p < 16; ++p)
         for (u32 k = 0; k < 2; ++k)
@@ -751,14 +775,17 @@ int32_t hostSoundStart(void* u, void* player, void*)
         }
     const i32 master = i32(int8_t(port::kMasterVolume(G.app)));
     sound.level = (master << 8) & 0xffff;
-    SDL_Log("[MAD] sound: at master volume %d, on the device at %d Hz (ratio %.4f)", master, output.freq, double(ratio));
+    SDL_Log("[MAD] sound: at master volume %d, on the device at %d Hz (ratio %.4f)", master, output.freq,
+            double(sound.ratio));
     sound.feed();
+    sound.movedAt = nfs::gameClockMs();
     G.sound = &sound;
     return 0;
 }
 
-/* SNDSTRM_requeststatus's four: [0] 3 once the sound has played out, else 2;
- * [1] the ms played. */
+/* SNDSTRM_requeststatus's four: [0] 3 once the sound has played out, or has
+ * stood still for 2 seconds (the player waits for its end, which would never
+ * come with the phone's output lost), else 2; [1] the ms played. */
 void hostSoundStatus(void* u, int32_t handle, int32_t status[4])
 {
     Game& G = game(u);
@@ -771,8 +798,22 @@ void hostSoundStatus(void* u, int32_t handle, int32_t status[4])
     if (sound)
     {
         sound->feed();
-        status[1] = i32(sound->playedMs());
+        const u32 played = sound->playedMs();
+        status[1] = i32(played);
         status[0] = sound->ended && sound->queuedFrames() == 0 ? 3 : 2;
+        const u32 now = nfs::gameClockMs();
+        if (played != sound->lastPlayed)
+        {
+            sound->lastPlayed = played;
+            sound->movedAt = now;
+        }
+        else if (i32(now - sound->movedAt) > 2000)
+        {
+            if (!sound->stoodStill && status[0] != 3)
+                SDL_Log("[MAD] sound: it stands still at %u ms", played);
+            sound->stoodStill = true;
+            status[0] = 3;
+        }
     }
     if (G.dead || G.skipping())
         status[0] = 3;
@@ -806,6 +847,13 @@ void hostPump(void* u)
 {
     Game& G = game(u);
     G.call<port::stream::runDueTasks>(0u);
+}
+
+/* The player has nothing to do yet: a millisecond slept, the game's other
+ * threads let run. */
+void hostWait(void* u)
+{
+    game(u).call<ea::sleepFor>(1u);
 }
 
 int32_t hostDisplayMode(void* u)
@@ -879,6 +927,7 @@ bool madPlayed(nfs::App* app, const char* name, int32_t* skipExtra, int32_t unus
     host.sound_destroy = hostSoundDestroy;
     host.ticks = hostTicks;
     host.pump = hostPump;
+    host.wait = hostWait;
     host.display_mode = hostDisplayMode;
     host.key_pressed = hostKeyPressed;
     host.display_open = hostDisplayOpen;

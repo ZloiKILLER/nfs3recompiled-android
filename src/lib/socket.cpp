@@ -17,8 +17,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+#ifdef __ANDROID__
+#include <android/multinetwork.h>
+#include <dlfcn.h>
+#endif
 #include <SDL3/SDL.h>
 #include <cstring>
+#include <initializer_list>
 
 namespace nfs
 {
@@ -200,11 +205,28 @@ bool isPrivate(uint32_t address)
     const uint32_t host = ntohl(address);
     return (host >> 24) == 10 || (host >> 20) == 0xac1 || (host >> 16) == 0xc0a8;
 }
+
+/* An interface's IPv4 address; 0 when it has none, is down or is the loopback. */
+uint32_t addressOf(const ifaddrs* a)
+{
+    if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET || !(a->ifa_flags & IFF_UP) || (a->ifa_flags & IFF_LOOPBACK))
+        return 0;
+    return reinterpret_cast<const sockaddr_in*>(a->ifa_addr)->sin_addr.s_addr;
+}
+
+bool nameStarts(const ifaddrs* a, std::initializer_list<const char*> starts)
+{
+    for (const char* start : starts)
+        if (a->ifa_name && !std::strncmp(a->ifa_name, start, std::strlen(start)))
+            return true;
+    return false;
+}
 #endif
 
-/* The address a packet to the internet would leave from: a datagram socket
- * connected nowhere in particular sends nothing, only picks the route. */
-uint32_t routedAddress()
+/* The address a packet to `target`, the internet by default, would leave from,
+ * the loopback's when there is no way there: a datagram socket connected to it
+ * sends nothing, only picks the route. */
+uint32_t routedAddress(uint32_t target = htonl(0x08080808))
 {
     uint32_t result = htonl(INADDR_LOOPBACK);
     if (!Socket::startup())
@@ -212,7 +234,7 @@ uint32_t routedAddress()
     const Native s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == kNoSocket)
         return result;
-    sockaddr_in to = inetAddress(htonl(0x08080808), 53);
+    sockaddr_in to = inetAddress(target, 53);
     if (::connect(s, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0)
     {
         sockaddr_in local;
@@ -223,6 +245,57 @@ uint32_t routedAddress()
     closeNative(s);
     return result;
 }
+
+#ifdef __ANDROID__
+/* Android's handle of the Wi-Fi while it is not the default network, else 0. */
+std::atomic<uint64_t> s_wifiNetwork{0};
+
+/* This machine's address on the Wi-Fi whose subnet `target` is in, 0 when it is in none. */
+uint32_t wifiAddressBeside(uint32_t target)
+{
+    uint32_t result = 0;
+    ifaddrs* list = nullptr;
+    if (::getifaddrs(&list) != 0)
+        return 0;
+    for (const ifaddrs* a = list; a && !result; a = a->ifa_next)
+    {
+        const uint32_t own = addressOf(a);
+        if (!own || !a->ifa_netmask || !nameStarts(a, { "wlan" }))
+            continue;
+        const uint32_t mask = reinterpret_cast<const sockaddr_in*>(a->ifa_netmask)->sin_addr.s_addr;
+        if (mask && ((own ^ target) & mask) == 0)
+            result = own;
+    }
+    ::freeifaddrs(list);
+    return result;
+}
+
+/* Android sends an app's connections by the default network: mobile data, when
+ * the Wi-Fi has no internet, and then a machine on the Wi-Fi is not reached.  A
+ * socket about to connect to one is put on the Wi-Fi here, unless the system
+ * would send from the Wi-Fi's address anyway.  If it cannot be put there it
+ * connects as it is. */
+void putOnWifi(Native s, uint32_t target)
+{
+    const uint64_t network = s_wifiNetwork;
+    if (network == 0)
+        return;
+    const uint32_t own = wifiAddressBeside(target);
+    if (own == 0 || routedAddress(target) == own)
+        return;
+    static const auto setNetwork = []() {
+        void* library = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        return reinterpret_cast<int (*)(net_handle_t, int)>(
+            library ? ::dlsym(library, "android_setsocknetwork") : nullptr);
+    }();
+    if (!setNetwork)
+        SDL_Log("[NET] no android_setsocknetwork: the connection stays on the default network");
+    else if (setNetwork(network, s) != 0)
+        SDL_Log("[NET] not put on the Wi-Fi, errno %d: the connection stays on the default network", errno);
+    else
+        SDL_Log("[NET] the connection goes over the Wi-Fi, which is not the default network");
+}
+#endif
 
 }
 
@@ -337,6 +410,9 @@ int Socket::connect(uint32_t address, uint16_t port)
         return -1;
     }
     sockaddr_in to = inetAddress(address, port);
+#ifdef __ANDROID__
+    putOnWifi(native(m_handle), address);
+#endif
     if (::connect(native(m_handle), reinterpret_cast<const sockaddr*>(&to), sizeof(to)) != 0)
     {
         fail();
@@ -421,6 +497,23 @@ int Socket::setBroadcast(bool on)
 int Socket::setNoDelay(bool on)
 {
     return setInt(native(m_handle), IPPROTO_TCP, TCP_NODELAY, on) != 0 ? fail() : 0;
+}
+
+int Socket::setLiveness()
+{
+#ifndef _WIN32
+    const Native s = native(m_handle);
+    /* Bytes sent and not acknowledged for 15 seconds fail the socket.  With none on their way, a
+     * probe goes after 5 seconds of silence and every 3 after that, which the same limit ends. */
+    int failed = setInt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, 15000);
+    failed |= setInt(s, IPPROTO_TCP, TCP_KEEPIDLE, 5);
+    failed |= setInt(s, IPPROTO_TCP, TCP_KEEPINTVL, 3);
+    failed |= setInt(s, IPPROTO_TCP, TCP_KEEPCNT, 3);
+    failed |= setInt(s, SOL_SOCKET, SO_KEEPALIVE, 1);
+    if (failed != 0)
+        return fail();
+#endif
+    return 0;
 }
 
 int Socket::poll(Socket* const* sockets, const int* want, int* have, int count, int milliseconds)
@@ -606,6 +699,49 @@ uint32_t Socket::localAddress()
         return best;
 #endif
     return routedAddress();
+}
+
+Socket::Network Socket::addressToShow(uint32_t* address)
+{
+    const uint32_t local = localAddress();
+    *address = local;
+    if ((ntohl(local) >> 24) == 127)
+        return Network::None;
+#ifndef _WIN32
+    bool mobile = false;
+    uint32_t tunnel = 0;
+    ifaddrs* list = nullptr;
+    if (::getifaddrs(&list) == 0)
+    {
+        for (const ifaddrs* a = list; a; a = a->ifa_next)
+        {
+            const uint32_t own = addressOf(a);
+            if (own == 0)
+                continue;
+            // v4-: the IPv4 made up on a network of IPv6 alone, mobile unless it says it is the Wi-Fi's.
+            if (own == local && nameStarts(a, { "rmnet", "ccmni", "v4-", "pdp", "clat" })
+                && !nameStarts(a, { "v4-wlan" }))
+                mobile = true;
+            else if (tunnel == 0 && nameStarts(a, { "tun", "tailscale" }))
+                tunnel = own;
+        }
+        ::freeifaddrs(list);
+    }
+    if (mobile && tunnel == 0)
+        return Network::Mobile;
+    if (mobile)
+        *address = tunnel;
+#endif
+    return Network::Local;
+}
+
+void Socket::setWifiNetwork(uint64_t handle)
+{
+#ifdef __ANDROID__
+    s_wifiNetwork = handle;
+#else
+    (void)handle;
+#endif
 }
 
 std::vector<uint32_t> Socket::broadcastAddresses()

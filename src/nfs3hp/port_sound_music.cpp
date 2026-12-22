@@ -1,6 +1,8 @@
 #include "game_settings.h"
+#include "native_ea_files.h"
 #include "native_ea_memory.h"
 #include "native_ea_support.h"
+#include "native_ea_threads.h"
 #include "native_frontend_raceloading.h"
 #include "crt.h"
 #include "port_snd_calls.h"
@@ -9,7 +11,9 @@
 #include "port_sound_slice.h"
 #include "port_sound_music.h"
 
+#include <SDL3/SDL.h>
 #include <cstdint>
+#include <string>
 
 /* The game's music, rewritten (port.h says how): the CD stream it plays
  * through, the tune for the menus ("show") and for a race (the track's rock or
@@ -22,7 +26,8 @@
  * 0x552910 the music on, 0x552598 the music's CD stream, 0x570a50 the
  * Pathfinder map, 0x5525a0 the music playing, 0x55258c the menu tune
  * playing, 0x5525fc the menu tune picked, 0x552590 the race's own tune,
- * 0x552914 whether the menus' music plays, 0x552854 tech (1) or rock,
+ * 0x552914 whether the menus' music plays (the race's calls of Pathfinder
+ * need it; cleared when a tune has no files), 0x552854 tech (1) or rock,
  * 0x5525f8 the race's tune, 0x5525a8 the tunes' names, 0x7a2a34 the audio
  * directory, 0x7a2734 the temp directory, 0x6fbbe4 the track, 0x6fbbe8 the
  * music's volume, 0x6fbbec the menu music asked for.
@@ -85,13 +90,45 @@ bool techMusic(App* app)
     return !rockMode(app) && (t == 1 || (t != 0 && kTech(app) == 1));
 }
 
+/* Whether file `name` is there and not empty. */
+bool fileFilled(App* app, const std::string& name)
+{
+    u32 handle = 0, start = 0, size = 0;
+    if (ea::host::errorsAsOpened(app, name.c_str(), &handle, &start, &size, 0) == 0)
+        return false;
+    ea::closeChecked(app, handle);
+    return size != 0;
+}
+
+/* The map of the tune whose files are named `name` before their endings,
+ * loaded from the one ending in `index`.  0 with that file or the tune's
+ * stream missing or empty: the tune is not started then, and 0x552914 is
+ * cleared, as the race's calls of Pathfinder with no map are Errors. */
+u32 tuneMapLoaded(App* app, const std::string& name, u32 index)
+{
+    const std::string file = name + arena::text(app, index);
+    u32 map = 0;
+    if (fileFilled(app, file) && fileFilled(app, name + arena::text(app, kStreamEnd)))
+        map = ea::host::loadWhole(app, file.c_str(), 0x10);
+    if (map == 0)
+    {
+        SDL_Log("[MUSIC] %s or the .mus beside it is missing or empty: no music", file.c_str());
+        kMenuMusic.set(app, 0);
+        kMusicPlaying.set(app, 0);
+    }
+    return map;
+}
+
 /* The music stopped, if it plays: faded out and waited for, the stream
- * purged, Pathfinder ended and its map freed. */
+ * purged, Pathfinder ended and its map freed.  The fade, 1 second, goes by the
+ * sound's own clock, which stands still while the phone's output does: after 3
+ * seconds the music is cut. */
 void stopMusic(App* app)
 {
     if (gameSettings(app).installIsRemote == 0 && kMusicPlaying(app) != 0 && kMusicOn(app) != 0)
     {
         stream::fadeStream(app, 0x64, 0);
+        const Uint64 from = SDL_GetTicks();
         for (;;)
         {
             safepoint(app);
@@ -99,6 +136,12 @@ void stopMusic(App* app)
             if (volume <= 0)
                 break;
             stream::runDueTasks(app, 0u);
+            if (SDL_GetTicks() - from > 3000)
+            {
+                SDL_Log("[MUSIC] the sound stands still: the music stopped without its fade");
+                break;
+            }
+            ea::sleepFor(app, 1u);
         }
         stream::purgeStreamer(app);
         kMusicPlaying.set(app, 0);
@@ -180,10 +223,9 @@ void musicStarted(App* app, int32_t tune, int32_t volume, int32_t own)
         name += arena::text(app, !rockMode(app) && kTech(app) == 1 ? kTechEnd : kRockEnd);
     }
     // The tune's name as it is spelt, its index file's and its stream's: the name before the endings.
-    const u32 index = own != 0 && tune < 0xa ? kIndexOwn : kIndexMenu;
-    path = name + arena::text(app, index);
-    const auto loaded = ea::host::loadWhole(app, path.c_str(), 0x10);
-    const u32 map = u32(loaded);
+    const u32 map = tuneMapLoaded(app, name, own != 0 && tune < 0xa ? kIndexOwn : kIndexMenu);
+    if (map == 0)
+        return;
     kMusicMap.set(app, int32_t(map));
     stream::pathInit(app, map);
     constexpr u32 kRing = 0x5dc;  // the stream's ring, in blocks
@@ -354,10 +396,12 @@ void raceMusicStarted(App* app, u32 tuneAsked, u32 volume, u32 own)
     // The tune's name: the audio directory, the tune, rock or tech, and the index file's ending.
     std::string name = crt::host::format(app, kFormatTwo, arena::Words{kAudioDir, kTuneNames(app, int32_t(pick))});
     name += arena::text(app, techMusic(app) ? kTechEnd : kRockEnd);
-    name += arena::text(app, own != 0 ? kIndexOwn : kIndexMenu);
+    const u32 index = own != 0 ? kIndexOwn : kIndexMenu;
+    const u32 map = tuneMapLoaded(app, name, index);
+    if (map == 0)
+        return;
+    name += arena::text(app, index);
     musicIndexOpened(name.c_str());
-    const auto loaded = ea::host::loadWhole(app, name.c_str(), 0x10);
-    const u32 map = u32(loaded);
     kMusicMap.set(app, int32_t(map));
     stream::pathInit(app, map);
     name = crt::host::format(app, 0x536900, arena::Words{kTempDir});
@@ -417,10 +461,11 @@ void banksRemoveOf(App* app)
 
 /* 0x410b50's: bank file `file` (".bnk" added) loaded into slot `slot` and
  * added to SND (`flags` for the load): kept whole, or (SND asks for it, 7)
- * its header copied out and the file freed.  The word SNDbankadd puts the
- * handle in starts as the code's frame had it, 0 (SND leaves it as it lay
- * before SNDinit, and the code reads it all the same).  Nothing reads what
- * the code gave back (the handle, or the file's address with the effects off). */
+ * its header copied out and the file freed; an empty file is no bank, its
+ * handle -1.  The word SNDbankadd puts the handle in starts as the code's frame
+ * had it, 0 (SND leaves it as it lay before SNDinit, and the code reads it all
+ * the same).  Nothing reads what the code gave back (the handle, or the file's
+ * address with the effects off). */
 void bankLoaded(App* app, const char* file, int32_t slot, u32 flags)
 {
     u32 handle = 0;
@@ -429,6 +474,14 @@ void bankLoaded(App* app, const char* file, int32_t slot, u32 flags)
     const std::string buffer = std::string(file) + arena::text(app, 0x536908);
     const auto loaded = ea::host::loadWhole(app, buffer.c_str(), flags);
     const u32 data = u32(loaded);
+    GameBank& bank = kGameBanks(app, slot);
+    if (data == 0)
+    {
+        SDL_Log("[SND] %s is empty: its sounds are not played", buffer.c_str());
+        bank.copy = 0;
+        bank.handle = -1;
+        return;
+    }
     const int32_t added = bankAdded(app, handle, data);
     u32 kept = data;
     if (u32(added) == kBankNotKept)
@@ -441,7 +494,6 @@ void bankLoaded(App* app, const char* file, int32_t slot, u32 flags)
         ea::purgeBlock(app, data);
         kept = copy;
     }
-    GameBank& bank = kGameBanks(app, slot);
     bank.copy = kept;
     bank.handle = int32_t(handle);
 }

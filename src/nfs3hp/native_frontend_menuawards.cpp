@@ -111,7 +111,13 @@ constexpr u32 kPassResult = 0x559254;
 
 /* 0x44bdd0: a pass over the shown screen: its items drawn, and what they
  * answered, or a dialog's over them; the fonts flushed, the pointer on top, the
- * items told. */
+ * items told.
+ *
+ * port: before that the menus are told where the pointer stands.  The pause menu takes its keys 32 times a second and
+ * not at all in the pause's first half second (a second in a network race, racemain::pauseMenuStep), looks up
+ * the item under the pointer where the time before left it, and only then reads the mouse (racePauseMenuInput).
+ * The frames drawn between read the mouse too and keep its click for the menu: a finger that tapped between two
+ * of its turns pressed the item highlighted before, or answered a dialog with the button highlighted before. */
 void menuDrawPassBody(App* app, Arena& arena)
 {
     if (arena.dword(kSkipPump) == 0)
@@ -123,6 +129,7 @@ void menuDrawPassBody(App* app, Arena& arena)
         answer = u32(port::dialogs::dialogPassOf(app));
     port::text::fontsDrawn(app);
     collide::pointerDrawn(app);
+    port::text::host::pointerFollowed(app);
     port::loop::passItemsOf(app, arena.dword(kShownMenu));
     arena.setDword(kPassResult, answer);
 }

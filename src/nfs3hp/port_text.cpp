@@ -136,6 +136,9 @@ constexpr Var<u32> kTabText{0x5395e8};          // "   ": a tab, as the box show
 // joystick is looked at next.
 constexpr Var<int32_t> kClock{0x79c1a4};
 constexpr u32 kMouseButtons = 0x55e5f4, kMouseX = 0x55e5e4, kMouseY = 0x55e5e8, kMouseWheel = 0x55e5f8;
+constexpr u32 kMouse = 0x554ee8;  // its handle, or none
+constexpr u32 kMousePlaceX = 0x5f38f0, kMousePlaceY = 0x5f38f4;  // where it is, in the bounds the game gave it
+constexpr Var<uint8_t> kMouseHeld{0x5f38f8};  // its buttons held
 constexpr Var<u32> kMouseClick{0x55e5ec};
 constexpr Var<uint8_t> kMouseClickButtons{0x55e5ed};
 constexpr Var<int32_t> kMouseWheelTurn{0x55e5f8};
@@ -1067,6 +1070,9 @@ u32 keyOf(u32 scanCode)
     }
 }
 
+// port: a button was held as the pause opened: the click it ends in is none (host::clicksForgotten).
+bool s_heldFromBefore = false;
+
 /* 0x49c000's: the mouse as a menu key: a button clicked Enter (the left) or
  * nothing (another), the click taken; the wheel up and down. */
 int32_t mouseKey(App* app)
@@ -1078,8 +1084,15 @@ int32_t mouseKey(App* app)
     if ((buttons & 0xf) != 0)
     {
         kMouseClick.set(app, 0);
+        if (s_heldFromBefore)
+        {
+            s_heldFromBefore = false;
+            return 0;
+        }
         return (buttons & 1) != 0 ? int32_t(kEnter) : 0;
     }
+    if ((kMouseHeld(app) & 0xf) == 0)
+        s_heldFromBefore = false;
     const int32_t wheel = kMouseWheelTurn(app);
     return wheel == 0 ? 0 : wheel > 0 ? 0x4800 : 0x5000;
 }
@@ -1341,6 +1354,25 @@ void dimmed(App* app, u32& shade)
 void mouseRead(App* app, u32 buttons, u32 x, u32 y, u32 wheel)
 {
     menuMouseRead(app, buttons, x, y, wheel);
+}
+
+void clicksForgotten(App* app)
+{
+    kMouseClick.set(app, 0);
+    s_heldFromBefore = (kMouseHeld(app) & 0xf) != 0;
+}
+
+void pointerFollowed(App* app)
+{
+    // The button held as the pause opened, let go before the menu's first turn: its click goes now, or a tap made
+    // since would go with it.
+    if (s_heldFromBefore && (kMouseHeld(app) & 0xf) == 0)
+        clicksForgotten(app);
+    if (word(app, kMouse) == 0 || (kMouseClickButtons(app) & 0xf) != 0)
+        return;
+    const u32 x = word(app, kMousePlaceX), y = word(app, kMousePlaceY);
+    setWord(app, kMouseX, kInRace(app) != 0 ? u32(onMenuX(app, int32_t(x))) : x);
+    setWord(app, kMouseY, kInRace(app) != 0 ? u32(onMenuY(app, int32_t(y))) : y);
 }
 
 int32_t quadQueued(App* app, u32 list, u32 a, u32 b, u32 c, u32 d)

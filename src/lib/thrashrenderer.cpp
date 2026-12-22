@@ -40,8 +40,9 @@ static const char g_preamble[] = NFS_GLSL_PREAMBLE;
  * fragment shader is a dependent fetch, which an Adreno 3xx cannot start before the shader runs.  The
  * picture is what it was: the coordinate the GPU interpolates is s/w over 1/w, the division the
  * fragment shader did; the depth is interpolated across the screen whatever w is, as GL has it; the
- * colour and the fog, which the Voodoo stepped across the screen, go out times w and come back times
- * gl_FragCoord.w, 1/w as the screen steps it, which gives them across the screen again.  A corner
+ * colour, which the Voodoo stepped across the screen, goes out times w and comes back times
+ * gl_FragCoord.w, 1/w as the screen steps it, which gives it across the screen again.  The fog goes
+ * out as it is, and so along the depth: the Voodoo2 looked it up at each pixel by its w.  A corner
  * with no sensible 1/w (not positive, or past 1e30 either way) keeps w 1. */
 static const char g_vertexShader[] = ""
 "invariant gl_Position;"
@@ -53,7 +54,6 @@ static const char g_vertexShader[] = ""
 "out vec2 v_texCoord;"
 "out vec4 v_color;"
 "out float v_fog;"
-"flat out vec4 v_combine;"
 "flat out float v_layer;"
 "uniform mat4 u_transform;"
 "uniform float u_depthBias;"
@@ -63,9 +63,8 @@ static const char g_vertexShader[] = ""
 "    float w = 1.0 / q;"
 "    v_texCoord = g_texCoord.st / 256.0 / q;"
 "    v_layer = g_layer;"
-"    v_combine = g_combine;"
 "    v_color = g_color * w;"
-"    v_fog = (g_combine.q > 0.5 ? g_combine.p / 255.0 : 0.0) * w;"
+"    v_fog = g_combine.q > 0.5 ? g_combine.p / 255.0 : 0.0;"
 "    gl_Position = u_transform * vec4(g_position.xy, max(g_position.z - u_depthBias, 0.0), 1.0) * w;"
 "}";
 
@@ -76,7 +75,8 @@ static const char g_vertexShader[] = ""
  * rather than every pixel -- a power of two, so the division is exact either
  * side of the interpolation.  The texture is a layer of an array of the
  * textures of its size and format (a page), the layer the corner's own, so
- * that triangles of different textures are one draw.
+ * that triangles of different textures are one draw.  An untextured one has a
+ * white texture (setTexture), so that the colour is always the two multiplied.
  *
  * With a chroma key the texels of the key colour have to be dropped before
  * filtering, as the Voodoo2 did, or a halo of half-keyed colour rings every
@@ -86,7 +86,10 @@ static const char g_vertexShader[] = ""
  *
  * One source, compiled in variants (ThrashRenderer::program): each block only
  * where a batch needs it -- the chroma key's (NFS_CHROMA), the alpha test's
- * discard (NFS_KILL), the fog's mix (NFS_FOG), the game's gamma (NFS_GAMMA).
+ * discard (NFS_KILL), the fog's mix (NFS_FOG), the game's gamma (NFS_GAMMA),
+ * the hard edges of the track's cut-outs (NFS_CUT; with NFS_LIFT, of a texture
+ * whose hidden texels are black: the filter mixed that black into the colour as
+ * it mixed their 0 into the alpha, and dividing by the alpha takes it out).
  * A block left out is one that changes nothing for that batch: no triangle in
  * it fogged mixes in a fog of 0, and a batch of opaque triangles under an
  * alpha reference below 1 never discards.  A program that cannot discard keeps
@@ -95,7 +98,6 @@ static const char g_vertexShader[] = ""
 static const char g_fragmentShader[] =
 "in vec2 v_texCoord;"
 "in vec4 v_color;"
-"flat in vec4 v_combine;"
 "in float v_fog;"
 "flat in float v_layer;"
 "layout (location=0) out vec4 o_color;"
@@ -173,13 +175,19 @@ static const char g_fragmentShader[] =
 "\n#else\n"
 "    textureColor = texture(u_texture, vec3(uv, v_layer));"
 "\n#endif\n"
-"    vec4 color = vec4(mix(shade.rgb, shade.rgb * textureColor.rgb, v_combine.s),"
-"                      mix(shade.a, shade.a * textureColor.a, v_combine.t));"
+"\n#ifdef NFS_CUT\n"
+"    if (textureColor.a < 0.5) discard;"
+"\n#ifdef NFS_LIFT\n"
+"    textureColor.rgb /= textureColor.a;"
+"\n#endif\n"
+"    textureColor.a = 1.0;"
+"\n#endif\n"
+"    vec4 color = shade * textureColor;"
 "\n#ifdef NFS_KILL\n"
 "    if (color.a <= u_alphaRef) discard;"
 "\n#endif\n"
 "\n#ifdef NFS_FOG\n"
-"    color.rgb = mix(color.rgb, u_fogColor, clamp(v_fog * gl_FragCoord.w, 0.0, 1.0));"
+"    color.rgb = mix(color.rgb, u_fogColor, clamp(v_fog, 0.0, 1.0));"
 "\n#endif\n"
 "\n#ifdef NFS_GAMMA\n"
 "    if (u_gamma != 1.0)"
@@ -314,6 +322,7 @@ ThrashRenderer::ThrashRenderer(Renderer* renderer)
     ,   m_fogTableRaw{}
     ,   m_fogTableValid(false)
     ,   m_fogMode(0)
+    ,   m_fogColor(0)
     ,   m_alphaTestRef(0.f)
     ,   m_colorFactor(1.f)
     ,   m_alphaFactor(1.f)
@@ -333,7 +342,6 @@ ThrashRenderer::ThrashRenderer(Renderer* renderer)
     ,   m_clipMaxY(0)
     ,   m_gamma(1.f)
 {
-    m_fogColor[0] = m_fogColor[1] = m_fogColor[2] = 0.f;
     m_fogTables.assign(1, std::array<float, 64>());
     m_fogViews.assign(1, std::array<float, 4>());
     glthread::post(m_renderer, [this]() { initGl(); });
@@ -387,6 +395,37 @@ static void qcomBinningHint()
                 direct ? "direct" : "gpu", glGetError());
 }
 
+/* The errors GL has kept until now, each a line in the log.  Bounded: a lost context gives one at every call. */
+static void logGlErrors(const char* when)
+{
+    for (int i = 0; i < 8; ++i)
+    {
+        const GLenum error = glGetError();
+        if (error == GL_NO_ERROR)
+            return;
+        SDL_LogError(SDL_LOG_CATEGORY_RENDER, "[GFX] GL error 0x%x %s", unsigned(error), when);
+    }
+}
+
+// The GPU and its driver, a line a process.
+static void logDriver(int depthBits)
+{
+    static bool s_logged = false;
+    if (s_logged)
+        return;
+    s_logged = true;
+    const auto text = [](GLenum name) {
+        const char* value = (const char*)glGetString(name);
+        return value ? value : "?";
+    };
+    GLint subpixelBits = 0, layers = 0;
+    glGetIntegerv(GL_SUBPIXEL_BITS, &subpixelBits);
+    glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &layers);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "[GFX] %s, %s, %s; depth %d bits, subpixel %d bits, %d layers to a texture at most", text(GL_VENDOR),
+                text(GL_RENDERER), text(GL_VERSION), depthBits, int(subpixelBits), int(layers));
+}
+
 void ThrashRenderer::initGl()
 {
     loadGlFunctions();
@@ -426,9 +465,15 @@ void ThrashRenderer::initGl()
     GLint depthBits = 0;
     glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
                                           GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE, &depthBits);
+    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE)
+        SDL_LogError(SDL_LOG_CATEGORY_RENDER, "[GFX] the picture's framebuffer is not complete: 0x%x, %ux%u",
+                     unsigned(status), unsigned(m_renderer->m_width), unsigned(m_renderer->m_height));
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] depth buffer of %d bits (%s)", depthBits,
-                (const char*)glGetString(GL_RENDERER));
+    logDriver(int(depthBits));
+    // The Adreno 4xx's driver drops draws after a framebuffer's invalidation.
+    const char* const gpu = (const char*)glGetString(GL_RENDERER);
+    m_invalidateDepth = !gpu || std::strstr(gpu, "Adreno (TM) 4") == nullptr;
     qcomBinningHint();
     compileShaders();
 
@@ -475,7 +520,7 @@ static GLuint compileShader(GLenum type, const char* defines, const char* body)
 void ThrashRenderer::compileShaders()
 {
     m_vertexShader = compileShader(GL_VERTEX_SHADER, "", g_vertexShader);
-    for (const int variant : {0, kKill, kFog, kKill | kFog})
+    for (const int variant : {0, kKill, kFog, kKill | kFog, kCut | kFog, kCut | kLift | kFog})
         program(variant);
 }
 
@@ -495,6 +540,10 @@ ThrashRenderer::Program& ThrashRenderer::program(int variant)
         defines += "#define NFS_GAMMA\n";
     if (variant & kChroma)
         defines += "#define NFS_CHROMA\n";
+    if (variant & kCut)
+        defines += "#define NFS_CUT\n";
+    if (variant & kLift)
+        defines += "#define NFS_LIFT\n";
     const GLuint fragment = compileShader(GL_FRAGMENT_SHADER, defines.c_str(), g_fragmentShader);
     p.id = glCreateProgram();
     glAttachShader(p.id, m_vertexShader);
@@ -951,10 +1000,12 @@ static bool sameState(const ThrashRenderer::Batch& a, const ThrashRenderer::Batc
            && a.zBuffer == b.zBuffer && a.alphaBlend == b.alphaBlend && a.cull == b.cull
            && a.chromaKey == b.chromaKey && a.cullMode == b.cullMode && a.clipMinX == b.clipMinX
            && a.clipMinY == b.clipMinY && a.clipMaxX == b.clipMaxX && a.clipMaxY == b.clipMaxY
-           && a.gamma == b.gamma && a.solid == b.solid;
+           && a.gamma == b.gamma && a.solid == b.solid && a.cutOut == b.cutOut
+           && (!a.fogged || !b.fogged || a.fogColor == b.fogColor);
 }
 
-// For trace_render: the states in which batch b differs from a, the one before it (rendertrace::Cut).
+// For trace_render: the states in which batch b differs from a, the one before it (rendertrace::Cut); a draw cut
+// by the fog's colour alone gives 0.
 static std::uint32_t cutReasons(const ThrashRenderer::Batch& a, const ThrashRenderer::Batch& b)
 {
     std::uint32_t r = 0;
@@ -968,7 +1019,7 @@ static std::uint32_t cutReasons(const ThrashRenderer::Batch& a, const ThrashRend
         r |= rendertrace::kCutDepth;
     if (a.alphaBlend != b.alphaBlend)
         r |= rendertrace::kCutBlend;
-    if (a.solid != b.solid)
+    if (a.solid != b.solid || a.cutOut != b.cutOut)
         r |= rendertrace::kCutSolid;
     if (a.cull != b.cull || a.cullMode != b.cullMode)
         r |= rendertrace::kCutCull;
@@ -1013,7 +1064,9 @@ void ThrashRenderer::flush()
     batch.fogTable = 0;
     batch.mayKill = m_pendingKill;
     batch.fogged = m_pendingFog;
+    batch.fogColor = m_fogColor;
     batch.solid = m_solid;
+    batch.cutOut = m_cutOut;
     m_pendingKill = m_pendingFog = false;
     // The same state as the batch before, nothing between them: one draw, not two.
     if (!m_batches.empty() && sameState(m_batches.back(), batch))
@@ -1022,6 +1075,8 @@ void ThrashRenderer::flush()
         last.end = batch.end;
         last.quadEnd = batch.quadEnd;
         last.mayKill = last.mayKill || batch.mayKill;
+        if (!last.fogged)
+            last.fogColor = batch.fogColor;
         last.fogged = last.fogged || batch.fogged;
         ++counters.merged;
         return;
@@ -1041,7 +1096,6 @@ void ThrashRenderer::renderPending()
     draw->batches.swap(m_batches);
     draw->fogTables = m_fogTables;
     draw->fogViews = m_fogViews;
-    std::copy(m_fogColor, m_fogColor + 3, draw->fogColor);
     draw->alphaTestRef = m_alphaTestRef;
     draw->chromaKeyColor = m_chromaKeyColor;
     draw->width = m_renderer->m_width;
@@ -1050,6 +1104,10 @@ void ThrashRenderer::renderPending()
     m_finishes.clear();
     draw->quads.swap(m_quads);
     m_quads.clear();
+    // The next frame's are about as many.
+    m_batches.reserve(draw->batches.size());
+    m_finishes.reserve(draw->finishes.size());
+    m_quads.reserve(draw->quads.size());
     // A watcher reads the draw finished: finished here, on the game's thread.
     if (s_watcher)
     {
@@ -1062,6 +1120,7 @@ void ThrashRenderer::renderPending()
     m_vertices = takeVertices();
     glthread::post(m_renderer, [this, draw]() {
         {
+            const rendertrace::CpuScope timed(rendertrace::Cpu::FinishWait);
             std::unique_lock<std::mutex> lock(draw->finishing);
             draw->finished.wait(lock, [&draw]() { return draw->ready; });
         }
@@ -1159,6 +1218,12 @@ std::size_t ThrashRenderer::placeIndices(const ThrashDraw& draw, nfs::u32 base)
     return at;
 }
 
+// Whether a batch is drawn with blending: not where each pixel it draws is opaque.
+static bool blended(const ThrashRenderer::Batch& batch)
+{
+    return !batch.solid && !batch.cutOut;
+}
+
 void ThrashRenderer::drawPending(const ThrashDraw& draw)
 {
     const rendertrace::CpuScope timed(rendertrace::Cpu::Scene);
@@ -1212,13 +1277,16 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
     for (const Batch& batch : draw.batches)
     {
         if (rendertrace::on())
+        {
             rendertrace::cut(previous ? cutReasons(*previous, batch) : rendertrace::kCutPass);
+            rendertrace::opaqueDraw(batch.solid && batch.cutOut == 0, batch.page);
+        }
         // The program the batch needs: only the blocks of the fragment shader its triangles use.
-        int variant = 0;
+        int variant = batch.cutOut;
         if (batch.chromaKey)
-            variant = kChroma | kKill;
+            variant |= kChroma | kKill;
         else if (batch.mayKill || draw.alphaTestRef >= kOpaqueRef)
-            variant = kKill;
+            variant |= kKill;
         if (batch.fogged)
             variant |= kFog;
         if (batch.gamma != 1.f)
@@ -1233,13 +1301,17 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
         {
             p.serial = m_drawSerial;
             glUniformMatrix4fv(p.transform, 1, GL_FALSE, matrix);
-            if (p.fogColor >= 0)
-                glUniform3f(p.fogColor, draw.fogColor[0], draw.fogColor[1], draw.fogColor[2]);
             if (p.alphaRef >= 0)
                 glUniform1f(p.alphaRef, draw.alphaTestRef);
             if (p.chromaKeyColor >= 0)
                 glUniform3i(p.chromaKeyColor, GLint(draw.chromaKeyColor >> 16 & 0xff),
                             GLint(draw.chromaKeyColor >> 8 & 0xff), GLint(draw.chromaKeyColor & 0xff));
+        }
+        if (batch.fogged && p.fogColorSet != batch.fogColor)
+        {
+            p.fogColorSet = batch.fogColor;
+            glUniform3f(p.fogColor, float(batch.fogColor >> 16 & 0xff) / 255.f,
+                        float(batch.fogColor >> 8 & 0xff) / 255.f, float(batch.fogColor & 0xff) / 255.f);
         }
         if (!previous || batch.page != previous->page)
             glBindTexture(GL_TEXTURE_2D_ARRAY, batch.page < m_glPages.size() ? m_glPages[batch.page] : 0);
@@ -1275,12 +1347,12 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
             glDepthFunc(batch.zTestAlways ? GL_ALWAYS : GL_LEQUAL);
         if (!previous || batch.zBuffer != previous->zBuffer)
             glDepthMask(batch.zBuffer ? GL_TRUE : GL_FALSE);
-        if (!previous || batch.solid != previous->solid)
+        if (!previous || blended(batch) != blended(*previous))
         {
-            if (batch.solid)
-                glDisable(GL_BLEND);
-            else
+            if (blended(batch))
                 glEnable(GL_BLEND);
+            else
+                glDisable(GL_BLEND);
         }
         // Its triangles' corners: a quad has six, of four vertices.
         const nfs::u32 corners = batch.end - first + (batch.quadEnd - firstQuad) * 2;
@@ -1369,12 +1441,19 @@ void ThrashRenderer::swap()
         glDisable(GL_SCISSOR_TEST);
         /* The frame's depth is done with, and the next frame clears it, as this one did: told so, a tiled GPU
          * (Mali, Adreno) does not write it back to memory. */
-        if (m_depthClearedWhole)
+        if (m_depthClearedWhole && m_invalidateDepth)
         {
             glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
             const GLenum depth = GL_DEPTH_ATTACHMENT;
             glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
-            m_depthClearedWhole = false;
+        }
+        m_depthClearedWhole = false;
+        // Once a process, after the first frame with something drawn.
+        static bool s_firstFrame = true;
+        if (s_firstFrame && m_drawSerial != 0)
+        {
+            s_firstFrame = false;
+            logGlErrors("by the end of the first frame");
         }
         rendertrace::end(rendertrace::Span::Scene);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -1436,8 +1515,8 @@ void ThrashRenderer::snapshot(std::vector<nfs::u32>& out) const
             real(f);
     for (const nfs::u8 b : m_fogTableRaw)
         word(b);
-    for (const float f : {m_fogColor[0], m_fogColor[1], m_fogColor[2], m_alphaTestRef, m_colorFactor,
-                          m_alphaFactor, m_gamma})
+    word(m_fogColor);
+    for (const float f : {m_alphaTestRef, m_colorFactor, m_alphaFactor, m_gamma})
         real(f);
 }
 
@@ -1558,15 +1637,11 @@ void ThrashRenderer::setFogMode(nfs::u32 mode)
 
 void ThrashRenderer::setFogColor(nfs::u32 color)
 {
-    const float r = float((color >> 16) & 0xff) / 255.f;
-    const float g = float((color >> 8) & 0xff) / 255.f;
-    const float b = float(color & 0xff) / 255.f;
-    if (r != m_fogColor[0] || g != m_fogColor[1] || b != m_fogColor[2])
+    color &= 0xffffff;
+    if (color != m_fogColor)
     {
         flush();
-        m_fogColor[0] = r;
-        m_fogColor[1] = g;
-        m_fogColor[2] = b;
+        m_fogColor = color;
     }
 }
 
@@ -1628,20 +1703,25 @@ void ThrashRenderer::setTexture(nfs::u32, nfs::u32 address)
     m_texturePage = texture.page;
     m_textureLayer = texture.layer;
     m_textureOpaque = texture.opaque;
+    m_textureCutOut = texture.cutOut;
     found->second.useStamp = m_renderStamp;
 }
 
 /* A free layer of a page of this shape, a new page made if none has one.  A page holds about 2 MB, all its
  * levels counted, at most 256 layers (the least OpenGL ES 3.0 allows): the game keeps few textures of one
  * shape at a time -- the Voodoo2 it was made for held 8 MB of them in all.  Larger pages did not save a draw
- * in test2's race: its draws are cut between shapes, not between two pages of one (trace_render's "full page"). */
-ThrashRenderer::Slot ThrashRenderer::takeSlot(nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format)
+ * in test2's race: its draws are cut between shapes, not between two pages of one (trace_render's "full page").
+ * The port's pictures (`picture`), of the menus and the loading screen, mostly have a size of their own each:
+ * the first page of a shape holds one, each further page of it twice as many as the one before. */
+ThrashRenderer::Slot ThrashRenderer::takeSlot(nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format,
+                                              bool picture)
 {
     nfs::u32 alike = 0, shape = nfs::u32(m_pages.size());
     for (nfs::u32 i = 0; i < m_pages.size(); ++i)
     {
         Page& page = m_pages[i];
-        if (page.width != width || page.height != height || page.levels != levels || page.format != format)
+        if (page.width != width || page.height != height || page.levels != levels || page.format != format
+            || page.picture != picture)
             continue;
         if (!alike++)
             shape = i;
@@ -1655,8 +1735,10 @@ ThrashRenderer::Slot ThrashRenderer::takeSlot(nfs::u32 width, nfs::u32 height, n
     std::size_t layerBytes = 0;
     for (nfs::u32 across = width, down = height, lod = 0; lod < levels; ++lod, across >>= 1, down >>= 1)
         layerBytes += std::size_t(std::max(across, 1u)) * std::max(down, 1u) * (format == TF_ARGB_8888 ? 4 : 2);
-    const std::size_t fit = layerBytes ? (std::size_t(2) << 20) / layerBytes : 256;
-    Page page = {width, height, levels, format, shape, nfs::u32(std::clamp<std::size_t>(fit, 1, 256)), {}};
+    std::size_t fit = layerBytes ? (std::size_t(2) << 20) / layerBytes : 256;
+    if (picture)
+        fit = std::min(fit, std::size_t(1) << std::min(alike, 8u));
+    Page page = {width, height, levels, format, picture, shape, nfs::u32(std::clamp<std::size_t>(fit, 1, 256)), {}};
     if (rendertrace::on())
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                     "[RENDER] texture page %u: %ux%u, %u levels, format %d, %u layers, %.1f MB, page %u of its shape",
@@ -1682,19 +1764,20 @@ void ThrashRenderer::giveSlot(Texture& texture)
 }
 
 void ThrashRenderer::placeTexture(Texture& texture, nfs::u32 width, nfs::u32 height, nfs::u32 levels,
-                                  TextureFormat format)
+                                  TextureFormat format, bool picture)
 {
     if (texture.page != kNoPage)
     {
         const Page& page = m_pages[texture.page];
-        if (page.width == width && page.height == height && page.levels == levels && page.format == format)
+        if (page.width == width && page.height == height && page.levels == levels && page.format == format
+            && page.picture == picture)
             return;
     }
     // The current texture moves: what is batched so far was drawn with its old place.
     if (texture.index == m_texture)
         flush();
     giveSlot(texture);
-    const Slot slot = takeSlot(width, height, levels, format);
+    const Slot slot = takeSlot(width, height, levels, format, picture);
     texture.page = slot.page;
     texture.layer = slot.layer;
 }
@@ -1742,13 +1825,22 @@ static void alphaBitDown(std::vector<nfs::u8>& texels)
     }
 }
 
+/* Whether every hidden texel (alpha 0) of a 5551 texture is black. */
+static bool hiddenBlack(const std::vector<nfs::u8>& texels)
+{
+    for (std::size_t i = 0; i + 1 < texels.size(); i += 2)
+        if (!(texels[i] & 1) && (texels[i] | texels[i + 1]))
+            return false;
+    return true;
+}
+
 /* The game's texels as they are, every level it supplies: 565 and 4444 in
  * formats of their own (4444 with its channels put right by the texture's
  * swizzle), 8888 as bytes swizzled from B, G, R, A, and only 1555 turned
  * round a bit into OpenGL's 5551.  The GL thread gives the texture storage of
  * that size, levels and format, or keeps what it had when they are the same. */
 void ThrashRenderer::setTextureData(nfs::u32, nfs::u32 address, const void* data, nfs::u32 largeMipmap,
-                                    nfs::u32 smallMipmap, TextureFormat format)
+                                    nfs::u32 smallMipmap, TextureFormat format, bool track)
 {
     // A LOD under Glide's 0 (the port's 512, port_thrash.h) a side of 256 doubled.
     const auto sideOf = [](nfs::u32 lod) {
@@ -1778,7 +1870,7 @@ void ThrashRenderer::setTextureData(nfs::u32, nfs::u32 address, const void* data
     // The chroma key's comparison (keyed() in the shader) by format.
     const int kind = format == TF_RGB_565 ? 1 : format == TF_ARGB_1555 ? 2 : format == TF_ARGB_4444 ? 3 : 0;
     const bool fresh = texture.size != size || texture.levels != levels || texture.format != kind;
-    placeTexture(texture, size, size, levels, format);
+    placeTexture(texture, size, size, levels, format, false);
     texture.size = size;
     texture.levels = levels;
     texture.format = kind;
@@ -1790,6 +1882,7 @@ void ThrashRenderer::setTextureData(nfs::u32, nfs::u32 address, const void* data
     // Its alpha changes with its texels: what is batched with it is drawn as the old ones were.
     const bool opaque = opaqueTexels(format, copied);
     texture.opaque = opaque;  // read per triangle (finishTriangle): no batch ends for it
+    texture.cutOut = !track || format != TF_ARGB_1555 || opaque ? 0 : hiddenBlack(copied) ? kCut | kLift : kCut;
     if (texture.index == m_texture)
     {
         m_textureLevels = levels;
@@ -1797,6 +1890,7 @@ void ThrashRenderer::setTextureData(nfs::u32, nfs::u32 address, const void* data
         m_texturePage = texture.page;
         m_textureLayer = texture.layer;
         m_textureOpaque = opaque;
+        m_textureCutOut = texture.cutOut;
     }
     const nfs::u32 index = texture.index;
     if (s_watcher)
@@ -1825,7 +1919,7 @@ void ThrashRenderer::setPictureData(nfs::u32 address, const void* data, nfs::u32
         renderPending();
     const int kind = format == TF_RGB_565 ? 1 : format == TF_ARGB_1555 ? 2 : format == TF_ARGB_4444 ? 3 : 0;
     // On a page of its own size, not a square of the Voodoo's.
-    placeTexture(texture, width, height, 1, format);
+    placeTexture(texture, width, height, 1, format, true);
     texture.size = width;
     texture.levels = 1;
     texture.format = kind;
@@ -1835,6 +1929,7 @@ void ThrashRenderer::setPictureData(nfs::u32 address, const void* data, nfs::u32
         alphaBitDown(copied);
     const bool opaque = opaqueTexels(format, copied);
     texture.opaque = opaque;  // read per triangle (finishTriangle): no batch ends for it
+    texture.cutOut = 0;
     if (texture.index == m_texture)
     {
         m_textureLevels = 1;
@@ -1842,6 +1937,7 @@ void ThrashRenderer::setPictureData(nfs::u32 address, const void* data, nfs::u32
         m_texturePage = texture.page;
         m_textureLayer = texture.layer;
         m_textureOpaque = opaque;
+        m_textureCutOut = 0;
     }
     const Slot slot = {texture.page, texture.layer};
     const nfs::u32 capacity = m_pages[slot.page].capacity;
@@ -1881,11 +1977,22 @@ void ThrashRenderer::upload(Slot slot, nfs::u32 capacity, nfs::u32 width, nfs::u
     GLuint& name = m_glPages[slot.page];
     if (!name)
     {
-        // The page's storage, all its layers, made with its first texture.
+        // The page's storage, all its layers, made with its first texture.  Out of memory, the log tells it.
         glGenTextures(1, &name);
         glBindTexture(GL_TEXTURE_2D_ARRAY, name);
+        logGlErrors("before a texture page was made");
         glTexStorage3D(GL_TEXTURE_2D_ARRAY, GLsizei(levels), internal, GLsizei(width), GLsizei(height),
                        GLsizei(capacity));
+        const GLenum error = glGetError();
+        const std::size_t pageBytes = texels.size() * capacity;  // the texels are one layer's
+        if (error == GL_NO_ERROR)
+            m_pageBytes += pageBytes;
+        else
+            SDL_LogError(SDL_LOG_CATEGORY_RENDER,
+                         "[GFX] GL error 0x%x for texture page %u: %ux%u, %u levels, format %d, %u layers, %.1f MB, "
+                         "%.1f MB of pages before it", unsigned(error), unsigned(slot.page), unsigned(width),
+                         unsigned(height), unsigned(levels), int(format), unsigned(capacity),
+                         double(pageBytes) / 1048576.0, double(m_pageBytes) / 1048576.0);
         if (format == TF_ARGB_4444)
         {
             // OpenGL reads A R G B as R G B A: each channel from the next one along.
@@ -1916,15 +2023,15 @@ void ThrashRenderer::upload(Slot slot, nfs::u32 capacity, nfs::u32 width, nfs::u
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
-/* THRASH_treset: every texture but the window's one-texel one given up --
- * after what is queued is drawn, which may still use them. */
+/* THRASH_treset: every texture but the window's own given up -- after what is
+ * queued is drawn, which may still use them. */
 void ThrashRenderer::resetTextures()
 {
     renderPending();
     std::vector<nfs::u32> released;
     for (auto it = m_textures.begin(); it != m_textures.end();)
     {
-        if (it->first == 0)
+        if (it->first < kOwnAddresses)
         {
             ++it;
             continue;
@@ -1945,16 +2052,17 @@ static inline bool opaqueCorner(const ThrashVertex& corner)
 
 void ThrashRenderer::finishTriangle(ThrashVertex* out)
 {
-    finishCorners(out, 3, opaqueCorner(out[0]) && opaqueCorner(out[1]) && opaqueCorner(out[2])
-                          && (m_alphaFactor == 0.f || m_textureOpaque));
+    finishCorners(out, 3, opaqueCorner(out[0]) && opaqueCorner(out[1]) && opaqueCorner(out[2]));
 }
 
 /* The four corners serve both triangles where all that is worked out by the triangle comes out the same for
- * the two: whether it is opaque -- corner b tells one, d the other, when a and c are -- and no wrapped texture
- * coordinate to bring back (rebase), which moves a triangle's corners by its own nearest repeat. */
+ * the two: whether it is opaque, or a cut-out (finishCorners) -- corner b tells one, d the other, when a and c
+ * are opaque -- and no wrapped texture coordinate to bring back (rebase), which moves a triangle's corners by its
+ * own nearest repeat. */
 void ThrashRenderer::finishQuad(ThrashVertex* out)
 {
-    const bool shared = opaqueCorner(out[0]) && opaqueCorner(out[2]) && (m_alphaFactor == 0.f || m_textureOpaque);
+    const bool shared = opaqueCorner(out[0]) && opaqueCorner(out[2])
+                        && (m_alphaFactor == 0.f || m_textureOpaque || m_textureCutOut);
     bool apart = shared && opaqueCorner(out[1]) != opaqueCorner(out[3]);
     for (int i = 0; i < 4; ++i)
         apart = apart || (m_wrapS && isFar(out[i].u, out[i].oow)) || (m_wrapT && isFar(out[i].v, out[i].oow));
@@ -1971,11 +2079,13 @@ void ThrashRenderer::finishQuad(ThrashVertex* out)
 }
 
 /* What a triangle or a quad needs of the renderer's state, taken now; the work on its corners -- the texture
- * coordinates brought back, the fog -- left to the finisher's thread (finishDraw), off the game's.  `opaque`
- * whether the alpha test cannot cut it: all its corners are opaque and so is the texture, or its alpha is not
- * used (program). */
-void ThrashRenderer::finishCorners(ThrashVertex* out, nfs::u32 count, bool opaque)
+ * coordinates brought back, the fog -- left to the finisher's thread (finishDraw), off the game's.  `full`
+ * whether all its corners are opaque; a quad's is false too when its texture is neither opaque nor a cut-out
+ * (finishQuad), where it would change nothing. */
+void ThrashRenderer::finishCorners(ThrashVertex* out, nfs::u32 count, bool full)
 {
+    // Whether the alpha test cannot cut it (program): the texture is opaque too, or its alpha is not used.
+    const bool opaque = full && (m_alphaFactor == 0.f || m_textureOpaque);
     const bool fogged = (m_fogMode & 0x3) == 0x2;
     const nfs::u8 combine[4] = { nfs::u8(m_colorFactor != 0.f), nfs::u8(m_alphaFactor != 0.f), 0,
                                    nfs::u8(fogged) };
@@ -1990,12 +2100,18 @@ void ThrashRenderer::finishCorners(ThrashVertex* out, nfs::u32 count, bool opaqu
      * x 0, the source itself, and the alpha written is the same 1.  Off, a tiled GPU can drop what it hides
      * (Mali's forward pixel kill, Adreno's low-resolution depth), which blending stops for the whole draw. */
     const bool solid = opaque && m_alphaBlend && !m_chromaKey;
-    if (solid != m_solid)
+    /* port: a cut-out of the track's that writes its depth has a hard edge, at half the texture's filtered alpha.
+     * The soft one blended with what was there already and wrote the depth too: with the scenery behind it drawn
+     * after it, as the game's sorting by mean depth now and then has it, the edge kept the sky's colour, a light
+     * outline.  One with a corner less than opaque, fading into view, is blended as ever. */
+    const int cutOut = full && !opaque && m_alphaBlend && !m_chromaKey && m_zTest && m_zBuffer ? m_textureCutOut : 0;
+    if (solid != m_solid || cutOut != m_cutOut)
     {
         flush();  // the triangles before this one, as they were
         m_solid = solid;
+        m_cutOut = cutOut;
     }
-    if (!opaque || m_chromaKey)
+    if ((!opaque && !cutOut) || m_chromaKey)
         m_pendingKill = true;
     if (fogged)
         m_pendingFog = true;

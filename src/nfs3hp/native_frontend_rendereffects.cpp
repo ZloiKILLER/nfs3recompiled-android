@@ -1207,7 +1207,8 @@ nfs::u32 frontend::rendereffects::host::loadShapeTexture(App* app, u32 file, con
 }
 
 /* 0x4d4440: a bar of the cabin's strip, the record `bar` of 36 at 0x792090: a
- * rectangle of the shape's 16-bit pixels into `buffer`, on its side if it says so. */
+ * rectangle of the shape's 16-bit pixels into `buffer`, on its side if it says so.
+ * port: 32-bit pixels too, of a shape whose type says 8888. */
 nfs::u32 frontend::rendereffects::copyCabinBar(App* app, u32 bar, u32 shape, u32 buffer)
 {
     Arena arena(app);
@@ -1215,9 +1216,17 @@ nfs::u32 frontend::rendereffects::copyCabinBar(App* app, u32 bar, u32 shape, u32
     constexpr u32 kStride = 0, kToX = 4, kToY = 8, kFromX = 0xc, kFromY = 0x10, kWidth = 0x14, kHeight = 0x18, kOnItsSide = 0x1c;
     const u32 index = bar * 9;
     const u32 fields = kBars + index * 4;
-    u32 to = buffer + (arena.dword(fields + kToY) * arena.dword(fields + kStride) + arena.dword(fields + kToX)) * 2;
+    const u32 bytes = arena.byte(shape) == 0x7d ? 4 : 2;  // a pixel's
+    const auto copyPixel = [&](u32 out, u32 pixel) {
+        if (bytes == 4)
+            arena.setDword(out, arena.dword(pixel));
+        else
+            arena.setWord(out, arena.word(pixel));
+    };
+    u32 to = buffer + (arena.dword(fields + kToY) * arena.dword(fields + kStride) + arena.dword(fields + kToX)) * bytes;
     const s32 shapeWidth = std::int16_t(arena.word(shape + kShapeWidth));
-    u32 from = shape + kShapePixels + (arena.dword(fields + kFromY) * u32(shapeWidth) + arena.dword(fields + kFromX)) * 2;
+    u32 from = shape + kShapePixels
+               + (arena.dword(fields + kFromY) * u32(shapeWidth) + arena.dword(fields + kFromX)) * bytes;
     s32 row = 0;
     if (arena.dword(fields + kOnItsSide) != 0)
     {
@@ -1226,10 +1235,10 @@ nfs::u32 frontend::rendereffects::copyCabinBar(App* app, u32 bar, u32 shape, u32
             for (s32 column = 0; column < s32(arena.dword(fields + kWidth)); ++column)
             {
                 const s32 across = std::int16_t(arena.word(shape + kShapeWidth));
-                const u32 pixel = from + (u32(across) * u32(column) + u32(row)) * 2;
-                arena.setWord(to + u32(column) * 2, arena.word(pixel));
+                const u32 pixel = from + (u32(across) * u32(column) + u32(row)) * bytes;
+                copyPixel(to + u32(column) * bytes, pixel);
             }
-            to += arena.dword(fields + kStride) * 2;
+            to += arena.dword(fields + kStride) * bytes;
         }
     }
     else
@@ -1237,9 +1246,9 @@ nfs::u32 frontend::rendereffects::copyCabinBar(App* app, u32 bar, u32 shape, u32
         for (; row < s32(arena.dword(fields + kHeight)); ++row)
         {
             for (s32 column = 0; column < s32(arena.dword(fields + kWidth)); ++column)
-                arena.setWord(to + u32(column) * 2, arena.word(from + u32(column) * 2));
-            to += arena.dword(fields + kStride) * 2;
-            from += u32(s32(std::int16_t(arena.word(shape + kShapeWidth)))) * 2;
+                copyPixel(to + u32(column) * bytes, from + u32(column) * bytes);
+            to += arena.dword(fields + kStride) * bytes;
+            from += u32(s32(std::int16_t(arena.word(shape + kShapeWidth)))) * bytes;
         }
     }
     return index;

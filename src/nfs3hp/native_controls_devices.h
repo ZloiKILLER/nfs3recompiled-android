@@ -28,10 +28,6 @@ inline nfs::u32 defaultSets(nfs::App* app, nfs::u32 mode)
     return nfs::u32(mode == 1 ? 2 : 1);  // (at the keyboard's, the game leaves its copy's eax: read by none)
 }
 
-// The keyboard's default control sets as the game restores them (nfs3.exe 0x490430): word `i` of the one
-// player's 13 and then the two players' 26.
-nfs::u32 keyboardDefault(nfs::u32 i);
-
 }  // namespace controls
 
 namespace arena

@@ -656,15 +656,24 @@ struct Reader
         });
     }
 
-    /* The blocks read into `to`, tried again (a ms between) until read. */
-    void readBlocks(u32 to)
+    /* The blocks read into `to`, tried again (a ms between) until read.  False
+     * when they were not: a command waits, or the file gives nothing more (cut
+     * short, or gone) and the reader is idle. */
+    bool readBlocks(u32 to)
     {
-        for (;;)
+        for (int32_t tries = 0;; ++tries)
         {
             const u32 read =
                 ea::blocksRead(app, s().file, to, s().blocksAtOnce);
             if (read != 0)
-                return;
+                return true;
+            if (command())
+                return false;
+            if (tries == 200)
+            {
+                s().state = 7;
+                return false;
+            }
             ea::sleepFor(app, 1u);
         }
     }
@@ -791,7 +800,11 @@ int32_t readerThread(App* app)
                 bool opened;
                 r.open(opened, 0x5a5);
                 if (!opened)
+                {
+                    // The command is done with all the same: its giver waits for this.
+                    ea::eventPosted(app, r.s().readerEvent);
                     continue;
+                }
                 r.unlock();
             }
             kStreamWalk.set(app, r.first());
@@ -863,7 +876,8 @@ int32_t readerThread(App* app)
             {
                 continue;
             }
-            r.readBlocks(r.s().writeAt);
+            if (!r.readBlocks(r.s().writeAt))
+                continue;
             r.lock();
             r.s().filePlace += r.s().chunkHeld;
             if (r.s().skip != 0)
@@ -899,7 +913,8 @@ int32_t readerThread(App* app)
             {
                 continue;
             }
-            r.readBlocks(r.s().writeAt);
+            if (!r.readBlocks(r.s().writeAt))
+                continue;
             r.lock();
             r.s().writeAt += r.s().block;
             r.s().filePlace += r.s().block;
@@ -1025,14 +1040,15 @@ int32_t readerThread(App* app)
             const u32 wk = r.walk();
             if ((go = r.waitTillAhead(wk, r.s().block)) != 1)
                 break;
-            r.readBlocks(cdStream(app, wk).writeAt);
+            if (!r.readBlocks(cdStream(app, wk).writeAt))
+                break;
             r.lock();
             r.s().filePlace += r.s().block;
             cdStream(app, wk).writeAt += r.s().block;
             r.s().chunkLeft -= r.s().block;
             r.unlock();
         }
-        if (r.command())
+        if (r.command() || r.s().state == 7)
             continue;
         // The chunk done: its stream's write end past it.
         r.lock();

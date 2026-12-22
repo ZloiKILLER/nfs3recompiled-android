@@ -2,6 +2,7 @@
 #include "native_controls_queue.h"
 #include "native_ea_net.h"
 #include "native_arena.h"
+#include "native_frontend_netsession.h"
 #include "os_threads.h"
 #include <lib/app.h>
 
@@ -279,13 +280,23 @@ u32 firstFunctionKey(App* app)
 
 /* 0x4c6080: a packet's `length` bytes but its first (its type) at `packet`
  * appended to the packet being built ([0x7d36d4] on, [0x7d36d0] long so
- * far).  Returns the bytes appended. */
+ * far).  Returns the bytes appended.  The one packet built so is the race's
+ * settings, on a client that waits for them (frontend::netsession::raceSettings):
+ * at another time, or more than the settings take, nothing is appended. */
 u32 appendPacket(App* app, u32 packet, u32 length)
 {
-    const u32 to = at(app, kPacketLength) + at(app, kPacketStart);
+    constexpr u32 kSettings = SETTINGS_ADDRESS(unknown185c), kRoom = SETTINGS_ADDRESS(gridSlots[16]) - kSettings;
+    const u32 built = at(app, kPacketLength);
+    if (half(app, kNetworkHost) != 0 || at(app, kPacketStart) != kSettings || length < 2 || built > kRoom
+        || length - 1 > kRoom - built)
+    {
+        frontend::netsession::packetRefused(5);
+        return 0;
+    }
+    const u32 to = built + kSettings;
     const u32 bytes = length - 1;
     copyBytes(app, to, packet + 1, bytes);
-    put(app, kPacketLength, at(app, kPacketLength) + bytes);
+    put(app, kPacketLength, built + bytes);
     return bytes;
 }
 

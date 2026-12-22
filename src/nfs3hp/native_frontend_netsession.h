@@ -204,6 +204,8 @@ u32 hostRaceNet(App* app);
 u32 takeInputsOnTick(App* app, u32 tick);
 // The game's 0x4f4c10: at the game's exit: every service NET_ has killed, and its queue freed.
 void exitNet(App* app);
+// Says in the log, once for each kind, that a packet of `kind` was dropped as one that cannot be used.
+void packetRefused(u32 kind);
 // The game's 0x4a6440: an endpoint's receive: a packet by its first byte, 0 to 18.
 u32 dispatchPacket(App* app, u32 from, u32 packet, u32 size);
 // The game's 0x4c7e50: packet 13's first two bytes sent, the player in its low byte.

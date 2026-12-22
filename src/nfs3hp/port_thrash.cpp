@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <unordered_map>
 
 /* voodoo2a's own arithmetic -- its vertices, its fog table -- rounds as its
@@ -125,6 +126,17 @@ constexpr float kFogScale = 255.0f;          // [0xa916cc]
 constexpr u32 kTextureSlot = 8;
 constexpr u32 kTextureMemoryLow = kTextureSlot;     // grTexMinAddress(0)
 constexpr u32 kTextureMemoryHigh = 16 * 1024 * 1024;  // grTexMaxAddress(0)
+// The window's own two, of one texel each (openPicture), below them all and kept by resetTextures.
+constexpr u32 kClearTexture = 0;  // selected for an address nothing was downloaded to (ThrashRenderer::setTexture)
+constexpr u32 kWhiteTexture = 4;  // what an untextured draw selects
+static_assert(kWhiteTexture < nfs::ThrashRenderer::kOwnAddresses
+              && nfs::ThrashRenderer::kOwnAddresses <= kTextureMemoryLow);
+
+constexpr u32 kOutOfMemory = 0x53fe1c;       // "Out of memory! %d"
+
+// The track's textures' file from its reading until they are made of it, else 0 (native_load_track.cpp,
+// native_track.cpp).  The sky's shapes load in between, none of them as ARGB1555.
+constexpr u32 kTrackShapes = 0x5dd850;
 
 /* ---- The picture ---- */
 
@@ -145,7 +157,7 @@ bool s_clipWindowSet = false;
 /* The window, opened: grSstWinOpen as the port's Glide had it -- the
  * resolution's size (Glide's, the port's own ids, or 640x480 for one it does
  * not know), a Renderer on the game's window at it, ThrashRenderer on that,
- * and at address 0 the texture of one texel an untextured draw selects. */
+ * and its two textures of one texel. */
 void openPicture(App* app, u32 window, u32 resolution)
 {
     static const struct { u32 width, height; } kGlideSizes[] = {
@@ -167,11 +179,21 @@ void openPicture(App* app, u32 window, u32 resolution)
     {
         SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Unsupported resolution: %d", resolution);
     }
-    s_screen = new nfs::Renderer(app, os::window::get(window));
-    s_screen->setVideoMode(width, height, 16);
+    try
+    {
+        s_screen = new nfs::Renderer(app, os::window::get(window));
+        s_screen->setVideoMode(width, height, 16);
+    }
+    catch (const std::bad_alloc&)
+    {
+        // The game ends with its own message, "Out of memory! %d", where it used to end with none.
+        ea::error(app, kOutOfMemory, arena::Words{width * height * 4});
+        throw;
+    }
     s_renderer = new nfs::ThrashRenderer(s_screen);
-    const uint16_t texel = 0xff;
-    s_renderer->setTextureData(0, 0, &texel, 8, 8, nfs::TF_ARGB_4444);
+    const uint16_t clear = 0xff, white = 0xffff;
+    s_renderer->setTextureData(0, kClearTexture, &clear, 8, 8, nfs::TF_ARGB_4444);
+    s_renderer->setTextureData(0, kWhiteTexture, &white, 8, 8, nfs::TF_ARGB_4444);
 }
 
 /* The window let go: grSstWinClose, and grGlideShutdown. */
@@ -364,6 +386,8 @@ void batchLine(nfs::ThrashVertex a, nfs::ThrashVertex b)
     float orthX = a.y - b.y;
     float orthY = b.x - a.x;
     float len = std::sqrt(orthX * orthX + orthY * orthY);
+    if (!(len > 0.0f))
+        return;  // no length, no pixels
     orthX /= len / 2;
     orthY /= len / 2;
     nfs::ThrashVertex a1 = a;
@@ -655,7 +679,8 @@ void resetTextures(App* app)
 /* THRASH_tupdate(record, texels, palette): new texels for a record, to the
  * renderer in their format -- grTexDownloadMipMap's four the port took, the
  * rest nothing -- with the arena context let go meanwhile.  A palette went to
- * a table the port's Glide did not keep. */
+ * a table the port's Glide did not keep.  port: the track's are told to the
+ * renderer as such, for the edges of its cut-outs (ThrashRenderer::Batch). */
 u32 updateTexture(App* app, u32 record, u32 texels)
 {
     if (texels == 0)
@@ -674,12 +699,13 @@ u32 updateTexture(App* app, u32 record, u32 texels)
     }
     if (!s_renderer)
         return record;
+    const bool track = at(app, kTrackShapes) != 0;
     app->unlockContext();
     const u32 start = at(app, record + kRecordStart);
     if (format == 0xa)  // GR_TEXFMT_RGB_565
         s_renderer->setTextureData(0, start, data, largeLod, smallLod, nfs::TF_RGB_565);
     else if (format == 0xb)  // GR_TEXFMT_ARGB_1555
-        s_renderer->setTextureData(0, start, data, largeLod, smallLod, nfs::TF_ARGB_1555);
+        s_renderer->setTextureData(0, start, data, largeLod, smallLod, nfs::TF_ARGB_1555, track);
     else if (format == 0xc)  // GR_TEXFMT_ARGB_4444
         s_renderer->setTextureData(0, start, data, largeLod, smallLod, nfs::TF_ARGB_4444);
     else if (format == kTexFmtArgb8888)
@@ -700,7 +726,7 @@ void selectTexture(App* app, u32 record)
             if (s_renderer)
             {
                 s_renderer->setColorFactor(0.f);
-                s_renderer->setTexture(0, 0);
+                s_renderer->setTexture(0, kWhiteTexture);
                 s_renderer->setAlphaFactor(0.f);
             }
             kTexturing.set(app, 0);
@@ -864,7 +890,7 @@ u32 setState(App* app, u32 state, u32 value)
         else
         {
             r->setColorFactor(0.f);
-            r->setTexture(0, 0);
+            r->setTexture(0, kWhiteTexture);
             r->setAlphaFactor(0.f);
         }
         break;
@@ -1055,7 +1081,9 @@ void queryHardware(App* app)
 
 /* 0xa83ac0: from the card, how many colour and auxiliary buffers each mode
  * can have in the frame buffer's memory, and the descriptor's card type and
- * texture memory. */
+ * texture memory.  port: voodoo2a gave the modes 960 wide none without a second
+ * card (SLI); here that is a shape's own size, 4:3 on a screen of 720 lines
+ * (screen_shapes.h). */
 void measureModes(App* app, u32 info)
 {
     int32_t memory = int32_t(at(app, kHardware + 8) << 20);
@@ -1074,8 +1102,6 @@ void measureModes(App* app, u32 info)
         const int32_t pixels = int32_t(at(app, mode + thrash::kModeWidth) * at(app, mode + thrash::kModeHeight));
         const int32_t frame = (int32_t(at(app, mode + thrash::kModeBits)) >> 3) * pixels;
         put(app, colourBuffers, u32(memory / frame));
-        if (at(app, mode + thrash::kModeWidth) == 0x3c0 && sli == 0)
-            put(app, colourBuffers, 0);
         if (int32_t(at(app, mode + thrash::kModeWidth)) > 0x320 && kRush(app) != 0)
             put(app, colourBuffers, 0);
         if (at(app, mode + thrash::kModeAvailable) == 0 || int32_t(at(app, colourBuffers)) <= 0)

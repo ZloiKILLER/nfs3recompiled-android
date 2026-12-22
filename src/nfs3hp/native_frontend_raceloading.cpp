@@ -1878,24 +1878,26 @@ nfs::u32 frontend::raceloading::savedNameEntries(App* app, u32 saved)
 }
 
 /* 0x4bcb00: a replay's file read, every setting of the game kept as it was but the
- * replay's own: 1 if read. */
+ * replay's own: 1 if read.  One not read leaves all of them as they were (port: the code took
+ * the damaged replay's, its players' names, cars and track, and config.dat was saved with them). */
 nfs::u32 frontend::raceloading::readReplayKeepingSettings(App* app)
 {
     Arena arena(app);
     constexpr u32 kSettingsWords = 0x5db;
     constexpr u32 kReplayState = 0x7a3e50, kStateWords = 0x83c;
     constexpr u32 kReadingB = 0x7cda58;
-    u32 kept[kSettingsWords];
+    const GameSettings kept = gameSettings(arena);
+    static_assert(sizeof kept == kStateWords * sizeof(u32));
     gameSettings(arena).replayMode = 2;
     arena.setDword(kReadingB, 2);
-    std::memcpy(kept, arena::memory(app, SETTINGS_ADDRESS(language)), sizeof kept);
     const u32 read = load::replayRead(app) != 0 ? 1 : 0;
     copyDwords(arena, SETTINGS_ADDRESS(fileSize), kReplayState, kStateWords);
-    std::memcpy(arena::memory(app, SETTINGS_ADDRESS(language)), kept, sizeof kept);
+    std::memcpy(arena::memory(app, SETTINGS_ADDRESS(language)), &kept.language, kSettingsWords * sizeof(u32));
     arena.setDword(0x55fe40, arena.dword(0x7a5f44));
     arena.setDword(0x7cda54, 0);
     if (read == 0)
     {
+        gameSettings(arena) = kept;
         arena.setDword(kReadingB, 0);
         gameSettings(arena).replayMode = 0;
     }

@@ -21,12 +21,13 @@ struct VivSearch
 
 // The game's 0x42d510: the game's own trace, compiled out: nothing.
 void traceOff(nfs::App* app);
-// The game's 0x43b830: the archive named `name` opened, its FILE to [file]: its header's block, or 0.
+// The game's 0x43b830: the archive named `name` opened, its FILE to [file]: its header's block, or 0, for
+// a file that is no archive too.
 nfs::u32 vivOpened(nfs::App* app, nfs::u32 name, nfs::u32 file);
 // The game's 0x43b9b0: the archive's block `block` given back and the FILE at [file] closed.
 nfs::u32 vivClosed(nfs::App* app, nfs::u32 block, nfs::u32 file);
-// The game's 0x43b9d0: the file named `path` looked for in the archive's header `header`: found, its
-// offset to [offsetTo] and its size to [sizeTo].
+// The game's 0x43b9d0: the file named `path` looked for in the archive's header `header` (0: found nowhere):
+// found, its offset to [offsetTo] and its size to [sizeTo].
 VivSearch vivFile(nfs::App* app, nfs::u32 header, nfs::u32 path,
                                  nfs::u32 offsetTo, nfs::u32 sizeTo);
 // The same three on host words and a host path.

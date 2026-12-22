@@ -44,6 +44,10 @@ struct Area
 /* The window `window`'s client area on the screen: the whole screen, for every window. */
 Area clientArea(Handle window);
 
+/* SDL's number for the key of scan code `scan` (set 1, as the game's controls keep it): the first
+ * that has it, the arrows and the keys over them before the keypad's.  0 for none. */
+int sdlKeyOf(nfs::u32 scan);
+
 /* A window, titled `title`, `width` by `height`: its handle. */
 Handle open(App* app, const char* title, std::int32_t width, std::int32_t height);
 

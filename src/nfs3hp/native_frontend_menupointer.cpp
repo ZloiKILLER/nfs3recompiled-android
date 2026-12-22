@@ -673,6 +673,7 @@ void frontend::menupointer::drawLobbyPlayers(App* app, u32 x, u32 y)
 nfs::u32 frontend::menupointer::endPause(App* app)
 {
     Arena arena(app);
+    menulists::waitingBindingPutBack(app);  // port: the other machines can end it with the controls' screen open
     menuawards::menuLeave(app);  // the menu no longer up, its dialog closed
     return menustart::resetRaceMouse(app);
 }

@@ -1,7 +1,6 @@
 #include "port_menus.h"
 #include "menu_handlers.h"
 #include "menu_records.h"
-#include "native_ea_formats.h"
 #include "crt.h"
 #include "port_buttons.h"
 #include "port_text.h"
@@ -42,7 +41,7 @@
  * Quirks of the original, kept: a number is taken only when every character
  * of it is a digit, so a negative one reads as 0; a line that is neither a
  * section nor a key = value -- a key with nothing after its '=' included --
- * calls the game's key wait (0x4f0120), and the line is skipped.
+ * is skipped (port: and logged, where the original waits for a key first).
  *
  * Each function is C++ with its arguments and its result.  The line read,
  * the key, the value and the path the screens are read with are the host's
@@ -463,8 +462,8 @@ int32_t fieldSet(App* app, u32 index, int32_t keyword, const std::string& value)
 
 /* 0x4493b0's: the next "key = value" of a .MNU, or a section's "[key]";
  * blank lines and comments (';') skipped, `lineCount` counting the lines
- * read.  0 at the end of the file. */
-int32_t entryRead(App* app, u32 file, std::string& key, std::string& value, u32& lineCount)
+ * read, `path` the file's for the log.  0 at the end of the file. */
+int32_t entryRead(App* app, u32 file, const std::string& path, std::string& key, std::string& value, u32& lineCount)
 {
     std::string line;
     for (;;)
@@ -497,7 +496,7 @@ int32_t entryRead(App* app, u32 file, std::string& key, std::string& value, u32&
         if (index == line.size() && key.back() != ']')
         {
             // Neither a section nor a key with a value: no '=', or nothing after it.
-            ea::waitKey(app);
+            SDL_Log("[FE] %s: line %u skipped: %.80s", path.c_str(), unsigned(lineCount), line.c_str()); /* port */
             continue;
         }
 
@@ -588,7 +587,7 @@ int32_t menusLoaded(App* app, u32 name, u32 reset)
 
         for (;;)
         {
-            if (entryRead(app, file, key, value, lineCount) == 0)
+            if (entryRead(app, file, path, key, value, lineCount) == 0)
                 break;
 
             // A section: the next item, a widget of its type.

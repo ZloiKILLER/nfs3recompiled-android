@@ -18,6 +18,7 @@
 #include "native_raceload.h"
 #include "native_trackdata.h"
 #include "native_vertices.h"
+#include "port_frames.h"
 #include "port_thrash.h"
 #include "native_render.h"
 #include <nfs3hp.h>
@@ -63,6 +64,8 @@ namespace nfs3hp
 bool arenaReset(nfs::App* app);
 // Port (the port's car detail change): the frame a car's wheels last moved, per car and per use.
 nfs::u32 carWheelStamp(nfs::App* app, nfs::u32 car, nfs::u32 which);
+// nfs3hp_main.cpp: a view pass's kind as the main view's where the mirror is drawn in full.
+nfs::u32 mirrorAsMain(nfs::u32 kind);
 
 namespace
 {
@@ -469,7 +472,8 @@ void frontend::rendercars::shadowCorners(App* app, u32 car, float* corners)
 
 /* 0x4b81a0: car eax's shadow in view edx, a quad of the arena on the view's list: its
  * corners (0x4b7f80), when the sun shows moved along the car's edges as far as the height
- * asks, raised a little, projected, and dropped when off the screen or facing away. */
+ * asks, raised a little, projected, and dropped when off the screen or facing away.
+ * port: moved so in the mirror too (mirrorAsMain), where the game left it under the car. */
 void frontend::rendercars::carShadow(App* app, u32 car, u32 view)
 {
     Arena arena(app);
@@ -489,7 +493,8 @@ void frontend::rendercars::carShadow(App* app, u32 car, u32 view)
     u32 quadSlot = 0;
     if (arena.dword(car + 0x184) != 0 || arena.dword(car + kCarSpeedLow) == 0)
         return;
-    const bool sunShows = gameSettings(arena).night == 0 && gameSettings(arena).weather == 0 && arena.dword(view) != 1;
+    const bool sunShows = gameSettings(arena).night == 0 && gameSettings(arena).weather == 0
+                          && mirrorAsMain(arena.dword(view)) != 1;
     shadowCorners(app, car, corners);
     std::memcpy(moved, corners, sizeof moved);
     if (sunShows)
@@ -1185,7 +1190,7 @@ void frontend::rendercars::replayPose(App* app, u32 view, u32 car)
     float place[3] = {};
     u32 list[2] = {};
     u32 lightOn = arena.dword(arena.dword(kRenderState) + 4);
-    const u32 got = frontend::gamesession::playbackPose(app, fixedPlace, fixedAxes);
+    const u32 got = frontend::gamesession::playbackPose(app, fixedPlace, fixedAxes, port::frames::ticksBehind());
     if (got == 0)
         return;
     const u32 model = arena.dword(kReplayModel);

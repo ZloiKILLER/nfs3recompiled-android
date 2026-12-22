@@ -23,7 +23,6 @@
 #include "native_frontend_screen.h"
 #include "native_graphics.h"
 #include "crt.h"
-#include "native_ea_formats.h"
 #include "native_ea_memory.h"
 #include "native_frontend_connect.h"
 #include "native_frontend_draw.h"
@@ -41,6 +40,7 @@
 #include "port_sound_speech.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -48,6 +48,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 /* The menus' widgets, rewritten (port.h says how).
  *
@@ -469,9 +470,31 @@ int32_t allowedOf(App* app, u32 name)
     return l.name != 0 ? int32_t(l.allowed) : 0;
 }
 
+/* port: a list the game has not got, named by the menu files of another version of it: logged once for each name. */
+void unknownListLogged(App* app, u32 name)
+{
+    static std::vector<std::string> s_logged;
+    const std::string list = hostText(app, name);
+    if (std::find(s_logged.begin(), s_logged.end(), list) != s_logged.end())
+        return;
+    s_logged.push_back(list);
+    SDL_Log("[FE] the menu files name the list \"%s\", which the game has not got", list.c_str());
+}
+
+/* port: item `at` greyed out and hidden where its list `name` is one the game has not got: nothing of it is
+ * drawn, and the keys and the pointer pass it by. */
+void hiddenWithoutList(App* app, u32 at, u32 name)
+{
+    if (name == 0 || byteAt(app, name) == 0 || listRow(app, listNumber(app, name)).name != 0)
+        return;
+    unknownListLogged(app, name);
+    Item& it = item<Item>(app, at);
+    it.setStateWord(uint16_t(it.stateWord() | menu::kGreyedAndHiddenWord));
+}
+
 /* 0x442c80's: the lines of list `name`, where its line chosen is kept to
- * `chosenAt`; not found (chosenAt not written), "list not found" traced, a
- * key waited for, and 0. */
+ * `chosenAt`; 0 for a list not found (chosenAt not written; port: the
+ * original stands still there until a key comes). */
 int32_t linesOf(App* app, u32 name, u32& chosenAt)
 {
     if (name == 0)
@@ -483,17 +506,17 @@ int32_t linesOf(App* app, u32 name, u32& chosenAt)
         chosenAt = l.chosen;
         return int32_t(l.lines);
     }
-    Caller call{app};
-    call.plain<raceload::noHook>();
-    call.plain<ea::waitKey>();
+    unknownListLogged(app, name);
     return 0;
 }
 
-/* 0x442c50's: how many lines list `name` has. */
+/* 0x442c50's: how many lines list `name` has; none where it is not found. */
 int32_t lengthOf(App* app, u32 name)
 {
     u32 chosenAt = 0;
     const int32_t lines = linesOf(app, name, chosenAt);
+    if (lines == 0)
+        return 0;
     int32_t n = 0;
     while (half(app, u32(lines) + u32(n) * 2) != 0)
         ++n;
@@ -1849,6 +1872,9 @@ int32_t buttonDrawn(App* app, u32 at, u32 lit)
                 // the menus' art, its ends and its middle.
                 const int32_t left = wide(x) - 5, top = wide(y) - 1;
                 const int32_t a = chopped<int32_t>(fp::add(Float(y), Float(floatAt(app, 0x53a9d8))));
+                // The port's: what stands out past the text keeps its shape; the text and the box pressed stay.
+                const draw2d::ArtShape shape{float(wide(x)), float(wide(x) + width), float(top + a) * 0.5f,
+                                             draw2d::pauseArtScale(app)};
                 const int32_t c0 = chopped<int32_t>(fp::add(Float(left), Float(floatAt(app, 0x53a9d4))));
                 call.plain<draw2d::host::texturedQuad>(
                         draw2d::ArtQuad{{c0, left, left, c0},
@@ -1856,7 +1882,8 @@ int32_t buttonDrawn(App* app, u32 at, u32 lit)
                                         {0x3f6a0000, 0x3f740000, 0x3f740000, 0x3f6a0000},
                                         {0x3f6a0000, 0x3f6a0000, 0x3f7f8000, 0x3f7f8000},
                                         kQuadTexture(app),
-                                        0xffffffff});
+                                        0xffffffff,
+                                        shape});
                 const int32_t right = width + 0xa + left;
                 const float topF = float(Float(top));
                 const float edge = float(fp::add(Float(topF), Float(floatAt(app, 0x53a9dc))));
@@ -1867,7 +1894,8 @@ int32_t buttonDrawn(App* app, u32 at, u32 lit)
                                         {0x3f7f0000, 0x3f7f0000, 0x3f7f0000, 0x3f7f0000},
                                         {0x3f6a0000, 0x3f6a0000, 0x3f800000, 0x3f800000},
                                         kQuadTexture(app),
-                                        0xffffffff});
+                                        0xffffffff,
+                                        shape});
                 const int32_t d = chopped<int32_t>(fp::add(Float(right), Float(floatAt(app, 0x53a9e0))));
                 call.plain<draw2d::host::texturedQuad>(
                         draw2d::ArtQuad{{right, d, d, right},
@@ -1875,7 +1903,8 @@ int32_t buttonDrawn(App* app, u32 at, u32 lit)
                                         {0x3f740000, 0x3f7e0000, 0x3f7e0000, 0x3f740000},
                                         {0x3f6a0000, 0x3f6a0000, 0x3f800000, 0x3f800000},
                                         kQuadTexture(app),
-                                        0xffffffff});
+                                        0xffffffff,
+                                        shape});
             }
         }
         else
@@ -2100,12 +2129,11 @@ int32_t buttonKeyed(App* app, u32 at, u32 key)
         return item<ButtonItem>(app, at).nextMenu != 0 ? 5 : 3;
     }
     // Where the list keeps its line chosen; a list the screens' table has
-    // not got (0 lines, after "list not found") leaves it unwritten, and no
-    // .MNU names one.
+    // not got (0 lines) leaves it unwritten, and has none to step.
     u32 chosenAt = 0;
     const int32_t lines = linesOf(app, list, chosenAt);
     const int32_t allowed = allowedOf(app, item<ButtonItem>(app, at).listName);
-    if (uint16_t(key) != 0xd)
+    if (uint16_t(key) != 0xd || lines == 0)
         return 0;
     const u32 chosen = chosenAt;
     const u32 start = placeAt<u32>(app, chosen);
@@ -2245,6 +2273,7 @@ int32_t buttonShowing(App* app, u32 at)
 {
     Caller call{app};
     ButtonItem& b = item<ButtonItem>(app, at);
+    hiddenWithoutList(app, at, b.listName); /* port */
     if (b.styleName == 0)
         b.style = 0;
     else
@@ -2712,6 +2741,7 @@ int32_t cascadeShowing(App* app, u32 at)
 {
     scrollForgotten(at);
     CascadeItem& c = item<CascadeItem>(app, at);
+    hiddenWithoutList(app, at, c.listName); /* port */
     c.x = int16_t(kPlaceX(app, wide(c.place)) + 0x7e);
     c.y = int16_t(kPlaceY(app, wide(c.place)) + 1);
     if (c.most == 0)
@@ -3690,6 +3720,7 @@ int32_t dropShowing(App* app, u32 at)
     scrollForgotten(at);
     stepsTaken(at);
     DropItem& d = item<DropItem>(app, at);
+    hiddenWithoutList(app, at, d.listName); /* port */
     if (d.most == 0)
         d.most = 0x7d0;
     d.chosen = 0;

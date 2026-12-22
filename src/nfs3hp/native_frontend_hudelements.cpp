@@ -774,8 +774,10 @@ namespace
 }  // namespace
 
 /* 0x48e920: the first view's map stepped on and, in a split screen, the second's
- * until both are of one style and either both or neither at the top of their
- * rectangles (the kind of map each has by its form). */
+ * until both are of one style and either both or neither as wide as the view
+ * (the kind of map each has by its form).  Five steps go through all a map can
+ * be; no more are made, as a small map the player has made as wide as the view
+ * leaves the two with nothing to agree on. */
 void frontend::hudelements::stepMapPanes(App* app)
 {
     Arena arena(app);
@@ -788,14 +790,12 @@ void frontend::hudelements::stepMapPanes(App* app)
     const HudRecord& second = gameSettings(arena).hudOf(2, secondForm);
     const HudRect& firstBox = first.rects[firstForm != 0 ? kCopMap : kMap];
     const HudRect& secondBox = second.rects[secondForm != 0 ? kCopMap : kMap];
-    const auto atTop = [](const HudRect& box) -> u32 { return (box.leftBits & 0x7fffffff) == 0 ? 1 : 0; };
-    for (;;)
+    // The test the step itself goes by (paneStepped): a small map moved to the left edge is still a small one.
+    const auto full = [](const HudRect& box) { return (box.leftBits & 0x7fffffff) == 0 && box.rightBits == 0x3f800000; };
+    for (int step = 0; step < 5; ++step)
     {
-        if (first.mapStyle == second.mapStyle)
-        {
-            if (atTop(firstBox) == atTop(secondBox))
-                return;
-        }
+        if (first.mapStyle == second.mapStyle && full(firstBox) == full(secondBox))
+            return;
         port::hud::paneStepOf(app, 1u);
     }
 }

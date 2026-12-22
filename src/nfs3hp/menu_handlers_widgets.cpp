@@ -245,9 +245,9 @@ void detail::putWidgets(Registrar& r)
               return run<port::fields::listBoxKeyed>(app, item, key);
           });
     r.put(id::sliderKey, 0x46cb80, "sliderKey",
-          [](App* app, u32 item, u32, u32) -> u32 {
-              // Its code reads the key from cx, which the menu loop's call leaves 0: never the key handed.
-              return run<port::fields::sliderWidgetKeyOf>(app, item, u32(0));
+          [](App* app, u32 item, u32, u32 key) -> u32 {
+              // Its code reads the key from cx, which it first sets from ebx (0x46cb85): the key handed.
+              return run<port::fields::sliderWidgetKeyOf>(app, item, key);
           });
 
     // An item laid out, its screen up (+0x34; the widgets' templates).

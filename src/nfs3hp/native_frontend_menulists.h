@@ -32,6 +32,19 @@ u32 keyAsBinding(App* app, u32 character);
 u32 warnDigitalBinding(App* app, u32 slot, u32 binding);
 // The game's 0x43cf80: the controls' list's keys (eax the item, edx the screen, bx the key).
 u32 listKey(App* app, u32 item, u32 menu, std::uint16_t key);
+// The port's: a controls screen, a pause or a race ends: a control still waiting for its new key gets the old one back.
+void waitingBindingPutBack(App* app);
+// The port's: whether a control waits for its new key, its place in the settings empty meanwhile.
+bool bindingWaits();
+// The port's: a controls screen has opened; where it keeps the two sets from controls::controlSets on for its Cancel.
+// What the port notes of the sets (GameSettings::portDriving) is kept with them.
+void controlsKeptAt(App* app, u32 address);
+// The port's: that note, while a controls screen is open.
+u32 (&controlsKeptNote())[3][4];
+// The port's: Cancel has put the sets the screen shows back, and what the port noted of them goes back too.
+void controlsPutBack(App* app);
+// The port's: that place, 0 with no controls screen open.
+u32 controlsKept();
 // The game's 0x43d2b0: the box the controls' list takes the pointer in.
 void listFitBox(App* app, u32 item);
 // The game's 0x43d310: the controls' list as its screen opens.

@@ -3,9 +3,11 @@ package dev.nfs3hp.port;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.*;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.DisplayCutout;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
@@ -52,7 +54,7 @@ public final class TouchControlsOverlay extends View {
         Control(String a,String l,RectF b,boolean p,float s) { action=a;label=l;box=b;pulse=p;layoutSize=s;baseWidth=b.width();baseHeight=b.height(); }
     }
     private static final class Contact {
-        final Control control; final ArrayList<Integer> held=new ArrayList<>(); boolean inside=true;
+        Control control; final ArrayList<Integer> held=new ArrayList<>(); boolean inside=true;
         Contact(Control c) { control=c; }
     }
     TouchControlsOverlay(Context c) { this(c,false); }
@@ -64,20 +66,52 @@ public final class TouchControlsOverlay extends View {
         menuMode=!preview; // The game starts in its menus; preview opens on the racing layout.
         keys=new TouchKeyState(output!=null?output:(key,down)->{
             if(preview) return;
-            if(down) SDLActivity.onNativeKeyDown(key);else SDLActivity.onNativeKeyUp(key);
+            if(key<0) NFS3Activity.nativeTouchControl(-1-key,down);
+            else if(down) SDLActivity.onNativeKeyDown(key);
+            else SDLActivity.onNativeKeyUp(key);
         });
         setFocusable(false);setContentDescription(c.getString(R.string.touch_preview_description));
         setOnApplyWindowInsetsListener((v,insets)->{
             if(!preview) {
-                // Clear of the camera's cutout unless the player let the controls go to the edge beside it.
-                android.graphics.Rect safe=AndroidWindowCompat.safeInsets(insets,
-                    preferences.getBoolean(GamePreferences.TOUCH_NOTCH_SAFE,true));
-                setPadding(safe.left,safe.top,safe.right,safe.bottom);rebuild();
+                Rect safe=safeInsets(insets);
+                // The insets come again with nothing changed too, and a rebuild lets go of every control held.
+                if(safe.left!=getPaddingLeft()||safe.top!=getPaddingTop()
+                    ||safe.right!=getPaddingRight()||safe.bottom!=getPaddingBottom()) {
+                    setPadding(safe.left,safe.top,safe.right,safe.bottom);rebuild();
+                }
             }
             return insets;
         });
     }
-    void refreshSettings() { rebuild();resumeIdleTimer(); }
+    /* What the controls keep clear of: the system's bars where they show, and the camera's cutout unless the
+     * player let the controls go to the edge beside it. */
+    private Rect safeInsets(WindowInsets insets) {
+        boolean cutout=preferences.getBoolean(GamePreferences.TOUCH_NOTCH_SAFE,true);
+        if(Build.VERSION.SDK_INT>=30) return AndroidWindowCompat.safeInsets(insets,cutout);
+        // Before Android 11 the insets keep the place of a bar that is hidden, and never have the cutout in them.
+        Rect safe=barsHidden()?new Rect():AndroidWindowCompat.safeInsets(insets);
+        DisplayCutout camera=cutout&&Build.VERSION.SDK_INT>=28?insets.getDisplayCutout():null;
+        if(camera!=null)
+            safe.set(Math.max(safe.left,camera.getSafeInsetLeft()),Math.max(safe.top,camera.getSafeInsetTop()),
+                Math.max(safe.right,camera.getSafeInsetRight()),Math.max(safe.bottom,camera.getSafeInsetBottom()));
+        return safe;
+    }
+    /* Before Android 11: whether the system's bars are off this window.  The flag is what SDL asks for; beside
+     * another app and on a desktop (DeX) the bars stay all the same. */
+    private boolean barsHidden() {
+        Context c=getContext();
+        return (getWindowSystemUiVisibility()&SYSTEM_UI_FLAG_HIDE_NAVIGATION)!=0&&!DesktopMode.active(c)
+            &&!(c instanceof android.app.Activity&&((android.app.Activity)c).isInMultiWindowMode());
+    }
+    // The first insets can come before SDL has the bars hidden (barsHidden).
+    @Override public void onWindowSystemUiVisibilityChanged(int visible) {
+        super.onWindowSystemUiVisibilityChanged(visible);
+        if(!preview&&Build.VERSION.SDK_INT<30) requestApplyInsets();
+    }
+    void refreshSettings() {
+        if(!preview) requestApplyInsets(); // TOUCH_NOTCH_SAFE
+        rebuild();resumeIdleTimer();
+    }
     void setPreviewReference(float w,float h) { referenceWidth=w;referenceHeight=h;rebuild(); }
     void onScreenTouch(MotionEvent e) {
         int action=e.getActionMasked();
@@ -95,7 +129,7 @@ public final class TouchControlsOverlay extends View {
     private boolean showGears=true,showSpikes=true;
     void setRaceControls(boolean gears,boolean spikes) {
         if(showGears==gears&&showSpikes==spikes)return;
-        showGears=gears;showSpikes=spikes;invalidate();
+        showGears=gears;showSpikes=spikes;excludeBackGesture();invalidate();
     }
     private boolean shown(Control c) {
         if(preview)return true;
@@ -273,9 +307,28 @@ public final class TouchControlsOverlay extends View {
         if(editing)keepLegacyPositions();
         AppLog.i("TouchOverlay",(preview?"preview":"game")+" area "+Math.round(width)+"x"+Math.round(height)
             +" px, "+Math.round(areaW)+"x"+Math.round(areaH)+" units, "+(menuMode?"menu":"race"));
+        excludeBackGesture();
         invalidate();
         // A rebuilt layout starts the idle countdown over rather than losing it.
         scheduleHide();
+    }
+    /* A finger that slides inwards from a side edge is Android's Back gesture, which here is Esc and pauses the
+     * race, and the steering buttons and the left column stand at the edge.  So the gesture does not start on a
+     * race control that begins within BACK_GESTURE_EDGE layout units of one; beside them it does, and everywhere
+     * in the menus and while a gamepad has the controls put away. */
+    private static final float BACK_GESTURE_EDGE=40;
+    private void excludeBackGesture() {
+        if(preview||Build.VERSION.SDK_INT<29) return;
+        ArrayList<Rect> taken=new ArrayList<>();
+        if(!menuMode&&!gamepadHidden) for(Control c:controls) {
+            if(!shown(c)||(c.hitBox.left>=BACK_GESTURE_EDGE&&c.hitBox.right<=areaWidth()-BACK_GESTURE_EDGE)) continue;
+            float x=getPaddingLeft()+originX,y=getPaddingTop()+originY;
+            Rect pixels=new Rect();
+            new RectF(x+c.hitBox.left*scale,y+c.hitBox.top*scale,x+c.hitBox.right*scale,y+c.hitBox.bottom*scale)
+                .roundOut(pixels);
+            taken.add(pixels);
+        }
+        setSystemGestureExclusionRects(taken);
     }
     private int label(String action) {
         switch(action) {
@@ -447,9 +500,11 @@ public final class TouchControlsOverlay extends View {
             for(int i=0;i<e.getPointerCount();i++) {
                 Contact c=contacts.get(e.getPointerId(i));
                 if(c!=null&&!c.control.pulse) {
-                    boolean inside=c.inside;
-                    update(c,(e.getX(i)-getPaddingLeft()-originX)/scale,(e.getY(i)-getPaddingTop()-originY)/scale);
-                    changed|=c.inside!=inside;
+                    float atX=(e.getX(i)-getPaddingLeft()-originX)/scale,atY=(e.getY(i)-getPaddingTop()-originY)/scale;
+                    Control before=c.control;boolean inside=c.inside;
+                    c.control=steeringAt(before,atX,atY);
+                    update(c,atX,atY);
+                    changed|=c.control!=before||c.inside!=inside;
                 }
             }
             if(changed) invalidate();
@@ -470,6 +525,14 @@ public final class TouchControlsOverlay extends View {
             float d=dx*dx+dy*dy;if(d<distance){best=c;distance=d;}
         }
         return best;
+    }
+    /* The control a finger that moves works on: the one it pressed, except that from one steering button it can
+     * slide onto the other and steer the other way without being lifted. */
+    private Control steeringAt(Control pressed,float x,float y) {
+        String other=pressed.action.equals("steer_left")?"steer_right":pressed.action.equals("steer_right")?"steer_left":null;
+        if(other!=null&&!pressed.hitBox.contains(x,y))
+            for(Control c:controls) if(c.action.equals(other)&&c.hitBox.contains(x,y)) return c;
+        return pressed;
     }
     private boolean editTouch(MotionEvent e,float x,float y) {
         int action=e.getActionMasked();
@@ -493,7 +556,14 @@ public final class TouchControlsOverlay extends View {
         }
         return true;
     }
-    private int key(String action) { return GamePreferences.getTouchKey(preferences,action.equals("back")?"pause":action); }
+    /* What a control presses: in a race, below zero, one of the car's controls (nativeTouchControl), whichever
+     * key or axis the game has it on -- the steering and the pedals on any key, another while the player gave it no key
+     * of its own in Controls -> Touch -> Keys.  Else a key, 0 for none. */
+    private int key(String action) {
+        int key=GamePreferences.getTouchKey(preferences,action.equals("back")?"pause":action);
+        int function=menuMode||key==0?-1:ControlProfile.function(action);
+        return function>=0&&(ControlProfile.drives(function)||key==GamePreferences.defaultTouchKey(action))?-1-function:key;
+    }
     private void update(Contact c,float x,float y) {
         ArrayList<Integer> wanted=new ArrayList<>();
         c.inside=c.control.hitBox.contains(x,y);
@@ -506,7 +576,10 @@ public final class TouchControlsOverlay extends View {
     void releaseAll() { handler.removeCallbacksAndMessages(PULSES);keys.releaseAll();contacts.clear();pointers.clear();screenFingers=0;invalidate(); }
     private void fadeIdle() { if(!gamepadHidden&&screenFingers==0&&pointers.isEmpty()&&contacts.isEmpty())animate().alpha(0f).setDuration(350).start(); }
     void resumeIdleTimer() { if(gamepadHidden)return;reveal();scheduleHide(); }
-    private void reveal() { gamepadHidden=false;handler.removeCallbacks(dim);animate().cancel();setAlpha(1); }
+    private void reveal() {
+        if(gamepadHidden) { gamepadHidden=false;excludeBackGesture(); }
+        handler.removeCallbacks(dim);animate().cancel();setAlpha(1);
+    }
     private void scheduleHide() {
         handler.removeCallbacks(dim);
         if(!preview&&!gamepadHidden&&screenFingers==0&&contacts.isEmpty()&&pointers.isEmpty()&&preferences.getBoolean(GamePreferences.TOUCH_AUTO_HIDE,false))
@@ -516,7 +589,8 @@ public final class TouchControlsOverlay extends View {
      * auto-hide setting says, and stay away until the screen is touched again. */
     void hideForGamepad() {
         if(preview||gamepadHidden||screenFingers>0||!contacts.isEmpty()||!pointers.isEmpty())return;
-        gamepadHidden=true;handler.removeCallbacks(dim);animate().cancel();animate().alpha(0f).setDuration(120).start();
+        gamepadHidden=true;excludeBackGesture();
+        handler.removeCallbacks(dim);animate().cancel();animate().alpha(0f).setDuration(120).start();
     }
     @Override public void onWindowFocusChanged(boolean focus) { super.onWindowFocusChanged(focus);if(!focus) releaseAll();else scheduleHide(); }
     @Override protected void onDetachedFromWindow() { releaseAll();handler.removeCallbacks(dim);super.onDetachedFromWindow(); }

@@ -18,8 +18,10 @@
 /* The connection screen's own additions: the Network Mode, switched by its button
  * between the Modern Patch's and the original's -- the TCP/IP port, and what
  * precision a TCP/IP race is worked out at (native_frontend_gamesession.cpp) --
- * and the address the others find this phone at.  The items come from
- * menu_data.cpp, without them nothing here does anything.
+ * and the address the others find this phone at, or why there is none: no network,
+ * only mobile data, or Android keeps the game from the Wi-Fi.  Android 17 does until
+ * the player allows it, asked for as the screen opens (NFS3Activity.onConnectPlayers).
+ * The items come from menu_data.cpp, without them nothing here does anything.
  *
  * The game's handler of the screen stays as it is; this runs after it, put in its
  * place in the menus' handlers (menu::replace, menu_handlers.h) as the application
@@ -69,12 +71,64 @@ void showMode(App* app)
     writeText(app, s_modeText, networkModern() ? "Modern Patch" : "Original", kModeRoom);
 }
 
+/* The game's activity asked: `question` a method without arguments, its answer, or `without` where there is
+ * no such activity. */
+bool activityAnswers(const char* question, bool without)
+{
+#ifdef __ANDROID__
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity)
+        return without;
+    bool answer = without;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID method = env->GetMethodID(cls, question, "()Z");
+    if (method)
+        answer = env->CallBooleanMethod(activity, method) != JNI_FALSE;
+    if (env->ExceptionCheck())
+    {
+        env->ExceptionClear();
+        answer = without;
+    }
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return answer;
+#else
+    (void)question;
+    return without;
+#endif
+}
+
+/* The screen is up: Android 17's leave for the local network asked for, if it is not given. */
+void askLocalNetwork()
+{
+#ifdef __ANDROID__
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity)
+        return;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID method = env->GetMethodID(cls, "onConnectPlayers", "()V");
+    if (method)
+        env->CallVoidMethod(activity, method);
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+#endif
+}
+
 void showAddress(App* app)
 {
-    const std::uint32_t address = os::net::localAddress();
+    std::uint32_t address = 0;
+    const os::net::Network network = os::net::addressToShow(address);
     char text[kAddressRoom + 1];
-    if (address == 0)
+    if (network == os::net::Network::None)
         std::snprintf(text, sizeof text, "No network");
+    else if (network == os::net::Network::Mobile)
+        std::snprintf(text, sizeof text, "No Wi-Fi");
+    else if (!activityAnswers("localNetworkAllowed", true))
+        std::snprintf(text, sizeof text, "No Wi-Fi access");
     else
         std::snprintf(text, sizeof text, "%u.%u.%u.%u", address & 0xff, (address >> 8) & 0xff, (address >> 16) & 0xff,
                       address >> 24);
@@ -156,6 +210,7 @@ u32 screenEnter(App* app, u32 screen)
     s_addressText = port::record<menu::TextItem>(app, address).text;
     showMode(app);
     showAddress(app);
+    askLocalNetwork();
     menu::Screen& s = port::record<menu::Screen>(app, screen);
     if (s.onFrame != s_screenFrame)
     {
@@ -176,3 +231,13 @@ void installConnectScreen(App* app)
 }
 
 }
+
+#ifdef __ANDROID__
+/* The Wi-Fi's network handle while the Wi-Fi is not the default network, else 0, for a TCP/IP join to go over it.
+ * Called on Android's threads. */
+extern "C" JNIEXPORT void JNICALL
+Java_dev_nfs3hp_port_NFS3Activity_nativeSetWifiNetwork(JNIEnv*, jclass, jlong handle)
+{
+    nfs3hp::os::net::setWifiNetwork(std::uint64_t(handle));
+}
+#endif

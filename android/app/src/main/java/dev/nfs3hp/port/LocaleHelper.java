@@ -26,7 +26,10 @@ final class LocaleHelper
             .getString(GamePreferences.UI_LANGUAGE, GamePreferences.UI_LANGUAGE_SYSTEM);
         if (GamePreferences.UI_LANGUAGE_SYSTEM.equals(tag))
             return context;
-        Configuration config = new Configuration(context.getResources().getConfiguration());
+        /* An override: what it names no longer follows the phone.  A new one names
+         * nothing, and is given the language only: the display size, the font
+         * scale and a desktop stay the phone's. */
+        Configuration config = new Configuration();
         // setLocales, not setLocale: replacing only the primary locale leaves the
         // rest of the system list behind it, where it can still win the lookup.
         config.setLocales(new LocaleList(Locale.forLanguageTag(tag)));

@@ -50,6 +50,8 @@
 namespace nfs3hp
 {
 
+bool wideCorrections(nfs::App* app);  // nfs3hp_main.cpp: whether the view needs the sky and the fog fitted to its width
+
 namespace
 {
 
@@ -272,8 +274,9 @@ constexpr u32 kPointBytes = 0xc;
 constexpr u32 kRingPointCount = 9;
 constexpr u32 kRingSegments = 8;
 
-/* Port (the wide sky change): the sky's bands on a ring round the view at View Distance
- * Full.  The gradient, the haze and the clouds are not rings in the game but a flat band
+/* Port (the wide sky change): the sky's bands on a ring round the view, at View Distance
+ * Full and, on a view wider than 4:3, at any View Distance (wideCorrections).
+ * The gradient, the haze and the clouds are not rings in the game but a flat band
  * across the view: eight of the sixteen segments, each 2 pi r / 16 long at the sky's
  * radius r, four either side of straight ahead, slid by the fraction of a segment the
  * view's turn stands at.  A flat band is all at one depth, so it is narrower than the
@@ -286,10 +289,10 @@ constexpr u32 kRingSegments = 8;
  * nine points stands at its own angle, a sixteenth of a turn apart, and the bands lie and
  * move as the world does; a quad that reaches within a degree of the view's sides is left
  * out (its corner behind the eye), so the ring covers 66 degrees either side at least.
- * Below Full the game's flat band. */
+ * Below Full on a view no wider than 4:3 the game's flat band. */
 bool skyRing(nfs::App* app)
 {
-    return gameSettings(app).viewDistance == 0;
+    return wideCorrections(app);
 }
 
 /* Whether the ring's quad `i` (of kRingSegments, the turn at `turn` in the game's memory) is

@@ -1,6 +1,7 @@
 #ifndef LIB_GLTHREAD_H_
 #define LIB_GLTHREAD_H_
 
+#include <cstdint>
 #include <functional>
 
 namespace nfs
@@ -30,17 +31,48 @@ void finish();
 
 /* Returns once everything posted has run and the GL thread holds no context,
  * so that another thread may make one current on the window -- to create a
- * renderer -- or SDL may take the window's surface away (the app going to the
- * background). */
+ * renderer.  Not for an event watch, which must never wait without a limit
+ * (glthread.cpp, lifecycleWatch). */
 void release();
 
-/* A present was posted; returns once at most `frames` of them are still to run
- * -- the game thread waits here instead of in the swap.  Returns how long it
- * waited, in nanoseconds. */
-unsigned long long presentPosted(int frames);
+/* Whether another thread is making a context, which SDL lets it do only while
+ * the app is in the foreground: it is woken when the app is back. */
+void creating(bool under);
+
+/* A present was posted, a movie's frame or not; returns once at most `frames`
+ * of them are still to run -- the game thread waits here instead of in the
+ * swap.  Returns how long it waited, in nanoseconds. */
+unsigned long long presentPosted(int frames, bool movie);
 
 /* Called by a posted present when it has run. */
 void presentDone();
+
+/* For work on the GL thread alone.  Whether its context is off the window --
+ * the app is in the background, or the window has no surface -- where drawing
+ * into textures goes on as ever and there is nothing to show a frame on; and
+ * the window to be taken up anew with the next work, unless the app is in the
+ * background. */
+bool offWindow();
+void retakeWindow();
+
+/* What the GL thread has on hand and how far it has come, for debug mode's
+ * watch over the frames (src/nfs3hp/port_log_watch.h). */
+struct State
+{
+    std::uint64_t jobsDone = 0;    // since the start
+    std::uint64_t framesDone = 0;  // the presents among them
+    unsigned queued = 0;           // jobs posted and not begun
+    int presents = 0;              // presents posted and not run
+    bool busy = false;             // a job is being run
+    bool releasing = false;        // another thread waits for the context (release)
+    bool creating = false;         // another thread is making a context
+    bool away = false;             // the app is in the background
+    bool movie = false;            // the last present posted was a movie's frame
+};
+
+/* The state now, for any thread.  False when the queue's lock is taken at that
+ * moment: it is not waited for. */
+bool state(State& now);
 
 }
 

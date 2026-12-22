@@ -35,6 +35,7 @@
 #include "os_system.h"
 #include "os_net.h"
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <cstring>
@@ -273,6 +274,9 @@ constexpr u32 kRacePlayers = SETTINGS_ADDRESS(entries), kRacePlayerSize = 0x6c;
 // The cars in a race and the flag 0x4c5720 raises on each.
 constexpr u32 kCarCount = 0x5efda4, kCars = 0x5efa48, kCarsByPlayer = 0x5efac8;
 
+// The most a packet's own numbers may count to: machines, and entries of kCarsByPlayer.
+constexpr u32 kMostMachines = 8, kMostCars = 16;
+
 void markCarsLeaving(Arena& arena)
 {
     for (u32 i = 0; s32(i) < s32(arena.dword(kCarCount)); ++i)
@@ -331,7 +335,7 @@ u32 kindCall(Arena& arena, netid::Kind kind, Slot slot, const Handed& handed, st
         case Slot::Lister:
             return frontend::netlibrary::tcpExceptionSeen(app);
         case Slot::Open:
-            return frontend::netlibrary::tcpHostGame(app, handed.first, handed.second, handed.third, s(0), s(1));
+            return frontend::netlibrary::tcpHostGame(app, handed.first, handed.second, handed.third, handed.fourth, s(0), s(1));
         case Slot::Close:
             return frontend::netlibrary::tcpEndGame(app, handed.first);
         case Slot::GetGames:
@@ -888,9 +892,9 @@ u32 frontend::netsession::raceSettings(App* app)
 {
     Arena arena(app);
     constexpr u32 kSettings = SETTINGS_ADDRESS(unknown185c), kSettingsEnd = SETTINGS_ADDRESS(gridSlots[16]), kSendFrom = 0x7d36d4, kSettingsPlace = 0x7d36d0;
-    constexpr u32 kSettingsPacket = 5, kPacketRoom = 0xd0, kPlayers = 16;
+    constexpr u32 kSettingsPacket = 5, kPacketRoom = 0xd0, kPlayers = 16, kMostRacers = 8;
     constexpr u32 kPlayerCarField = 0x14, kPlayerExtraField = 0x68;
-    constexpr s32 kMaxCar = 0x31;
+    constexpr s32 kMaxCar = 0x31, kMostOpponents = 7;
     u8 packet[1 + kPacketRoom] = {};
     u32 kept = 0;
     arena.setDword(kSettingsPlace, 0);
@@ -919,6 +923,13 @@ u32 frontend::netsession::raceSettings(App* app)
     barrier(app, 0x1e, 4);
     if (arena.word(kIsHost) == 0)
     {
+        // The settings are all in: no more are taken.  Their counts came off the wire and walk tables of
+        // these sizes, which no honest host's go past.  The last two are compared signed, as the loops over
+        // them are: below 0 they count nobody, and stay what the host has.
+        arena.setDword(kSendFrom, 0);
+        gs(arena).racerCount = std::min(u32(gs(arena).racerCount), kMostRacers);
+        gs(arena).opponentCount = u32(std::min(s32(gs(arena).opponentCount), kMostOpponents));
+        gs(arena).entryCount = u32(std::min(s32(gs(arena).entryCount), s32(kPlayers)));
         for (u32 i = 0; i < kPlayers; ++i)
         {
             const u32 at = i * kRacePlayerSize;
@@ -1539,6 +1550,11 @@ u32 frontend::netsession::inputPacket(App* app, u32 packet, u32 size)
     Arena arena(app);
     constexpr u32 kInputRows = 0x7dd070, kRowBytes = 20, kWantedFrames = 0x7dd2a0;
     const u32 machine = arena.byte(packet + 1);
+    if (machine >= kMostMachines)
+    {
+        packetRefused(11);
+        return 0;
+    }
     const u32 row = machine * kRowBytes;
     const u32 frameDone = arena.dword(kInputRows + row + 0xc);
     if (s32(frameDone) > s32(arena.dword(packet + 4)))
@@ -1645,8 +1661,17 @@ u32 frontend::netsession::host::ipxSend(App* app, u32 state, u32 whom, u32 kind,
     else
         host::portToSockaddr(signedWord(arena, state + 0x24), to);
     enter(arena, kSocketLock);
-    const os::net::Result sent =
-        os::net::sendTo(app, arena.dword(state + 0x58), datagram, bytes + 4, os::net::ipxAt(to));
+    os::net::Result sent;
+    try
+    {
+        sent = os::net::sendTo(app, arena.dword(state + 0x58), datagram, bytes + 4, os::net::ipxAt(to));
+    }
+    catch (const nfs::Stopped&)
+    {
+        // port: asked to stop while the socket took no more: the lock is given back first.
+        leave(arena, kSocketLock);
+        throw;
+    }
     const u32 sentBytes = u32(sent.value);
     leave(arena, kSocketLock);
     if (!sent.ok())
@@ -1810,6 +1835,14 @@ void frontend::netsession::setupPacket(App* app, u32 packet)
 {
     Arena arena(app);
     constexpr u32 kHadSetup = 0x7a2210, kSetupBytes = 0x7c;
+    // How many machines there are and which this one is, as the game's tables are numbered by them.
+    const s32 count = s32(signedWord(arena, packet + (kMachineCount - kPacketSetup)));
+    const s32 mine = s32(signedWord(arena, packet + (kThisMachine - kPacketSetup)));
+    if (arena.word(kIsHost) != 0 || count < 1 || count > s32(kMostMachines) || mine < 0 || mine >= count)
+    {
+        packetRefused(1);
+        return;
+    }
     if (arena.dword(kHadSetup) != 0)
         enter(arena, kPlayersLock);
     for (u32 i = 1; i <= 8; ++i)
@@ -1937,6 +1970,11 @@ u32 frontend::netsession::playerPacket(App* app, u32 packet)
         return leave(arena, kPlayersLock);
     }
     const u32 machine = arena.dword(packet + 4);
+    if (machine >= kMostMachines)
+    {
+        packetRefused(3);
+        return leave(arena, kPlayersLock);
+    }
     copyBytes(arena, kPlayerRecords + machine * kPlayerRecordSize, packet, kPlayerRecordSize);
     arena.setWord(kPlayersNew, 1);
     const u32 left = leave(arena, kPlayersLock);
@@ -2161,7 +2199,7 @@ namespace
  * begun, on the machine that does not send. */
 u32 carFileComing(Arena& arena, u32 packet, bool received)
 {
-    constexpr u32 kFileDone = 0x55e5bc, kFileId = 0x79f5e0, kFileTime = 0x79faa8;
+    constexpr u32 kFileDone = 0x55e5bc, kFileId = 0x79f5e0, kFileTime = 0x79faa8, kMostFile = 0x100000;
     arena.setDword(kFileDone, 0);
     if (!received)
     {
@@ -2176,6 +2214,13 @@ u32 carFileComing(Arena& arena, u32 packet, bool received)
     {
         arena.setDword(kFileDone, 1);
         return car;
+    }
+    // No car's text is that long: done, so that none of what follows is written.
+    if (arena.dword(packet + 0x18) > kMostFile)
+    {
+        frontend::netsession::packetRefused(arena.byte(packet));
+        arena.setDword(kFileDone, 1);
+        return 0;
     }
     return u32(load::carpReceiveBegun(arena.app(), kFileDone, arena.dword(packet + 0x18), 0u));
 }
@@ -2797,7 +2842,13 @@ u32 frontend::netsession::endpointTimedOut(App* app)
 u32 frontend::netsession::resultsPacket(App* app, u32 packet)
 {
     Arena arena(app);
-    const u32 car = arena.dword(kCarsByPlayer + arena.byte(packet + 1) * 4);
+    const u32 player = arena.byte(packet + 1);
+    const u32 car = player < kMostCars ? arena.dword(kCarsByPlayer + player * 4) : 0;
+    if (car == 0)
+    {
+        packetRefused(12);
+        return 0;
+    }
     const u32 copied = moved(arena, packet + 4, car + 0x224, 0xc0);
     if (arena.word(kIsHost) == 0)
         return copied;
@@ -2875,12 +2926,31 @@ void frontend::netsession::exitNet(App* app)
     arena.setDword(kReady, 0);
 }
 
+/* A packet of `kind` that cannot be used -- a number in it past its table, too few bytes, or come when or
+ * where none is awaited -- dropped: said in the log, once for each kind. */
+void frontend::netsession::packetRefused(u32 kind)
+{
+    static u32 s_said = 0;
+    const u32 bit = u32(1) << (kind & 31);
+    if ((s_said & bit) != 0)
+        return;
+    s_said |= bit;
+    SDL_Log("[NET] packet kind %u refused", unsigned(kind));
+}
+
 /* 0x4a6440, an endpoint's receive: a packet by its first byte, 0 to 18, to its handler, while the session
  * lasts. */
 u32 frontend::netsession::dispatchPacket(App* app, u32 from, u32 packet, u32 size)
 {
     Arena arena(app);
     constexpr u32 kPacketKinds = 0x13;
+    // The shortest is a kind and one byte.  An empty one has no kind to read, and the kinds that count the
+    // bytes after it would count from -1.
+    if (size < 2)
+    {
+        packetRefused(size != 0 ? arena.byte(packet) : 0);
+        return 1;
+    }
     const u8 kind = arena.byte(packet);
     if (arena.word(kSessionOver) == 0 && kind < kPacketKinds)
     {
@@ -3169,7 +3239,13 @@ u32 frontend::netsession::versionPacket(App* app, u32 packet)
 u32 frontend::netsession::playerLeftPacket(App* app, u32 packet)
 {
     Arena arena(app);
-    const u32 car = arena.dword(kCarsByPlayer + arena.byte(packet + 1) * 4);
+    const u32 player = arena.byte(packet + 1);
+    const u32 car = player < kMostCars ? arena.dword(kCarsByPlayer + player * 4) : 0;
+    if (car == 0)
+    {
+        packetRefused(13);
+        return 0;
+    }
     arena.setDword(car + 0x2c4, 3);
     return 0;
 }

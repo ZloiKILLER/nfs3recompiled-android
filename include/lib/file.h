@@ -71,6 +71,11 @@ public:
     using ReadSubstitute = std::string (*)(const std::string& path);
     static void setReadSubstitute(ReadSubstitute substitute);
     static nfs::u32 remove(const char* filename);
+    /* The file at `path` made anew of the `count` bytes at `data`: written beside it as "<name>.part",
+     * brought to the disk and moved over it, so that whatever stops this leaves the old file whole.
+     * Only where the folder refuses the move is the file itself written over.  1 when saved, else 0.
+     * `app`'s execution context is let go while the disk is waited for. */
+    static nfs::u32 replaceWith(App* app, const char* path, const void* data, nfs::u32 count);
     /* Creates the leaf only, and reports failure when the directory is
      * already there, exactly as the original's CreateDirectory does. */
     static nfs::u32 createDirectory(const char* path);

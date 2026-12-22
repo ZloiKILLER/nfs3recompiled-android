@@ -14,6 +14,7 @@ third_party/SDL/
 
 # Android/Gradle build outputs and machine-specific config.
 android/local.properties
+android/local.bat
 android/.gradle/
 android/.idea/
 android/app/build/

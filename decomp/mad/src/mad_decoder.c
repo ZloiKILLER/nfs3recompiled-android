@@ -205,6 +205,7 @@ void mad_begin_frame(MadDecoder *d, const uint8_t *data, int32_t inter, uint32_t
     if (!d->tables_ready)
         mad_build_tables(d);
     d->inter = inter;
+    d->overflow = 0;
     d->nbits = 32;
     d->bits = (rd16(data) << 16) | rd16(data + 2);
     d->ptr = data + 4;
@@ -545,7 +546,8 @@ void mad_decode_macroblock(MadDecoder *d, const uint8_t *ref, uint8_t *cur, int3
             const int32_t dx = mad_read_small(d);
             const int32_t dy = mad_read_small(d);
             /* (dx sar 1) + dy * words-a-row, in words, wrapping as 32-bit
-             * arithmetic does; may be negative. */
+             * arithmetic does; may be negative.  Not held to the picture: the
+             * player's frames have room for the furthest one. */
             ref += (int32_t)(((uint32_t)(dx >> 1) + (uint32_t)dy * (uint32_t)wdw) * 4u);
             odd = dx & 1;
         }

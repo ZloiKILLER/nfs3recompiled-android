@@ -2,9 +2,12 @@ package dev.nfs3hp.port;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.media.AudioAttributes;
+import android.os.Build;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.Settings;
 import android.util.Log;
 import java.util.HashSet;
 import java.util.Locale;
@@ -44,6 +47,22 @@ final class GameHaptics {
      * times what it is below 5 000 rpm, and that counts as full revs too. */
     static final float PHONE_ENGINE_FROM_HZ = 16f, PHONE_ENGINE_TO_HZ = 30f, PHONE_LIMITER_RISE = 1.92f;
     private static final long PHONE_PULSE_MS = 60, PHONE_REPEAT_MS = 40, PHONE_MIN_GAP_MS = 15, PHONE_TICK_MS = 10;
+    /* How much harder a hit has to be than what is playing to go out early. */
+    private static final int PHONE_HIT_RISE = 16;
+    /* A motor that knows only on and off runs at full strength whatever the
+     * amplitude, and a level sent again and again is a loud buzz on it.  There a
+     * hit is one pulse, the harder the longer, and cornering is left out. */
+    private static final long PLAIN_HIT_MIN_MS = 10, PLAIN_HIT_MAX_MS = 40, PLAIN_HIT_GAP_MS = 80;
+
+    /* With no usage given Android counts short effects as touch feedback, and
+     * plays none while that is switched off in its settings.  A game's follow
+     * the media vibration setting instead, from Android 13. */
+    private static final AudioAttributes GAME = new AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_GAME)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
+    /* Android 9 to 12 count a game's effect shorter than this as touch feedback
+     * all the same. */
+    private static final long TOUCH_FEEDBACK_MS = 5000;
 
     /** What the phone's motor was last told. */
     private static final class Output {
@@ -53,8 +72,13 @@ final class GameHaptics {
         int sends;
     }
 
+    private final Context context;
     private final SharedPreferences preferences;
     private final Vibrator phone;
+    /* Whether the phone's motor has strengths, or is only on or off. */
+    private final boolean hasAmplitude;
+    /* Android 9 to 12 with touch feedback switched off. */
+    private boolean touchFeedbackOff;
     private final HashSet<Vibrator> active = new HashSet<>();
     private final Output phoneOutput = new Output();
     private boolean enabled;
@@ -62,17 +86,26 @@ final class GameHaptics {
     /* What the phone last heard of player one's effects and car. */
     private float phoneImpact, phoneEngine, phoneEngineHz, phoneEngineBase, phoneTurn;
     private long phoneTickDue;
+    /* A motor without strengths: the weakest the jolt has been since the last
+     * hit, which the next one has to rise from, and when that hit went out. */
+    private int plainHitLow;
+    private long plainHitAt;
 
     /* Diagnostics, debug builds only: what the native mixer hands over, what
      * the phone gets of it, and how many times the motor was actually sent
      * something. */
     private final boolean verbose;
     private long lastTrace;
+    private String lastTraced = "";
     private int sends;
     private int sendsAtTrace;
     private float traceLevel, traceRoad, traceRoadHz;
 
-    void resume() { enabled=true; }
+    void resume() {
+        enabled=true;
+        touchFeedbackOff=Build.VERSION.SDK_INT>=28&&Build.VERSION.SDK_INT<=32
+            &&Settings.System.getInt(context.getContentResolver(),Settings.System.HAPTIC_FEEDBACK_ENABLED,1)==0;
+    }
     void pause() { enabled=false;stop(); }
 
     /** One mixed level and nothing else: the phone plays it as a jolt. */
@@ -118,10 +151,26 @@ final class GameHaptics {
             return;
         }
         final int hold = phoneHold();
-        if (hold > 0) {
+        if (!hasAmplitude) {
+            plainHitLow = Math.min(plainHitLow, hold);
+            if (hold >= plainHitLow + PHONE_HIT_RISE && now - plainHitAt >= PLAIN_HIT_GAP_MS) {
+                final long length = PLAIN_HIT_MIN_MS
+                    + Math.round((PLAIN_HIT_MAX_MS - PLAIN_HIT_MIN_MS) * Math.min(1f, phoneImpact));
+                if (pulse(phone, length, hold)) {
+                    plainHitLow = hold;
+                    plainHitAt = phoneOutput.started = now;
+                    phoneOutput.until = now + length;
+                    phoneOutput.sends++;
+                    sends++;
+                }
+            }
+            // The engine ticks again once the jolt is over.
+            if (hold > 0 || now < phoneOutput.until) return;
+        } else if (hold > 0) {
             final long since = now - phoneOutput.started;
             if (phoneOutput.amplitude > 0
-                && (since < PHONE_MIN_GAP_MS || (since < PHONE_REPEAT_MS && hold < phoneOutput.amplitude + 16))) return;
+                && (since < PHONE_MIN_GAP_MS
+                    || (since < PHONE_REPEAT_MS && hold < phoneOutput.amplitude + PHONE_HIT_RISE))) return;
             if (pulse(phone, PHONE_PULSE_MS, hold)) {
                 phoneOutput.amplitude = hold;
                 phoneOutput.started = now;
@@ -148,12 +197,13 @@ final class GameHaptics {
     }
 
     /** The phone's steady part right now, 0 for none: a jolt, or cornering
-     *  while the engine runs, whichever is stronger. */
+     *  while the engine runs, whichever is stronger.  Only a jolt on a motor
+     *  without strengths. */
     int phoneHold() {
         int hold = 0;
         if (phoneImpact > PHONE_HIT_FLOOR)
             hold = Math.round(PHONE_HIT_MIN + (PHONE_HIT_MAX - PHONE_HIT_MIN) * Math.min(1f, phoneImpact));
-        if (phoneEngineHz > 0 && phoneTurn > PHONE_TURN_FLOOR)
+        if (hasAmplitude && phoneEngineHz > 0 && phoneTurn > PHONE_TURN_FLOOR)
             hold = Math.max(hold, Math.round(PHONE_TURN_MIN + (PHONE_TURN_MAX - PHONE_TURN_MIN)
                 * Math.min(1f, (phoneTurn - PHONE_TURN_FLOOR) / (1f - PHONE_TURN_FLOOR))));
         return hold;
@@ -169,13 +219,16 @@ final class GameHaptics {
     }
 
     GameHaptics(Context context) {
+        this.context = context;
         preferences = GamePreferences.get(context);
         phone = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+        hasAmplitude = phone != null && phone.hasAmplitudeControl();
         verbose = AppLog.enabled();
         reportPhone();
     }
 
-    /** Rate-limited so the log itself cannot change the timing it is measuring. */
+    /** Rate-limited so the log itself cannot change the timing it is measuring, and silent while
+     *  nothing but the count of sends changes: that goes on to the next line. */
     private void trace(float level, float impact, float road, float roadHz, float engine, float engineHz) {
         if (!verbose) return;
         long now = SystemClock.uptimeMillis();
@@ -184,16 +237,19 @@ final class GameHaptics {
         final String phonePlaying = !phoneOn() ? "off"
             : phoneHold() > 0 ? "hold " + phoneHold()
             : engineRevs() > 0 ? String.format(Locale.ROOT, "ticks revs=%.2f", engineRevs()) : "silent";
-        AppLog.i(TAG, String.format(Locale.ROOT,
-            "level=%.3f impact=%.3f road=%.3f@%.2fHz engine=%.3f@%.2fHz turn=%.2f phone=%s sends=%d",
-            level, impact, road, roadHz, engine, engineHz, phoneTurn, phonePlaying, sends - sendsAtTrace));
+        final String values = String.format(Locale.ROOT,
+            "level=%.3f impact=%.3f road=%.3f@%.2fHz engine=%.3f@%.2fHz turn=%.2f phone=%s",
+            level, impact, road, roadHz, engine, engineHz, phoneTurn, phonePlaying);
+        if (values.equals(lastTraced)) return;
+        lastTraced = values;
+        AppLog.i(TAG, values + " sends=" + (sends - sendsAtTrace));
         sendsAtTrace = sends;
     }
 
     private void reportPhone() {
         if (!verbose) return;
         AppLog.i(TAG, "output -> phone, vibrator=" + (phone != null && phone.hasVibrator())
-            + " amplitudeControl=" + (phone != null && phone.hasAmplitudeControl()));
+            + " amplitudeControl=" + hasAmplitude);
     }
 
     private void cancel(Vibrator vibrator) {
@@ -216,8 +272,12 @@ final class GameHaptics {
         try {
             if (vibrator == null || !vibrator.hasVibrator()) return false;
             if(amplitude<=0) { vibrator.cancel();active.remove(vibrator);return false; }
-            vibrator.vibrate(VibrationEffect.createOneShot(
-                Math.max(1, Math.min(HOLD_MS, duration)), Math.max(1, Math.min(255, amplitude))));
+            final long length = Math.max(1, Math.min(HOLD_MS, duration));
+            final int strength = Math.max(1, Math.min(255, amplitude));
+            // A silence after it makes the effect too long to be touch feedback.
+            vibrator.vibrate(touchFeedbackOff
+                ? VibrationEffect.createWaveform(new long[] { length, TOUCH_FEEDBACK_MS }, new int[] { strength, 0 }, -1)
+                : VibrationEffect.createOneShot(length, strength), GAME);
             active.add(vibrator);
             return true;
         } catch (RuntimeException unavailable) {
@@ -234,5 +294,6 @@ final class GameHaptics {
         phoneOutput.amplitude = 0;
         phoneImpact = phoneEngine = phoneEngineHz = phoneEngineBase = phoneTurn = 0;
         phoneTickDue = 0;
+        plainHitLow = 0;
     }
 }

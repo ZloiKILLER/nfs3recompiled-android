@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(nfs_recompiled LANGUAGES C CXX)
+project(nfs3hp LANGUAGES C CXX)
 
 # CMAKE_SOURCE_DIR is the *top-level* project's source dir, not this file's
 # own directory.  This file doubles as a standalone project (Windows/Linux
@@ -69,7 +69,8 @@ if(ANDROID AND ANDROID_ABI STREQUAL "armeabi-v7a")
 endif()
 
 if(ANDROID)
-    set(NFS_GL_LIBS GLESv3)
+    # EGL: the renderer's context off the window while the app is in the background (renderer.cpp).
+    set(NFS_GL_LIBS GLESv3 EGL)
 else()
     find_package(OpenGL REQUIRED)
     set(NFS_GL_LIBS OpenGL::GL)

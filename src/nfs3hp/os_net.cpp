@@ -1,6 +1,7 @@
 #include "os_net.h"
 
 #include <SDL3/SDL.h>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -38,12 +39,14 @@ constexpr Handle kFirstNumber = 0x50000001;
 std::mutex& s_heldLock = *new std::mutex;
 std::unordered_map<Handle, std::shared_ptr<Socket>>& s_held = *new std::unordered_map<Handle, std::shared_ptr<Socket>>;
 Handle s_next = kFirstNumber;
+std::atomic<int> s_inUse{0};  // the sockets held and the names being looked up (mayWait)
 
 Handle hold(Socket* socket)
 {
     const std::lock_guard<std::mutex> guard(s_heldLock);
     const Handle number = s_next++;
     s_held.emplace(number, std::shared_ptr<Socket>(socket));
+    ++s_inUse;
     return number;
 }
 
@@ -72,6 +75,7 @@ std::shared_ptr<Socket> closeNumber(Handle handle)
             return nullptr;
         socket = std::move(found->second);
         s_held.erase(found);
+        --s_inUse;
     }
     socket->close();
     return socket;
@@ -110,7 +114,8 @@ private:
 };
 
 /* Waits for any of `events` on a socket: the events it has, or 0 once the
- * socket is closed under the wait. */
+ * socket is closed under the wait.  A thread asked to stop meanwhile goes no
+ * further (nfs::Stopped). */
 int wait(App* app, Socket* socket, int events)
 {
     Unlocked unlocked(app);
@@ -126,6 +131,7 @@ int wait(App* app, Socket* socket, int events)
             return 0;
         if (have)
             return have;
+        nfs::stopIfAsked();
     }
 }
 
@@ -175,11 +181,97 @@ const char* dotted(std::uint32_t ip, char (&text)[16])
     return text;
 }
 
+/* What the sockets moved since the last line of it (saySums), and how evenly the other machines' input
+ * packets came: a race takes 32 a second from each, and draws nothing new while one is late. */
+struct Sums
+{
+    unsigned packetsIn = 0, bytesIn = 0, packetsOut = 0, bytesOut = 0;
+    unsigned failed = 0;
+    Error lastFailure = Error::none;
+    unsigned gaps = 0, longGaps = 0;  // between two input packets of one machine; those over kLongGapNs
+    Uint64 longestGap = 0;
+};
+constexpr Uint64 kLongGapNs = 45 * SDL_NS_PER_MS;
+
+/* When a machine's last input packet came: a TCP connection has one machine at its other end, an IPX socket
+ * several, told apart by their addresses.  `at` 0 for none. */
+struct InputFrom
+{
+    Handle socket = 0;
+    std::uint32_t ip = 0;
+    Uint64 at = 0;
+};
+
+std::atomic<bool> s_summing{false};  // debug mode only (startSums)
+std::mutex s_sumsLock;               // the two below; held for a few words at a time
+Sums s_sums;
+InputFrom s_inputs[8];
+
+/* The kind of the game's packet in `data` as it came, its first byte (netsession's packetCall): after the two
+ * bytes of its length on a TCP connection; on IPX in a datagram of the session's data (0xea, "dat"), after the
+ * six bytes its frame begins with.  -1 for what is none of the game's. */
+int packetKind(const Socket* socket, const std::uint8_t* data, int size)
+{
+    if (!socket->ipx)
+        return size > 2 ? data[2] : -1;
+    static constexpr std::uint8_t kFrame[] = {0xea, 'd', 'a', 't', 0xfe};
+    return size > 10 && std::memcmp(data, kFrame, sizeof(kFrame)) == 0 && data[5] != 0 ? data[10] : -1;
+}
+
+/* An input packet from `ip` on `handle` noted. */
+void noteInput(Handle handle, std::uint32_t ip)
+{
+    InputFrom* entry = nullptr;
+    for (InputFrom& one : s_inputs)
+    {
+        if (one.at != 0 && one.socket == handle && one.ip == ip)
+        {
+            entry = &one;
+            break;
+        }
+        if (one.at == 0 && !entry)
+            entry = &one;
+    }
+    if (!entry)
+        return;
+    const Uint64 now = SDL_GetTicksNS();
+    if (entry->at != 0)
+    {
+        const Uint64 gap = now - entry->at;
+        ++s_sums.gaps;
+        if (gap > kLongGapNs)
+            ++s_sums.longGaps;
+        if (gap > s_sums.longestGap)
+            s_sums.longestGap = gap;
+    }
+    *entry = InputFrom{handle, ip, now};
+}
+
+/* A call past the traced ones: `result` the bytes it moved, or below 0 when it failed. */
+void sumData(const Socket* socket, bool in, Handle handle, const void* bytes, int result, std::uint32_t ip)
+{
+    constexpr int kInputPacket = 6;
+    const Error error = result < 0 ? Socket::lastError() : Error::none;
+    const std::lock_guard<std::mutex> guard(s_sumsLock);
+    if (result < 0)
+    {
+        ++s_sums.failed;
+        s_sums.lastFailure = error;
+        return;
+    }
+    (in ? s_sums.packetsIn : s_sums.packetsOut) += 1;
+    (in ? s_sums.bytesIn : s_sums.bytesOut) += unsigned(result);
+    if (in && packetKind(socket, static_cast<const std::uint8_t*>(bytes), result) == kInputPacket)
+        noteInput(handle, socket->ipx ? ip : 0);
+}
+
 /* The first calls of each socket that moved data, into the log: how much was
  * asked, how much went, from or to where, and the first bytes of it -- enough
  * to see how far two machines got with each other.  16 of them, or 400 with
  * NFS_NET_TRACE (extra net_trace): an IPX join takes a few dozen before it
- * settles.  A call that would only have blocked is left out. */
+ * settles.  The ones after them are summed (sumData).  A call that would only
+ * have blocked is left out, and of the sums a look that worked at what stays on
+ * the socket too: one that failed is how a TCP connection's end shows. */
 unsigned tracedCalls()
 {
     static const unsigned count = []() {
@@ -192,8 +284,14 @@ unsigned tracedCalls()
 void traceData(Socket* socket, const char* what, Handle handle, const void* bytes, int asked, int result,
                std::uint32_t ip = 0, std::uint16_t port = 0)
 {
-    if (socket->traced >= tracedCalls() || (result < 0 && Socket::lastError() == Error::wouldBlock))
+    if (result < 0 && Socket::lastError() == Error::wouldBlock)
         return;
+    if (socket->traced >= tracedCalls())
+    {
+        if (s_summing.load(std::memory_order_relaxed) && (result < 0 || std::strcmp(what, "peek") != 0))
+            sumData(socket, std::strncmp(what, "recv", 4) == 0, handle, bytes, result, ip);
+        return;
+    }
     ++socket->traced;
     char text[16];
     if (result < 0)
@@ -225,6 +323,11 @@ void putFirstWord(nfs::u8* data, nfs::u16 word)
 }
 
 }  // namespace
+
+Error lastError()
+{
+    return Socket::lastError();
+}
 
 /* ---- Addresses ---- */
 
@@ -292,6 +395,16 @@ std::uint32_t localAddress()
     return Socket::localAddress();
 }
 
+Network addressToShow(std::uint32_t& address)
+{
+    return Socket::addressToShow(&address);
+}
+
+void setWifiNetwork(std::uint64_t handle)
+{
+    Socket::setWifiNetwork(handle);
+}
+
 std::optional<std::uint32_t> resolve(App* app, const char* name)
 {
     /* A dotted address, and this machine's name, without letting the other threads run. */
@@ -304,7 +417,9 @@ std::optional<std::uint32_t> resolve(App* app, const char* name)
     bool found = false;
     {
         Unlocked unlocked(app);
+        ++s_inUse;
         found = Socket::resolve(name, &address);
+        --s_inUse;
     }
     if (!found)
     {
@@ -589,6 +704,19 @@ Error setNoDelay(App* app, Handle handle, bool on)
     return errorOf(socket->setNoDelay(on));
 }
 
+Error setLiveness(App* app, Handle handle)
+{
+    NFS2_USE(app);
+    const std::shared_ptr<Socket> held = find(handle);
+    Socket* socket = held.get();
+    if (!socket)
+        return Error::notSocket;
+    const Error error = errorOf(socket->setLiveness());
+    if (error != Error::none)
+        SDL_Log("[NET] keep-alive on 0x%x not set: error %d", unsigned(handle), int(error));
+    return error;
+}
+
 bool contains(const SocketSet& set, Handle socket)
 {
     const unsigned count = set.count < kSetSize ? set.count : kSetSize;
@@ -740,6 +868,66 @@ Result select(App* app, SocketSet* reading, SocketSet* writing, SocketSet* faili
     keep(writing, Socket::Writable);
     keep(failing, Socket::Failed);
     return Result{total, Error::none};
+}
+
+/* ---- Debug mode's log ---- */
+
+void startSums()
+{
+    s_summing.store(true, std::memory_order_relaxed);
+}
+
+void saySums(bool racing)
+{
+    static Uint64 s_from = 0;
+    static bool s_quiet = true;  // the last five seconds had nothing: said once, then no more
+    const Uint64 now = SDL_GetTicksNS();
+    if (s_from == 0)
+        s_from = now;
+    const bool due = now - s_from >= 5 * SDL_NS_PER_SECOND;
+    if (racing && !due)
+        return;
+    Sums sums;
+    {
+        const std::unique_lock<std::mutex> lock(s_sumsLock, std::try_to_lock);
+        if (!lock)
+            return;
+        for (InputFrom& one : s_inputs)
+        {
+            // Between two races the inputs stop, and so do those of a machine that has left.
+            const Uint64 open = one.at != 0 && now > one.at ? now - one.at : 0;
+            if (!racing || open > 10 * SDL_NS_PER_SECOND)
+                one = InputFrom{};
+            else if (open > s_sums.longestGap)
+                s_sums.longestGap = open;  // a gap still open: a machine gone silent shows at once
+        }
+        if (!due)
+            return;
+        sums = s_sums;
+        s_sums = Sums{};
+    }
+    const double seconds = double(now - s_from) / 1e9;
+    s_from = now;
+    const bool quiet = sums.packetsIn == 0 && sums.packetsOut == 0 && sums.failed == 0;
+    const bool say = !quiet || !s_quiet;
+    s_quiet = quiet;
+    if (!say)
+        return;
+    char failed[64] = "";
+    if (sums.failed != 0)
+        SDL_snprintf(failed, sizeof(failed), ", %u failed (the last: error %d)", sums.failed, int(sums.lastFailure));
+    char inputs[128] = "";
+    if (sums.longestGap != 0)
+        SDL_snprintf(inputs, sizeof(inputs), "; input packets: longest gap %.0f ms, %u of %u over 45 ms (%.1f%%)",
+                     double(sums.longestGap) / 1e6, sums.longGaps, sums.gaps,
+                     sums.gaps != 0 ? 100.0 * double(sums.longGaps) / double(sums.gaps) : 0.0);
+    SDL_Log("[NET] %.1f s: in %u packets (%u B), out %u (%u B)%s%s", seconds, sums.packetsIn, sums.bytesIn,
+            sums.packetsOut, sums.bytesOut, failed, inputs);
+}
+
+bool mayWait()
+{
+    return s_inUse.load(std::memory_order_relaxed) > 0;
 }
 
 }  // namespace net

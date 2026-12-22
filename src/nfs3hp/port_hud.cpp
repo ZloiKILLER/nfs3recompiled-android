@@ -1872,7 +1872,7 @@ void startMapOutline(App* app)
     {
         zoomHeld(gameSettings(app).hudOf(1, slot));
         const u32 other = carstate::targetOfCamera(app, 1u);
-        zoomHeld(gameSettings(app).hudOf(2, app->getMemory<u32>(other + 0x200) & 0x20));
+        zoomHeld(gameSettings(app).hudOf(2, (app->getMemory<uint8_t>(other + 0x200) & 0x20) != 0 ? 1 : 0));
     }
     set(kOutlineLength.at, 0);
     for (int32_t i = 0; i < kOutlineSamples(app);)

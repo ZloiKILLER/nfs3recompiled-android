@@ -2835,11 +2835,13 @@ nfs::u32 frontend::appwindow::graphicsClose(App* app)
     return 0;
 }
 
-/* 0x5175b0: the system's request to close, from whichever thread. */
+/* 0x5175b0: the system's request to close, from whichever thread.  port: SDL's word for the main thread, not
+ * ea::isThreadNow's, which says yes on every one: an Error on the music's thread closed the driver under the
+ * main one drawing with it. */
 nfs::u32 frontend::appwindow::graphicsAskClose(App* app)
 {
     Arena arena(app);
-    if (ea::isThreadNow(app, 0))
+    if (SDL_IsMainThread())
     {
         graphicsClose(app);
         return 0;

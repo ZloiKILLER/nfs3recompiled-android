@@ -1,7 +1,9 @@
 /* Debug mode's log, kept in files of the game's folder as well as the system
- * log: logs/game.log, every line the game and SDL write, and logs/crash.txt,
- * what is known when the game dies of a signal or of a C++ exception nothing
- * caught.  The launcher's Logs screen sends the folder as it is (LogBundle).
+ * log: logs/game.log, every line the game and SDL write, with a line of its own
+ * when the game stands still (watchLoop); and, in debug mode or not,
+ * logs/crash.txt, what is known when the game dies of a signal or of a C++
+ * exception nothing caught.  The launcher's Logs screen sends the folder as it
+ * is (LogBundle).
  *
  * The system log is not enough: some phones (Xiaomi's HyperOS among them)
  * keep an app's own lines out of it, so a player's report came back with no
@@ -9,8 +11,12 @@
  *
  * game.log is begun anew at every start, the last one's kept as
  * game-previous.log: the run that died and the one after it.  crash.txt
- * gains a record per death and is never begun anew here: the Logs screen's
- * Clear empties the folder.  Off debug mode none of this is done. */
+ * gains a record per death; one grown past its limit is kept as
+ * crash-previous.txt and begun anew.  The Logs screen's Clear empties the
+ * folder. */
+
+#include "os_net.h"
+#include "port_log_watch.h"
 
 #include <SDL3/SDL.h>
 
@@ -22,6 +28,7 @@
 #include <exception>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <typeinfo>
 
 #ifdef __ANDROID__
@@ -41,6 +48,10 @@
 
 namespace nfs3hp
 {
+
+// nfs3hp_main.cpp
+bool raceIsRunning();
+bool loadingScreenUp();
 
 namespace
 {
@@ -70,17 +81,23 @@ const char* priorityName(SDL_LogPriority priority)
     }
 }
 
+/* The traces that come by the thousand: in the system log they would push the
+ * other lines out, so they go there only when the file takes no more. */
+bool bulkTrace(const char* message)
+{
+    return message && (std::strncmp(message, "[API]", 5) == 0 || std::strncmp(message, "[NET]", 5) == 0);
+}
+
 /* A line to the system log as before, and to game.log with the time and the
  * thread, written out at once: a death a moment later loses none of it. */
 void SDLCALL logBoth(void* userdata, int category, SDL_LogPriority priority, const char* message)
 {
     static_cast<void>(userdata);
-    if (systemOutput)
-        systemOutput(systemOutputData, category, priority, message);
     std::lock_guard<std::mutex> hold(logLock);
-    if (!logFile)
-        return;
-    if (logBytes > kLogLimit)
+    const bool toFile = logFile && logBytes <= kLogLimit;
+    if (systemOutput && !(toFile && bulkTrace(message)))
+        systemOutput(systemOutputData, category, priority, message);
+    if (!toFile)
         return;
     timespec now{};
     clock_gettime(CLOCK_REALTIME, &now);
@@ -104,9 +121,66 @@ void SDLCALL logBoth(void* userdata, int category, SDL_LogPriority priority, con
     std::fflush(logFile);
 }
 
+// ------------------------------------------------- the watch over the frames
+
+/* Whether the game may stand for a reason that is not its drawing's: another
+ * window in front -- a message box, the notification shade -- or the network,
+ * but in a race, where a stop is worth a line whichever machine it comes from. */
+bool mayStand()
+{
+#ifdef __ANDROID__
+    // The window keeps SDL's keyboard focus as long as it is there; only its flag follows the system's.
+    SDL_Window* const window = SDL_GetKeyboardFocus();
+    if (!window || !(SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS))
+        return true;
+#endif
+    return !raceIsRunning() && os::net::mayWait();
+}
+
+/* A thread of debug mode's own, from the log's start to the process's end:
+ * says where the drawing stands when no frame has come for three seconds, or
+ * for five with nothing to draw (FrameWatch), and what the network moved (os::net::saySums).  It only looks:
+ * it waits for none of the game's locks and uses none of its timers. */
+void watchLoop()
+{
+    FrameWatch watch;
+    for (;;)
+    {
+        SDL_Delay(FrameWatch::kEachMs);
+        os::net::saySums(raceIsRunning());
+        nfs::glthread::State drawing;
+        const bool known = nfs::glthread::state(drawing);
+        const FrameWatch::Stage stage = loadingScreenUp() ? FrameWatch::Stage::loadingScreen
+                                      : raceIsRunning()   ? FrameWatch::Stage::race
+                                                          : FrameWatch::Stage::menus;
+        const FrameWatch::Finding finding = watch.tell(known ? &drawing : nullptr, stage, mayStand());
+        if (finding == FrameWatch::Finding::none)
+            continue;
+        const char* where = stage == FrameWatch::Stage::loadingScreen ? "on the loading screen"
+                          : stage == FrameWatch::Stage::race          ? "in a race"
+                                                                      : "in the menus";
+        if (finding == FrameWatch::Finding::lock)
+        {
+            SDL_Log("[WATCH] no frame for 3 s, %s: the drawing queue's lock is held", where);
+            continue;
+        }
+        const bool stuck = finding == FrameWatch::Finding::drawing;
+        SDL_Log("[WATCH] no frame for %d s, %s: %s; %u jobs queued, busy %d, releasing %d, making a context %d, "
+                "%d presents pending, %llu frames before", stuck ? 3 : 5, where,
+                stuck                 ? "the GL thread is stuck in its work"
+                : os::net::mayWait()  ? "the GL thread has no work, the game asks it for none (a network race: it may "
+                                        "wait for the other machine, see [NET])"
+                                      : "the GL thread has no work, the game asks it for none",
+                drawing.queued, int(drawing.busy), int(drawing.releasing), int(drawing.creating), drawing.presents,
+                static_cast<unsigned long long>(drawing.framesDone));
+    }
+}
+
 #ifdef __ANDROID__
 
 // --------------------------------------------------------------- crash.txt
+
+constexpr off_t kCrashLimit = 256 << 10;  // dozens of records: past this the file is begun anew
 
 /* All the handler needs, made before any death: it may not allocate. */
 char crashPath[512];
@@ -206,6 +280,20 @@ void place(const Out& out, uintptr_t address)
     out.text("\n");
 }
 
+/* A return address as it is without the signature a phone with pointer
+ * authentication keeps in its upper bits, which no library holds.  The
+ * instruction (xpaclri, on x30 alone) does nothing on a processor without. */
+uintptr_t stripped(uintptr_t address)
+{
+#if defined(__aarch64__)
+    register uintptr_t lr __asm__("x30") = address;
+    __asm__("hint #7" : "+r"(lr));
+    return lr;
+#else
+    return address;
+#endif
+}
+
 /* A word of memory read without the risk of a second fault: the kernel says
  * whether the address could be read. */
 bool readWord(uintptr_t at, uintptr_t& value)
@@ -284,14 +372,15 @@ void onSignal(int sig, siginfo_t* info, void* context)
             const ucontext_t* uc = static_cast<const ucontext_t*>(context);
 #if defined(__aarch64__)
             pc = uc->uc_mcontext.pc;
-            lr = uc->uc_mcontext.regs[30];
+            lr = stripped(uc->uc_mcontext.regs[30]);
             sp = uc->uc_mcontext.sp;
             fp = uc->uc_mcontext.regs[29];
 #elif defined(__arm__)
             pc = uc->uc_mcontext.arm_pc;
             lr = uc->uc_mcontext.arm_lr;
             sp = uc->uc_mcontext.arm_sp;
-            fp = uc->uc_mcontext.arm_fp;
+            // Thumb code, the most of it here, keeps its frame pointer in r7.
+            fp = (uc->uc_mcontext.arm_cpsr & 0x20) != 0 ? uc->uc_mcontext.arm_r7 : uc->uc_mcontext.arm_fp;
 #endif
         }
         out.text("pc ");
@@ -312,7 +401,7 @@ void onSignal(int sig, siginfo_t* info, void* context)
             out.text("  #");
             out.number(i);
             out.text(" ");
-            place(out, ret);
+            place(out, stripped(ret));
             if (next <= fp)
                 break;
             fp = next;
@@ -417,26 +506,53 @@ void installCrashRecord(const std::string& folder)
     previousTerminate = std::set_terminate(onTerminate);
 }
 
+/* The game's logs folder, made if it is not there; empty for none. */
+std::string logsFolder()
+{
+    const char* root = SDL_GetAndroidExternalStoragePath();
+    if (!root || !*root)
+        return {};
+    const std::string folder = std::string(root) + "/logs";
+    mkdir(folder.c_str(), 0770);
+    return folder;
+}
+
 #endif  // __ANDROID__
 
 }  // namespace
 
-/* Debug mode's files, begun before anything has a line to write. */
-void startLogFiles()
+/* The deaths recorded from here on, in debug mode or not: nothing is written
+ * before one.  Called once: the handlers before are kept to be put back. */
+void startCrashRecord()
 {
 #ifdef __ANDROID__
-    const char* root = SDL_GetAndroidExternalStoragePath();
-    if (!root || !*root)
+    const std::string folder = logsFolder();
+    if (folder.empty())
         return;
-    const std::string folder = std::string(root) + "/logs";
-    mkdir(folder.c_str(), 0770);
+    const std::string path = folder + "/crash.txt";
+    struct stat kept{};
+    if (stat(path.c_str(), &kept) == 0 && kept.st_size > kCrashLimit)
+        std::rename(path.c_str(), (folder + "/crash-previous.txt").c_str());
+    installCrashRecord(folder);
+#endif
+}
+
+/* Debug mode's log file, begun before anything has a line to write, and the
+ * watch that writes into it. */
+void startLogFiles()
+{
+    os::net::startSums();
+    std::thread(watchLoop).detach();
+#ifdef __ANDROID__
+    const std::string folder = logsFolder();
+    if (folder.empty())
+        return;
     const std::string path = folder + "/game.log";
     std::rename(path.c_str(), (folder + "/game-previous.log").c_str());
     logFile = std::fopen(path.c_str(), "w");
     SDL_GetLogOutputFunction(&systemOutput, &systemOutputData);
     if (logFile)
         SDL_SetLogOutputFunction(logBoth, nullptr);
-    installCrashRecord(folder);
     SDL_Log("[log] this run's log: %s (crash records in crash.txt)", path.c_str());
 #endif
 }

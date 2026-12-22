@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <vector>
 
 namespace nfs
 {
@@ -40,20 +42,25 @@ struct State
 {
     bool checked = false;
     bool timers = false;
-    SDL_GLContext context = nullptr;  // the context the queries were made in: query objects are each context's own
+    // The context the queries were made in, null for none: query objects are each context's own.
+    SDL_GLContext context = nullptr;
     GetQueryObjectui64v resultOf = nullptr;
     Timer timer[kSpans];
     int open = -1;               // the span a query is open on (one at a time)
     bool sceneOpen = false;
     // This window's sums.
     std::uint64_t windowStart = 0;
+    std::uint64_t windowCpu = 0;  // the GL thread's CPU time at its start
     unsigned frames = 0;
-    std::uint64_t cpu[5] = {};
+    std::uint64_t cpu[kCpuKinds] = {};
+    std::uint64_t sceneOnCpu = 0;  // of the scene's, the CPU time
     unsigned passes = 0, clears = 0, wholeClears = 0, draws = 0, uploads = 0;
     std::uint64_t uploadBytes = 0;
     unsigned disjoint = 0, skipped = 0;
     std::uint64_t triangles = 0, solidTriangles = 0;
     std::uint64_t cuts[kCutKinds] = {};  // draws cut by each state (cut): one draw may count under several
+    unsigned opaqueDraws = 0, samePage = 0;   // opaqueDraw's two counts
+    std::vector<std::uint32_t> runPages;      // the pages of the opaque draws since the last other one
     // The GPU's clock and load as the kernel tells them, sampled every 100 ms (gpuSample).
     int clockSource = -1;        // index into kClockFiles, -1 none readable
     std::uint64_t lastSample = 0;
@@ -149,6 +156,7 @@ void check()
     else
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[RENDER] GPU clock: no file this app may read");
     s.windowStart = SDL_GetTicksNS();
+    s.windowCpu = threadCpuNs();
 }
 
 /* The clock and load now, every 100 ms: a governor moves the clock with the load, and the GPU's
@@ -180,7 +188,7 @@ void gpuSample(std::uint64_t now)
 
 /* The queries made again in the context current now, when it is another: every renderer has a context of its
  * own -- the menus', a race's -- and a query of one names nothing in the next.  What the old one had in flight
- * is let go. */
+ * is let go.  None as SDL tells it is the one there was, off the window (Renderer::setCurrentAway). */
 void followContext()
 {
 #if NFS_GLES
@@ -188,7 +196,7 @@ void followContext()
     if (!s.timers)
         return;
     const SDL_GLContext current = SDL_GL_GetCurrentContext();
-    if (current == s.context)
+    if (!current || current == s.context)
         return;
     s.context = current;
     for (Timer& timer : s.timer)
@@ -241,6 +249,30 @@ bool on()
     return s_on;
 }
 
+std::uint64_t threadCpuNs()
+{
+#if defined(__ANDROID__) || defined(__linux__)
+    timespec time;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0)
+        return std::uint64_t(time.tv_sec) * 1000000000ull + std::uint64_t(time.tv_nsec);
+#endif
+    return 0;
+}
+
+void contextGone(SDL_GLContext context)
+{
+    if (!on())
+        return;
+    State& s = state();
+    if (!context || context != s.context)
+        return;
+    s.context = nullptr;
+    s.open = -1;
+    s.sceneOpen = false;
+    for (Timer& timer : s.timer)
+        timer.pendingCount = timer.next = 0;
+}
+
 void begin(Span span)
 {
     if (!on())
@@ -259,7 +291,7 @@ void begin(Span span)
         end(Span::Scene);  // a scene the window's present came to without a THRASH swap: it ends here
     }
 #if NFS_GLES
-    if (!s.timers || s.open >= 0)
+    if (!s.timers || !s.context || s.open >= 0)
         return;
     Timer& timer = s.timer[int(span)];
     if (timer.pendingCount >= kQueries)
@@ -290,15 +322,21 @@ void end(Span span)
 #endif
 }
 
-void addCpu(Cpu kind, std::uint64_t ns)
+void addCpu(Cpu kind, std::uint64_t ns, std::uint64_t onCpu)
 {
-    state().cpu[int(kind)] += ns;
+    State& s = state();
+    s.cpu[int(kind)] += ns;
+    if (kind == Cpu::Scene)
+        s.sceneOnCpu += onCpu;
 }
 
 void pass()
 {
-    if (on())
-        ++state().passes;
+    if (!on())
+        return;
+    State& s = state();
+    ++s.passes;
+    s.runPages.clear();
 }
 
 void clear(bool whole)
@@ -342,6 +380,23 @@ void cut(std::uint32_t reasons)
             ++s.cuts[i];
 }
 
+void opaqueDraw(bool opaque, std::uint32_t page)
+{
+    if (!on())
+        return;
+    State& s = state();
+    if (!opaque)
+    {
+        s.runPages.clear();
+        return;
+    }
+    ++s.opaqueDraws;
+    if (std::find(s.runPages.begin(), s.runPages.end(), page) != s.runPages.end())
+        ++s.samePage;
+    else
+        s.runPages.push_back(page);
+}
+
 void frameDone()
 {
     if (!on())
@@ -366,6 +421,7 @@ void frameDone()
     const std::uint64_t span = now - s.windowStart;
     if (span < 3000000000ull)
         return;
+    const std::uint64_t threadCpu = threadCpuNs();
     const unsigned f = s.frames;
     const Timer& scene = s.timer[int(Span::Scene)];
     const Timer& present = s.timer[int(Span::Present)];
@@ -382,10 +438,11 @@ void frameDone()
     if (s.busySamples)
         SDL_snprintf(clock + std::strlen(clock), sizeof clock - std::strlen(clock), ", busy %.0f%%",
                      s.busySum / s.busySamples);
-    char solid[96];
-    SDL_snprintf(solid, sizeof solid, "; solid %.0f%% of %.0f triangles",
+    char solid[160];
+    SDL_snprintf(solid, sizeof solid, "; solid %.0f%% of %.0f triangles, %.1f draws, %.1f of them a page again",
                  s.triangles ? 100.0 * double(s.solidTriangles) / double(s.triangles) : 0.0,
-                 f ? double(s.triangles) / f : 0.0);
+                 f ? double(s.triangles) / f : 0.0, f ? double(s.opaqueDraws) / f : 0.0,
+                 f ? double(s.samePage) / f : 0.0);
     // The draws' cuts, the commonest first.
     static const char* const kCutNames[kCutKinds] = { "pass",  "page", "format", "wrap",    "depth", "blend",
                                                       "solid", "cull", "chroma", "scissor", "gamma", "full page" };
@@ -400,12 +457,13 @@ void frameDone()
                          kCutNames[order[i]], f ? double(s.cuts[order[i]]) / f : 0.0);
     }
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                "[RENDER] %.1f frames a second; a frame: GL thread scene %.2f ms, present %.2f ms, swap wait %.2f ms, "
-                "uploads %.2f ms, 2D frame %.2f ms; %s; %.2f passes, %.2f clears (%.2f whole), %.1f draws, "
-                "%.2f textures (%.1f KB)%s%s%s%s",
-                double(f) * 1e9 / double(span), perFrame(s.cpu[int(Cpu::Scene)], f),
+                "[RENDER] %.1f frames a second; a frame: GL thread scene %.2f ms (CPU %.2f), present %.2f ms, "
+                "swap wait %.2f ms, uploads %.2f ms, 2D frame %.2f ms, finisher wait %.2f ms, GL thread CPU %.2f ms; "
+                "%s; %.2f passes, %.2f clears (%.2f whole), %.1f draws, %.2f textures (%.1f KB)%s%s%s%s",
+                double(f) * 1e9 / double(span), perFrame(s.cpu[int(Cpu::Scene)], f), perFrame(s.sceneOnCpu, f),
                 perFrame(s.cpu[int(Cpu::Present)], f), perFrame(s.cpu[int(Cpu::SwapWait)], f),
-                perFrame(s.cpu[int(Cpu::Upload)], f), perFrame(s.cpu[int(Cpu::Frame2D)], f), gpu,
+                perFrame(s.cpu[int(Cpu::Upload)], f), perFrame(s.cpu[int(Cpu::Frame2D)], f),
+                perFrame(s.cpu[int(Cpu::FinishWait)], f), perFrame(threadCpu - s.windowCpu, f), gpu,
                 f ? double(s.passes) / f : 0.0, f ? double(s.clears) / f : 0.0, f ? double(s.wholeClears) / f : 0.0,
                 f ? double(s.draws) / f : 0.0, f ? double(s.uploads) / f : 0.0,
                 f ? double(s.uploadBytes) / 1024.0 / f : 0.0, s.skipped ? ", some frames untimed" : "", clock,
@@ -416,14 +474,17 @@ void frameDone()
         timer.answered = 0;
     }
     std::memset(s.cpu, 0, sizeof s.cpu);
+    s.sceneOnCpu = 0;
     s.frames = s.passes = s.clears = s.wholeClears = s.draws = s.uploads = 0;
     s.uploadBytes = 0;
     s.disjoint = s.skipped = 0;
     s.triangles = s.solidTriangles = 0;
     std::memset(s.cuts, 0, sizeof s.cuts);
+    s.opaqueDraws = s.samePage = 0;
     s.clockSum = s.busySum = 0;
     s.samples = s.busySamples = 0;
     s.windowStart = now;
+    s.windowCpu = threadCpu;
 }
 
 }  // namespace rendertrace

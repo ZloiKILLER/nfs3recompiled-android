@@ -24,19 +24,26 @@
     <!-- Network races: TCP/IP with the original game or the Modern Patch, and
          IPX carried on UDP inside the Wi-Fi, where a race is found by a
          broadcast that many phones drop unless the multicast lock is held
-         (src/lib/winapi/wsock32.cpp, NFS3Activity). -->
+         (src/nfs3hp/os_net.cpp, src/lib/socket.cpp, NFS3Activity). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Android 17 blocks all of the above to and from the Wi-Fi until the
+         player allows this one, asked for in the game as Connect Players opens
+         (NFS3Activity.onConnectPlayers).  Unknown before it, and ignored. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- The launcher installs its own updates from the project's releases
          (AppUpdater); Android asks the player once to allow it. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- resizeableActivity is the default at this target, and is said here
          because a desktop depends on it: in Samsung DeX the app is a window on
-         a monitor, and a window the player can size is the point. -->
+         a monitor, and a window the player can size is the point.
+         appCategory: from Android 17 a tablet or an unfolded phone heeds an
+         activity's screenOrientation in a game only. -->
     <application android:label="${launcherAppLabel}"
+        android:appCategory="game"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
         android:theme="@style/AppTheme"
@@ -59,13 +66,17 @@
 
         <!-- Launcher entry point: checks for imported game data and, on first
              run, walks the user through picking their NFS3 CD-data folder
-             (see DataImporter.java) before handing off to LauncherActivity. -->
+             (see DataImporter.java) before handing off to LauncherActivity.
+             configChanges, here and in LauncherActivity: a pad or a keyboard
+             connected or a new font size must not make the activity anew, or
+             an import running in it is cut off.  The system's language is left
+             out: a new one makes it anew, with its texts. -->
         <activity android:name="dev.nfs3hp.port.SplashActivity"
             android:theme="@style/LauncherTheme"
             android:label="@string/app_name"
             android:exported="true"
             android:screenOrientation="userLandscape"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboardHidden" >
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboard|keyboardHidden|navigation|touchscreen|colorMode|fontScale|fontWeightAdjustment|assetsPaths" >
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -73,13 +84,14 @@
         </activity>
 
         <!-- Pre-game launcher and all of its settings screens. It remains in
-             the app's normal task and is never opened over the single-instance
-             SDL game activity. -->
+             the app's normal task.  Its Touch and Gamepads screens are also
+             opened over the game, from the game's own Controllers screens
+             (NFS3Activity.openSettings), each by itself. -->
         <activity android:name="dev.nfs3hp.port.LauncherActivity"
             android:theme="@style/LauncherTheme"
             android:label="@string/launcher_title"
             android:screenOrientation="userLandscape"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboardHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|keyboard|keyboardHidden|navigation|touchscreen|colorMode|fontScale|fontWeightAdjustment|assetsPaths"
             android:exported="false" >
             <!-- Where there are windows rather than a screen, this one opens as
                  large as the display allows and is sized from there.  The
@@ -101,13 +113,16 @@
              the launcher, which stays in the main process, where it was.
              Either landscape way up, as the launcher: "landscape" is one way,
              and turned a phone held the other way round and back again as the
-             game opened, until NFS3Activity asked for the player's choice. -->
+             game opened, until NFS3Activity asked for the player's choice.
+             configChanges: everything a phone or a monitor changes under a
+             race, a new wallpaper's colours (assetsPaths) among it, or Android
+             makes the activity anew and the race is gone. -->
         <activity android:name="dev.nfs3hp.port.NFS3Activity"
             android:process=":game"
             android:label="@string/app_name"
             android:alwaysRetainTaskState="true"
             android:screenOrientation="userLandscape"
-            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density|touchscreen|colorMode|assetsPaths"
             android:preferMinimalPostProcessing="true"
             android:exported="false"
             >

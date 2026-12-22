@@ -360,7 +360,12 @@ nfs::u32 frontend::menuscreens::setupAskRace(App* app, nfs::u32 canCancel)
     question.buttonCount = (canCancel != 0 ? 1 : 0) + 4 - network;
     question.buttons = kButtons;
     question.buttonHelp = kHelp;
-    question.focus = canCancel != 0 ? gameSettings(arena).raceType : 0;
+    // port: the button of the kind chosen last, as setupRaceAnswered has them off the network (with a Cancel it
+    // is never the network's): the game took the kind for the button's number, and Hot Pursuit came up as
+    // Tournament, Tournament as Hot Pursuit.
+    static constexpr nfs::u32 kButtonOf[] = {0, 3, 2, 1};
+    const nfs::u32 type = gameSettings(arena).raceType;
+    question.focus = canCancel != 0 && type < 4 ? kButtonOf[type] : 0;
     question.column = 1;
     question.callback = menu::id::setupRaceAnswered;
     return openQuestionAnswer(arena, question);
@@ -893,7 +898,8 @@ nfs::u32 frontend::menuscreens::recordsHolder(App* app, nfs::u32 track)
     const nfs::u32 holder = arena.dword(arena.dword(kRecordHolder));
     if (!loaded)
     {
-        load::recordsTableSaved(app);
+        // Only looked at: nothing to save, as the code did at every race's load.
+        load::recordsTableFreed(app);
     }
     return holder;
 }
@@ -1293,14 +1299,15 @@ nfs::u32 frontend::menuscreens::postgameOnEnter(App* app, nfs::u32 menu)
     const std::int32_t players = std::int32_t(gameSettings(arena).playMode);
     if (Item viewReplay = itemByCodelink(arena, menu, kPgViewReplay))
     {
-        if (players > 1 || gameSettings(arena).lastTickRaced == 0)
+        // port: nor an older race's replay as this one's, below too, when this one's could not be saved
+        if (players > 1 || gameSettings(arena).lastTickRaced == 0 || load::replayNotSaved())
             viewReplay.setDisabled(true);
         else
             viewReplay.setOnClick(menu::id::postgameViewReplayClicked);
     }
     if (Item saveReplay = itemByCodelink(arena, menu, kPgSaveReplay))
     {
-        if (gameSettings(arena).lastTickRaced == 0)
+        if (gameSettings(arena).lastTickRaced == 0 || load::replayNotSaved())
             saveReplay.setDisabled(true);
         else if (postgameReplayExcluded(app) != 0)
             saveReplay.setOnClick(menu::id::postgameCannotSaveReplay);
@@ -1321,7 +1328,8 @@ nfs::u32 frontend::menuscreens::postgameOnEnter(App* app, nfs::u32 menu)
     {
         const nfs::u32 fastest = resultsParticipantById(app, 1, gameSettings(arena).localPlayer);
         const nfs::u32 raceType = gameSettings(arena).raceType;
-        if (gameSettings(arena).lastTickRaced != 0 && gameSettings(arena).playMode == 0 && raceType != 1 && raceType != 2 && fastest == 0)
+        if (gameSettings(arena).lastTickRaced != 0 && gameSettings(arena).playMode == 0 && raceType != 1 && raceType != 2 && fastest == 0
+            && !frontend::gamesession::ghostNotSaved())
         {
             saveGhost.setOnClick(menu::id::postgameSaveGhostClicked);
             saveGhost.setDisabled(false);

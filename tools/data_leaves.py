@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The leaves of the game's data: variables that can leave the arena as plain C++ objects.
 
-  python tools/data_leaves.py [--exe D:/nfs3android/nfs-recompiled/APK/gamedata-original-cd/nfs3.exe] [--out data_leaves.md]
+  python tools/data_leaves.py [--exe APK/gamedata-original-cd/nfs3.exe] [--out data_leaves.md]
 
 A variable of tools/arena_map.py's static map is a leaf when
   - nothing points at it: no relocated word of nfs3.exe's data holds an address in it, and no store of
@@ -154,7 +154,7 @@ def classify(text, pos, end):
 def main(argv=None, collect=None):
     """Writes the report; with collect (a dict), fills it with the analysis instead (for tools built on it)."""
     ap = argparse.ArgumentParser()
-    ap.add_argument('--exe', default='D:/nfs3android/nfs-recompiled/APK/gamedata-original-cd/nfs3.exe')
+    ap.add_argument('--exe', default=os.path.join(arena_map.ROOT, 'APK/gamedata-original-cd/nfs3.exe'))
     ap.add_argument('--out', default='data_leaves.md')
     a = ap.parse_args(argv)
     variables, _ = arena_map.static_map()

@@ -57,8 +57,8 @@
  *   the views      all the race's view rectangles grown or shrunk (0x4be970, 0x4bea40);
  *   a quick        the table of inverse roots at 0x79f364 (0x496310) and a vector
  *   normal         scaled by it, one Newton step (0x497500);
- *   leftovers      the folders named P and three digits under the cars' folder removed
- *                  (0x43bcf0).
+ *   leftovers      the folders of the cars that came over the network removed from the
+ *                  cars' folder (0x43bcf0).
  *
  * These take the race's random numbers and are drawn on a replay, so every sum is the
  * x87's in the original's order: each fp:: call is an instruction's, its operands in the
@@ -234,13 +234,6 @@ constexpr u32 kCarBackWheelsExtra = 0x594;   // nonzero: wheels 2 and 3 throw mo
 // ---------------------------------------------------------------------------
 
 constexpr u32 kCarsFolder = 0x7a28b4;
-constexpr u32 kCharacterKinds = 0x564ef0;    // by the character + 1, as the runtime has it
-constexpr std::uint8_t kDigit = 0x20;
-
-bool isDigit(const Arena& arena, u32 at)
-{
-    return (arena.byte(kCharacterKinds + ((arena.byte(at) + 1) & 0xff)) & kDigit) != 0;
-}
 
 /* A host path ended with a backslash as load::slashAdded ends one (port::menus' 0x4529a0): the
  * game's "\" at 0x539600 after it, unless its last character is one. */
@@ -263,29 +256,27 @@ bool leftByOldPort(const char* name)
 
 }  // namespace
 
-/* 0x43bcf0: every folder under the cars' folder named P and three digits, removed, each path
- * made on the host.  What is left in eax is the last answer, which is 0.  The port's own: until 0.88 the
- * port made these with a small p, without end when a car came over the network; those go too, but only
- * empty ones, as a car of the player's own may be called so ("p911"). */
+/* 0x43bcf0: every folder under the cars' folder that a car from the network was put in, removed, each path
+ * made on the host.  What is left in eax is the last answer, which is 0.  The port's own: the code takes every
+ * name that begins with P and three digits, a car of the player's own too ("P911"); here it is only those
+ * load::isReceivedFolder knows, and one of their names left without files.  Until 0.88 the port made these with
+ * a small p, without end when a car came over the network; those go too, but only empty ones, as a car of the
+ * player's own may be called so ("p911"). */
 nfs::u32 frontend::simeffects::removeNumberedFolders(App* app)
 {
-    Arena arena(app);
     u32 name = load::firstSubfolderIn(app, kCarsFolder);
     while (name != 0)
     {
-        if (arena.byte(name) == 'P' && isDigit(arena, name + 1) && isDigit(arena, name + 2) && isDigit(arena, name + 3))
+        const char* const folder = arena::text(app, name);
+        if (load::receivedFolderName(folder) || leftByOldPort(folder))
         {
             std::string path = arena::text(app, kCarsFolder);
             backslashEnded(app, path);
-            path += arena::text(app, name);
-            load::host::folderRemoved(app, path.c_str());
-        }
-        else if (leftByOldPort(arena::text(app, name)))
-        {
-            std::string path = arena::text(app, kCarsFolder);
-            backslashEnded(app, path);
-            path += arena::text(app, name);
-            os::files::removeDirectory(path.c_str());
+            path += folder;
+            if (load::isReceivedFolder(app, folder))
+                load::host::folderRemoved(app, path.c_str());
+            else
+                os::files::removeDirectory(path.c_str());
         }
         name = load::nextSubfolderFound(app);
     }

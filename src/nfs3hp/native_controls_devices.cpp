@@ -101,11 +101,6 @@ u32 playersSets(u32 mode)
     return mode == kSplitMode ? SETTINGS_ADDRESS(controls[1]) : SETTINGS_ADDRESS(controls[0]);
 }
 
-u32 keyboardDefault(u32 i)
-{
-    return i < 13 ? kKeyboardSingle[i] : i < 39 ? kKeyboardSplit[i - 13] : 0;
-}
-
 namespace
 {
 

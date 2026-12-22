@@ -5,6 +5,7 @@
 #include "menu_records.h"
 #include "port.h"
 #include "native_load_saves.h"
+#include "native_frontend_menulists.h"
 #include "crt.h"
 #include "game_settings.h"
 #include "native_carstate.h"
@@ -283,8 +284,7 @@ nfs::u32 writeSave(App* app, nfs::u32 name, const ArenaString& pathFormat)
     nfs::u32 written = 0;
     if (frontend::pause::checkSaveable(app, copy) != 0)
     {
-        load::host::blockSaved(app, path.c_str(), copy, kSaveImageSize);
-        written = 1;
+        written = load::host::blockSaved(app, path.c_str(), copy, kSaveImageSize) != 0 ? 1 : 0;
     }
     ea::purgeBlock(app, copy);
     return written;
@@ -964,6 +964,7 @@ nfs::u32 frontend::pause::onControlsEnter(App* app, u32 menu)
     arena.setDword(kControlsDone, 1);
     const nfs::u32 controls = controls::controlSets(app, gameSettings(arena).playMode);
     ea::moveMemory(app, kControlsKept, controls, kControlsBothSize);
+    frontend::menulists::controlsKeptAt(app, kControlsKept);
     Item force = fe::findItem(arena, menu, kForceFeedback);
     if (!(std::uint8_t(gameSettings(arena).devices[0].kind) & kControllerForce) && force)
         force.setDisabled(true);
@@ -980,11 +981,13 @@ nfs::u32 frontend::pause::onControlsEnter(App* app, u32 menu)
 nfs::u32 frontend::pause::onControlsExit(App* app)
 {
     Arena arena(app);
+    frontend::menulists::waitingBindingPutBack(app);
     const nfs::u32 controls = controls::controlSets(app, gameSettings(arena).playMode);
     if (arena.dword(kControlsDone) == 0)
     {
         const std::uint32_t size = gameSettings(arena).playMode == 1 ? kControlsBothSize : kControlsOneSize;
         ea::moveMemory(app, controls, kControlsKept, size);
+        frontend::menulists::controlsPutBack(app);
     }
     else
     {
@@ -1238,9 +1241,9 @@ nfs::u32 frontend::pause::onHud1Enter(App* app, u32 menu)
     return 0;
 }
 
-/* 0x44dad0, pshud2p as it opens: the second player's.  Its first list's place
- * goes by its own choice's being set, but counts from pshud1p's: the original
- * has it so. */
+/* 0x44dad0, pshud2p as it opens: the second player's.  port: its first list's
+ * place is its own choice's; the original counts it from pshud1p's, and stores
+ * that as the second player's as the screen closes. */
 nfs::u32 frontend::pause::onHud2Enter(App* app, u32 menu)
 {
     Arena arena(app);
@@ -1254,10 +1257,7 @@ nfs::u32 frontend::pause::onHud2Enter(App* app, u32 menu)
     arena.setDword(kSecondIsRacer, second == 0 ? 1 : 0);
     openHud(app, arena, menu, 2, second, nextOfTwo(first, second));
     placeHudLists(arena, 2, second, fourth);
-    const std::uint32_t place = choices.splitTimeForm != 0
-        ? gameSettings(arena).hudOf(1, second).splitTimeForm - 1
-        : kHudList1Last;
-    arena.setDword(kHudList1Places + hudPlaces(2, second), place);
+    arena.setDword(kHudList1Places + hudPlaces(2, second), placeOf(choices.splitTimeForm, kHudList1Last)); /* port */
     return 0;
 }
 

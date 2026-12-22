@@ -5,11 +5,17 @@
 #include <lib/timer.h>
 #include <nfs3hp.h>
 #include "os_system.h"
+#include "os_window.h"
 #include <lib/thrashrenderer.h>
 #include <lib/renderer.h>
 #include "game_settings.h"
 #include "image_constants.h"
+#include "native_carstate.h"
 #include "native_controls_devices.h"
+#include "native_controls_pipeline.h"
+#include "native_controls_race.h"
+#include "native_frontend_glue.h"
+#include "native_frontend_menulists.h"
 #include "native_frontend_rendercars.h"
 #include "native_thrash.h"
 #include "port_thrash.h"
@@ -28,6 +34,10 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -48,7 +58,7 @@ void installMenuData();
 void installDisplaySliders(nfs::App* app);
 // port_connect.cpp: the TCP/IP port and this phone's address on the connection screen.
 void installConnectScreen(nfs::App* app);
-// port_controls_menu.cpp: Touchscreen on the Controllers screens, Vibration on Force Feedback.
+// port_controls_menu.cpp: Touchscreen and Gamepads on the Controllers screens, Vibration on Force Feedback.
 void installControlsButtons(nfs::App* app);
 
 /* The MAD player runs on the game thread. Android's UI thread only requests
@@ -129,11 +139,12 @@ bool networkModern()
  * up by 0x4a3400, taken down again by 0x4a35d0, each called from one place
  * only -- and both are marked (the port's race state change the first, the
  * native graphics::takeDownRace the second), so this follows it exactly
- * rather than guessing from the screen or from what the car is doing. */
-static bool s_raceRunning = false;
+ * rather than guessing from the screen or from what the car is doing.  Atomic, as
+ * s_loadingScreen: the log's watch reads both from its own thread. */
+static std::atomic<bool> s_raceRunning{false};
 /* The race's loading screen is up: the race is running, but nobody drives it
  * yet, so the touch controls stay hidden (layoutTick). */
-static bool s_loadingScreen = false;
+static std::atomic<bool> s_loadingScreen{false};
 
 void raceRunning(bool running)
 {
@@ -187,19 +198,13 @@ bool raceIsRunning()
     return s_raceRunning;
 }
 
-/* Whether the game is waiting for a name to be typed: the dialog that takes one
- * is up (the port's text entry change).  Read once a frame by textEntryTick, which
- * is what raises and lowers the phone's keyboard by it. */
-static bool s_takingText = false;
+/* From the race's end until its replay is saved, frames being drawn in between:
+ * the settings at the replay's head are still the race's (controlsTick). */
+static std::atomic<bool> s_raceEnding{false};
 
-void textEntry(bool taking)
+void raceEnding(bool ending)
 {
-    s_takingText = taking;
-}
-
-bool takingText()
-{
-    return s_takingText;
+    s_raceEnding = ending;
 }
 
 /* The depth a Screen Size entry reads (the port's full colour change): the mode
@@ -684,6 +689,17 @@ static bool cameraView(nfs::App* app, nfs::s32& width, nfs::s32& height)
     return width > 0 && height > 0;
 }
 
+/* port: whether the view being drawn needs the sky and the fog fitted to its width: at View Distance Full, and at
+ * any distance on a view wider than 4:3, whose sides the game's own sky and flat fog do not reach.  The 16 is the
+ * most that rounding adds, the width to a multiple of 8 and the height to an even number (shapeSize): 4:3 stays
+ * 4:3. */
+bool wideCorrections(nfs::App* app)
+{
+    nfs::s32 width, height;
+    return gameSettings(app).viewDistance == 0
+           || (cameraView(app, width, height) && std::int64_t(width) * 3 > std::int64_t(height) * 4 + 16);
+}
+
 /* The tangent of the game's vertical half angle `down`, in degrees, times `over` and divided
  * by `under`, as an angle in degrees. */
 static double angleWidened(nfs::s32 down, double over, double under)
@@ -978,16 +994,11 @@ struct HudDrawn
     nfs::s32 x0, y0, x1, y1; // what was drawn, pixels
     nfs::s32 left, top, right, bottom;  // the element's rectangle then
 };
-/* Per player, per layout -- the racer's and the cop's -- and per element.  The
- * editor names an element by its place in the pair of layouts, 0 to 45, which
- * is the layout and the element within it; the player it is editing for is what
- * its test is handed (hudLayoutsDrawn), and is kept here for the measuring,
- * which is told only the element.  Split screen edits one player's HUD at a
- * time, and a cop and a racer never share a screen, so one set per player is
- * enough -- but the racer's and the cop's own layouts are different HUDs, and
- * measurements of one said nothing about the other. */
-static HudDrawn s_hudDrawn[2][2][23];
-static nfs::u32 s_hudPlayer = 0;
+/* Per view and per element.  The editor names an element by a number, 0 to 45:
+ * the first view's 23 and then the second's, which is the second player's of a
+ * split screen.  Which of a player's two layouts, the racer's or the cop's, a
+ * view shows goes by its car and not by the number (hudLayoutsDrawn). */
+static HudDrawn s_hudDrawn[2][23];
 
 static bool hudDrawnFresh(const HudDrawn& drawn)
 {
@@ -1031,7 +1042,7 @@ void hudEditorDraw(nfs::App* app, nfs::u32 object, bool begin)
     const nfs::u32 index = app->getMemory<nfs::u32>(object + 0x3c);
     if (index >= 46)
         return;
-    HudDrawn& drawn = s_hudDrawn[s_hudPlayer][index / 23][index % 23];
+    HudDrawn& drawn = s_hudDrawn[index / 23][index % 23];
     const nfs::s32 left = nfs::s16(app->getMemory<nfs::u16>(object + 6));
     const nfs::s32 top = nfs::s16(app->getMemory<nfs::u16>(object + 8));
     const nfs::s32 right = nfs::s32(app->getMemory<nfs::u32>(object + 0x60));
@@ -1048,7 +1059,7 @@ void hudEditorDraw(nfs::App* app, nfs::u32 object, bool begin)
      * what a line of text is centred between (0x4897f0), and it is the
      * element's layout in pixels (0x480910) as 0x4800a0 leaves it, not the
      * box the editor moves. */
-    const nfs::u32 pixels = 0x749758 + s_hudPlayer * 23 * 16 + (index % 23) * 16;
+    const nfs::u32 pixels = 0x749758 + index * 16;
     if (!drawn.swap || x0 - left != drawn.x0 - drawn.left || y0 - top != drawn.y0 - drawn.top
         || x1 - right != drawn.x1 - drawn.right || y1 - bottom != drawn.y1 - drawn.bottom)
         SDL_Log("[HUDEDIT] element %u drawn at %d,%d-%d,%d in its box %d,%d-%d,%d, the game's %d,%d-%d,%d",
@@ -1087,9 +1098,9 @@ void hudEditorDraw(nfs::App* app, nfs::u32 object, bool begin)
 nfs::s32 hudDragSlack(nfs::App* app, nfs::u32 object, nfs::u32 side)
 {
     const nfs::u32 index = app->getMemory<nfs::u32>(object + 0x3c);
-    if (index >= 46 || !hudDrawnFresh(s_hudDrawn[s_hudPlayer][index / 23][index % 23]))
+    if (index >= 46 || !hudDrawnFresh(s_hudDrawn[index / 23][index % 23]))
         return 0;
-    const HudDrawn& measured = s_hudDrawn[s_hudPlayer][index / 23][index % 23];
+    const HudDrawn& measured = s_hudDrawn[index / 23][index % 23];
     switch (side)
     {
     case 0: return measured.x0 - measured.left;
@@ -1120,9 +1131,9 @@ void hudEditorFrame(nfs::App* app, nfs::u32 object, bool drawn)
         return;
     }
     const nfs::u32 index = app->getMemory<nfs::u32>(object + 0x3c);
-    if (index >= 46 || !hudDrawnFresh(s_hudDrawn[s_hudPlayer][index / 23][index % 23]))
+    if (index >= 46 || !hudDrawnFresh(s_hudDrawn[index / 23][index % 23]))
         return;
-    const HudDrawn& measured = s_hudDrawn[s_hudPlayer][index / 23][index % 23];
+    const HudDrawn& measured = s_hudDrawn[index / 23][index % 23];
     s_object = object;
     s_left = app->getMemory<nfs::u16>(object + 6);
     s_top = app->getMemory<nfs::u16>(object + 8);
@@ -1247,20 +1258,17 @@ void hudLayoutsDrawn(nfs::App* app, bool drawn, nfs::u32 rect, nfs::u32 playerIn
         nfs3hp::placeAt<float>(app, at + 12) = float(right) / float(hudWidth);
     };
 
-    s_hudPlayer = player < 2 ? player : 0;
-    /* Which of the player's two layouts is being edited -- the racer's or the
-     * cop's.  The test is handed the element's place within one of them, 0 to
-     * 22, while the item it belongs to names both: its index runs 0 to 45, the
-     * racer's elements and then the cop's, and the rectangle being tried is
-     * that item's own (object + 0x40).  An element measured in one layout says
-     * nothing about the other: they are different HUDs. */
-    const nfs::u32 named = app->getMemory<nfs::u32>(s_rect - 0x40 + 0x3c);
-    const nfs::u32 variant = named < 46 ? named / 23 : 0;
-    if (measurable && s_element < kElements && hudDrawnFresh(s_hudDrawn[player][variant][s_element]))
+    /* Which of the player's two layouts is being edited, as the test itself
+     * picks it (elementFits): the cop's, 1, where the car is a cop's.  What is
+     * on the screen is that one, so an element measured says nothing about the
+     * other: they are different HUDs. */
+    const nfs::u32 form = measurable
+        && (app->getMemory<nfs::u8>(carstate::targetOfCamera(app, player) + 0x200) & 0x20) != 0 ? 1 : 0;
+    if (measurable && s_element < kElements && hudDrawnFresh(s_hudDrawn[player][s_element]))
     {
         for (nfs::u32 edge = 0; edge < 4; ++edge)
             s_savedTried[edge] = nfs3hp::placeAt<float>(app, s_rect + edge * 4);
-        const HudDrawn& measured = s_hudDrawn[player][variant][s_element];
+        const HudDrawn& measured = s_hudDrawn[player][s_element];
         const nfs::u32 object = s_rect - 0x40;
         const nfs::s32 left = nfs::s16(app->getMemory<nfs::u16>(object + 6));
         const nfs::s32 top = nfs::s16(app->getMemory<nfs::u16>(object + 8));
@@ -1277,10 +1285,10 @@ void hudLayoutsDrawn(nfs::App* app, bool drawn, nfs::u32 rect, nfs::u32 playerIn
             const nfs::u32 rect = s_base + layout * 0x1a4 + element * 16;
             for (nfs::u32 edge = 0; edge < 4; ++edge)
                 s_saved[layout][element][edge] = nfs3hp::placeAt<float>(app, rect + edge * 4);
-            if (measurable && !(layout == variant && element == s_element)
-                && hudDrawnFresh(s_hudDrawn[player][layout][element]))
+            if (measurable && layout == form && element != s_element
+                && hudDrawnFresh(s_hudDrawn[player][element]))
             {
-                const HudDrawn& measured = s_hudDrawn[player][layout][element];
+                const HudDrawn& measured = s_hudDrawn[player][element];
                 putFractions(rect, measured.x0, measured.y0, measured.x1, measured.y1);
             }
             else if (element == (layout ? 20u : 13u) && measurable)
@@ -1358,50 +1366,111 @@ void musicStreamFile(std::string& path)
     SDL_Log("[MUSIC] streaming %s", s_musicIndex);
 }
 
+#ifdef __ANDROID__
+/* NFS3Activity's method `name` run on a copy of the settings the game keeps, or of
+ * others like them: `settings`, the settings file word for word, with `more` after
+ * it.  If it says it changed them, what it changed is taken back: the controls'
+ * three sets and what the port notes of them, or with `whole` everything. */
+template <typename... More>
+static bool settingsByActivity(GameSettings& settings, bool whole, const char* name, const char* signature, More... more)
+{
+    const jsize kSize = sizeof(GameSettings);
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
+    if (!activity)
+        return false;
+    bool laid = false;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID method = env->GetMethodID(cls, name, signature);
+    jbyteArray config = method ? env->NewByteArray(kSize) : nullptr;
+    if (config)
+    {
+        jbyte* block = reinterpret_cast<jbyte*>(&settings);
+        env->SetByteArrayRegion(config, 0, kSize, block);
+        laid = env->CallBooleanMethod(activity, method, config, more...) == JNI_TRUE && !env->ExceptionCheck();
+        const auto takeBack = [&](size_t from, size_t size) {
+            env->GetByteArrayRegion(config, jsize(from), jsize(size), block + from);
+        };
+        if (laid && whole)
+            takeBack(0, sizeof(GameSettings));
+        else if (laid)
+        {
+            takeBack(offsetof(GameSettings, portDrivingMark), sizeof(settings.portDrivingMark) + sizeof(settings.portDriving));
+            takeBack(offsetof(GameSettings, controls), sizeof(settings.controls));
+        }
+        env->DeleteLocalRef(config);
+    }
+    if (env->ExceptionCheck())
+    {
+        env->ExceptionClear();
+        laid = false;
+    }
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return laid;
+}
+#endif
+
 /* A new player's settings (the port's first settings change).  With no settings
  * file of its own -- data copied straight off the disc has none, the game makes
  * it the first time it runs -- or none it would take, the game starts its
  * settings over (0x472980, 0x4723f0), and the first time the front end
  * comes up it chooses what suits the machine (0x472d10, View Distance among
  * it).  Right after that the phone's go over them: NFS3Activity.onFirstSettings
- * lays them on the block the game keeps, 0x20f0 bytes at 0x6fbb40 that are the
- * file word for word, as an import writes them into a settings file that came
- * with the data.  Returns whether it did, for the caller to have the game take
+ * lays them on the block the game keeps, as an import writes them into a
+ * settings file that came with the data.  Returns whether it did, for the caller to have the game take
  * up the new bindings and save the file. */
 bool firstSettings(nfs::App* app)
 {
     bool laid = false;
 #ifdef __ANDROID__
-    const jsize kSize = 0x20f0;
-    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
-    jobject activity = env ? static_cast<jobject>(SDL_GetAndroidActivity()) : nullptr;
-    if (activity)
-    {
-        jclass cls = env->GetObjectClass(activity);
-        jmethodID method = env->GetMethodID(cls, "onFirstSettings", "([B)Z");
-        jbyteArray config = method ? env->NewByteArray(kSize) : nullptr;
-        if (config)
-        {
-            void* block = &gameSettings(app);
-            env->SetByteArrayRegion(config, 0, kSize, static_cast<const jbyte*>(block));
-            laid = env->CallBooleanMethod(activity, method, config) == JNI_TRUE && !env->ExceptionCheck();
-            if (laid)
-                env->GetByteArrayRegion(config, 0, kSize, static_cast<jbyte*>(block));
-            env->DeleteLocalRef(config);
-        }
-        if (env->ExceptionCheck())
-        {
-            env->ExceptionClear();
-            laid = false;
-        }
-        env->DeleteLocalRef(cls);
-        env->DeleteLocalRef(activity);
-    }
+    laid = settingsByActivity(gameSettings(app), true, "onFirstSettings", "([B)Z");
 #else
     (void)app;
 #endif
     SDL_Log("[SETTINGS] a new player's settings: %s", laid ? "the phone's, over the game's" : "the game's own");
     return laid;
+}
+
+/* The Controllers screen's Reset to Defaults (native_frontend_options.cpp): over
+ * the game's own defaults, one player's or split screen's, the port's set
+ * (NFS3Activity.onControlsReset).  Returns whether it was laid. */
+bool controlsReset(nfs::App* app, bool splitScreen)
+{
+    bool laid = false;
+#ifdef __ANDROID__
+    laid = settingsByActivity(gameSettings(app), false, "onControlsReset", "([BZ)Z", jboolean(splitScreen));
+#else
+    (void)app;
+#endif
+    SDL_Log("[SETTINGS] %s controls reset: %s", splitScreen ? "split screen's" : "one player's",
+            laid ? "the port's" : "the game's own");
+    return laid;
+}
+
+/* How the players drive may not be how the game's controls stand: a pad came or
+ * went, Analog or Digital or the touch controls' keys were chosen anew
+ * (NFS3Activity.nativeControlsChanged, on the Android UI thread), or the game
+ * read its settings file again, at its start and after a replay.  They are
+ * brought together on one of the next frames (controlsTick). */
+static std::atomic<bool> s_controlsChanged{false};
+
+void controlsChanged()
+{
+    s_controlsChanged = true;
+}
+
+/* The port's controls laid over `settings` for how the players drive now, where
+ * they are the port's to change (NFS3Activity.onControlsChanged).  Returns
+ * whether anything changed. */
+static bool controlsLaid(GameSettings& settings)
+{
+#ifdef __ANDROID__
+    return settingsByActivity(settings, false, "onControlsChanged", "([B)Z");
+#else
+    (void)settings;
+    return false;
+#endif
 }
 
 // The most of Render_GetTm's buffer a view pass used since the last call
@@ -1438,46 +1507,127 @@ void phoneTick(nfs::App* app)
     nfs::Gamepad::phoneTick(turn);
 }
 
+/* The game's controls brought after how the players drive, while the game runs,
+ * and told to the pads and the on-screen controls (nfs::Gamepad::setControls).
+ *
+ * In a race they are taken up as leaving the pause menu's Controllers takes them
+ * up.  With a Controllers screen open, what it keeps for Cancel changes alike, or
+ * Cancel would bring back controls nobody sends any more.  It waits while the
+ * screen waits for a key, while a race loads or a replay is shown, whose
+ * settings are not the player's, and for the end of a race against another
+ * machine: each machine there knows the others' kind of steering from the start
+ * (steeringTick).  Till then the pads and the screen press what is bound
+ * (gamepad.cpp).
+ *
+ * Whether each player's steering and pedals are on keys, which the next race
+ * begins with, is noted once no race runs: a replay of this one begins with what
+ * it began with itself. */
+void controlsTick(nfs::App* app)
+{
+    static nfs::u32 s_told[nfs::Gamepad::kSlotCount][nfs::Gamepad::kFunctionCount];
+    static bool s_kindsDue = false;
+    nfs3hp::GameSettings& settings = gameSettings(app);
+    if (settings.fileSize != sizeof(nfs3hp::GameSettings) || nfs3hp::s_raceEnding)
+        return;
+    const bool racing = nfs3hp::raceIsRunning();
+    if (nfs3hp::s_controlsChanged && settings.replayMode == 0 && !nfs3hp::frontend::menulists::bindingWaits()
+        && !(racing && (nfs3hp::loadingScreenUp() || settings.playMode >= 2)))
+    {
+        nfs3hp::s_controlsChanged = false;
+        const nfs::u32 kept = nfs3hp::frontend::menulists::controlsKept();
+        std::unique_ptr<nfs3hp::GameSettings> before;
+        if (kept)
+            before = std::make_unique<nfs3hp::GameSettings>(settings);
+        const bool changed = nfs3hp::controlsLaid(settings);
+        if (kept)
+        {
+            nfs::u32* const sets = before->controls[settings.playMode == 1 ? 1 : 0];
+            constexpr size_t kTwoSets = 2 * sizeof(before->controls[0]);
+            nfs::u32 (&note)[3][4] = nfs3hp::frontend::menulists::controlsKeptNote();
+            std::memcpy(sets, &app->getMemory<nfs::u8>(kept), kTwoSets);
+            std::memcpy(before->portDriving, note, sizeof(note));
+            if (nfs3hp::controlsLaid(*before))
+            {
+                std::memcpy(&app->getMemory<nfs::u8>(kept), sets, kTwoSets);
+                std::memcpy(note, before->portDriving, sizeof(note));
+            }
+        }
+        if (changed)
+        {
+            if (racing)
+            {
+                nfs3hp::controls::forceCarFound(app);
+                nfs3hp::controls::playersBound(app);
+            }
+            SDL_Log("[CONTROLS] changed to how the players drive now%s", racing ? ", in the race" : "");
+        }
+    }
+
+    const bool splitScreen = settings.playMode == 1;
+    for (nfs::u32 player = 0; player < nfs::Gamepad::kSlotCount; ++player)
+    {
+        nfs::u32 now[nfs::Gamepad::kFunctionCount] = {};
+        if (player == 0 || splitScreen)
+            std::memcpy(now, settings.controls[splitScreen ? player + 1 : 0], sizeof(now));
+        if (std::memcmp(now, s_told[player], sizeof(now)) == 0)
+            continue;
+        std::memcpy(s_told[player], now, sizeof(now));
+        s_kindsDue = true;
+        nfs::Gamepad::Controls controls;
+        for (nfs::u32 function = 0; function < nfs::Gamepad::kFunctionCount; ++function)
+        {
+            /* A binding: its kind in the low byte, 4 a key, its scan code in the next, or 1 a way along
+             * an axis, from its start in the third byte to its end in the second, the axis and the
+             * device in the top one's halves. */
+            const nfs::u32 binding = now[function];
+            nfs::Gamepad::Control& control = controls[function];
+            if ((binding & 0xff) == 4)
+                control.key = SDL_Scancode(nfs3hp::os::window::sdlKeyOf(binding >> 8 & 0xffff));
+            else if ((binding & 0xff) == 1)
+            {
+                control.device = int(binding >> 28);
+                control.axis = binding >> 24 & 0xf;
+                control.direction = (binding >> 8 & 0xff) > (binding >> 16 & 0xff) ? 1 : -1;
+            }
+        }
+        nfs::Gamepad::setControls(player, controls);
+    }
+    if (s_kindsDue && !racing && settings.replayMode == 0)
+    {
+        s_kindsDue = false;
+        nfs3hp::frontend::glue::noteDigitalControls(app);
+    }
+}
+
 /* The on-screen steering buttons steer the way the game steers for a key.  A
  * car takes the steering it is given as it is while its player's steering is
  * analog, and turns towards it -- to full lock at the car's rate at
  * [params+0x240], back to the centre at +0x244 -- while that player's record
  * says it is digital: [[car+0x220]+0x24], checked at 0x4aa26b, one of the
  * records at 0x6fd52c, 0x6c each.  The game fills that flag at the start of a
- * race from the kind of binding steering has (0x43c040, then 0x49adba); the
- * control profile binds it to the first slot's axis, so it starts analog.
- * While the buttons are what steers player one it is raised, and the pad's
- * stick lowers it again.  Player one's car is the one force feedback follows
- * (0x678b54, as in phoneTick). */
+ * race from the kind of binding steering has (0x43c040, then 0x49adba).
+ *
+ * Here it follows the binding through the race: a key's steering is digital, so
+ * a player whose controls move between keys and a pad in the middle of one
+ * (controlsTick, or by hand in the pause menu's Controllers) steers as they
+ * would had the race begun that way.  On the first slot's axis it is digital
+ * while the on-screen buttons are what steers player one, and the pad's stick
+ * lowers it again. */
 void steeringTick(nfs::App* app)
 {
-    static int s_last = -1;
-    /* Nothing to do where the on-screen controls are bound as the keyboard they
-     * are (NFS_TOUCH_DRIVE): the game sees keys steering the car and raises the
-     * flag itself, at the start of the race, where a replay raises it again. */
-    static const bool s_keys = []() {
-        const char* how = SDL_getenv("NFS_TOUCH_DRIVE");
-        return how && SDL_strcmp(how, "keys") == 0;
-    }();
-    if (s_keys)
-        return;
-    if (!nfs3hp::raceIsRunning())
+    constexpr nfs::u32 kPlayerCars = 0x5efa48;
+    static int s_last[2] = {-1, -1};
+    if (!nfs3hp::raceIsRunning() || nfs3hp::loadingScreenUp())
     {
-        s_last = -1;
+        s_last[0] = s_last[1] = -1;
         return;
     }
-    /* Nor in a race against another machine ([0x6fd3b0] 2 modem, 3 serial, 4
+    /* Not in a race against another machine ([0x6fd3b0] 2 modem, 3 serial, 4
      * network): every machine drives every car from the players' inputs alone,
      * and each learned this flag from the others as the race began (message 9,
      * 0x43da60), so a flag changed here and nowhere else drives this car
      * differently on this machine than on the rest. */
     if (gameSettings(app).playMode >= 2)
-        return;
-    const nfs::u32 car = app->getMemory<nfs::u32>(0x678b54);
-    if (!car)
-        return;
-    const nfs::u32 record = app->getMemory<nfs::u32>(car + 0x220);
-    if (record < SETTINGS_ADDRESS(entries) || record >= SETTINGS_ADDRESS(entries) + 16 * 0x6c || (record - SETTINGS_ADDRESS(entries)) % 0x6c)
         return;
     /* A replay is the race driven again from what the game recorded of it, so
      * the car is steered the way it was steered then, tick by tick: the flag
@@ -1485,16 +1635,31 @@ void steeringTick(nfs::App* app)
      * (native_frontend_raceloop.cpp's replayCarTask), and nothing here touches
      * it.  ([0x6fd3a0] is 2 while a replay runs, as 0x4bcb00 sets it.) */
     const bool replay = gameSettings(app).replayMode == 2;
-    const nfs::u32 digital = replay ? nfs3hp::settingsAt<nfs::u32>(app, record + 0x24)
-                                    : nfs::u32(nfs::Gamepad::touchSteering() ? 1 : 0);
-    if (!replay && nfs3hp::settingsAt<nfs::u32>(app, record + 0x24) != digital)
-        nfs3hp::settingsAt<nfs::u32>(app, record + 0x24) = digital;
-    if (s_last != int(digital))
+    const bool splitScreen = gameSettings(app).playMode == 1;
+    for (nfs::u32 player = 0; player < (splitScreen ? 2u : 1u); ++player)
     {
-        SDL_Log("[STEERING] player %u: %s%s", unsigned((record - SETTINGS_ADDRESS(entries)) / 0x6c),
-                digital ? "the game's keyboard steering (touch buttons)" : "analog (pad)",
-                replay ? ", as the replay was recorded" : "");
-        s_last = int(digital);
+        // Player one's car is the one the race keeps for this machine's player; split screen's second is the next.
+        const nfs::u32 car = app->getMemory<nfs::u32>(kPlayerCars + 4 * (splitScreen ? player : gameSettings(app).localPlayer));
+        if (!car)
+            continue;
+        const nfs::u32 record = app->getMemory<nfs::u32>(car + 0x220);
+        if (record < SETTINGS_ADDRESS(entries) || record >= SETTINGS_ADDRESS(entries) + 16 * 0x6c || (record - SETTINGS_ADDRESS(entries)) % 0x6c)
+            continue;
+        nfs::u32& flag = nfs3hp::settingsAt<nfs::u32>(app, record + 0x24);
+        const nfs::u32 steering = gameSettings(app).controls[splitScreen ? player + 1 : 0][nfs::Gamepad::kSteerLeft];
+        // Its kind in the low byte, 0 for none, 1 an axis, whose device is in the top 4 bits.
+        const bool touch = player == 0 && (steering & 0xff) == 1 && steering >> 28 == 0 && nfs::Gamepad::touchSteering();
+        const nfs::u32 digital = replay || (steering & 0xff) == 0 ? flag
+            : touch ? 1u : nfs3hp::frontend::glue::bindingIsDigital(app, steering);
+        if (flag != digital)
+            flag = digital;
+        if (s_last[player] != int(digital))
+        {
+            SDL_Log("[STEERING] player %u: %s%s", unsigned(player),
+                    digital ? "the game's keyboard steering" : "analog (pad)",
+                    replay ? ", as the replay was recorded" : touch ? ", touch buttons on the pad's axis" : "");
+            s_last[player] = int(digital);
+        }
     }
 }
 
@@ -1779,8 +1944,8 @@ void traceTicks(nfs::App* app)
  * before its release can follow, so a click too quick to span a frame is still
  * a press the game sees.  A finger on the menus (TouchPointer.java hands over
  * where it lands, moves and lifts) is judged here by what is under it, the
- * screen's items (port::loop::widgetUnderPoint): a slider, a colour picker or a
- * HUD item is taken up at once and dragged; anything else clicks on a tap, and
+ * screen's items (port::loop::widgetUnderPoint): a slider or a colour picker
+ * is taken up at once and dragged; anything else clicks on a tap, and
  * a finger held still on it presses and holds (a list's arrow repeating); a
  * finger slid up or down a list of lines scrolls it a line at a time; slid
  * anywhere else it only points.  While a finger is what moves the pointer, the
@@ -1991,17 +2156,22 @@ float fingerSpeed(const Finger& f, nfs::s32 y)
         return 0.0f;
     return float(y - from->y) * float(SDL_NS_PER_SECOND) / float(now - from->ns);
 }
-// A tap's press, let go on the next frame so that it is a poll of its own.
+// A tap's press, let go on the next frame so that it is a poll of its own; when it was made; how long it lasts at
+// least on a replay, whose bar looks at the button 32 times a second (simviews::panelPointer): longer than from
+// one look to the next.
 bool s_releaseTap = false;
+Uint64 s_tapMs = 0;
+const Uint64 kReplayPressMs = 48;
 // The last pointer was a finger's: the game's cursor is not drawn.
 bool s_fingerDrives = false;
 
-/* Whether a finger landing on a widget of type `type` takes it up at once: a slider, the colour pickers,
- * the HUD editor's items -- they follow the pointer while it is held. */
+/* Whether a finger landing on a widget of type `type` takes it up at once: a slider, the colour pickers --
+ * they follow the pointer while it is held.  Not the HUD editor's elements, which follow it too: pressed as the
+ * finger lands, the editor would take up the element chosen before (hudEditorDrag), so they wait for the hold. */
 bool takenUpAtOnce(nfs::s32 type)
 {
     using namespace nfs3hp::menu;
-    return type == kSlider || type == kCarColours || type == kColourWheel || type == kHudItem;
+    return type == kSlider || type == kCarColours || type == kColourWheel;
 }
 
 /* The line the game's name box types into, in the 640x480 its menus are laid
@@ -2056,7 +2226,7 @@ bool chatBoxRect(nfs::App* app, nfs::s32& left, nfs::s32& top, nfs::s32& right, 
 /* Whether the chat takes what is typed now, rather than a name box over it: the panel open, nobody driving. */
 bool chatTyping(nfs::App* app)
 {
-    return !playerDriving(app) && !frontEndTakingText(app) && !nfs3hp::takingText() && chatPanelOpen(app);
+    return !playerDriving(app) && !frontEndTakingText(app) && chatPanelOpen(app);
 }
 
 /* A press on the picture while the name box is up: on its line the phone's
@@ -2106,6 +2276,9 @@ void pointerTick(nfs::App* app)
     const bool driving = playerDriving(app);
     if (s_releaseTap)
     {
+        const bool replay = nfs3hp::raceIsRunning() && !driving && app->getMemory<nfs::u32>(0x7a3d10) == 0;
+        if (replay && SDL_GetTicks() - s_tapMs < kReplayPressMs)
+            return;
         nfs::Mouse::pressPointer(0, false);
         s_touchHeld = false;
         s_releaseTap = false;
@@ -2163,7 +2336,18 @@ void pointerTick(nfs::App* app)
     const nfs::s32 lowY = nfs::s32(app->getMemory<nfs::u32>(0x5f38e4));
     const nfs::s32 highX = nfs::s32(app->getMemory<nfs::u32>(0x5f38e8));
     const nfs::s32 highY = nfs::s32(app->getMemory<nfs::u32>(0x5f38ec));
-    if (highX <= lowX || highY <= lowY)
+    /* The HUD editor over a split screen keeps a drag's pointer in the half its element belongs to, by bounds
+     * that are less high than the picture (hudEditorDrag): a touch is still placed on the whole picture, and
+     * then kept in them.  Round an element as high as its half they close; the touch is taken all the same, or
+     * the lift that ends the drag, and with it these bounds, would never come. */
+    nfs::s32 topY = lowY, bottomY = highY;
+    if (gameSettings(app).playMode == 1 && nfs3hp::raceIsRunning()
+        && highX == nfs::s32(app->getMemory<nfs::u32>(0x7cdac8)))
+    {
+        topY = 0;
+        bottomY = nfs::s32(app->getMemory<nfs::u32>(0x7cdacc));
+    }
+    if (highX <= lowX || bottomY <= topY)
         return;
     /* Where the game has the cursor now; from here on it is followed in step
      * with what it is told, since it only catches up when the game next reads
@@ -2235,7 +2419,7 @@ void pointerTick(nfs::App* app)
         nfs::s32 toX = clampAxis(
             lowX + nfs::s32(SDL_lround(double(input.x - onX) * double(highX - lowX) / double(onW))), lowX, highX);
         nfs::s32 toY = clampAxis(
-            lowY + nfs::s32(SDL_lround(double(input.y - onY) * double(highY - lowY) / double(onH))), lowY, highY);
+            topY + nfs::s32(SDL_lround(double(input.y - onY) * double(bottomY - topY) / double(onH))), lowY, highY);
         if (touch && input.action >= kFingerDown)
         {
             s_fingerDrives = true;
@@ -2247,23 +2431,41 @@ void pointerTick(nfs::App* app)
             };
             if (input.action == kFingerDown)
             {
+                /* The button still held for a finger whose lift was lost: let go where the pointer stands, a
+                 * poll of its own, and this finger lands on the next frame. */
+                if (s_touchHeld && !s_releaseTap)
+                {
+                    nfs::Mouse::pressPointer(0, false);
+                    s_touchHeld = false;
+                    break;
+                }
                 textFieldPress(app, toX, toY);
                 moveTo(toX, toY);
-                const nfs::s32 type = nfs3hp::port::loop::widgetUnderPoint(app, toX, toY);
+                /* Over a race the pointer goes by the picture's pixels, the pause menu's items lie on 640x480, and a
+                 * replay's bar and a network game's chat take the finger where no item is: there only a slider is
+                 * looked for, with the menu open, and every tap stays where it landed. */
+                const bool race = nfs3hp::raceIsRunning();
+                nfs::s32 itemX = toX, itemY = toY;
+                nfs::s32 type = -1;
+                if (!race)
+                    type = nfs3hp::port::loop::widgetUnderPoint(app, toX, toY);
+                else if (app->getMemory<nfs::u32>(0x7a3d10) != 0 && pressIn640(app, toX, toY, itemX, itemY)
+                         && nfs3hp::port::loop::widgetUnderPoint(app, itemX, itemY) == nfs3hp::menu::kSlider)
+                    type = nfs3hp::menu::kSlider;
                 f.downX = toX;
                 f.downY = toY;
                 f.lastX = toX;
                 f.lastY = toY;
                 f.downMs = SDL_GetTicks();
                 // The phone's own measures, on the menus' 640x480 as they are drawn now.
-                const float menuPerPixel = float(highY - lowY) / float(rectH);
+                const float menuPerPixel = float(bottomY - topY) / float(rectH);
                 f.slop = std::max<nfs::s32>(
                     4, nfs::s32(SDL_lroundf(phoneMeasure("NFS_TOUCH_SLOP", 24.0f) * menuPerPixel)));
                 f.mm = phoneMeasure("NFS_PIXELS_PER_MM", 16.0f) * menuPerPixel;
                 f.shiftX = f.shiftY = 0;
                 f.swiped = false;
                 // A finger landing stops a list rolling on; landing on that list it does nothing else.
-                f.list = nfs3hp::port::loop::listUnderPoint(app, toX, toY);
+                f.list = race ? 0 : nfs3hp::port::loop::listUnderPoint(app, toX, toY);
                 f.caught = f.list != 0 && f.list == s_fling.list;
                 s_fling.list = 0;
                 f.trailTaken = 0;
@@ -2271,9 +2473,9 @@ void pointerTick(nfs::App* app)
                 // On nothing that works: a tap or a hold goes to the nearest item that does, a swipe steps the
                 // screen's 3D model.
                 const bool works = f.list != 0 || nfs3hp::port::loop::worksUnderFinger(type);
-                f.nearFound = !works && nfs3hp::port::loop::nearestWorkingItem(
+                f.nearFound = !race && !works && nfs3hp::port::loop::nearestWorkingItem(
                     app, toX, toY, nfs::s32(SDL_lroundf(kFingerReachMm * f.mm)), f.nearX, f.nearY);
-                f.carousel = works ? 0 : nfs3hp::port::loop::carouselList(app);
+                f.carousel = race || works ? 0 : nfs3hp::port::loop::carouselList(app);
                 if (s_tracePointer)
                     SDL_Log("[POINTER] finger down at %d,%d on a widget of type %d%s%s, slop %d, %.1f a mm", int(toX),
                             int(toY), int(type), f.list != 0 ? ", a list" : "",
@@ -2287,7 +2489,11 @@ void pointerTick(nfs::App* app)
                     break;  // the press is a poll of its own
                 }
                 f.use = FingerUse::Landed;
-                continue;
+                /* The landing is a poll of its own: a dialog highlights the button under the pointer as it is drawn
+                 * and reads the mouse after, so a finger down and up within a frame would press the button
+                 * highlighted before. */
+                ++taken;
+                break;
             }
             if (input.action == kFingerMove)
             {
@@ -2381,6 +2587,7 @@ void pointerTick(nfs::App* app)
                 nfs::Mouse::pressPointer(0, true);
                 s_touchHeld = true;
                 s_releaseTap = true;
+                s_tapMs = SDL_GetTicks();
                 ++taken;
                 break;
             }
@@ -2451,7 +2658,8 @@ void pointerTick(nfs::App* app)
 /* One step of a pointer, from the Android UI thread.  A move that follows
  * another move of the same pointer, with nothing in between, replaces it: only
  * the last place reached matters, and a queue that filled up would drop the
- * release at the end of it. */
+ * release at the end of it.  In a full queue a finger's lift takes the last
+ * place all the same: one lost would leave the button held. */
 void queuePointer(const PointerInput& input)
 {
     if (!s_touchMutex)
@@ -2477,8 +2685,12 @@ void queuePointer(const PointerInput& input)
         if (move && lastMove && last.source == input.source && last.buttons == input.buttons)
             --s_pointerCount;
     }
+    const bool lift = input.source == kSourceTouch
+                   && (input.action == kTouchUp || input.action == kFingerUp || input.action == kFingerCancel);
     if (s_pointerCount < kPointerQueue)
         s_pointerQueue[s_pointerCount++] = input;
+    else if (lift)
+        s_pointerQueue[kPointerQueue - 1] = input;
     SDL_UnlockMutex(s_touchMutex);
 }
 
@@ -2730,10 +2942,10 @@ void raceControlsTick(nfs::App* app)
  * with it however it was opened, never beside a real keyboard (NFS3Activity);
  * a tap off the line puts it away and one on the line brings it back
  * (textFieldPress).  The network lobby's chat panel, open, takes typing too, in
- * the menus and over a race's pause; and the car editor's box (the port's text
- * entry change).  Whichever way, the keyboard goes when the typing does, and
- * driving lowers it whatever else is true -- nothing types while driving, and a
- * keyboard left up over a race would be a keyboard nobody could put away.
+ * the menus and over a race's pause.  Whichever way, the keyboard goes when the
+ * typing does, and driving lowers it whatever else is true -- nothing types while
+ * driving, and a keyboard left up over a race would be a keyboard nobody could
+ * put away.
  *
  * The keyboard is the kind the text wants (androidInputType): a network address
  * or a phone number on the digits with a dot, a name or a word with no
@@ -2745,7 +2957,7 @@ void raceControlsTick(nfs::App* app)
 enum class Typing
 {
     None,
-    Words,    // a name or a word: the game's line to type in, the car editor's box
+    Words,    // a name or a word: the game's line to type in
     Address,  // a network address or a phone number
     Message,  // the chat panel's line
 };
@@ -2790,8 +3002,6 @@ Typing typingNow(nfs::App* app)
         return source == SETTINGS_ADDRESS(tcpAddress) || source == SETTINGS_ADDRESS(phoneNumber) ? Typing::Address
                                                                                                  : Typing::Words;
     }
-    if (nfs3hp::takingText())
-        return Typing::Words;
     if (chatPanelOpen(app))
         return Typing::Message;
     return Typing::None;
@@ -2803,8 +3013,7 @@ void textEntryTick(nfs::App* app)
     const int typing = int(typingNow(app));
     /* The keyboard stops just under the box typed in, wherever the game has it this frame -- its 640x480 covers
      * the whole picture, in the menus and stretched over a race (chatBoxRect): the chat's message box, or the
-     * name box whole, its Ok and Cancel with it (its rectangle at 0x661050, textFieldRect).  The car editor's
-     * box alone keeps the fixed raise. */
+     * name box whole, its Ok and Cancel with it (its rectangle at 0x661050, textFieldRect). */
     {
         nfs::s32 left, top, right, bottom;
         float line = -1.f;
@@ -2838,74 +3047,30 @@ void textEntryTick(nfs::App* app)
         SDL_Log("[TEXT] %s%s", kTyped[typing], typing != 0 ? " is asked for" : "");
 }
 
-/* Whether the pads' keys would drive somebody else's car.  A pad's buttons send
- * the keys the launcher's control profile binds (ControlProfile.java), player
- * one's for the first pad and player two's for the second.  A player who keeps
- * the game's own keyboard controls instead -- its defaults, which "Default in
- * game" writes, are what a keyboard player wants -- has split screen's second
- * player on Space, A, Z and S, the first pad's handbrake, gears and spikes, and
- * its first player steering with the arrows both D-pads send.  So while the two
- * of them drive on exactly those tables, the pads keep quiet but for Escape; a
- * pad is set up for a race with Gamepad ON, and the Gamepads screen says so.
- * One player on the defaults has no one to collide with, and a pad drives that
- * car as it did.  The tables live at 0x6fd20c (one player, then split screen's
- * two), and the defaults the game restores them from at 0x490430 (0x490c40):
- * three tables of thirteen bindings each, compared as they are, so any binding
- * the player changed in the game's own Controls screen lifts it. */
-void padKeysTick(nfs::App* app)
+/* The app in the background: the game's time stands still, but for a network
+ * game under way (backgroundWatch), and one that ends meanwhile leaves nothing
+ * for it to run on for.  Seen to as the app leaves and at every swap after. */
+constexpr nfs::u32 kNetworkConnected = 0x7a22e0;  // 1 a modem, 2 a cable, 3 a network game under way
+std::mutex s_awayLock;  // s_away, and the time stopped or not by it
+bool s_away = false;
+
+void timeWhileAway(nfs::App* app)
 {
-    bool muted = false;
-    if (playerDriving(app) && gameSettings(app).playMode == 1)
-    {
-        muted = true;
-        for (nfs::u32 i = 0; i < 3 * 13 && muted; ++i)
-            muted = gameSettings(app).controls[0][i] == nfs3hp::controls::keyboardDefault(i);
-    }
-    static int last = -1;
-    if (last != int(muted))
-    {
-        SDL_Log("[PADKEYS] %s", muted ? "muted: split screen on the game's keyboard controls" : "on");
-        last = int(muted);
-    }
-    nfs::Gamepad::muteGameKeys(muted);
+    const std::lock_guard<std::mutex> guard(s_awayLock);
+    if (s_away)
+        nfs::suspendTime(app->getMemory<nfs::u32>(kNetworkConnected) == 0);
 }
 
-/* Every buffer swap: the finger and the mouse on the picture, which layout the
- * controls should be showing and which of the race's buttons, whether the pads'
- * keys go out, the phone's cornering, the pads' race vibration and how the
- * touch buttons steer. */
-void onSwap(nfs::App* app)
+void setAway(nfs::App* app, bool away)
 {
-    ++nfs3hp::s_swaps;
-#ifndef __ANDROID__
-    scriptTick();
-#endif
-    pointerTick(app);
-    layoutTick(app);
-    raceControlsTick(app);
-    textEntryTick(app);
-    padKeysTick(app);
-    phoneTick(app);
-    nfs3hp::port::rumble::frame(app, playerDriving(app) && !nfs3hp::loadingScreenUp());
-    steeringTick(app);
-    viewTick(app);
-    if (s_traceTicks)
-        traceTicks(app);
-    if (s_traceInput)
-        traceInput(app);
+    {
+        const std::lock_guard<std::mutex> guard(s_awayLock);
+        s_away = away;
+        if (!away)
+            nfs::suspendTime(false);
+    }
+    timeWhileAway(app);
 }
-
-/* The app to the background and back, on the thread that pumps the events.
- *
- * The game's time stands still in the background (nfs::suspendTime): before,
- * its timer went on counting while the game itself was stopped, and on the
- * player's return the race made up for every tick at once -- the opponents had
- * driven on meanwhile.  And a race the player was driving comes back paused,
- * as a PC game does when it loses the screen: the game's own pause menu, opened
- * by the game's own key.  Not over a race's loading screen, where Escape would
- * abandon the load, not over a replay or the pause menu itself, and not in a
- * network race ([0x6fd3b0] 2 and more), which no one player may stop. */
-bool s_pauseOnReturn = false;
 
 void pushEscape(bool down)
 {
@@ -2920,20 +3085,136 @@ void pushEscape(bool down)
 }
 
 /* Held a little while, as the back gesture holds it (NFS3Activity): the game
- * reads the key once a frame and a press shorter than that can go unseen.
- * From SDL's timer thread, outside the event watch that asks for it. */
+ * reads the key once a frame and a press shorter than that can go unseen. */
 Uint32 SDLCALL releaseEscape(void*, SDL_TimerID, Uint32)
 {
     pushEscape(false);
     return 0;
 }
 
-Uint32 SDLCALL pressEscape(void*, SDL_TimerID, Uint32)
+/* Since when the window has no focus, and when the app came back to a race that was being driven, in SDL's
+ * milliseconds; 0 for neither, or once the race stands paused for it.  Written by backgroundWatch and by
+ * nativeWindowFocus. */
+std::atomic<Uint64> s_unfocusedAt{0}, s_returnedAt{0};
+
+/* port: the game's own pause menu, opened with the game's own key, over a race whose player cannot drive: the
+ * app is back from the background, or its window has lost the focus -- to the notification shade, a system
+ * window, another app beside the game -- and the touch controls have let go.  On the way to the background the
+ * focus goes first, so its loss counts only once it has lasted a while.  The phone's keyboard and the volume
+ * panel take no focus.
+ *
+ * The same key closes the menu, so it is pressed only while the menu is not up, and not again while the game
+ * may still be about to take the last press; and only where the game opens the menu with it: not over the
+ * loading screen, where it abandons the load, over a replay, in the race's first ticks (raceloop::asked), as
+ * the race ends, or in a race against another machine ([0x6fd3b0] 2 and more), which no one player may stop.
+ * With the menu up the lost focus is done with: a floating window can keep it, and the race goes on when the
+ * player says so. */
+void pauseTick(nfs::App* app)
 {
+    constexpr nfs::u32 kPauseMenu = 0x7d36a0, kRaceOver = 0x7d369c, kRaceTick = 0x7d3684;
+    constexpr nfs::s32 kFirstPauseTick = 0x140;
+    constexpr Uint64 kUnfocusedMs = 250, kReturnedMs = 50;
+    constexpr int kPressFrames = 60;
+    static int s_pressFrames = 0;  // frames left for the game to take the last press
+    static Uint64 s_pressedAt = 0;  // when that was: on its way as the app went to the background, it is lost
+    if (nfs::timeSuspended())
+        return;  // in the background nothing is pressed, and a press on its way waits too
+    if (!nfs3hp::raceIsRunning())
+    {
+        s_returnedAt = 0;
+        s_pressFrames = 0;
+        return;
+    }
+    if (app->getMemory<nfs::u32>(kPauseMenu) != 0 || app->getMemory<nfs::u32>(0x7a3d10) != 0)
+    {
+        s_unfocusedAt = 0;
+        s_returnedAt = 0;
+        s_pressFrames = 0;
+        return;
+    }
+    if (s_pressFrames > 0 && s_returnedAt <= s_pressedAt)
+    {
+        --s_pressFrames;
+        return;
+    }
+    if (!playerDriving(app) || nfs3hp::loadingScreenUp() || gameSettings(app).playMode >= 2
+        || app->getMemory<nfs::u32>(kRaceOver) != 0)
+        return;
+    if (app->getMemory<nfs::s32>(kRaceTick) < kFirstPauseTick)
+    {
+        s_returnedAt = 0;  // back in time for the start: the race goes on
+        return;
+    }
+    const Uint64 unfocusedAt = s_unfocusedAt, returnedAt = s_returnedAt;
+    const Uint64 now = SDL_GetTicks();
+    const bool unfocused = unfocusedAt != 0 && now - unfocusedAt >= kUnfocusedMs;
+    const bool returned = returnedAt != 0 && now - returnedAt >= kReturnedMs;
+    if (!unfocused && !returned)
+        return;
+    SDL_Log("[PAUSE] the race paused: %s", unfocused ? "the window has no focus" : "back from the background");
+    s_pressFrames = kPressFrames;
+    s_pressedAt = now;
     pushEscape(true);
     SDL_AddTimer(150, releaseEscape, nullptr);
-    return 0;
 }
+
+/* A race of two players on one screen under way, its loading and its pause
+ * included, told to the Android side as it begins and ends: while it lasts each
+ * pad keeps its player (NFS3Activity.onSplitScreenRacing). */
+void splitScreenTick(nfs::App* app)
+{
+    static bool s_told = false;
+    const bool racing = nfs3hp::raceIsRunning() && gameSettings(app).playMode == 1;
+    if (racing != s_told && tellActivity("onSplitScreenRacing", racing))
+        s_told = racing;
+}
+
+/* Every buffer swap: the finger and the mouse on the picture, which layout the
+ * controls should be showing and which of the race's buttons, whether the pads'
+ * keys go out, whether each pad keeps its player, a race its player cannot drive
+ * paused, the phone's cornering, the pads' race vibration, the game's controls
+ * and how each player steers. */
+void onSwap(nfs::App* app)
+{
+    ++nfs3hp::s_swaps;
+    timeWhileAway(app);
+#ifndef __ANDROID__
+    scriptTick();
+#endif
+    pointerTick(app);
+    layoutTick(app);
+    raceControlsTick(app);
+    textEntryTick(app);
+    splitScreenTick(app);
+    pauseTick(app);
+    phoneTick(app);
+    nfs3hp::port::rumble::frame(app, playerDriving(app) && !nfs3hp::loadingScreenUp());
+    controlsTick(app);
+    steeringTick(app);
+    viewTick(app);
+    if (s_traceTicks)
+        traceTicks(app);
+    if (s_traceInput)
+        traceInput(app);
+}
+
+/* The app to the background and back, on the thread that pumps the events.
+ *
+ * The game's time stands still in the background (nfs::suspendTime): before,
+ * its timer went on counting while the game itself was stopped, and on the
+ * player's return the race made up for every tick at once -- the opponents had
+ * driven on meanwhile.  And a race the player was driving comes back paused
+ * (pauseTick), as a PC game does when it loses the screen.
+ *
+ * With a network game under way, in its lobby as in its race, the time goes on:
+ * a machine whose clock stood still answered no one, and the others waited for
+ * it until the connection was given up.  The absent player's car rolls on with
+ * nothing held (controls::playerAway).  Only a new picture -- the race's, the
+ * menus' after it -- waits for the window (Renderer, createContext): the others
+ * wait at their barriers then.  The pads' motors stop either way.
+ *
+ * The window's focus is not SDL's to tell here: nativeWindowFocus. */
+bool s_pauseOnReturn = false;
 
 bool SDLCALL backgroundWatch(void* userdata, SDL_Event* event)
 {
@@ -2942,16 +3223,25 @@ bool SDLCALL backgroundWatch(void* userdata, SDL_Event* event)
     {
         s_pauseOnReturn = playerDriving(app) && !nfs3hp::loadingScreenUp()
                        && gameSettings(app).playMode < 2;
-        nfs::suspendTime(true);
-        SDL_Log("[TIME] to the background%s", s_pauseOnReturn ? "; the race comes back paused" : "");
+        // The focus goes about now, and comes back just after the return.
+        s_unfocusedAt = 0;
+        s_returnedAt = 0;
+        const bool connected = app->getMemory<nfs::u32>(kNetworkConnected) != 0;
+        setAway(app, true);
+        nfs3hp::controls::playerAway(true);
+        nfs::Gamepad::suspendRumble(true);
+        SDL_Log("[TIME] to the background%s", connected ? "; the network game goes on"
+                                              : s_pauseOnReturn ? "; the race comes back paused" : "");
     }
     else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND)
     {
-        nfs::suspendTime(false);
+        setAway(app, false);
+        nfs3hp::controls::playerAway(false);
+        nfs::Gamepad::suspendRumble(false);
         if (s_pauseOnReturn)
         {
             s_pauseOnReturn = false;
-            SDL_AddTimer(50, pressEscape, nullptr);
+            s_returnedAt = SDL_GetTicks();
         }
     }
     return true;
@@ -2976,6 +3266,44 @@ static std::string getExeDirectory(const char* argv0)
     return "./";
 }
 
+#ifdef __ANDROID__
+/* The launcher's text `name` (res/values), in the launcher's language; empty without one. */
+static std::string launcherText(const char* name)
+{
+    std::string result;
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity)
+        return result;
+    env->PushLocalFrame(16);
+    jclass cls = env->GetObjectClass(activity);
+    jobject resources = env->CallObjectMethod(
+        activity, env->GetMethodID(cls, "getResources", "()Landroid/content/res/Resources;"));
+    jobject package = env->CallObjectMethod(activity, env->GetMethodID(cls, "getPackageName", "()Ljava/lang/String;"));
+    const jint id = env->CallIntMethod(
+        resources, env->GetMethodID(env->GetObjectClass(resources), "getIdentifier",
+                                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I"),
+        env->NewStringUTF(name), env->NewStringUTF("string"), package);
+    if (id != 0)
+    {
+        jstring text = static_cast<jstring>(
+            env->CallObjectMethod(resources, env->GetMethodID(env->GetObjectClass(resources), "getString",
+                                                              "(I)Ljava/lang/String;"), id));
+        const char* chars = text ? env->GetStringUTFChars(text, nullptr) : nullptr;
+        if (chars)
+        {
+            result = chars;
+            env->ReleaseStringUTFChars(text, chars);
+        }
+    }
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+    env->DeleteLocalRef(activity);
+    return result;
+}
+#endif
+
 int main(int argc, char* argv[])
 {
 #ifdef __ANDROID__
@@ -2988,7 +3316,14 @@ int main(int argc, char* argv[])
     NFS2_USE(argc);
     NFS2_USE(argv);
     const char* dataPath = SDL_GetAndroidExternalStoragePath();
-    NFS2_ASSERT(dataPath);
+    if (!dataPath)
+    {
+        // The phone's storage is not there: said in the launcher's own words, and the launcher comes back.
+        const std::string reason = SDL_GetError(), text = launcherText("error_external_storage");
+        SDL_LogCritical(SDL_LOG_CATEGORY_APPLICATION, "[DATA] no external storage: %s", reason.c_str());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "", text.empty() ? reason.c_str() : text.c_str(), nullptr);
+        return 1;
+    }
     nfs::File::setDataDirectory(dataPath);
     nfs::File::setCdDirectory(dataPath);
 #else
@@ -3049,15 +3384,19 @@ int main(int argc, char* argv[])
                     autoRotate ? "LandscapeLeft LandscapeRight"
                     : reversed ? "LandscapeRight" : "LandscapeLeft");
     }
+    /* A pen's touch goes the finger's way (NFS3Activity), so SDL makes no mouse of the pen: hovering, it moved
+     * the game's cursor by as far as the pen went, away from where it pointed. */
+    SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
     /* SDL_INIT_GAMEPAD is what turns raw joysticks into the mapped
      * SDL_EVENT_GAMEPAD_* stream window.cpp translates into keystrokes. */
+    nfs3hp::startCrashRecord();  // logs/crash.txt, in debug mode or not (port_log_file.cpp)
     /* Debug mode off (NFS_LOG=0, the launcher's Debug screen) writes nothing
      * to the log: every line below critical -- the port's diagnostics and
      * SDL's own -- is dropped before it is formatted. */
     if (const char* log = SDL_getenv("NFS_LOG"); log && SDL_strcmp(log, "0") == 0)
         SDL_SetLogPriorities(SDL_LOG_PRIORITY_CRITICAL);
     else
-        nfs3hp::startLogFiles();  // debug mode: logs/game.log and crash.txt too (port_log_file.cpp)
+        nfs3hp::startLogFiles();  // debug mode: logs/game.log too (port_log_file.cpp)
     /* Debug mode's "Live functions log": which functions run, sampled, to
      * functions.bin (func_log.cpp). */
 #ifdef __ANDROID__
@@ -3243,6 +3582,44 @@ Java_dev_nfs3hp_port_NFS3Activity_nativeKeyboardActive(JNIEnv*, jclass)
     SDL_Window* window = keyboardWindow();
     return window && SDL_TextInputActive(window) ? JNI_TRUE : JNI_FALSE;
 }
+// The rate the display runs at now (NFS3Activity's display listener).  Called on the Android UI thread.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_nfs3hp_port_NFS3Activity_nativeDisplayRate(JNIEnv*, jclass, jfloat hz)
+{
+    nfs::setDisplayRate(hz);
+}
+/* The game's window has the focus or has lost it, for pauseTick, as the picture's own view is told it
+ * (NFS3Activity.GameSurface).  Not SDL's focus events: SDL has them from the activity, and a Samsung phone keeps
+ * an activity in front from hearing that the notification shade has taken the focus.  Called on the Android UI
+ * thread. */
+extern "C" JNIEXPORT void JNICALL
+Java_dev_nfs3hp_port_NFS3Activity_nativeWindowFocus(JNIEnv*, jclass, jboolean focus)
+{
+    s_unfocusedAt = focus ? 0 : SDL_GetTicks();
+}
+/* A character typed on a real keyboard (NFS3Activity): SDL makes no text of its keys unless its text input is on,
+ * and that raises the phone's keyboard.  Pushed as SDL's own text events are, for the window's thread to take
+ * (os_window.cpp); a character the game's fonts have none for (Latin-1) is left out, a dead key's too, which
+ * comes with its top bit set.  Called on the Android UI thread. */
+extern "C" JNIEXPORT void JNICALL
+Java_dev_nfs3hp_port_NFS3Activity_nativeTypedCharacter(JNIEnv*, jclass, jint character)
+{
+    // UTF-8, one text for each character: an event keeps a pointer to its text.
+    static const auto s_texts = []() {
+        std::array<std::array<char, 3>, 256> texts = {};
+        for (int c = 0x20; c < 0x100; ++c)
+            texts[size_t(c)] = c < 0x80 ? std::array<char, 3>{char(c)}
+                                        : std::array<char, 3>{char(0xc0 | c >> 6), char(0x80 | (c & 0x3f))};
+        return texts;
+    }();
+    if (character < 0x20 || character > 0xff)
+        return;
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = SDL_EVENT_TEXT_INPUT;
+    event.text.text = s_texts[size_t(character)].data();
+    SDL_PushEvent(&event);
+}
 /* A finger on the game's picture: where it is, in window pixels, and whether it
  * presses, only points, or lets go.  The overlay takes its own buttons first,
  * and TouchPointer.java decides when a finger presses; what reaches here is
@@ -3257,6 +3634,12 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_nfs3hp_port_NFS3Activity_nativeMoviePlaying(JNIEnv*, jclass)
 {
     return nfs3hp::s_moviePlaying.load(std::memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
+}
+/* Whether the game's time stands still, as in the background but for a network game. */
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_nfs3hp_port_NFS3Activity_nativeTimeStands(JNIEnv*, jclass)
+{
+    return nfs::timeSuspended() ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_nfs3hp_port_NFS3Activity_nativeSkipMovie(JNIEnv*, jclass)
@@ -3293,5 +3676,38 @@ Java_dev_nfs3hp_port_NFS3Activity_nativeSetGamepadSlots(JNIEnv* env, jclass, jst
         env->ReleaseStringUTFChars(first, a);
     if (b)
         env->ReleaseStringUTFChars(second, b);
+}
+/* An on-screen control of the racing layout, by the function it is for
+ * (ControlProfile's), pressed or let go.  Called on the Android UI thread. */
+extern "C" JNIEXPORT void JNICALL
+Java_dev_nfs3hp_port_NFS3Activity_nativeTouchControl(JNIEnv*, jclass, jint function, jboolean down)
+{
+    nfs::Gamepad::touchControl(nfs::u32(function), down == JNI_TRUE);
+}
+/* How the players drive has changed: the game's controls follow on one of the
+ * next frames (controlsTick).  Called on the Android UI thread. */
+extern "C" JNIEXPORT void JNICALL
+Java_dev_nfs3hp_port_NFS3Activity_nativeControlsChanged(JNIEnv*, jclass)
+{
+    nfs3hp::controlsChanged();
+}
+/* What a slot's pad does in a race, changed in the launcher over the running
+ * game: GamepadButtons.raceValues.  Called on the Android UI thread; taken on
+ * the next frame. */
+extern "C" JNIEXPORT void JNICALL
+Java_dev_nfs3hp_port_NFS3Activity_nativeSetGamepadButtons(JNIEnv* env, jclass, jint slot, jobjectArray values)
+{
+    std::vector<std::string> given;
+    const jsize count = values ? env->GetArrayLength(values) : 0;
+    for (jsize i = 0; i < count; ++i)
+    {
+        jstring value = static_cast<jstring>(env->GetObjectArrayElement(values, i));
+        const char* chars = value ? env->GetStringUTFChars(value, nullptr) : nullptr;
+        given.emplace_back(chars ? chars : "");
+        if (chars)
+            env->ReleaseStringUTFChars(value, chars);
+        env->DeleteLocalRef(value);
+    }
+    nfs::Gamepad::setRaceButtons(nfs::u32(slot), std::move(given));
 }
 #endif

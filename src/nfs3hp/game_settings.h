@@ -184,7 +184,12 @@ struct GameSettings
     nfs::u32 nearPolygons;  // polygons near the eye get a kind bit, on a driver with [0x7a3a58] & 6
     nfs::u32 wideScreen;  // Wide Screen in the Graphics menu: the view between bars
     HudRecord hud[7];  // [seat * 2 + form]: three seats, racer and cop; [6] a kept copy of [0] while another car is watched
-    std::uint8_t unknownC8c[0x1a4];  // one record's worth past hud[6]; no native reaches it
+    /* One record's worth past hud[6] that no native reaches.  The port's, saved with the controls they are
+     * about: a mark, and the steering and the pedals it laid last in each set of controls[], by which it knows
+     * its own from a player's (ControlProfile.java). */
+    nfs::u32 portDrivingMark;
+    nfs::u32 portDriving[3][4];
+    std::uint8_t unknownCc0[0x170];
     DeviceRecord devices[0x10];
     nfs::u32 forceCollision;  // force feedback strengths, 0 off to 100; the jolts
     nfs::u32 forceRoad;
@@ -274,8 +279,8 @@ struct GameSettings
     HudRecord& hudAt(nfs::u32 byteOffset) { return *reinterpret_cast<HudRecord*>(reinterpret_cast<char*>(hud) + nfs::s32(byteOffset)); }
     DeviceRecord& deviceAt(nfs::u32 byteOffset) { return *reinterpret_cast<DeviceRecord*>(reinterpret_cast<char*>(devices) + nfs::s32(byteOffset)); }
     RaceEntry& entryAt(nfs::u32 byteOffset) { return *reinterpret_cast<RaceEntry*>(reinterpret_cast<char*>(entries) + nfs::s32(byteOffset)); }
-    /* A seat's record in a form (0 racer, 1 cop). */
-    HudRecord& hudOf(nfs::u32 seat, nfs::u32 form) { return hud[seat * 2 + form]; }
+    /* A seat's record in a form (0 racer, anything else cop: a flag's bit as it is cannot reach past the table). */
+    HudRecord& hudOf(nfs::u32 seat, nfs::u32 form) { return hud[seat * 2 + (form != 0 ? 1 : 0)]; }
 };
 
 #pragma pack(pop)
@@ -384,7 +389,9 @@ static_assert(offsetof(GameSettings, detailFlag104) == 0x104);
 static_assert(offsetof(GameSettings, nearPolygons) == 0x108);
 static_assert(offsetof(GameSettings, wideScreen) == 0x10c);
 static_assert(offsetof(GameSettings, hud) == 0x110);
-static_assert(offsetof(GameSettings, unknownC8c) == 0xc8c);
+static_assert(offsetof(GameSettings, portDrivingMark) == 0xc8c);
+static_assert(offsetof(GameSettings, portDriving) == 0xc90);
+static_assert(offsetof(GameSettings, unknownCc0) == 0xcc0);
 static_assert(offsetof(GameSettings, devices) == 0xe30);
 static_assert(offsetof(GameSettings, forceCollision) == 0x16b0);
 static_assert(offsetof(GameSettings, forceRoad) == 0x16b4);

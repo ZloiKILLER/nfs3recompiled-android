@@ -26,6 +26,9 @@
  <string name="data_set_active_suffix"> (active)</string>
  <string name="error_external_storage">External storage is not available</string>
  <string name="error_import_incomplete">The imported data is missing the expected files</string>
+ <string name="error_no_space">Not enough free space: %1$s needed, %2$s free</string>
+ <string name="error_no_file_picker">This device has no file picker. Install a file manager and try again.</string>
+ <string name="error_no_gles3">The game needs OpenGL ES 3.0, and this device does not have it.</string>
  <string name="data_missing_title">Game data incomplete</string>
  <string name="data_missing_message">The imported data lacks files the game needs (%1$d):\n\n%2$s\n\nThe game stops with “OPEN FAILED” as soon as it needs one of them. Import the FEDATA and GAMEDATA folders again from the disc or its image.</string>
  <string name="data_missing_more">…and %1$d more</string>

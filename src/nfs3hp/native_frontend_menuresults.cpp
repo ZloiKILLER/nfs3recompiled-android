@@ -6,6 +6,7 @@
 #include "menu_records.h"
 #include "native_collide.h"
 #include "native_ea_memory.h"
+#include "native_ea_threads.h"
 #include "native_frontend.h"
 #include "native_frontend_connect.h"
 #include "native_frontend_draw.h"
@@ -31,6 +32,7 @@
 #include "port_text.h"
 #include "port_view.h"
 #include <nfs3hp.h>
+#include <lib/timer.h>
 #include <cstddef>
 #include <initializer_list>
 #include <iterator>
@@ -1400,7 +1402,8 @@ u32 drawTitle(App* app)
     return ea::purgeBlock(app, file);
 }
 
-/* 0x472fc0: the title on the screen until a key, or until its time is up. */
+/* 0x472fc0: the title on the screen until a key, or until its time is up.  port: asleep between two looks, as
+ * graphics::flipAndWait. */
 u32 waitOnTitle(App* app)
 {
     if (gameSettings(app).installIsRemote == 0)
@@ -1418,6 +1421,7 @@ u32 waitOnTitle(App* app)
         elapsed += std::int32_t(ticks);
         if (elapsed > kTitleTicks)
             return ticks;
+        ea::sleepFor(app, nfs::timeSuspended() ? 50 : 1);
     }
 }
 
@@ -1461,8 +1465,9 @@ u32 leaveMenus(App* app)
  * on postgame, its answer. */
 u32 runPostgame(App* app)
 {
-    constexpr u32 kPostgame = 0x53b054;
+    constexpr u32 kPostgame = 0x53b054, kLoadingOff = 0x55e88c;
     frontend::menuresults::menusEnter(app);
+    arena::put(app, kLoadingOff, 0);  // port: left set by a load stopped with Escape, it kept the settings unsaved
     gameSettings(app).replayMode = 0;
     arena::put(app, kAfterRace, 1);
     switch (gameSettings(app).raceType)

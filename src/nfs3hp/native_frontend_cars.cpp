@@ -49,10 +49,6 @@
 namespace nfs3hp
 {
 
-/* Port: the phone's keyboard, up while the game takes typing (nfs3hp_main.cpp,
- * the port's text entry change). */
-void textEntry(bool taking);
-
 namespace
 {
 
@@ -756,7 +752,6 @@ nfs::u32 frontend::cars::bindSliders(App* app, u32 menu)
 nfs::u32 frontend::cars::loadAdvanced(App* app)
 {
     Arena arena(app);
-    textEntry(false);   // Port: as the port's text entry change has the original
     const nfs::u32 player = arena.dword(kTunedPlayer);
     nfs::u32 has = 0;
     if (player == SETTINGS_ADDRESS(players[0].car))
@@ -798,8 +793,6 @@ nfs::u32 onLeaveTuningKey(App* app, nfs::u32 item, nfs::u32 menu, std::uint16_t 
 {
     namespace cars = frontend::cars;
     Arena arena(app);
-    if (!done)
-        textEntry(false);   // Port: as the port's text entry change has the original
     if (key == kKeyEnter)
     {
         if ((frontend::cars::slidersMoved(app, menu) & 0xff) != 0)
@@ -880,7 +873,6 @@ nfs::u32 frontend::cars::defaultsKey(App* app, u32 item, u32 menu, u32 keyCode)
 nfs::u32 frontend::cars::bindDoneCancel(App* app, u32 menu)
 {
     Arena arena(app);
-    textEntry(true);   // Port: as the port's text entry change has the original
     if (menu == 0)
         return 0;
     Item done = fe::findItem(arena, menu, kDone);

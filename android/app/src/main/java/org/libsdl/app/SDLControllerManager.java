@@ -12,10 +12,12 @@ import android.hardware.lights.LightsManager;
 import android.hardware.lights.LightState;
 import android.graphics.Color;
 import android.os.Build;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.util.Log;
+import android.util.SparseArray;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -258,6 +260,9 @@ class SDLJoystickHandler {
                             joystick.lightsSession = lightsManager.openSession();
                             has_rgb_led = true;
                         }
+                    } else {
+                        // nfs3hp: rumbles through its one vibrator (SDLHapticHandler_API26)
+                        can_rumble = joystickDevice.getVibrator().hasVibrator();
                     }
 
                     mJoysticks.add(joystick);
@@ -287,6 +292,7 @@ class SDLJoystickHandler {
         if (removedDevices != null) {
             for (int device_id : removedDevices) {
                 SDLControllerManager.nativeRemoveJoystick(device_id);
+                SDLControllerManager.mHapticHandler.forget(device_id);
                 for (int i = 0; i < mJoysticks.size(); i++) {
                     if (mJoysticks.get(i).device_id == device_id) {
                         if (Build.VERSION.SDK_INT >= 31 /* Android 12.0 (S) */) {
@@ -574,6 +580,87 @@ class SDLHapticHandler_API31 extends SDLHapticHandler {
 }
 
 class SDLHapticHandler_API26 extends SDLHapticHandler {
+
+    /* nfs3hp: a pad's rumble below Android 12, where a pad has one vibrator and nothing but the time it runs can be
+     * chosen: a weak rumble is a row of short pulses, a strong one the motor on without a pause.  A row is played
+     * once and never repeated by the system, so a pad stops by itself when nobody is left to stop it.  SDL asks
+     * again every two seconds while a rumble lasts. */
+    private static final int PULSE_PERIOD_MS = 60;
+    private static final int PULSES = 48;           // two timings each, and the system takes 100 at the most
+    private static final int ASKED_AGAIN_MS = 2200; // SDL's two seconds and a slow frame
+
+    private static class PadRumble {
+        Vibrator vib;       // only the object that started a rumble can stop it
+        int on;             // see pulseFor
+        long renewAt;
+    }
+
+    private final SparseArray<PadRumble> mPadRumbles = new SparseArray<PadRumble>();
+
+    /** How long of every PULSE_PERIOD_MS the motor runs: 0 to stay still, all of it for no pause. */
+    static int pulseFor(float low_frequency_intensity, float high_frequency_intensity) {
+        float level = (low_frequency_intensity * 0.6f) + (high_frequency_intensity * 0.4f);
+        if (level < 0.08f) {
+            return 0;
+        }
+        if (level >= 0.6f) {
+            return PULSE_PERIOD_MS;
+        }
+        return 15 + 5 * Math.round((level - 0.08f) / (0.6f - 0.08f) * 6);
+    }
+
+    /** Off and on in turns, from an off of no length. */
+    static long[] pulses(int on) {
+        long[] timings = new long[1 + 2 * PULSES];
+        for (int i = 1; i < timings.length; i += 2) {
+            timings[i] = on;
+            timings[i + 1] = PULSE_PERIOD_MS - on;
+        }
+        return timings;
+    }
+
+    @Override
+    synchronized void rumble(int device_id, float low_frequency_intensity, float high_frequency_intensity, int length) {
+        int on = pulseFor(low_frequency_intensity, high_frequency_intensity);
+        PadRumble pad = mPadRumbles.get(device_id);
+        if (pad == null) {
+            InputDevice device = on == 0 ? null : InputDevice.getDevice(device_id);
+            if (device == null) {
+                return;
+            }
+            pad = new PadRumble();
+            pad.vib = device.getVibrator();
+            mPadRumbles.put(device_id, pad);
+        }
+        // Every start breaks the pulses off, so the same strength is only sent again before it runs out.
+        long now = SystemClock.elapsedRealtime();
+        if (on == pad.on && (on == 0 || now < pad.renewAt)) {
+            return;
+        }
+        try {
+            if (on == 0) {
+                pad.vib.cancel();
+            } else if (on == PULSE_PERIOD_MS) {
+                pad.vib.vibrate(VibrationEffect.createOneShot(length, 255));
+                pad.renewAt = now + length - ASKED_AGAIN_MS;
+            } else {
+                pad.vib.vibrate(VibrationEffect.createWaveform(pulses(on), -1));
+                pad.renewAt = now + PULSES * PULSE_PERIOD_MS - ASKED_AGAIN_MS;
+            }
+            pad.on = on;
+        }
+        catch (Exception e) {
+            // The pad may have just gone.
+            SDLLog.w("SDLControllerManager", "no rumble: " + e);
+        }
+    }
+
+    @Override
+    synchronized void forget(int device_id) {
+        rumble(device_id, 0.0f, 0.0f, 0);
+        mPadRumbles.remove(device_id);
+    }
+
     @Override
     void run(int device_id, float intensity, int length) {
 
@@ -633,6 +720,10 @@ class SDLHapticHandler {
 
     void rumble(int device_id, float low_frequency_intensity, float high_frequency_intensity, int length) {
         // Not supported in older APIs
+    }
+
+    /* nfs3hp: a pad has gone. */
+    void forget(int device_id) {
     }
 
     void stop(int device_id) {

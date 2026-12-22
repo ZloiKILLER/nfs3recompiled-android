@@ -49,6 +49,9 @@ struct Result
     static Result failed(Error why) { return Result{-1, why}; }
 };
 
+/* Why the calling thread's last call that failed did. */
+Error lastError();
+
 /* The number the game keeps for no socket. */
 constexpr Handle kNoSocket = 0xffffffff;
 
@@ -105,6 +108,13 @@ void putIpx(nfs::u8* data, const Endpoint& endpoint);
 
 /* The address other machines on the local network reach this one at. */
 std::uint32_t localAddress();
+
+/* The address to tell the player, for the others to join at, and the network it is on
+ * (nfs::Socket::addressToShow); Android's handle of a Wi-Fi that is not the default network, or 0
+ * (nfs::Socket::setWifiNetwork). */
+using Network = nfs::Socket::Network;
+Network addressToShow(std::uint32_t& address);
+void setWifiNetwork(std::uint64_t handle);
 
 /* This machine's name; resolve() of it is localAddress(). */
 constexpr const char* kHostName = "nfs3hp";
@@ -184,6 +194,10 @@ Error setBroadcast(App* app, Handle socket, bool on);
 /* A TCP socket's small sends sent at once, not gathered. */
 Error setNoDelay(App* app, Handle socket, bool on);
 
+/* A TCP connection made to fail within about 15 seconds once its other end has gone without a word
+ * (nfs::Socket::setLiveness); said in the log when it cannot be. */
+Error setLiveness(App* app, Handle socket);
+
 /* Sockets waited on with select(), as the game keeps them in its memory: a count, then the
  * sockets. */
 constexpr unsigned kSetSize = 64;
@@ -203,6 +217,18 @@ bool contains(const SocketSet& set, Handle socket);
  * value counts a socket once for every set it stays in. */
 Result select(App* app, SocketSet* reading, SocketSet* writing, SocketSet* failing,
               std::optional<nfs::u32> milliseconds);
+
+/* ---- Debug mode's log (port_log_file.cpp) ---- */
+
+/* What the sockets move once their first calls are in the log (os_net.cpp, traceData) summed from here
+ * on, and said every five seconds while there is any: saySums, called more often than that, by one
+ * thread, with whether a race is running.  It waits for no lock: one taken at that moment leaves it for
+ * the next call. */
+void startSums();
+void saySums(bool racing);
+
+/* Whether the game may stand waiting for the network: it holds a socket, or a name is being looked up. */
+bool mayWait();
 
 }  // namespace net
 

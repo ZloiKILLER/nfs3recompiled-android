@@ -58,6 +58,7 @@
 
 #include <SDL3/SDL.h>
 #include <lib/gamepad.h>
+#include <lib/timer.h>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -331,7 +332,9 @@ constexpr u32 kTicks = 0x79c1a4;             // the game's clock (native_fronten
 constexpr u32 kLastFlipTick = 0x56415c;      // the clock at the last flipAndWaitFrames
 
 /* 0x4d9140's core: the picture flushed and flipped, then waited (0x4c9860, port::descriptionServed)
- * until the clock is two ticks past the last flip's, which it is kept as. */
+ * until the clock is two ticks past the last flip's, which it is kept as.  port: asleep between two looks at
+ * the clock, where the PC's loop went straight round and kept a core busy -- a millisecond, an eighth of a
+ * tick, or longer with the app in the background, where the clock stands still. */
 void flipAndWait(App* app)
 {
     flushFlip(app);
@@ -342,6 +345,8 @@ void flipAndWait(App* app)
         now = at(app, kTicks);
         port::descriptionServed(app);
         until = at(app, kLastFlipTick) + 2;
+        if (s32(until) > s32(now))
+            ea::sleepFor(app, nfs::timeSuspended() ? 50 : 1);
     }
     put(app, kLastFlipTick, now);
 }
@@ -765,6 +770,7 @@ constexpr u32 kViewScale = 0x560094, kViewOffset = 0x560098;
 }  // namespace graphics
 
 void raceRunning(bool running);  // nfs3hp_main.cpp: the port's mark of a race (the port's race state change)
+void raceEnding(bool ending);  // and of its end, till its replay is saved
 
 namespace graphics
 {
@@ -829,6 +835,7 @@ u32 raceTakenDown(App* app, u32 extra)
 {
     if (diag::raceDown)
         diag::raceDown(app);
+    raceEnding(true);
     raceRunning(false);
     put(app, kInRace, 0);
     render::screenModeSet(app, at(app, kMenuScreenMode));
@@ -848,6 +855,7 @@ u32 raceTakenDown(App* app, u32 extra)
         frontend::renderobjects::backImage(app);
     frontend::simeffects::effectsFree(app);
     frontend::raceloop::replayEnd(app);
+    raceEnding(false);
     raceload::stopTick(app);
     frontend::menustart::raceEndEmpty(app);
     frontend::raceloop::teardown(app);
@@ -2128,9 +2136,9 @@ u32 chunkFound(App* app, u32 archive, u32 chunk, u32* offset, u32* other)
     return load::host::findEntry(app, archive, chunk, u32(0), offset, other).name;
 }
 
-/* 0x4d4ae0 (render::cabinTexturesMade): the dash's textures from its `shapes`, in `format`, into
- * kDashTextures' records; a record written at `recordAt`.  It reads the shapes, two names, the records and its two
- * words.  The textures, 0 for none. */
+/* 0x4d4ae0 (render::cabinTexturesMade): the dash's textures from its `shapes`, in `format` (a port:
+ * 32-bit art asked for in 4444 stays 8888), into kDashTextures' records; a record written at `recordAt`.
+ * It reads the shapes, two names, the records and its two words.  The textures, 0 for none. */
 u32 dashTextures(App* app, u32 shapes, u32 format, u32* recordAt)
 {
     return render::cabinTexturesMade(app, shapes, kDashFirstShape, kDashLastShape,
@@ -2347,7 +2355,7 @@ u32 gaugesPlaced(App* app)
 
 /* 0x488a80's core: the cabin's instruments loaded for the car -- but with no cabin, in a network
  * race, or where the driver's texture memory and sizes do not take its art: the dash's chunk
- * unpacked from the car's archive, its textures (1555 on softtria, 4444 otherwise), the gauges'
+ * unpacked from the car's archive, its textures (asked for in 1555 on softtria, else in 4444), the gauges'
  * twelve words, the gear's pictures if it has them; each needle that moves set; and the gauges'
  * art placed when either does.  The archive's name the host's (the code's buffer for it was the frame's bottom
  * 0x104 bytes).  The result: THRASH_about's record, sprintf's answer when the archive or its dash

@@ -7,13 +7,16 @@
 #include <lib/glfuncs.h>
 #include <lib/glthread.h>
 #include <lib/rendertrace.h>
+#include <lib/timer.h>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <vector>
 #ifdef __ANDROID__
+#include <EGL/egl.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
@@ -53,10 +56,10 @@ namespace nfs
 {
 
 /* Fraction of the picture's own height, for a keyboard with no line to stop
- * under (setKeyboardLine): the car editor's box, a keyboard raised with the
- * overlay's button where nothing is typed.  Nineteen percent was fitted by eye
- * to the name box with its Ok and Cancel, before the keyboard's own height was
- * known; the strip it frees at the bottom is itself under the keyboard. */
+ * under (setKeyboardLine): one raised with the overlay's button where nothing
+ * is typed.  Nineteen percent was fitted by eye to the name box with its Ok and
+ * Cancel, before the keyboard's own height was known; the strip it frees at the
+ * bottom is itself under the keyboard. */
 static const float s_keyboardShiftFraction = 0.19f;
 
 /* Written from the thread SDL raises the event on, read by present() on the
@@ -212,6 +215,15 @@ void setDisplayAdjustment(const DisplayAdjustment& adjustment)
     values.contrast.store(adjustment.contrast, std::memory_order_relaxed);
 }
 
+/* 0 until Android has told it, and for good where nobody does (a PC). */
+static std::atomic<float> s_displayHz{0.f};
+
+void setDisplayRate(float hz)
+{
+    if (s_displayHz.exchange(hz, std::memory_order_relaxed) != hz)
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] display %.1f Hz", double(hz));
+}
+
 namespace
 {
 std::atomic<Renderer*>* activeSlot()
@@ -241,17 +253,26 @@ LiveRenderers& liveRenderers()
 
 /* A context is created current on the thread that creates it, and a window's
  * surface can be current on one thread only: the GL thread lets go of its
- * context first. */
-static SDL_GLContext createContext(SDL_Window* window)
+ * context first.  With the app in the background SDL waits here until it is
+ * back, so the arena's lock is let go meanwhile: the game's other threads --
+ * its timers, the network's -- go on. */
+static SDL_GLContext createContext(App* app, SDL_Window* window)
 {
     glthread::release();
-    return SDL_GL_CreateContext(window);
+    glthread::creating(true);
+    app->unlockContext();
+    const SDL_GLContext context = SDL_GL_CreateContext(window);
+    if (!context)
+        SDL_LogCritical(SDL_LOG_CATEGORY_APPLICATION, "[GFX] no OpenGL context: %s", SDL_GetError());
+    app->lockContext();
+    glthread::creating(false);
+    return context;
 }
 
 Renderer::Renderer(App* application, Window *window)
     :   m_application(application)
     ,   m_window(window)
-    ,   m_renderer(createContext(m_window->m_window))
+    ,   m_renderer(createContext(application, m_window->m_window))
     ,   m_blitProgram(0)
     ,   m_blitAdjustUniform(-1)
     ,   m_blitCurveTexture(0)
@@ -283,7 +304,8 @@ Renderer::Renderer(App* application, Window *window)
         const std::lock_guard<std::mutex> guard(live.lock);
         live.all.push_back(this);
     }
-    setCurrent();
+    if (!setCurrent())  // the window's surface gone just as the context was made
+        setCurrentAway();
     loadGlFunctions();
 #if !NFS_GLES
     glDebugMessageCallback = (PFNGLDEBUGMESSAGECALLBACKPROC)SDL_GL_GetProcAddress("glDebugMessageCallback");
@@ -431,13 +453,54 @@ Renderer::~Renderer()
     }
     SDL_RemoveEventWatch(keyboardEventWatch, nullptr);
     glthread::release();
+    rendertrace::contextGone(static_cast<SDL_GLContext>(m_renderer));
+    // The arena's frame memory: a renderer is made anew for every change between the menus and a race.
+    delete m_videoMemory;
     free(m_convertBuffer);
     SDL_GL_DestroyContext(static_cast<SDL_GLContext>(m_renderer));
 }
 
-void Renderer::setCurrent()
+bool Renderer::setCurrent()
 {
-    SDL_GL_MakeCurrent(m_window->m_window, static_cast<SDL_GLContext>(m_renderer));
+    bool taken = SDL_GL_MakeCurrent(m_window->m_window, static_cast<SDL_GLContext>(m_renderer));
+#ifdef __ANDROID__
+    // SDL says yes with the window's surface gone too: it takes the context with no surface, or nothing at all.
+    taken = taken && eglGetCurrentSurface(EGL_DRAW) != EGL_NO_SURFACE;
+#endif
+    if (!taken)
+    {
+        static unsigned s_failures = 0;
+        if (++s_failures <= 8u)
+            SDL_Log("[GFX] the window has no surface to draw to (%u)", s_failures);
+        return false;
+    }
+    /* The swap interval belongs to the surface, and a new one -- the app back from the background -- starts
+     * at 1: the one in force is given to it, and judged anew (followSwapWait). */
+    if (m_glSwapInterval >= 0)
+    {
+        SDL_GL_SetSwapInterval(m_glSwapInterval);
+        m_swapWindowStart = 0;
+    }
+    return true;
+}
+
+/* On a surface of one pixel that is never shown.  What the game uploads and draws into its textures while
+ * there is no window is kept, and the picture is whole when the window is back. */
+void Renderer::setCurrentAway()
+{
+#ifdef __ANDROID__
+    const EGLDisplay display = EGLDisplay(SDL_EGL_GetCurrentDisplay());
+    static const EGLint size[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+    // Where the window's config has no such surface this is EGL_NO_SURFACE, which asks for none at all.
+    static const EGLSurface nowhere =
+        eglCreatePbufferSurface(display, EGLConfig(SDL_EGL_GetCurrentConfig()), size);
+    if (!eglMakeCurrent(display, nowhere, nowhere, EGLContext(m_renderer)))
+    {
+        static unsigned s_failures = 0;
+        if (++s_failures <= 8u)
+            SDL_Log("[GFX] no context without the window: 0x%x", unsigned(eglGetError()));
+    }
+#endif
 }
 
 void Renderer::clearCurrent()
@@ -452,9 +515,10 @@ void Renderer::setVideoMode(nfs::u32 w, nfs::u32 h, nfs::u32 bpp)
     const size_t bytes = size_t(w) * h * 2 * 2;
     if (!w || !h || bytes > 128u * 1024u * 1024u) throw std::bad_alloc();
     if (bytes > m_videoMemory->getBlockSize()) {
-        MemMap* replacement = new MemMap(nfs::u32(bytes));
+        // The old one first: together they are the most the game ever asks for at once.
         delete m_videoMemory;
-        m_videoMemory = replacement;
+        m_videoMemory = nullptr;
+        m_videoMemory = new MemMap(nfs::u32(bytes));
     }
     m_currentBuffer = 0;
     m_lastWindowW = m_lastWindowH = -1;
@@ -483,6 +547,9 @@ void Renderer::setVideoMode(nfs::u32 w, nfs::u32 h, nfs::u32 bpp)
                      GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        // Or the filter mixes the opposite edge into an enlarged picture's outermost pixels.
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
         /* Scratch for the pixel conversion, sized once per mode change.
          * Needed for both arena depths now: the target is RGBA8, and neither
@@ -526,17 +593,29 @@ nfs::u32 Renderer::getBackBuffer() const
 /* The pads are read on the game's thread, the frame goes to the GL thread, and
  * the game waits only if that is still a frame behind -- that wait now stands
  * for the time present() used to spend in the swap (paceFrame). */
-void Renderer::present()
+void Renderer::present(bool movie)
 {
     tick("present");
     Gamepad::update();
     const nfs::u32 width = m_width, height = m_height;
     glthread::post(this, [this, width, height]() { presentFrame(width, height); });
-    m_presentNs += glthread::presentPosted(1);
+    m_presentNs += glthread::presentPosted(1, movie);
 }
 
 void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
 {
+    /* No window to show the frame on.  The swap that would have waited for the GPU and for the display is
+     * not there either, so the wait is made here: the GPU's work done, then a few frames a second while the
+     * game's time stands still, or about the display's rate in a network race, which goes on. */
+    if (glthread::offWindow())
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glFinish();
+        SDL_Delay(timeSuspended() ? 50 : 15);
+        glthread::retakeWindow();
+        glthread::presentDone();
+        return;
+    }
     const Uint64 presentStart = rendertrace::on() ? SDL_GetTicksNS() : 0;
     rendertrace::begin(rendertrace::Span::Present);
     /* The window's: the THRASH renderer leaves its own target bound from the frame's clear to its swap,
@@ -568,6 +647,15 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
             m_vpW = w;
             m_vpH = int(w / gameAspect + 0.5f);
             m_vpX = 0;
+            m_vpY = (h - m_vpH) / 2;
+        }
+        /* A picture made for this rectangle, its width rounded to a multiple of 8 (shapeSize): shown pixel for
+         * pixel, two columns at most cut or left black at each side, rather than all of it resampled. */
+        if (std::abs(m_vpW - int(width)) < 8 && std::abs(m_vpH - int(height)) < 8)
+        {
+            m_vpW = int(width);
+            m_vpH = int(height);
+            m_vpX = (w - m_vpW) / 2;
             m_vpY = (h - m_vpH) / 2;
         }
         m_lastWindowW = w;
@@ -651,7 +739,18 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
         static unsigned s_failures = 0;
         if (++s_failures <= 8u || (s_failures % 600u) == 0u)
             SDL_Log("[GFX] swap failed (%u): %s", s_failures, SDL_GetError());
+        // The surface is gone: the window's present one is asked for, and not flat out.
+        SDL_Delay(16);
+        glthread::retakeWindow();
     }
+#ifdef __ANDROID__
+    /* Android can give the window another surface with SDL's pause and return cancelling out, the app told of
+     * neither: the swap may then go on saying yes to the old one, with nothing on the screen. */
+    else if (eglGetCurrentSurface(EGL_DRAW)
+             != SDL_GetPointerProperty(SDL_GetWindowProperties(m_window->m_window),
+                                       SDL_PROP_WINDOW_ANDROID_SURFACE_POINTER, nullptr))
+        glthread::retakeWindow();
+#endif
     const Uint64 swapEnd = SDL_GetTicksNS();
     if (presentStart)
         rendertrace::addCpu(rendertrace::Cpu::SwapWait, swapEnd - swapStart);
@@ -687,10 +786,15 @@ void Renderer::followSwapWait(Uint64 now, Uint64 waited)
     const Uint64 span = now - m_swapWindowStart;
     if (span < 2 * SDL_NS_PER_SECOND)
         return;
-    float hz = 60.f;
-    if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(m_window->m_window)))
-        if (mode->refresh_rate > 1.f)
-            hz = mode->refresh_rate;
+    // SDL's own number is the rate as the surface was made, before the display took up the one asked for.
+    float hz = s_displayHz.load(std::memory_order_relaxed);
+    if (!(hz > 1.f))
+    {
+        hz = 60.f;
+        if (const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(m_window->m_window)))
+            if (mode->refresh_rate > 1.f)
+                hz = mode->refresh_rate;
+    }
     const double refresh = 1e9 / double(hz);
     const double period = double(span) / double(m_swapWindowFrames);
     const double wait = double(m_swapWindowWait) / double(m_swapWindowFrames);
@@ -773,7 +877,7 @@ void Renderer::presentMovieFrame(std::vector<nfs::u8> rgba, nfs::u32 w, nfs::u32
         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     });
-    present();
+    present(true);
 }
 
 void Renderer::update()
@@ -895,8 +999,8 @@ void Renderer::unlock(nfs::u32 index)
  * display for 64 or for its fastest refresh (NFS3Activity).
  *
  * vsync stays at one refresh: Android's Surface allows no swap interval above
- * one.  Only once: the interval belongs to the surface, and a new surface after
- * the app returns starts at one, which is what is wanted anyway. */
+ * one.  Only once: from then on the interval is followSwapWait's, and every new
+ * surface is given it (setCurrent). */
 void Renderer::ensureFramePacing()
 {
     if (m_swapInterval != 0)
@@ -911,10 +1015,13 @@ void Renderer::ensureFramePacing()
     const int cap = capEnv ? SDL_atoi(capEnv) : 64;
     /* 0: no cap, the display's own refresh the only pace. */
     m_frameNs = cap > 0 ? SDL_NS_PER_SECOND / Uint64(cap) : 0;
+    // With the display's rate: setDisplayRate's first line can come before the log's file is open.
+    const double hz = double(s_displayHz.load(std::memory_order_relaxed));
     if (cap > 0)
-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "frame pacing: vsync, %d frames a second by the clock", cap);
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "frame pacing: vsync, %d frames a second by the clock, display %.1f Hz", cap, hz);
     else
-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "frame pacing: vsync, no cap");
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "frame pacing: vsync, no cap, display %.1f Hz", hz);
 }
 
 #ifdef __ANDROID__
@@ -989,15 +1096,23 @@ PerformanceHint s_performanceHint;
 void Renderer::paceFrame()
 {
     const Uint64 now = SDL_GetTicksNS();
-#ifdef __ANDROID__
+    // The [FRAMES] line's sums: the frames' work, and how long they waited for their time.
+    static Uint64 s_workNs = 0;
+    static Uint64 s_waitedNs = 0;
     /* The work since the last frame went out, less the waiting in present(). */
     if (m_frameStartNs && now > m_frameStartNs)
     {
         const Uint64 spent = now - m_frameStartNs;
-        s_performanceHint.report(m_frameNs ? m_frameNs : SDL_NS_PER_SECOND / 60,
-                                 spent > m_presentNs ? spent - m_presentNs : 0);
-    }
+        const Uint64 work = spent > m_presentNs ? spent - m_presentNs : 0;
+        s_workNs += work;
+#ifdef __ANDROID__
+        // How long a frame may take: the mode's own period, or with no cap the display's.
+        const float hz = s_displayHz.load(std::memory_order_relaxed);
+        s_performanceHint.report(m_frameNs ? m_frameNs
+                                           : Uint64(double(SDL_NS_PER_SECOND) / double(hz > 1.f ? hz : 60.f)),
+                                 work);
 #endif
+    }
     m_presentNs = 0;
     if (m_frameNs)
     {
@@ -1006,23 +1121,44 @@ void Renderer::paceFrame()
         if (!m_nextFrameNs || now >= m_nextFrameNs + m_frameNs)
             m_nextFrameNs = now;
         else if (now < m_nextFrameNs)
+        {
+            s_waitedNs += m_nextFrameNs - now;
             SDL_DelayNS(m_nextFrameNs - now);
+        }
         m_nextFrameNs += m_frameNs;
     }
     m_frameStartNs = SDL_GetTicksNS();
 
-    // Now and then, for the logcat: the frames a second (every frame, the menus' and the THRASH driver's).
+    // Now and then, for the logcat: the frames a second (every frame, the menus' and the THRASH driver's) and how
+    // long each stood ready before its time came, 0 without the cap; with trace_render also a frame's work on this
+    // thread, waits for the race's next tick and all, and its CPU time.
     static Uint64 s_countedFrom = 0;
+    static Uint64 s_cpuFrom = 0;
     static unsigned s_frames = 0;
     const Uint64 ticks = SDL_GetTicks();
     ++s_frames;
     if (s_countedFrom == 0)
+    {
         s_countedFrom = ticks;
+        s_cpuFrom = rendertrace::threadCpuNs();
+    }
     else if (ticks - s_countedFrom >= 3000)
     {
-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[FRAMES] %.1f a second",
-                    double(s_frames) * 1000.0 / double(ticks - s_countedFrom));
+        char own[80] = "";
+        if (rendertrace::on())
+        {
+            const Uint64 cpu = rendertrace::threadCpuNs();
+            SDL_snprintf(own, sizeof own, "; a frame: game thread %.2f ms (CPU %.2f)",
+                         double(s_workNs) / 1e6 / double(s_frames),
+                         double(cpu - s_cpuFrom) / 1e6 / double(s_frames));
+            s_cpuFrom = cpu;
+        }
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[FRAMES] %.1f a second, %.1f ms of each waited for the clock%s",
+                    double(s_frames) * 1000.0 / double(ticks - s_countedFrom),
+                    double(s_waitedNs) / 1e6 / double(s_frames), own);
         s_countedFrom = ticks;
+        s_workNs = 0;
+        s_waitedNs = 0;
         s_frames = 0;
     }
 }

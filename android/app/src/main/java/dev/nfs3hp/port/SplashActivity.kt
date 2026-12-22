@@ -3,6 +3,7 @@ package dev.nfs3hp.port
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
@@ -27,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -45,6 +47,7 @@ class SplashActivity : ComponentActivity() {
     private var canPick by mutableStateOf(false)
     private var importing by mutableStateOf(false)
     private var importPercent by mutableIntStateOf(-1)
+    private var dialog by mutableStateOf<LauncherActivity.Dialog?>(null)
     private var pickerOpen = false
     private var worker: Thread? = null
 
@@ -63,10 +66,23 @@ class SplashActivity : ComponentActivity() {
         requestedOrientation = LauncherActivity.orientationFor(this)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        /* Opened from Android's installer, the app is brought back by its icon as
+         * a new first screen over the one it has, or over a race: that one is
+         * what the player wants. */
+        if (!isTaskRoot && intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            finish()
+            return
+        }
         LauncherActivity.hideStatusBar(this)
         status = getString(R.string.checking_game_data)
         setContent { GameTheme { SplashScreen() } }
         checkDataAndProceed()
+    }
+
+    /* Moved to a desktop or back from it: no new activity is made for that. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        requestedOrientation = LauncherActivity.orientationFor(this)
     }
 
     @androidx.compose.runtime.Composable
@@ -74,6 +90,7 @@ class SplashActivity : ComponentActivity() {
         Column(
             Modifier
                 .fillMaxSize()
+                .then(if (importing) Modifier.keepScreenOn() else Modifier)
                 .windowInsetsPadding(LauncherInsets)
                 .padding(32.dp)
                 .verticalScroll(rememberScrollState()),
@@ -105,6 +122,7 @@ class SplashActivity : ComponentActivity() {
                 }
             }
         }
+        dialog?.let { DialogFor(it) { dialog = null } }
     }
 
     private fun dataRoot(): File =
@@ -114,6 +132,8 @@ class SplashActivity : ComponentActivity() {
     private fun checkDataAndProceed() {
         try {
             val root = dataRoot()
+            // Puts back a set that a switch cut short left in pieces, before asking for an import.
+            DataSetManager(this, root)
             DataImporter.removeLeftovers(root)
             if (DataImporter.isUserDataPresent(root)) {
                 DataImporter.copyMissingRender(this, root)
@@ -129,31 +149,35 @@ class SplashActivity : ComponentActivity() {
         canPick = true
     }
 
+    private fun pick(intent: Intent, request: Int) {
+        pickerOpen = LauncherActivity.startPicker(this, intent, request)
+        if (!pickerOpen)
+            dialog = LauncherActivity.Dialog(getString(R.string.app_name), getString(R.string.error_no_file_picker),
+                getString(android.R.string.ok), null)
+    }
+
     private fun launchFolderPicker() {
         if (pickerOpen || importing) return
-        pickerOpen = true
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_PICK_FOLDER)
+        pick(intent, REQUEST_PICK_FOLDER)
     }
 
     private fun launchZipPicker() {
         if (pickerOpen || importing) return
-        pickerOpen = true
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("application/zip").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_PICK_ZIP)
+        pick(intent, REQUEST_PICK_ZIP)
     }
 
     /** A CD image: an .iso, or the .bin of a BIN/CUE pair (DataImporter.importFromDiscImage). */
     private fun launchImagePicker() {
         if (pickerOpen || importing) return
-        pickerOpen = true
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             // Any file: providers give .bin and .iso no one type; the importer
             // reads what it is from the file itself.
             .setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        startActivityForResult(intent, REQUEST_PICK_IMAGE)
+        pick(intent, REQUEST_PICK_IMAGE)
     }
 
     @Deprecated("Deprecated in Java")
@@ -194,7 +218,7 @@ class SplashActivity : ComponentActivity() {
                     runOnUiThread {
                         if (worker !== running || isDestroyed) return@runOnUiThread
                         importPercent = DataImporter.ProgressListener.percent(done, total)
-                        status = LauncherActivity.importStatus(this, importPercent, currentPath)
+                        status = LauncherActivity.importStatus(this, importPercent, done, currentPath)
                     }
                 }
                 /* The set this makes is named after what it came from, as the
@@ -206,10 +230,12 @@ class SplashActivity : ComponentActivity() {
                 }
                 GamePreferences.get(this).edit().putString(GamePreferences.FIRST_DATA_SET_NAME,
                     LauncherActivity.sourceName(this, uri, launcherKind)).commit()
-                when (kind) {
-                    REQUEST_PICK_ZIP -> DataImporter.importFromZip(applicationContext, uri, root, progress)
-                    REQUEST_PICK_IMAGE -> DataImporter.importFromDiscImage(applicationContext, uri, root, progress)
-                    else -> DataImporter.importFromTree(applicationContext, uri, root, progress)
+                DataSetManager.importIntoRoot(root) {
+                    when (kind) {
+                        REQUEST_PICK_ZIP -> DataImporter.importFromZip(applicationContext, uri, root, progress)
+                        REQUEST_PICK_IMAGE -> DataImporter.importFromDiscImage(applicationContext, uri, root, progress)
+                        else -> DataImporter.importFromTree(applicationContext, uri, root, progress)
+                    }
                 }
                 runOnUiThread {
                     if (worker !== running || isDestroyed) return@runOnUiThread
@@ -224,7 +250,7 @@ class SplashActivity : ComponentActivity() {
                         status = getString(R.string.import_failed, getString(R.string.error_import_incomplete))
                     }
                 }
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 if (running.isInterrupted) return@Thread
                 AppLog.e(TAG, "Import failed", e)
                 runOnUiThread {
@@ -241,8 +267,16 @@ class SplashActivity : ComponentActivity() {
 
     private fun showImportFailure(e: Exception) {
         canPick = true
-        status = getString(R.string.import_failed, e.message)
+        status = getString(R.string.import_failed, LauncherActivity.reason(e))
         Toast.makeText(this, status, Toast.LENGTH_LONG).show()
+    }
+
+    // As the launcher does: Back would end the activity, and the import with it.
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (importing) return
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
     }
 
     override fun onDestroy() {

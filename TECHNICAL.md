@@ -1,23 +1,19 @@
 # NFS III: Hot Pursuit — Android: technical details
 
 An Android port of **Need for Speed III: Hot Pursuit**. The original 1998 Win32
-x86 game is C++ that runs on the phone's own processor, with no x86 emulated:
-it began as a static recompilation and was rewritten from there until every
-function is the port's own (see How the port is made). What it asked of Windows
+x86 game is C++ that runs on the phone's own processor, with no x86 emulated,
+and every function is the port's own (see How the port is made). What it asked of Windows
 -- files, threads, a window, DirectDraw, DirectSound, DirectInput, the network
 -- the port answers itself on top of SDL3 and OpenGL ES; the game's Voodoo2
 driver is the port's own C++ and draws with OpenGL ES.
 
-Based on [motor-dev/nfs-recompiled](https://github.com/motor-dev/nfs-recompiled),
-the recompilation this port started from, which targets desktop. This project adds the
-Android target: a launcher, touch controls, gamepad handling, widescreen races,
-and a number of fixes in the graphics layer that only showed up once the game
-ran on a phone.
+Around the game the port has a launcher, touch controls, gamepad handling and
+widescreen races.
 
 ## Game data you supply
 
-The executables are in the repository, as upstream, so a clone builds and runs
-as-is. The game content is not: bring `FEDATA` and `GAMEDATA` from a retail disc
+The port needs neither nfs3.exe nor its DLLs. The game content is not in this
+repository: bring `FEDATA` and `GAMEDATA` from a retail disc
 of the 1998 release — the Europe "Sold Out Software" disc is known to match, and
 a CD image works. Copy both folders somewhere writable and clear the read-only
 attribute, or the game cannot write its settings and saves. That folder is what
@@ -39,7 +35,7 @@ needed).
 
 Android 8.0 or newer on an ARM device with OpenGL ES 3.0: one APK holds
 arm64-v8a and armeabi-v7a, and the installer takes the device's first, so 64-bit
-Android always runs arm64-v8a. Testing happens on Android 13, and
+Android always runs arm64-v8a. Testing happens on Android 13 and 17, and
 Android 10 was confirmed by a tester; 8 and 9 install but have not been played
 on yet.
 
@@ -61,8 +57,30 @@ one (`SaveGameManager.java`): `fedata/save` (tournaments, knockouts, ghosts and
 replays), the last ghost and replay in the data's root (`ghost.gst`,
 `replay.rp3`), the records (`fedata/stats/records.dat`) and both players' car
 tuning (`fedata/stats/carspecs/player1.spc`, `player2.spc`), with `config.dat` on
-request. An import backs up what it replaces in `.save-backups/<time>` and waits
-for the game to be closed, since the game writes those files back from memory.
+request. An import backs up what it replaces in `.save-backups/<time>`, with the
+data set's id and the time in `data-set.txt`, and waits for the game to be closed,
+since the game writes those files back from memory. *Restore previous saves* puts
+the active set's newest backup back and backs up what it replaces, so a second
+restore undoes the first; files the import added stay. The last ten backups of
+each set are kept; those of versions before 0.90 have no id and are neither
+offered nor deleted.
+
+The active data set lies in the data's root, the others in `.data-sets/<id>`
+(`DataSetManager.java`). A switch moves the folders one by one, the mark
+`.user-data-complete` last, so one cut short is finished or undone at the next
+start (`finishSwitch`). Beside the sets: `.<id>.import` is an import being copied,
+deleted if it was interrupted; `.<id>.part` the active set during a switch;
+`.<id>.kept` data found in the way of a switch, never deleted. A delete begins by
+renaming -- in the root the mark, to `.user-data-deleted`, of a stored set the
+folder, to `.<id>.import` -- then the set's name and backups are forgotten, then the
+files deleted, so one cut short is finished at the next start.
+
+An import from a folder lists everything first, one query a folder, and stops if a
+file has no usable name. A folder or a disc image is refused before anything is
+copied if there is no room for it and 32 MB more; a ZIP does not say its size, so it
+stops when the storage is full, with the same message. A first import that fails
+deletes what it copied, unless there was data before it. In debug mode the log gets
+the import's time and the retail disc's files it did not bring (`DataImporter.java`).
 
 A race also starts sooner than the original's: the game used to copy the whole
 of the track it was about to play, 7 to 14 MB, into a file of its own and play
@@ -76,16 +94,28 @@ the key each button sends), **Controls → Force Feedback** (where the game's
 effects are felt: off, the phone or the gamepad), **Display** (orientation, frame
 rate) and **Advanced** (below).
 
-The game's two Controllers screens have a **Touchscreen** button above Dead
-Zone that opens the launcher's Touch screen over the game; Back returns to it
-with the new layout in place. Turning the touch controls off is refused there
-while the game runs. The front end's Controllers screen has no Function Keys
+The game's two Controllers screens have a **Touchscreen** and a **Gamepads**
+button before Dead Zone (above it, or in the pause menu on its line) that open the
+launcher's Touch and Gamepads screens over the game; Back returns to it with the new settings in place
+(`NFS3Activity.openSettings`, read back in `onResume`). Turning the touch
+controls off is refused there while the game runs. Which pad is which player and
+what its buttons do, Analog or Digital, and the keys that drive all change in the
+running game (`nativeSetGamepadSlots`, `nativeSetGamepadButtons`,
+`nativeControlsChanged`). The front end's Controllers screen has no Function Keys
 button any more: the function keys open from a button under Keypad Minus on
 Predefined Keys, where the game's Alt+P (a screen capture) is gone, along with
 the capture itself. The key names on both key screens slide in and out with the
 screen as Controllers' buttons do, still see-through and never selected (buttons
 with the codelink `label`, `menu_data.cpp`). Long lists in the launcher show a scroll bar for a few
-seconds when they open and while they move.
+seconds when they open and while they move. A gamepad or a keyboard works the whole
+launcher: what it has chosen wears a bright rim (`focusRim`, `LauncherTheme.kt`), and
+left and right move a slider by one. With touch none of this shows.
+
+The launcher is in English and 18 translations (`res/values-xx/translations.xml`). A
+new language needs its folder, a line in both lists of `values/language.xml` and its
+code in `localeFilters` of `android/app/build.gradle`: a folder not named there is
+left out of the APK. A language chosen in the launcher overrides the language only
+(`LocaleHelper`); display size, font size and DeX follow the phone.
 
 The orientation is the launcher's as well as the game's: **Auto-rotate** is
 `USER_LANDSCAPE`, both landscape directions as long as the system's rotation
@@ -105,33 +135,69 @@ every refresh of the display: the race's ticks stay exactly as they are, and a
 frame drawn between two of them shows the cars and the cameras between the last
 two ticks' places, put into the game's records for the drawing only and taken
 out again at once, so physics, replays and network races are the same in both
-modes. The picture runs a tick (1/64 s) behind the race for it. On Android 11 and
-later the game asks the display for 64 Hz in Normal and for its fastest refresh
-in Unlimited. A frame rate saved by an older version (30, 60) reads as Normal.
+modes. The picture runs a tick (1/64 s) behind the race for it. How far a frame
+stands between the two is counted from when the last tick was due, 1/64 s after
+the one before, to the start of the loop's pass, not from when the tick ran: a
+tick is found up to a refresh late and takes its own time (`Between`,
+`port_frames.cpp`). The ghost car and the particles are drawn as far behind the
+newest tick as the cars, and the streaks of sparks and rain are as long at any
+refresh rate as at 64 frames. On Android 11 and later the game asks the display
+for 64 Hz in Normal and for its fastest refresh in Unlimited. The rate the
+display then really runs at comes from Android (a display listener in
+`NFS3Activity`, `nfs::setDisplayRate`): the swap interval's rule goes by it, and
+in Unlimited the performance hint's time for a frame. A frame rate saved by an
+older version (30, 60) reads as Normal.
 
 While the game runs, a foreground service in its process (`GameKeepAlive`,
 notification "Game running") tells Android the process is in use, so a race
 left in the background is not ended to free memory: the game cannot save a race
 and pick it up again.
 
+In the background the game's time stands still (`nfs::suspendTime`), and a race
+the player was driving comes back paused. It is paused too when the window has had
+no focus for a quarter of a second: the notification shade, a system window, another
+app beside the game. The game's view tells of the focus (`GameSurface` in
+`NFS3Activity`), not the activity: Samsung's Android keeps the shade from an activity
+in front. `pauseTick` (`src/nfs3hp/nfs3hp_main.cpp`) presses the game's own
+Escape for both, only while the pause menu is not up and only where the game opens it
+with that key. With a network game under way, in its
+lobby as in its race, the time goes on instead, so that the other machines do
+not wait for this one, and the absent player's car rolls with nothing held
+(`controls::playerAway`). Only a change of picture -- the lobby to the race, the
+race to the menus -- cannot be made without a window: this machine's game stands
+there until the app is back, while its clock and its network threads go on, and
+the others wait for it as long as their barriers do (up to two minutes), then go
+on without it. The GL thread (`src/lib/glthread.cpp`) lets go of the
+window and keeps its context on a surface of one pixel until the app is back:
+uploads and drawing into textures go on, no frame is shown, and the loops that
+wait for the game's clock sleep longer between two looks at it. The pads' motors
+stop. Nothing in an SDL event watch waits without a limit: SDL holds a lock
+around it that Android's UI thread wants, and the game used to hang for good on
+its way to the background.
+
 The launcher updates itself from this repository's releases (`AppUpdater.java`).
 Once a day at its start -- **Advanced → Updates** turns that off and has a
-check now -- it asks GitHub's API for the latest release, with the last answer's
-ETag. A release is newer when its tag, `vX.YY`, is a larger number than the
-installed version; then a line under **Play** offers it: its notes, Download,
+check now -- it reads the latest release's tag from the address GitHub's
+`releases/latest` page redirects to. A release is newer when its tag, `vX.YY`, is a
+larger number than the installed version. Only then, or when that page does not answer, GitHub's API is asked
+for its notes and its file, for it answers 60 questions an hour from one address, which a
+mobile network shares among many phones; if it refuses, the file's address is made
+from the tag. A line under **Play** then offers the release: its notes, Download,
 Skip. The APK is downloaded into the app's cache and checked before Android's
 installer gets it: this package, signed by the same key, a larger version code,
-the size GitHub gave. Android asks the player once to allow the launcher to install
+the size GitHub gave, if it gave one. Android asks the player once to allow the launcher to install
 apps, and the player confirms the install; the data and the saves stay where they
-are. The download is deleted at the launcher's next start. So a release is a tag
-`vX.YY`, not a pre-release, with one `.apk` among its files and a version code
-larger than the last.
+are. If Android ends the launcher as that leave is given (Android 11 does), it goes on
+with the install once it is back; otherwise the download is deleted at the launcher's
+next start. So a release is a tag `vX.YY`, not a pre-release, with one `.apk` among its
+files, called `nfs3hp-release-X.YY.apk`, and a version code larger than the last.
 
 There is one build, the release. **Advanced** on the main menu says whether it
 behaves as a debug build: with debug mode off nothing is written to the log -- the Java
 side through `AppLog`/`SDLLog`, the native side through `NFS_LOG=0` (log
 priority critical, and SDL's direct Android logging held back by
-`android/app/jni/sdl_quiet.h`) -- and the game starts as a player has it. With it
+`android/app/jni/sdl_quiet.h`) -- and the game starts as a player has it. Only a
+death is recorded either way, in `logs/crash.txt`. With it
 on, the log is open and the screen's switches (`DebugOptions`) set the
 diagnostic variables below when the game next starts. Each switch keeps its
 launch-extra name, and a launch extra wins over the screen for that start:
@@ -183,7 +249,9 @@ traces match, or the first step, car and field that differ:
 python tools/replay_run.py new.bin --replay diagnostics/replay-golden/test2.rp3 --compare diagnostics/replay-golden/traces/test2-a.bin
 ```
 
-It stops at the first step that differs, and `--seconds n` after that many seconds
+Git leaves `diagnostics/` out: in a clone take a replay of your own, and its trace
+from the older build. The phone needs the car files the replay was recorded with. The
+comparison stops at the first step that differs, and `--seconds n` after that many seconds
 of the race alike, for a quick look. The unlocked screen has to stay on. Two runs of
 one build match to the bit. The physics
 is chaotic, so a tolerance means little over a whole race: at 53 bits instead of 24
@@ -223,7 +291,10 @@ came from: `constexpr double kChaseReach = 300.0;  // [0x5361c4]`.
 the diagnostics have written (`LogBundle.java`): the files in the game's `logs`
 folder -- `functions.bin` and what other traces put there -- plus `cars.bin` and
 `ai.bin` beside it, the app's own lines of the system log (`logcat -d`, which
-Android lets an app read for itself; there are lines only in debug mode), and
+Android lets an app read for itself; there are lines only in debug mode),
+`exits.txt` (from Android 11 on: how the app's last ten processes ended, by
+Android's own record, with `exit-N-anr.txt` for a freeze and, from Android 12,
+`exit-N-tombstone.pb` for a native crash), and
 `device.txt` (the build, the phone, the debug switches). *Export to a file* asks for a
 place with the system's file picker; *Share* opens the share menu with the zip
 attached; *Send to the developer* opens a letter to the address in
@@ -238,11 +309,18 @@ HyperOS among them) keep an app's own lines out of the system log: a report
 from one came back with no line of the game in it, nor of its death.
 - `game.log`: every line the game and SDL write, with the time and the thread,
   each written out at once (`src/nfs3hp/port_log_file.cpp`). It is begun anew
-  at every start; the last run's stays as `game-previous.log`.
+  at every start; the last run's stays as `game-previous.log`. The `[API]` and
+  `[NET]` lines go to the system log only when this file does not take them (it
+  is not open, or past its 32 MB). A `[WATCH]` line says that no frame has come:
+  for three seconds with the GL thread stuck in its work, or for five with the
+  game giving it none; the second is not said while the game loads, plays a
+  movie, has another window in front or, outside a race, holds a network socket
+  (`src/nfs3hp/port_log_watch.h`).
 - `game-java.log` and `launcher.log`: the Java side's lines (`AppLog.java`),
   the game's process and the launcher's. The game's file is begun anew the
   same way; the launcher's is begun anew past 4 MB.
-- `crash.txt`: a record for each death, added and never begun anew.
+- `crash.txt`: a record for each death, in debug mode or not. One grown past
+  256 KB is kept as `crash-previous.txt` at the next start and begun anew.
   - A signal (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGTRAP, SIGSYS): the
     version, libmain.so's build id, the thread, the fault address, pc and lr,
     and two backtraces, by the frame pointers (each word read through
@@ -250,13 +328,17 @@ from one came back with no line of the game in it, nor of its death.
     unwinder. Every address is given as library + offset; the offsets in
     libmain.so are turned into functions and lines with the unstripped library
     of the same build, the one whose build id matches
-    (`android/app/build/intermediates/merged_native_libs/release/`, which the
-    next build replaces). The handler puts the previous one back first, then
+    (`tools/keep_symbols.py` keeps it in `APK/symbols/<version>-<build id>/`;
+    the build folder's own,
+    `android/app/build/intermediates/merged_native_libs/release/`, is replaced
+    by the next build). The handler puts the previous one back first, then
     lets the signal through to it, so the system's tombstone is written as
     before.
   - A C++ exception nothing caught (`std::terminate`): its type and text.
   - A Java exception nothing caught: in the Java log of that process, with its
-    stack.
+    stack. `retrace` (of the SDK's command-line tools) with the build's map from
+    `APK/symbols/` turns that into the source's classes and lines: the file name
+    in each line is `r8-map-id-` and the map's `pg_map_id`.
 
 The menus carry one button of the port's, the keyboard in the top-right corner:
 a finger works them as a pointer, and the system's own back is the game's
@@ -265,7 +347,9 @@ screen -- the main menu's cheat codes and a network game's chat from the menu
 over a race -- and it follows the touch size and opacity settings. When the game asks for
 a name, a tap on the line being typed in brings up the phone's keyboard and a
 tap beside it puts it away; a box opened from a pad brings the keyboard up at
-once, and with a real keyboard connected it never comes up. An address gets the
+once, and with a real keyboard connected it never comes up. What is typed on a real
+one reaches the game as characters all the same (`NFS3Activity.typeCharacter`): SDL
+drops them while its own text input is off. An address gets the
 keyboard's digits with a dot. A tap on the
 player's name beside its tab opens the same box. A pad's buttons follow the same
 two worlds — the racing set while a race is driven, confirm and back everywhere
@@ -284,39 +368,78 @@ site again. The imported data is left as it is.
 The game always sees two joysticks, `NFS Gamepad 1` and
 `NFS Gamepad 2`, each with two axes: X steers, Y carries both pedals — the right
 trigger pulls it up to accelerate, the left one down to brake. Gamepad 1 is
-where the touch controls steer and accelerate too. Every other button arrives as
-a keyboard key, chosen per button under Controls → Gamepads → Buttons: player
-1's from the first pad, player 2's from the second.
+where the touch controls steer and accelerate too while player one is on its axes.
+Each button does what is chosen for it under Controls → Gamepads → Buttons: player
+1's from the first pad, player 2's from the second. A pad's button and an
+on-screen control say what they do (`race:handbrake`), and the native side looks
+up what the game has bound to that as they are pressed (`Gamepad::setControls`,
+from `controlsTick`): a key goes out as that key, an axis is pushed full. So a
+control bound to another key in the game's Controllers screen goes on working from
+the pad and the screen. The first pad's stick and triggers, which are the axes,
+press the keys instead, past a third of their travel, where the game has keys
+there. A control given a key of its own under Controls → Touch → Keys sends that
+key, but for the steering and the pedals.
 
-*Gamepad ON* writes a matching control set into the game's
-`fedata/config/config.dat`, backing the file up first, and the description of
-both devices with it — the game regenerates every binding whenever the saved
-device list differs from what it finds. *Default in game* writes the game's own
-keyboard defaults instead. Those put split screen's second player on keys the
-first pad's buttons send, so while a split-screen race runs on them the pads
-send nothing but Escape.
+The game steers a key and an axis differently -- a key eases to full lock and back
+-- so which of the two the steering and the pedals are on has to go with how the
+players drive: on the first pad's axes with an Analog pad in slot one, else on keys
+(`ControlProfile.wanted`). The port sees to that by itself, in the game's
+`fedata/config/config.dat` as the game starts (`ControlProfile.driveWith`, backing
+the file up first) and in the settings the running game keeps when a pad comes or
+goes or the launcher's settings change (`controlsTick`,
+`NFS3Activity.onControlsChanged`), a race's pause included. Only the steering and
+the pedals are changed, in each player's set apart, and only where they are as the
+port laid them last: it notes those in a place of the settings the game uses for
+nothing (`GameSettings::portDriving`), and any others were bound by the player in
+the game's Controllers screen and stay. Nor are they changed onto a key another
+control has. With a Controllers screen open, what its Cancel puts back changes
+alike. It waits for the end of a race against another machine, which knows this
+one's kind of steering from the start, and of a replay. In a race the steering
+follows at once (`steeringTick`; a race's record has it for every tick); how the
+brake is eased stays as the race began, since the record has that once.
+
+A file that describes other devices than the port's two pads, a PC's, gets the
+port's set whole, with the description of both: the game regenerates every binding
+whenever the saved device list differs from what it finds. *Reset to Defaults* on
+the Controllers screen brings the port's set back at once, for one player or for
+split screen, whichever the screen shows (`NFS3Activity.onControlsReset`); Cancel
+after it puts back what was there. The game's own keyboard defaults, which the
+launcher's *Default in game* wrote up to 0.89, give way to the port's set.
 
 Each pad is set to *Analog* or *Digital* under Controls → Gamepads. Analog is the
 above: the stick steers, the triggers work the pedals' axis. Digital drives a
 race as a keyboard does, and only a race — the menus are the same either way:
 the D-pad steers left and right, D-pad up and the right trigger accelerate,
 D-pad down and the left trigger brake (a trigger counts as held from a third of
-its travel), and the stick does not steer. Each of those sends the player's own
-key, and the control set binds it: player one's are the keys the touch
-controls send, so a digital first pad is written as the set the on-screen
-controls drive with when there is no pad; player two's are End, Page Down, Home
+its travel), and the stick does not steer. The keys behind them are, for player
+one, the touch controls' own (Controls → Touch → Keys; the arrows where the game
+has one of those for something else), so a digital first pad drives as the
+on-screen controls do when there is no pad; for player two End, Page Down, Home
 and Page Up — the keypad's 1, 3, 7 and 9 to the game, which hands those out in
 its own split-screen defaults — bound for split screen's second player while
 Gamepad 2 is digital. The game sees keys steering and steers them its own way,
 easing to full lock and back, in a single race, split screen, a network race
-and a replay alike. The launcher rewrites the set as the game starts whenever a
-pad's setting changed, and also when the game has remade the sets itself (a
-changed device list, Reset To Defaults): over two pads its own remake puts the
+and a replay alike. Split screen's set goes in whole when the game has remade the
+sets itself (a changed device list; up to 0.89 its Reset to Defaults too): over two pads its own remake puts the
 second pad's axes under player one's keys, the ones the touch controls send, so
 the touch buttons would work player two's camera
-(`ControlProfile.remadeByGame`). The two players never share a key: the second pad never
-sends one of the first player's, so its D-pad's arrows, which steer player one
-whenever player one drives on keys, stay quiet in a race.
+(`ControlProfile.remadeByGame`). The two players never share a key: in a race a pad
+never sends a key the other player drives with (`keyOf`, `gamepad.cpp`), so the
+second one's D-pad's arrows, which steer player one whenever player one drives on
+keys, stay quiet.
+
+In a race of two players on one screen each pad keeps its player
+(`GamepadSlots.InGame`): the slot of a pad that left waits for it, and only a pad
+attached after that takes its place. At any other time the pads fill the slots from
+the first one up. A device named `uinput-...` is a fingerprint sensor and no pad, as
+for SDL.
+
+SDL makes a pad's mapping from what Android says of it. Where L2 and R2 are plain
+buttons the port adds them to the mapping as the triggers (`mapTriggerButtons`,
+`gamepad.cpp`). A pad whose buttons Android only numbers, such as a PS2 pad on a USB
+adapter, is read by a table of which number is which button, by vendor and product
+(`s_rawPads`); the log names each such button the first time it is pressed, so a
+wrong row can be put right from a log.
 
 On screen, the game decides which controls are up. In a race: two steering
 buttons, the pedals and the rest, and the steering buttons turn the wheel the
@@ -326,16 +449,28 @@ the two in the middle of a race (`steeringTick`, `src/nfs3hp/nfs3hp_main.cpp`),
 which the game kept from the start, so a replay records it beside each tick's
 controls -- bit 0 of the buttons' byte, which no action is bound to -- and plays
 it back tick by tick (`replayCarTask`, `src/nfs3hp/native_frontend_raceloop.cpp`):
-a race steered by touch and then by a pad replays as it was driven. A replay
-recorded before 0.83 has nothing there and plays analog. In the menus a finger is the game's own pointer: a tap
+a race steered by touch and then by a pad replays as it was driven. Bound to a key,
+steering is digital; on the first pad's axis it goes by which of the two steered
+last. A replay that has the
+flags is marked in its head, 2 at +0x19ac, a word that is otherwise 1 and that the
+game reads nowhere; any other, the PC game's or an older build's, plays with the flag
+its race ended on, as the game plays it. In the menus a finger is the game's own pointer: a tap
 clicks where it lands, resting still for a quarter of a second presses and
-drags, and a swipe clicks nothing; no controls stay on screen. The layout
+drags, and a swipe clicks nothing; a slider is taken up at once; no controls stay
+on screen. The menu over a paused race looks at the mouse 32 times a second only,
+and picks its item by where the pointer was the time before; every frame drawn
+tells it where the pointer stands (`port::text::host::pointerFollowed`), so a quick
+tap is for the item it lands on. A tap on a replay's bar, looked at as seldom, holds
+its press for 48 ms, and a tap made before the pause opened is forgotten. The layout
 editor shows the controls exactly where the game puts them. **Notch safe zone**
 (Controls → Touch, on by default) keeps the buttons clear of the camera cutout;
-off, they can go right up to the edge of the screen.
+off, they can go right up to the edge of the screen. A finger can slide from one
+steering button onto the other. A pen works as a finger does.
 
 The phone's back button or gesture is Escape, in the menus and in a race; with
-the on-screen keyboard open it closes the keyboard. A real mouse moves the
+the on-screen keyboard open it closes the keyboard. In a race the gesture does not
+start on a control at the screen's side, only beside it (Android 10 and later,
+`TouchControlsOverlay.excludeBackGesture`). A real mouse moves the
 game's cursor to its own pointer and clicks with its buttons, races included.
 
 ### Vibration
@@ -351,8 +486,12 @@ and ramp effects and its slow periodic ones on the large motor, the fast ones
 (period under 60 ms) on the small one. The game's engine effect stays off the
 pad: its strength hardly changes all race and only its rate follows the revs,
 which a rumble motor cannot play, so on a pad it was a steady hum from start to
-finish. The phone plays jolts, the engine by its
-revs, and how hard the car corners (`GameHaptics`, Java). How strong a pad
+finish. Below Android 12 a pad has one motor to Android and no strength to set: the
+two are mixed into one level, and a weak one is played as short pulses
+(`SDLHapticHandler_API26`, `SDLControllerManager.java`). The phone plays jolts, the engine by its
+revs, and how hard the car corners (`GameHaptics`, Java); one whose motor is only on or
+off gets a single short pulse for a hit and no cornering. They are sent as a game's
+effects, so they play with Android's touch feedback switched off. How strong a pad
 plays is set in the game's own Force Feedback menu.
 
 The game's two Force Feedback screens, in the front end and in a race's pause
@@ -417,15 +556,23 @@ The HUD keeps the proportions it was drawn with: frames, text and the points on
 the map are sized as on the 4:3 screen that fits, and the gauges drawn as
 pictures keep their shape (on a narrow screen they are made lower instead of
 narrower). The layout saved in `config.dat` is never touched, so
-a 4:3 mode looks exactly as it did. The HUD editor frames each element by what
+a 4:3 mode looks exactly as it did. The pause menu's window covers the whole
+picture, and what stands in it keeps its place there, but its buttons, sliders
+and axis arrows are drawn in the shape they have on a 4:3 screen, as its text is
+(`pauseArtScale`, `port_draw2d.cpp`; the dialogs over it are as wide as they were).
+The HUD editor frames each element by what
 it draws, so a line of text can stand next to a gauge or at the edge of the
-screen. The in-car cabin fills the width at its own proportions, centred, with a
+screen, in a cop's HUD and in each player's of a split screen too; there a drag
+follows the finger or the mouse and stays in that player's half. The in-car cabin fills the width at its own proportions, centred, with a
 little of the roof and the dashboard's lower edge cut off; on a screen narrower
 than 4:3 it fills the height and a little of either side is cut off.
 
-View Distance at Full draws the whole track out to the far distance in every
-mode, split screen and night included, as the Modern Patch does; the other
-settings keep the original distances.
+View Distance at Full draws the whole track out to the far distance in every mode, split screen and night included, as
+the Modern Patch does; the other settings keep the original distances. On a view wider than 4:3 the sky's bands stand on
+a ring round the view and the fog goes by the distance from the eye at every View Distance, as at Full
+(`wideCorrections`, `nfs3hp_main.cpp`); on a 4:3 view below Full both are the game's own. The game sorts see-through
+polygons (trees, fences) into 2000 buckets of a quarter of a unit, which end some 490 away; at Full those from 440 on
+are 2 units deep and reach 840, past the 700 that Full draws (`depthBucketsOf`, `native_vertices.cpp`).
 
 Alpha intensity in Advanced Graphics works here as well. The original applies it
 only on its Direct3D driver, so on this one the slider used to move and change
@@ -447,12 +594,12 @@ English in every language.
 
 The picture is drawn with eight bits a channel, races and menus alike, with no
 dithering. Textures that are 32-bit on the disc stay 32-bit: most of the cars'
-paint, the HUD, smoke, lights and sky, and the menus' track pictures, car
-comparison and logos. The original let only its Direct3D drivers take them and
-shrank them to 16 bits for a Voodoo2; here the Voodoo2 driver takes them too
-(`port_thrash.cpp`), so Screen Size reads "x 32". Art that is 16-bit
-on the disc — the track surfaces and most of the menu backgrounds — stays as it
-is.
+paint, the HUD, the cabin's dashboard, smoke, lights and sky, and the menus'
+track pictures, car comparison and logos. The original let only its Direct3D
+drivers take them and shrank them to 16 bits for a Voodoo2; here the Voodoo2
+driver takes them too (`port_thrash.cpp`), so Screen Size reads "x 32". Art that
+is 16-bit on the disc — the track surfaces and most of the menu backgrounds —
+stays as it is.
 
 ### Projected headlights
 
@@ -491,10 +638,12 @@ the test in turn, which made the overlap and the pools' edges tremble.
 
 In a single race the mirror is drawn as the main view is: the same draw
 distance, the near track model, cars at full size, the sky with its clouds and
-lightning, the cars' lights and the headlights' light. The original cut all of
-that down for the mirror (a reach of 100 against 500, the far track model, cars
-at 0.6 of their size, a flat sky). There is no menu option (`nfs3hp_main.cpp`,
-`mirrorFollowsMain`, `mirrorAsMain`).
+lightning, the cars' lights and their reflection on a wet road, the headlights'
+light on the road, and the cars' shadows moved by the sun. The cars' chrome and
+shine stay off in it: they would draw every car there twice. The original cut
+all of that down for the mirror (a reach of 100 against 500, the far track
+model, cars at 0.6 of their size, a flat sky). There is no menu option
+(`nfs3hp_main.cpp`, `mirrorFollowsMain`, `mirrorAsMain`).
 
 ### Ferrari and Mercedes
 
@@ -520,13 +669,29 @@ are hidden, as nothing carries them any more.
   wrapper.
 - **TCP/IP** connects to an address: phone with phone, or phone with a PC
   running the Modern Patch (tested both ways with 1.6.1). The connection screen
-  shows the phone's address and has the Network Mode: Modern Patch, its port 9803
-  and its races at 64 bits (see below), or Original, port 1030 and 24 bits
-  (`NFS_NET_PORT`).
+  shows the phone's address ("No network" without one, "No Wi-Fi" on mobile data
+  alone, "No Wi-Fi access" while Android 17 keeps the game from it) and has the
+  Network Mode: Modern Patch, its port 9803 and its races at 64 bits (see below),
+  or Original, port 1030 and 24 bits (`NFS_NET_PORT`).
 
 The game's own connection screen calls IPX "Local WiFi", and has the Network
 Mode and the phone's address under its buttons: the port's version of
 `MENUS/CONNECT.MNU` (`src/nfs3hp/menu_data.cpp`) and `src/nfs3hp/port_connect.cpp`.
+
+A TCP/IP join that finds no game says so with the address and this phone's Network
+Mode (`noGameAt`, `src/nfs3hp/native_frontend_connect.cpp`), for a host in the other
+mode is on another port. The original closes the message of a failed join, as that of a
+port it could not open, before it is seen.
+
+Android sends an app's traffic over mobile data when the Wi-Fi has no internet, and a
+machine on that Wi-Fi is not reached from there. The activity watches for such a Wi-Fi
+(`NFS3Activity.watchWifi`), and a TCP connection to an address in its subnet is put on
+it (`putOnWifi`, `src/lib/socket.cpp`). Nothing else is: not the process, not IPX.
+
+Android 17 keeps an app from every address of its Wi-Fi until the player allows it. The
+game asks when Connect Players opens (`NFS3Activity.onConnectPlayers`); in Android's
+settings the permission is Nearby devices. Without it neither IPX nor TCP/IP reaches a
+machine on the Wi-Fi. A race over the internet does not need it.
 
 A race is lockstep: every machine simulates every car from the players'
 inputs, so the port works the x87 as a PC does in a race (every player needs
@@ -538,11 +703,32 @@ Modern Patch keeps in its data. The network the game's code calls is the port's
 (`src/lib/socket.cpp`); `NFS_NET_TRACE=1` writes a
 join into the log in debug mode (switch `net_trace`).
 
+A TCP connection whose other end goes without a word -- a phone out of the
+Wi-Fi's reach or switched off -- fails after about 15 seconds
+(`Socket::setLiveness`), and the race ends as a lost session; by itself the
+system would try on for many minutes. A packet that cannot be used -- a number
+in it past its table, too few bytes, or come when none is awaited -- is dropped,
+and the log says so once for each kind (`[NET] packet kind N refused`).
+
 A car one machine does not have is sent to it before the race: its `carp.txt`
 comes over the network and is put, with a placeholder model
 (`fedata/plac/car.viv`), into the first free folder `P000`, `P001`... of
 `gamedata/carmodel`. The game removes these folders when it starts, when it
-comes back to its menus and when it quits.
+comes back to its menus and when it quits: only `P000` to `P049`, and only one
+with the `carp.txt` the transfer leaves loose in it, or an empty one. A car of the
+player's own in a folder like `P911` stays. A car's text announced as larger than
+1 MB is refused, and a received car that finds no place, or whose files could not
+be written, ends the game with a message.
+
+The car list (`loadCars`, `src/nfs3hp/native_load_cardb.cpp`) reads the folders of
+`gamedata/carmodel` in a fixed order: the game's own cars, then the player's, then
+those that came over the network, each by name. There is room for 48 cars of the
+game and the player besides Knockout, 50 in all with received ones. A car past
+that, or with the number (id) of one already listed, is left out, and a box at the
+start names it. A car of the player's without texts in the game's language shows
+its English ones and is read after the player's others. A car whose `car.viv`
+is damaged, or lacks `car.fce`, `car00.tga` or `carp.txt`, is left out with a
+`[CARS]` or `[VIV]` line in the log.
 
 A player who joined and tapped RACE is ready, and the game then closes every
 button but RACE. The port leaves Back open on the screens entered from the
@@ -558,8 +744,8 @@ every sum, product and quotient of the physics and of the opponents' driving
 keeps a float's significand. The single precision starts as the game leaves its
 menus, so a race's loading and its replay run in it too. The Modern Patch drops
 that fldcw and races at 64 bits. The port's arithmetic is the original race's, all
-the time but in a TCP/IP race of the Modern Patch's Network Mode: 24 bits in the race as on a PC, and in the menus too, where the original
-had 64; a replay comes out the same to the bit whichever the menus and the
+the time but in a TCP/IP race of the Modern Patch's Network Mode and its replay: 24
+bits in the race as on a PC, and in the menus too, where the original had 64; a replay comes out the same to the bit whichever the menus and the
 tables built at the start are in. Every machine of a network race needs the same.
 
 Single precision rounds sums, products, quotients and roots only: sin, cos and
@@ -586,8 +772,15 @@ worked out again in 64-bit integers. Sine, cosine and arctangent are its own ser
 in pairs of doubles (`src/nfs3hp/game_extended.cpp`). With the mode off the same code
 gives `fp::`'s 24 bits. At 64 bits it matters where the code keeps a value in a
 register and where it stores it as a float or a double, which 24 bits do not show:
-new race code has to follow the original there too. A replay plays at 24 bits, one
-of such a race too.
+new race code has to follow the original there too. A replay of such a race runs at
+64 bits as well: the port ends its `replay.rp3` with a mark of 8 bytes (`NFSP64`),
+after all that the PC game reads. Every other replay, and one saved before the mark,
+plays at 24 bits. When such a race or its replay ends the log says `[NET] 64-bit
+race: N answers from the tape, N lost`; lost has to be 0, for a lost one was taken
+from the double and the race may have parted from the PC's there.
+`tools/check_x87.cpp` compares this arithmetic with a PC processor's own x87 on random
+and edge values, to the bit; run it (the commands are at its top) before a change of
+`include/game_extended.h` or `src/nfs3hp/game_extended.cpp` goes to a phone.
 
 ## What the old processors asked for, removed
 
@@ -618,6 +811,10 @@ these cases, into memory that was not the movie's, or waited for ever
   plays without it);
 - a video chunk too short for its header: skipped;
 - a bitstream that runs past its chunk: the decoder reads zeros there;
+- a motion vector that points above or below the picture: it reads zeros there too
+  (17 rows are kept before and after each frame, as far as a vector reaches);
+- a coefficient past its block: the rest of that frame comes out wrong, and the
+  next frame is decoded as usual;
 - a chunk length shorter than a chunk's header or longer than the stream's ring
   (1 MB), or past the file's end: the file is taken to end there.
 
@@ -631,7 +828,12 @@ the stream ended with none of a good file's chunks ("no MAD chunks found"). The
 sound (stereo EA XA ADPCM, 22050 Hz, in every movie of the game) is decoded as
 the game's mixer decodes it (`0x52d250`) at the level it plays it at (the master
 volume), onto an SDL stream of its own on the game's sound device; what has
-played is the player's clock. Debug mode's log says what each movie read and
+played is the player's clock. The stream follows the device's true rate as the
+game's sound finds it, with the movie playing too. At the end the player waits for
+the sound to play out, but not for one that has stood still for 2 seconds. Each
+turn of its waits with nothing to show sleeps a millisecond
+(`MadPlayerHost::wait`), and 50 in the background; the original asked the clock
+again at once. Debug mode's log says what each movie read and
 played: the file's size, the chunks to each side, how the reading ended, the
 sound's format and frames, and why a movie was not played.
 
@@ -652,16 +854,24 @@ what the game needs from the answer. Its parts:
 
 - `os_files`: files, directories and drives, with paths as the game writes them
   (`X:\` or a leading `\` for the data's root, any case) found whatever the case
-  of the files on the device; mapped views of a file.
+  of the files on the device; mapped views of a file. A save is written beside the
+  old file as `<name>.part`, brought to the disk and moved over it, so a kill or a
+  full phone leaves the old one whole; the player is told once when a save fails
+  (not for a car's tuning, `carspecs`, which fails silently as in the original), and
+  the game goes on. Two exceptions: where the folder refuses the move, the file
+  itself is written over; and `replay.rp3` after a race against a ghost has the
+  ghost's record appended in place after that, as the original does.
 - `os_system`: the objects the game holds by handle, the process (leaving, its
   name, command line and environment, the standard streams), memory pages,
   modules loaded by name, text (capitals, the code page, wide characters),
   message boxes, the debugger's log, the settings and the executable's version.
 - `os_threads`: threads, locks and events. The game's threads share one context
-  and hand it over whenever one waits.
+  and hand it over whenever one waits. At the game's end the threads still left are
+  waited for 3 seconds, then the process ends without them. It ends with its
+  activity too, whatever ended that: a second SDL main in one process does not start.
 - `os_time`: the game's millisecond clock, which stands still while the app is
-  in the background, the date and time, and one-shot timers that call the game
-  back.
+  in the background (reading it never sleeps: a loop that waits on it does so
+  itself), the date and time, and one-shot timers that call the game back.
 - `os_net`: TCP connections, and IPX carried on UDP inside the local network.
 - `os_window`: the one window, and the keys, typed text and the game's own
   messages as the port's events.
@@ -679,8 +889,8 @@ driver and its description, the desktop folder
 ## How the port is made
 
 Every function of the game is C++ that runs on the phone's own processor: no
-x86 is emulated, and nothing is generated any more. The port began as
-motor-dev's static recompilation -- nfs3.exe and its DLLs translated into C++
+x86 is emulated, and nothing is generated any more. The port began as a static
+recompilation (see Credits) -- nfs3.exe and its DLLs translated into C++
 on a virtual x86 -- and was rewritten from there, a subsystem at a time, until
 no code of that kind was left; then the virtual CPU, its x87, the dispatcher
 and the generator were deleted. What stays of the original is its data and the
@@ -757,38 +967,51 @@ pictures are checked by eye on a phone.
   (`port_thrash.h`, `port_thrash.cpp`): its 34 exports draw straight through
   `ThrashRenderer` (`src/lib/thrashrenderer.cpp` -- the game's textures as
   layers of OpenGL ES array textures, a page for each size, level count and
-  format, the formats as they are, the GPU's filtering), with no
-  Glide, no glide2x.dll and no DirectDraw under it. Triangles of one state are
-  one draw whatever their texture on the page, the layer the vertex's own; the
-  fragment shader is compiled in variants with only the blocks a batch needs
-  (chroma key, alpha test, fog, the game's gamma); opaque triangles under the
-  normal blend are drawn with blending off, which gives the same colour and
-  lets a tiled GPU drop what they hide; the vertices go through a ring buffer
-  written unsynchronised. A frame is one pass: the clear and the draws, then
-  the blit to the window, which applies the picture sliders through a
-  256-point curve. Each corner's w is the game's own 1/oow, so the GPU
-  interpolates the texture coordinates in perspective and the fragment shader
-  samples them as they come (a coordinate worked out in the shader is a
-  dependent fetch, slow on an Adreno 3xx); the colour and the fog still step
-  across the screen as the Voodoo's did, sent out times w and taken back times
-  `gl_FragCoord.w`. The chroma key's four-texel filter takes level 0 straight
-  away when a texture has no other level, which is every texture the game makes. The swap interval drops to 0 while the GPU cannot keep to
-  the display's refresh and returns to 1 when it can (`Renderer::followSwapWait`).
-  The Android game is linked with ThinLTO, `-ffp-contract=off` kept through the
-  link. On arm64 the Finisher works out a triangle's three fog distances side by
-  side in NEON, and a fog table of one value skips the lookup; the object clip
-  codes (0x4bf4c0) and the vector turn (0x4e03b0) go four at a time; each is the
-  same IEEE operations in the same order, checked against the plain way with
+  format, the formats as they are, the GPU's filtering), with no Glide, no
+  glide2x.dll and no DirectDraw under it. Triangles of one state are one draw
+  whatever their texture on the page, the layer the vertex's own; the fragment
+  shader is compiled in variants with only the blocks a batch needs (chroma key,
+  alpha test, fog, the game's gamma, the hard edges of the track's cut-outs);
+  opaque triangles under the normal blend are drawn with blending off, which
+  gives the same colour and lets a tiled GPU drop what they hide; the track's
+  cut-outs (leaves, fences, lattices: its 1555 textures with hidden texels, told
+  by [0x5dd850], the track's texture file, not being 0 while they are made) are
+  drawn with a hard edge at half the filtered alpha and without blending, where
+  all corners are opaque and the depth is tested and written -- their soft edge
+  blended with the sky and wrote the depth, and scenery sorted after them never
+  filled it: a light outline that came and went as the camera turned --, and
+  where every hidden texel is black the colour is divided by the alpha, or the
+  edge would be dark; the fog's colour is the batch's own, so each half of a
+  split screen has its own; an untextured triangle is drawn with a white texture
+  of one texel; the vertices go through a ring buffer written unsynchronised. A
+  frame is one pass: the clear and the draws, then the blit to the window, which
+  applies the picture sliders through a 256-point curve. A picture made for the
+  window is shown pixel for pixel: its width is a multiple of 8, so on a
+  2340x1080 screen two columns are cut at each side. Each corner's w is the
+  game's own 1/oow, so the GPU interpolates the texture coordinates in
+  perspective and the fragment shader samples them as they come (a coordinate
+  worked out in the shader is a dependent fetch, slow on an Adreno 3xx); the
+  colour still steps across the screen as the Voodoo's did, sent out times w and
+  taken back times `gl_FragCoord.w`; the fog is interpolated in perspective,
+  along the depth, as the Voodoo2 looked it up at each pixel by its w. The
+  chroma key's four-texel filter takes level 0 straight away when a texture has
+  no other level, which is every texture the game makes. The swap interval drops
+  to 0 while the GPU cannot keep to the display's refresh and returns to 1 when
+  it can (`Renderer::followSwapWait`); the surface the window gets after a
+  return from the background is given the one in force. The Android game is
+  linked with ThinLTO, `-ffp-contract=off` kept through the link. On arm64 the
+  Finisher works out a triangle's three fog distances side by side in NEON, and
+  a fog table of one value skips the lookup; the object clip codes (0x4bf4c0)
+  and the vector turn (0x4e03b0) go four at a time; each is the same IEEE
+  operations in the same order, checked against the plain way with
   `NFS_EXACT_CHECK`. Leaving one of the game's locks hands the context over only
-  when a thread waits for it. What the game sees of the
-  driver stays in voodoo2a's data, where the game patches its mode table; its
-  records come from voodoo2a's own heap. It draws as voodoo2a did: Glide's
-  triangles, its lines as four triangles, trilinear mipmapping's two passes.
-  The port's own features are in it: the 4:3 fit of the loading screen, the
-  dialog emblem's narrowing, the Screen Size shapes and Render Scale
-  resolution, full-colour textures. softtria, the software renderer, is not
-  built; the file stays among the bundled ones, which the game's integrity
-  check looks for.
+  when a thread waits for it. What the game sees of the driver stays in
+  voodoo2a's data, where the game patches its mode table; its records come from
+  voodoo2a's own heap. It draws as voodoo2a did: Glide's triangles, its lines as
+  four triangles, trilinear mipmapping's two passes. The port's own features are
+  in it: the 4:3 fit of the loading screen, the dialog emblem's narrowing, the
+  Screen Size shapes and Render Scale resolution, full-colour textures.
+  softtria, the software renderer, is not part of the port.
 - The drawing: vertices turned and projected, clipping, the track's and
   objects' polygons and their depth sorting, particles, the cars' lights and
   detail (`native_vertices.cpp`); the triangles and quads clipped and drawn,
@@ -801,7 +1024,7 @@ pictures are checked by eye on a phone.
   game thread's time. A particle's square that cannot show is not drawn
   (`vertices::particlesOf`, streaks aside): the alpha test (16 of 255) cuts
   every pixel of it once its alpha times the most its texture has, a step more
-  for the filter's rounding, comes to 16 x 255 or less (15 or less for a
+  for the filter's rounding, comes to 4064 or less, just under 16 x 255 (15 or less for a
   texture not worked out); fading as it grows, it is the particle at its
   largest. A square of 32 x 32 pixels or more is drawn as the part of it inside
   its texture's footprint, three quads (`trimmedParticle`): an octagon by x, y,
@@ -823,7 +1046,20 @@ pictures are checked by eye on a phone.
   written for MMX, as plain loops that give the same samples
   (`native_mix.cpp`), and the game's own use of it: music, effects, engines,
   sirens, cops, the announcer, the co-driver and the radio, 3D positions
-  (`port_sound_*.cpp`, `native_snd_*.cpp`).
+  (`port_sound_*.cpp`, `native_snd_*.cpp`). The phone's output may go away: a
+  stream that died in the background, or gives no callback for 3 seconds, is built
+  again, and if none can be opened that is tried twice a second
+  (`android/app/jni/SDL_aaudio.c`). Meanwhile the sound's clock stands still, so
+  the music's fade is waited for at most 3 seconds. How far ahead the stream is
+  kept starts at two of the device's buffers (20 ms at least) and is raised when
+  the device runs dry; after 10 seconds without a dry run it goes down again, for
+  as long as the stream still holds one buffer and 5 ms to spare, so that one hitch
+  does not leave the sound behind the picture (`lowerAhead`). A phone that runs dry
+  again within a minute of that has the 10 seconds doubled, up to 80. A tune whose
+  index or `.mus`
+  is missing or empty is not started and the race goes on without music; one cut
+  short falls silent where it ends; the sounds of an empty `.bnk` are left out.
+  Debug mode's log names the file.
 - The game's side of the two drivers and the logger they report through
   (`native_game.cpp`): the renderer loaded and its functions looked up, eacsnd
   loaded and driven, `Error` and `Message`, the game's fill.
@@ -862,7 +1098,10 @@ pictures are checked by eye on a phone.
   textures, sky and weather (`native_load_track.cpp`), the cars' database
   (`native_load_cardb.cpp`), the cars' models and specs
   (`native_load_carmodels.cpp`), replays, records and `config.dat`
-  (`native_load_saves.cpp`).
+  (`native_load_saves.cpp`). `config.dat` is saved in the menus too, half a second
+  after the last change, since an app swiped away never leaves them -- but not while
+  connected to a network game, nor while a dialog is up or an item is being edited;
+  a `records.dat` that is cut short counts as none.
 - The movies (`native_movie.cpp`): EA's MAD player, decoder and display,
   decompiled to C in `decomp/mad`, the file read and the sound played by the
   port's own code; each frame goes to the screen in full colour, scaled on the
@@ -874,7 +1113,11 @@ pictures are checked by eye on a phone.
   drawing (`port_draw2d.cpp`), the shapes and art (`port_shapes.cpp`), the
   widgets (`port_buttons.cpp`, `port_fields.cpp`, `port_obj3d.cpp`), the
   `.mnu` loader (`port_menus.cpp`), the menu loop (`port_loop.cpp`) and the
-  dialogs (`port_dialogs.cpp`). The menus' state stays in the game's memory,
+  dialogs (`port_dialogs.cpp`). A row whose list the game has not got, as menu
+  files of another version name them (`rearcamera`, `mirrorlevel`, `fog`,
+  `hudtypesingle`, `hudtypesplit`), is hidden, and a line of a `.mnu` that is
+  neither a section nor `key = value` is skipped, each with a line in the log;
+  the original stands still at both until a key comes. The menus' state stays in the game's memory,
   where the race reads it (`native_frontend.h` lays out a screen and an
   item). Their arithmetic is the game's single precision
   (`fe::FloatMath`), so a box in a race's pause screens lands where the
@@ -886,7 +1129,7 @@ pictures are checked by eye on a phone.
 ### Android
 
 Requires Android SDK with **NDK 28.2.13676358**, build-tools 36.0.0, compileSdk
-36, and a JDK (Android Studio's bundled JBR works). The app is arm64-v8a and armeabi-v7a (the second with `-fmax-type-align=1`: 32-bit
+37, and a JDK (Android Studio's bundled JBR works). The app is arm64-v8a and armeabi-v7a (the second with `-fmax-type-align=1`: 32-bit
 ARM faults on a float at an unaligned address, where the game keeps some), minSdk 26, so it installs on Android 8.0 and later. The floor is `java.nio.file`,
 which the launcher reads and writes the game's files with; every platform call
 above 26 is behind a version check with a fallback.
@@ -897,6 +1140,11 @@ SDL3 is built from source on Android and is not vendored here — clone it first
 git clone --depth 1 --branch release-3.4.2 https://github.com/libsdl-org/SDL third_party/SDL
 ```
 
+One of its files is replaced: SDL's AAudio code is compiled from
+`android/app/jni/SDL_aaudio.c`, a copy of 3.4.2's file with the port's changes
+(marked "The port's:"), and `third_party/SDL` stays as it was cloned. With a later
+SDL the copy has to be made anew; CMake stops if SDL's own file is not found.
+
 Then build:
 
 ```bash
@@ -905,8 +1153,24 @@ cd android
 ```
 
 The APK lands in `android/app/build/outputs/apk/release/` unsigned: align it
-with `zipalign -p 4` and sign it with `apksigner` and the key in `APK/`. Testing needs no other build: the launcher's Advanced screen
-opens the log and the diagnostic switches.
+with `zipalign -p 4` and sign it with `apksigner` and the key in `APK/` (git leaves that
+folder out: a clone needs a key of its own). For a build that leaves this machine, then run
+`python tools/keep_symbols.py APK/<file>.apk`: it keeps the unstripped
+libraries, R8's map of the Java code, the commit and the changes since it in
+`APK/symbols/`, so that a crash report from that build can still be read later.
+Testing needs no other build: the launcher's Advanced screen opens the log and the
+diagnostic switches.
+
+R8 leaves out the Java and Kotlin code and the resources nothing reaches. It cannot
+see what native code finds by name, so `android/app/proguard-rules.pro` keeps
+`NFS3Activity` and SDL's classes whole: a method native code is to call belongs in
+one of them, or gets a rule there. Nothing is renamed.
+
+On Windows `android/build.bat` runs the same command from any folder; a machine whose
+`JAVA_HOME` or `ANDROID_HOME` are not the ones to build with sets them in
+`android/local.bat`, which git leaves alone. CMake warns if `third_party/SDL` is at
+another commit than the port's, and Gradle's own download is checked by its sum
+(`gradle-wrapper.properties`).
 
 ### CMake options
 
@@ -914,31 +1178,44 @@ opens the log and the diagnostic switches.
 |---|---|---|
 | `NFS_TRACE_MSG` | `OFF` | Traces the window's events and the game's timers. Very verbose. |
 | `NFS2_ASSERT_TRAP` | `OFF` | Unsupported-path asserts break into the debugger instead of logging. |
+| `NFS_MEMORY_CHECK` | `OFF` | Logs what still reaches the settings block and the constants by address (see The data map). For a check build only. |
+| `NFS_THINLTO` | `ON` | Links the Android game with ThinLTO. |
 
 ## Environment variables
 
 Read once at startup. On Android the launcher sets `NFS_ORIENTATION`,
-`NFS_FPS_CAP`, `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST`, the `NFS_TOUCH_*`
-keys and one variable per pad button from its own screens, and `NFS_AUDIO_RATE`
-from the phone; the rest keep their defaults.
+`NFS_FPS_CAP`, `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST`,
+`NFS_NET_PORT`, `NFS_PAD_RUMBLE` and one variable per pad button from the
+player's settings, `NFS_AUDIO_RATE`, `NFS_TOUCH_SLOP` and `NFS_PIXELS_PER_MM` from the
+phone, and `NFS_LOG` and `NFS_VERSION`. In debug mode it also sets those of the switches
+that are on. The rest keep their defaults.
 
 | Variable | Default | Description |
 |---|---|---|
 | `NFS_FPS_CAP` | `64` | The frame rate mode: `64` Normal, a frame for each of the race's 64 ticks a second, kept by the clock; `0` Unlimited, a frame for every refresh of the display, the race drawn between its ticks (`port_frames`). Between ticks a pass of the race loop that ran nothing and drew nothing sleeps a millisecond, where the PC's loop went straight round asking the clock; spinning kept the phone's biggest core busy and warm. |
 | `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST` | `1.0`, `0`, `1.0` | Applied to the finished frame in the final blit, so menus and movies are covered as well as a race. Where they start; Advanced Graphics moves them from there. At all three neutral the blit is a plain copy, without the per-pixel `pow`. |
 | `NFS_ORIENTATION` | unset | `auto` allows both landscape directions as the rotation lock allows; anything else pins one. Must be set before `SDL_Init`. |
-| `NFS_LOG` | on | `0` (debug mode off, the launcher's Advanced screen) writes nothing to the log: log priority critical, and SDL's direct Android logging held back (`android/app/jni/sdl_quiet.h`). With debug mode off the launcher sets none of the diagnostic variables. |
+| `NFS_LOG` | on | `0` (debug mode off, the launcher's Advanced screen) writes nothing to the log: log priority critical, and SDL's direct Android logging held back (`android/app/jni/sdl_quiet.h`); the crash records in `logs/crash.txt` are kept either way. With debug mode off the launcher sets none of the diagnostic variables. |
 | `NFS_NET_PORT` | `9803` | TCP port of network races, as the Modern Patch has it, and with it the Network Mode: any but `1030`, the original's, is the Modern Patch's, whose races are at 64 bits. |
-| `NFS_NET_TRACE` | off | `1` (extra `net_trace`) writes a network race into the log: EA's comm library events and packet sends (`[COMM]`), up to 400 datagrams per socket instead of 16 (`[NET]`). For finding where two machines stop on the way into a race. |
+| `NFS_NET_TRACE` | off | `1` (extra `net_trace`) writes a network race into the log: EA's comm library events and packet sends (`[COMM]`), up to 400 calls per socket instead of 16 (`[NET]`). For finding where two machines stop on the way into a race. In debug mode, with this or without, the calls after those are summed in a `[NET]` line every five seconds: packets and bytes each way, failed calls, and in a race the longest gap between a machine's input packets and the share of gaps over 45 ms. |
+| `NFS_TICK_TRACE`, `NFS_INPUT_TRACE`, `NFS_POINTER_TRACE` | off | `1` (debug mode, Traces: `trace_ticks`, `trace_input`, `trace_pointer`) logs the game's clock, what player one drives with, and the cursor. |
+| `NFS_TRACE_API` | off | `1` (debug mode, Traces: `trace_api`) logs the calls to the port's system services (`[API]`). Very heavy. |
+| `NFS_ARENA_MAP` | off | `1` (debug mode, Traces: `arena_map`), see The data map. |
+| `NFS_TIME_SCALE` | `1` | The game's time runs this many times as fast (debug mode, Traces: `replay_fast`, 8). |
 | `NFS_REPLAY_TRACE` | off | `1` (debug mode, Traces: `replay_trace`) every car at every physics step to `logs/trace-*.bin` (see Comparing builds by a replay). |
 | `NFS_AUTO_REPLAY` | off | `1` (debug mode, launch extra `auto_replay`) no movies, and from the first menu straight into the replay in `replay.rp3`. |
-| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads and the 2D frame; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`; and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide. The line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut; "full page" is the part of "page" that went to another page of the same shape, the first being full. Each texture page made has a line of its own. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
+| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads, the 2D frame and the wait for the finisher's thread, then the thread's CPU time in all and of the scene -- an Adreno 3xx or 5xx waits for the GPU inside the scene, and there the scene's time less its CPU time is the waiting; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`; and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide --, with the number of such draws and how many of them go back to a page already used since the last draw that was not solid: the most that ordering the near buckets by page could save. The `[FRAMES]` line, there in debug mode without this too, has the frames a second and how many milliseconds of each waited for the frame clock; with this on it also has the game thread's milliseconds a frame, less its waits for the GL thread and the frame clock, and its CPU time. The `[RENDER]` line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut; "full page" is the part of "page" that went to another page of the same shape, the first being full. Each texture page made has a line of its own. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
 | `NFS_QCOM_BINNING` | unset | `gpu` (debug mode, Traces: `binning_gpu`) or `direct` (`binning_direct`) sets `GL_QCOM_binning_control` on an Adreno: GPU-optimised tiling, or none. Only how the GPU goes through the frame, never what it draws; a `[GFX]` line says what was set. |
 | `NFS_EXACT_CHECK` | unset | `1` (debug mode, Traces: `check_exact`) works out what the NEON paths do four at a time -- the Finisher's fog, the vector turn (0x4e03b0) and the object clip codes (0x4bf4c0) -- the plain way too and logs `[EXACT]` lines: a count every 200000 and each power-of-two difference. For a check run only. |
 | `NFS_FUNC_LOG` | off | `1` (debug mode, switch `live_counter`) samples which functions run, to `functions.bin` (see Live functions log). |
-| `NFS_AUDIO_RATE` | unset | The output's own sample rate. The game mixes at 22050 Hz and SDL converts to this; a device opened at any other rate is resampled by Android, off its low-latency path. Unset, the device opens at SDL's default. Some phones' drivers say one rate and play another (48000 said, 44100 played), which puts every sound off pitch: the device's frames taken are measured against the clock as the port starts and in a race, and two 4-second windows in a row agreeing on a rate more than 2% off set the stream to it (`native_sound.cpp`, `rateCheck`). |
-| `NFS_TOUCH_STEER_LEFT` etc. | unset | Keys the touch overlay sends for steering and the pedals, so that endpoint can report them as axes. |
-| `NFS_GAMEPAD1_SOUTH` etc. | built-in defaults | What a pad button sends, as `NFS_GAMEPAD<n>_<BUTTON>`: an SDL key name (`Space`, `Return`), `axis:steer_left`, `axis:steer_right`, `axis:accelerate`, `axis:brake`, or empty for nothing. `_UI` after it is the same button in the menus. `LEFT_TRIGGER` and `RIGHT_TRIGGER` are the triggers read as buttons, empty by default; the launcher gives them the pedals' keys for a pad set to Digital. |
+| `NFS_AUDIO_RATE` | unset | The output's own sample rate. The game mixes at 22050 Hz and SDL converts to this; a device opened at any other rate is resampled by Android, off its low-latency path. Unset, the device opens at SDL's default. Some phones' drivers say one rate and play another (48000 said, 44100 played), which puts every sound off pitch: the device's frames taken are measured against the clock as the port starts, where only this mix-up is believed and answered by its exact ratio (`finishProbe`), and in a race, where two 4-second windows in a row agreeing on any rate more than 2% off set the stream to it (`native_sound.cpp`, `rateCheck`). |
+| `NFS_AUDIO_FRAMES` | unset | For measuring only (debug mode, launch extra `--ei audio_frames 480`): the output's buffer in its own frames, 64 to 4096; 480 is 10 ms at 48000 Hz. The sound is then kept two of these buffers ahead, without the usual least of 20 ms. The log's `[SND] ... ran dry` lines show whether the phone keeps up. Unset, SDL takes 20 ms on Android. |
+| `NFS_CULL` | unset | `0`, `1` or `2` in place of the game's own culling, for a test. |
+| `NFS_VERSION` | unset | The app's version, for the log and `crash.txt`. |
+| `NFS_PAD_RUMBLE` | on | `0`: the pads do not vibrate (Force Feedback is Off or Phone). |
+| `NFS_TOUCH_SLOP`, `NFS_PIXELS_PER_MM` | `24`, `16` | The phone's touch slop in pixels and its pixels per millimetre, for a finger in the menus. |
+| `NFS_TOUCH_SCRIPT` | unset | Not on Android: taps and keys at set times, `ms@x,y` or `ms@key:Name`, separated by `;`. |
+| `NFS_GAMEPAD1_SOUTH` etc. | built-in defaults | What a pad button does, as `NFS_GAMEPAD<n>_<BUTTON>`: `race:` and one of its player's controls (`race:steer_left`, `race:accelerate`, `race:handbrake`; `s_functions` in `gamepad.cpp`), an SDL key name (`Up`, `Return`), or empty for nothing. `_UI` after it is the same button in the menus. `LEFT_TRIGGER` and `RIGHT_TRIGGER` are the triggers read as buttons, `STICK_LEFT` and `STICK_RIGHT` the left stick pushed to one side: they count only where the game has a key there. |
 
 ## Credits
 

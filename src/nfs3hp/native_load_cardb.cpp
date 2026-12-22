@@ -12,12 +12,20 @@
 #include "port_menus.h"
 #include "os_files.h"
 #include "os_system.h"
+#include <SDL3/SDL.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
 #include <optional>
+#include <string>
+#include <tuple>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 /* The game's data: the cars' database, read from the carmodel folder (its
  * path at 0x7a28b4) a car's folder at a time.  The game's code calls each by the name it has here.
@@ -34,7 +42,8 @@
  * record by its place in the list goes through a cache of 50 (0x5f3c00); the
  * count is kept at 0x5f3cc8, the last car loaded at 0x554f74.  A car's
  * fedata is its folder's fedata.<language> or the entry of that name in its
- * car.viv; it must be of version 9.  loadCarList reads every folder in, sorts
+ * car.viv (the port's own: fedata.eng there where the language's is not); it
+ * must be of version 9.  loadCarList reads every folder in, sorts
  * the list (ordinary cars by name, then the police's, then those of no
  * class, then the rest), makes the car menus' items and colours
  * (0x554fa8.., 0x555138..) and the classes' lists (0x5552d8..).  The folders
@@ -86,6 +95,12 @@ constexpr u8 kBonus = 1, kFlag4 = 4, kAfterOthers = 8, kPolice = 0x10, kMaker = 
 constexpr u32 kNoClass = 0xff;
 // An id's bytes, and the numbers below which an id is one of the game's own cars.
 constexpr u32 kIdBytes = 0x10, kGameCars = 0x32;
+// The most cars read: 48 of the game's and the player's own besides Knockout, whose place is the end's in the menus'
+// tables (49 places); and in all the cache's places, for the cars that came over the network.  Those are listed last,
+// but a police car among the police's, before Knockout: the end's word may then fall on the next table's first.  Only
+// the screen the race starts from is still drawn with such tables, as it closes, and shows its chosen car alone; they
+// are made anew once those cars are gone (removeKeptCars).
+constexpr u32 kMostOwnCars = 48, kMostCars = kLastCached + 1, kKnockoutId = 0x21;
 // The fedata's: its version (9), its class, its nibble's word, its id, the texts' count and offsets.
 constexpr u32 kFedVersion = 4, kFedClass = 0xa, kFedNibble = 0xc, kFedId = 0x18, kFedTextCount = 0x2d;
 constexpr u32 kFedTextOffsets = 0x2f, kFedByte = 0x12, kFedWord = 0x16, kFedBytes = 0x28, kFedLastByte = 0x2c;
@@ -341,6 +356,28 @@ void freePlayerFolder(App* app, u32 name)
     copyText(app, path, kCarmodelPath);
     endHostPath(app, path);
     freeFolderName(app, path, name, kPlayerFolder);
+}
+
+/* Whether `name` is a folder freePlayerFolder makes: P000 to P049, as there are 50 places for cars. */
+bool receivedFolderName(const char* name)
+{
+    return name[0] == 'P' && name[1] == '0' && name[2] >= '0' && name[2] <= '4' && name[3] >= '0' && name[3] <= '9'
+           && name[4] == 0;
+}
+
+/* Whether the folder `name` is one a car from the network was put in: receiveChunk leaves its carp.txt loose
+ * beside the car.viv.  A car of the player's own may be called so too, but has it in the car.viv alone. */
+bool isReceivedFolder(App* app, const char* name)
+{
+    if (!receivedFolderName(name))
+        return false;
+    std::string path = arena::text(app, kCarmodelPath);
+    if (path.empty() || path.back() != '\\')
+        path += '\\';
+    path += name;
+    path += '\\';
+    path += arena::text(app, kCarpTxt);
+    return os::files::isFile(path.c_str());
 }
 
 namespace
@@ -1159,6 +1196,106 @@ struct FlagWord
 
 constexpr FlagWord kFlagWords[] = {{6, kBonus}, {8, 2}, {0xe, kFlag4}, {0x10, kPolice}, {0x14, kFlag40}};
 
+// The folders of the game's own cars, the bonus cars and the patches' among them, in capitals.
+constexpr const char* kGameFolders[] = {"456G", "AMD7", "CORV", "COUT", "DIAB", "ELNI", "F355", "FFAL",
+                                        "FM50", "HGTS", "JXJR", "JXK8", "JXKR", "KNOC", "LCOP", "LSTM",
+                                        "MERC", "PELN", "SCIG", "SL60", "SR42", "VCOP", "WALM"};
+
+// Whose car a folder holds, in the order they are read.
+enum class CarOwner
+{
+    game,
+    player,
+    network,
+};
+
+struct CarFolder
+{
+    CarOwner owner;
+    bool english;       // found to have its texts in English alone
+    std::string upper;  // the name in capitals, as Windows orders names
+    std::string name;
+};
+
+/* The folders in the carmodel folder but "traffic": the game's own, the player's, those that came over the
+ * network, each by name.  The order decides which car is left out where there are too many or two have one id:
+ * never one of the game's.  The last car read is the one just received. */
+std::vector<CarFolder> carFolders(App* app)
+{
+    std::vector<CarFolder> folders;
+    for (u32 folder = firstSubfolderIn(app, kCarmodelPath); folder != 0; folder = nextSubfolderFound(app))
+    {
+        if (crt::stricmp(app, folder, kTraffic) == 0)
+            continue;
+        CarFolder found{CarOwner::player, false, {}, arena::text(app, folder)};
+        for (const char c : found.name)
+            found.upper += c >= 'a' && c <= 'z' ? char(c - 0x20) : c;
+        if (std::find(std::begin(kGameFolders), std::end(kGameFolders), found.upper) != std::end(kGameFolders))
+            found.owner = CarOwner::game;
+        else if (isReceivedFolder(app, found.name.c_str()))
+            found.owner = CarOwner::network;
+        folders.push_back(std::move(found));
+    }
+    std::sort(folders.begin(), folders.end(), [](const CarFolder& a, const CarFolder& b) {
+        return std::tie(a.owner, a.upper, a.name) < std::tie(b.owner, b.upper, b.name);
+    });
+    return folders;
+}
+
+/* How long the file open as `file` is; it is left at its end. */
+u32 lengthOf(App* app, u32 file)
+{
+    crt::fseek(app, file, 0, kSeekEnd);
+    return crt::ftell(app, file);
+}
+
+/* Which of the files a race takes from the car's archive `viv` (open as `file`) and ends the game without -- the
+ * model, its picture, the car's performance -- is not in it whole; "car.viv" for no archive, null for none. */
+const char* missingFrom(App* app, u32 viv, u32 file)
+{
+    if (viv == 0)
+        return "car.viv";
+    const u32 bytes = lengthOf(app, file);
+    for (const char* name : {"car.fce", "car00.tga", "carp.txt"})
+    {
+        u32 offset = 0, length = 0;
+        ea::host::vivFileFound(app, viv, name, &offset, &length);
+        if (length == 0 || offset > bytes || length > bytes - offset)
+            return name;
+    }
+    return nullptr;
+}
+
+/* Whether the text `index` of the record's fedata, `length` bytes long, is there. */
+bool textInside(App* app, u32 record, u32 index, u32 length)
+{
+    const u32 text = textAt(app, record + kRecTexts, index);
+    return text != 0 && text - at(app, record + kRecFedata) < length;
+}
+
+/* The folders left out, for the player to read: their names, as many as a box has room for (one higher than the
+ * screen could not be closed), the others counted. */
+struct LeftOut
+{
+    std::string names;
+    u32 more = 0;
+
+    void add(const std::string& name)
+    {
+        if (names.size() > 200)
+            ++more;
+        else
+            names += (names.empty() ? "" : ", ") + name;
+    }
+
+    std::string text(const char* why) const
+    {
+        if (names.empty())
+            return {};
+        return why + names + (more != 0 ? " and " + std::to_string(more) + " more" : std::string()) + ".\n";
+    }
+};
+
 }  // namespace
 
 /* 0x439d90's: the cars read in: each folder in the carmodel folder but
@@ -1168,22 +1305,36 @@ constexpr FlagWord kFlagWords[] = {{6, kBonus}, {8, 2}, {0xe, kFlag4}, {0x10, kP
  * and the rest from the fedata, its texts, name, folder), put at the list's
  * end, its specs and .FEC loaded.  Then the list counted and sorted, the car
  * menus' items and colours made, the classes' lists, the duplicates checked
- * for, the players' settings checked.  0, or -1 where memory fails. */
+ * for, the players' settings checked.  0, or -1 where memory fails.
+ *
+ * The port's own: the folders in an order of their own (carFolders), and a car
+ * the game would end at left out instead, with a line in the log -- past the
+ * places there are, of the id of another, without its texts or without a file
+ * a race needs.  The first two are told to the player as well. */
 u32 loadCars(App* app)
 {
     // The file open, the data's offset and length in it (each kept from one folder to the next).
     u32 file = 0, offset = 0, length = 0;
     crt::memset(app, kCache, 0, kCacheBytes);
+    // The port's own: the last car of an earlier call is not this one's, and its record may be freed.
+    put(app, kLastCar, 0);
     // The cars counted: the next one's place.
     u32 count = countList(app);
-    for (u32 folder = firstSubfolderIn(app, kCarmodelPath);;
-         folder = nextSubfolderFound(app))
+    // Those of them that did not come over the network, but for Knockout.
+    u32 own = 0;
+    for (u32 car = at(app, kCarList); car != 0; car = nextOf(app, car))
+        if ((byte(app, car + kRecFlags) & kAfterOthers) == 0 && numberOf(app, car + kRecId) != kKnockoutId
+            && !isReceivedFolder(app, arena::text(app, car + kRecFolder)))
+            ++own;
+    LeftOut noPlace, sameId;
+    std::vector<CarFolder> folders = carFolders(app);
+    for (std::size_t next = 0; next < folders.size(); ++next)
     {
-        if (folder == 0)
-            break;
-        const auto traffic = crt::stricmp(app, folder, kTraffic);
-        if (traffic == 0)
-            continue;
+        const CarFolder found = folders[next];
+        // The name where the walk keeps it: it is taken by address below.
+        const u32 folder = kFolderName;
+        arena::putText(app, folder, found.name.c_str());
+        const bool received = found.owner == CarOwner::network;
         bool listed = false;
         for (u32 car = at(app, kCarList); car != 0 && !listed; car = nextOf(app, car))
         {
@@ -1203,19 +1354,24 @@ u32 loadCars(App* app)
         const auto opened = crt::host::fopen(app, path.c_str(), arena::text(app, kReadBinary));
         file = opened;
         u32 viv = 0;
+        const std::size_t slash = path.rfind('\\');
+        const std::string vivPath = path.substr(0, slash + 1) + crt::host::format(app, kCarVivUpper, arena::Words({}));
+        const char* missing = nullptr;
         if (opened != 0)
         {
             crt::fseek(app, opened, 0, kSeekEnd);
             const auto bytes = crt::ftell(app, file);
             length = bytes;
             offset = 0;
+            // A race takes the rest from the car.VIV all the same.
+            u32 beside = 0;
+            const u32 archive = ea::host::vivOpened(app, vivPath.c_str(), &beside);
+            missing = missingFrom(app, archive, beside);
+            ea::host::vivClosed(app, archive, &beside);
         }
         else
         {
             // Not there: the entry of that name in the folder's car.VIV.
-            const std::size_t slash = path.rfind('\\');
-            const std::string vivPath =
-                path.substr(0, slash + 1) + crt::host::format(app, kCarVivUpper, arena::Words({}));
             const auto openedViv = ea::host::vivOpened(app, vivPath.c_str(), &file);
             viv = openedViv;
             if (viv == 0)
@@ -1223,10 +1379,31 @@ u32 loadCars(App* app)
                 --count;
                 continue;
             }
+            missing = missingFrom(app, viv, file);
+            const u32 bytes = lengthOf(app, file);
             ea::host::vivFileFound(app, viv, path.substr(slash + 1).c_str(), &offset, &length);
+            // Many a car made since has its texts in English alone.
+            if (length == 0)
+            {
+                ea::host::vivFileFound(app, viv, "fedata.eng", &offset, &length);
+                // The player's others first: such a car takes neither the place nor the number of one of them.
+                if (length != 0 && found.owner == CarOwner::player && !found.english)
+                {
+                    closeCarFile(app, viv, file);
+                    --count;
+                    const auto after =
+                        std::find_if(folders.begin() + std::ptrdiff_t(next) + 1, folders.end(),
+                                     [](const CarFolder& other) { return other.owner == CarOwner::network; });
+                    folders.insert(after, found)->english = true;
+                    continue;
+                }
+            }
+            if (offset > bytes || length > bytes - offset)
+                length = 0;
         }
-        if (length == 0)
+        if (length == 0 || (missing != nullptr && !received))
         {
+            SDL_Log("[CARS] %s left out: %s missing or cut short", found.name.c_str(), length == 0 ? "fedata" : missing);
             closeCarFile(app, viv, file);
             --count;
             continue;
@@ -1246,6 +1423,7 @@ u32 loadCars(App* app)
         crt::memset(app, record, 0, kRecordBytes);
         crt::fseek(app, file, offset, kSeekStart);
         crt::fread(app, fedata, length, 1, file);
+        putByte(app, fedata + length, 0);
         closeCarFile(app, viv, file);
         // Its version: 9.
         const u32 version = widen(word16(app, fedata + kFedVersion));
@@ -1287,6 +1465,35 @@ u32 loadCars(App* app)
         // Its texts (attachTexts' 1: the code's way out where it is 0 is never taken): the maker's (a Ferrari
         // or a Mercedes), its name.
         attachTexts(app, record, fedata);
+        // What the game would end at, left out.  A received car has the placeholder's id until setLastId.
+        u32 same = 0;
+        if (!received)
+            for (u32 car = at(app, kCarList); car != 0 && same == 0; car = nextOf(app, car))
+                if (alike(app, car + kRecId, record + kRecId, kIdBytes))
+                    same = car;
+        std::string leftOut;
+        if (!textInside(app, record, kMakerText, length) || !textInside(app, record, kNameText, length))
+            leftOut = "its fedata has no name";
+        else if (same != 0)
+        {
+            const std::string other = arena::text(app, same + kRecFolder);
+            leftOut = "its number is that of " + other;
+            sameId.add(found.name + " (same as " + other + ")");
+        }
+        else if (count > kMostCars
+                 || (!received && own >= kMostOwnCars && numberOf(app, record + kRecId) != kKnockoutId))
+        {
+            leftOut = "no place left";
+            noPlace.add(found.name);
+        }
+        if (!leftOut.empty())
+        {
+            SDL_Log("[CARS] %s left out: %s", found.name.c_str(), leftOut.c_str());
+            release(app, record);
+            release(app, fedata);
+            --count;
+            continue;
+        }
         for (const u32 maker : {kFerrari, kMercedes})
         {
             const auto order = crt::stricmp(app, maker, textAt(app, record + kRecTexts, kMakerText));
@@ -1300,6 +1507,8 @@ u32 loadCars(App* app)
         put(app, record + kRecNext, 0);
         appendRecord(app, record);
         put(app, kLastCar, record);
+        if (!received && numberOf(app, record + kRecId) != kKnockoutId)
+            ++own;
         loadSpecs(app, count - 1);
         loadFec(app, count - 1);
     }
@@ -1328,7 +1537,7 @@ u32 loadCars(App* app)
     {
         const auto record = recordAt(app, place);
         const auto id = idOf(app, place);
-        if (numberOf(app, id) == 0x21)
+        if (numberOf(app, id) == kKnockoutId)
         {
             put(app, kCar21, place);
             break;
@@ -1340,6 +1549,23 @@ u32 loadCars(App* app)
     checkDuplicates(app);
     playerSpecs(app, u32(0));
     playerSpecs(app, u32(1));
+    // Only as the game starts: the list is read again at every return to the menus, and while a car comes over the
+    // network, where a box would hold up the connection.
+    static bool told = false;
+    if (!told)
+    {
+        told = true;
+        const std::string text =
+            noPlace.text(("There is room for " + std::to_string(kMostOwnCars) + " cars. Left out: ").c_str())
+            + sameId.text("Two cars have the same number. Left out: ");
+        if (!text.empty())
+        {
+            // The box waits for the player: the other threads run meanwhile.
+            app->unlockContext();
+            os::messageBox(text.c_str(), "Car folders", os::Box::plain);
+            app->lockContext();
+        }
+    }
     return 0;
 }
 
@@ -1496,15 +1722,26 @@ u32 appendCarp(App* app, u32 vivPath)
     return crt::fclose(app, viv);
 }
 
-/* 0x43bc40's: the last car loaded's name printed with `format` (and 0x100 its
- * argument): sprintf's answer, 0 where there is none. */
-u32 nameLastCar(App* app, u32 format)
+/* 0x43bc40's: the string at `name` made the last car loaded's name, as much of
+ * it as the record has room for.  The code hands it to sprintf as the format,
+ * with the room (0x100) its argument: the name comes from another machine, and
+ * a % in it would write where it likes.  0. */
+u32 nameLastCar(App* app, u32 name)
 {
     const u32 car = at(app, kLastCar);
     if (car == 0)
         return 0;
-    // The frame of the two registers the code saves (edx, then ebp): their values are not written.
-    return printTo(app, {car + kRecName, format, 0x100});
+    constexpr u32 kNameRoom = kRecFolder - kRecName;
+    crt::strncpy(app, car + kRecName, name, kNameRoom - 1);
+    putByte(app, car + kRecName + kNameRoom - 1, 0);
+    return 0;
+}
+
+/* Whether the last car the last loadCars read is the one in the folder `folder`. */
+bool lastCarIn(App* app, const char* folder)
+{
+    const u32 car = at(app, kLastCar);
+    return car != 0 && std::strcmp(arena::text(app, car + kRecFolder), folder) == 0;
 }
 
 /* 0x43bc00: the 16 bytes at `id` made the last car loaded's id; the count

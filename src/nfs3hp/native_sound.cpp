@@ -42,7 +42,8 @@
  * it keeps the stream is eacsnd's 20 ms to begin with, or two of the device's
  * buffers where those are longer, raised by what the device found missing
  * whenever it ran dry -- serve on time, or late by a pause the game's sound
- * thread takes now and then, which the stream then has to bridge.
+ * thread takes now and then, which the stream then has to bridge -- and
+ * lowered again when that does not come back (lowerAhead).
  *
  * Each is here as C++ with its words and its result (port::eacsnd,
  * isnd_calls.h), what native code calls through the game's pointer to it, and
@@ -88,6 +89,15 @@ struct Sound
     nfs::u32 deviceFrames = 0;      // the device's buffer, in the game's frames
     std::atomic<int> missing{0};
     Uint64 lastServe = 0;
+
+    /* The write-ahead's way back down (lowerAhead): when the quiet time it
+     * looks at began, the least the stream held at a serve in it, in frames,
+     * and how long it has to last; when the write-ahead was last lowered (0:
+     * not since the last dry run or stall). */
+    Uint64 quietFrom = 0;
+    nfs::u32 quietLeast = 0;
+    Uint64 quietFor = SDL_NS_PER_SECOND * 10;
+    Uint64 loweredAt = 0;
 
     /* eacsnd's count to the next tick (0xa33910): frames left before it,
      * ticks since start, frames those ticks stand for. */
@@ -145,6 +155,16 @@ void closeDevice(Sound& s)
     s.device = 0;
 }
 
+/* The device's buffer NFS_AUDIO_FRAMES asks for, in its own frames (480 is
+ * 10 ms at 48000 Hz), to measure on a phone how short one it can take; 0,
+ * unset: SDL's choice, 20 ms on Android. */
+int framesAsked()
+{
+    const char* asked = SDL_getenv("NFS_AUDIO_FRAMES");
+    const int frames = asked ? SDL_atoi(asked) : 0;
+    return frames >= 64 && frames <= 4096 ? frames : 0;
+}
+
 /* The device as the port opens it: 16-bit stereo at the phone's own rate
  * (NFS_AUDIO_RATE, from AudioManager) -- a device at any other rate is
  * resampled by Android, off its low-latency path. */
@@ -183,8 +203,12 @@ void SDLCALL probeTaken(void* userdata, const SDL_AudioSpec* spec, float*, int b
 /* The probe's result: the device's frames a second, the slope of its frames
  * taken against the time by least squares, over its buffers after the first
  * 150 ms (a device takes its first ones at once, to fill itself); 0 with less
- * than 300 ms or 6 buffers of those. */
-double probeRate(const Sound& s, int count)
+ * than 300 ms or 6 buffers of those.  Where two buffers are further apart than
+ * three of them last at `said`, the rate the device says -- three are all it
+ * has in hand -- the phone paused, which would bend the line: it then begins
+ * again three buffers on, or after the last of those it takes at once, with the
+ * device full. */
+double probeRate(const Sound& s, int count, int said)
 {
     if (count < 2)
         return 0.0;
@@ -192,6 +216,12 @@ double probeRate(const Sound& s, int count)
     int first = 0;
     while (first < count && s.probeTimes[first] < from)
         ++first;
+    const Uint64 most = 3 * s.probeFrames[0] * SDL_NS_PER_SECOND;
+    for (int i = first; i < count; ++i)
+        if ((s.probeTimes[i] - s.probeTimes[i - 1]) * Uint64(said) > most)
+            for (first = i + 3; first < count && 2 * (s.probeTimes[first] - s.probeTimes[first - 1]) * Uint64(said)
+                                                     < s.probeFrames[0] * SDL_NS_PER_SECOND;)
+                ++first;
     const int n = count - first;
     if (n < 6 || s.probeTimes[count - 1] - s.probeTimes[first] < SDL_NS_PER_MS * 300)
         return 0.0;
@@ -223,18 +253,21 @@ double correctionFor(double share)
     return correction < 0.6 || correction > 1.6 ? 1.0 : correction;
 }
 
-/* The probe ended as the game's sound starts: what is still missing of its
- * 450 ms waited for (a start in under a second -- the game's load is longer),
- * its callback taken off, the device's true rate worked out and the correction
- * set from it. */
+/* The probe ended as the game's sound starts: waited for until its buffers
+ * give a rate (mostly within half a second of its start, 1.5 s at most), its
+ * callback taken off, the device's true rate worked out and the correction set
+ * from it -- for the one mix-up phones make, 44100 and 48000, by its exact
+ * ratio.  Any other share is sooner a measurement gone wrong, and is left to
+ * rateCheck. */
 void finishProbe(Sound& s)
 {
     s.probing = false;
     const Uint64 deadline = s.probeStart + SDL_NS_PER_MS * 1500;
+    const int said = saidRate(s);
     for (;;)
     {
         const int count = s.probeCount.load(std::memory_order_acquire);
-        if (count > 0 && s.probeTimes[count - 1] - s.probeTimes[0] >= SDL_NS_PER_MS * 450)
+        if (count > 1 && probeRate(s, count, said) > 0.0)
             break;
         if (SDL_GetTicksNS() >= deadline || count >= Sound::kProbeMost)
             break;
@@ -242,19 +275,23 @@ void finishProbe(Sound& s)
     }
     SDL_SetAudioPostmixCallback(s.device, nullptr, nullptr);
     const int count = s.probeCount.load(std::memory_order_acquire);
-    const int said = saidRate(s);
-    const double perSecond = probeRate(s, count);
+    const double perSecond = probeRate(s, count, said);
     const Uint64 waited = SDL_GetTicksNS() - s.probeStart;
     if (perSecond <= 0.0 || said <= 0)
     {
-        SDL_Log("[SND] probe: too few of the device's buffers (%d in %u ms), its rate taken at its word", count,
-                unsigned(waited / SDL_NS_PER_MS));
+        SDL_Log("[SND] probe: too few of the device's buffers in a row (%d in %u ms), its rate taken at its word",
+                count, unsigned(waited / SDL_NS_PER_MS));
         return;
     }
     const double share = perSecond / double(said);
-    s.correction = correctionFor(share);
-    SDL_Log("[SND] probe: the device plays %.0f of its %d Hz (%.4f), %d buffers in %u ms: the stream fed %.4f as fast",
-            perSecond, said, share, count, unsigned(waited / SDL_NS_PER_MS), s.correction);
+    s.correction = 1.0;
+    for (const double exact : {44100.0 / 48000.0, 48000.0 / 44100.0})
+        if (SDL_fabs(share / exact - 1.0) < 0.025)
+            s.correction = 1.0 / exact;
+    const bool odd = s.correction == 1.0 && SDL_fabs(share - 1.0) >= 0.02;
+    SDL_Log("[SND] probe: the device plays %.0f of its %d Hz (%.4f%s), %d buffers in %u ms: the stream fed %.4f as "
+            "fast", perSecond, said, share, odd ? ", neither 44100 nor 48000: not trusted" : "", count,
+            unsigned(waited / SDL_NS_PER_MS), s.correction);
 }
 
 /* The device, and a stream from the game's format to it.  The device the probe
@@ -348,11 +385,62 @@ void rateCheck(Sound& s, nfs::u32 queued, int missingBytes, bool stalled, Uint64
     const double correction = correctionFor(share);
     if (SDL_fabs(correction / s.correction - 1.0) < 0.02)
         return;
-    s.correction = correction;
+    {
+        std::lock_guard<std::mutex> guard(s.lock);  // a movie's thread reads it (movieSoundDevice)
+        s.correction = correction;
+    }
     s.lastShare = 0.0;
     SDL_SetAudioStreamFrequencyRatio(s.stream, float(s.correction));
     SDL_Log("[SND] the device plays %.4f of its rate: the stream fed %.4f as fast from now", share,
             s.correction);
+}
+
+/* port: the write-ahead lowered again after the pause it was raised for, or one
+ * hitch would leave the sound that much behind the picture for good.  After a
+ * quiet time, 10 s with no dry run or stall, it goes down 16 frames every
+ * 100 ms, for as long as the least the stream held in that time leaves room for
+ * one more of the device's buffers and 5 ms, and not below aheadLeast; then the
+ * next quiet time begins.  A dry run within a minute of a lowering: the phone
+ * pauses more often than the quiet time shows, so that is doubled, up to 80 s,
+ * for the next pause to fall into it.  A device that takes nothing, paused with
+ * the app away in a network game, shows no quiet: the time begins again. */
+void lowerAhead(Sound& s, nfs::u32 queued, bool ranDry, bool stalled, Uint64 now)
+{
+    constexpr nfs::u32 kStep = 16;
+    if (ranDry || stalled)
+    {
+        if (ranDry && s.loweredAt != 0 && now - s.loweredAt < SDL_NS_PER_SECOND * 60
+            && s.quietFor < SDL_NS_PER_SECOND * 80)
+            s.quietFor *= 2;
+        s.loweredAt = 0;
+        s.quietFrom = now;
+        s.quietLeast = ~0u;
+        return;
+    }
+    if (queued < s.quietLeast)
+        s.quietLeast = queued;
+    if (now - s.quietFrom < s.quietFor)
+        return;
+    if (s.ahead <= s.aheadLeast || s.quietLeast < s.deviceFrames + s.rate / 200 + kStep)
+    {
+        if (s.loweredAt > s.quietFrom)
+            SDL_Log("[SND] no pause for %u s: %u frames ahead (%u ms) from now",
+                    unsigned(s.quietFor / SDL_NS_PER_SECOND), s.ahead, s.ahead * 1000 / s.rate);
+        s.quietFrom = now;
+        s.quietLeast = ~0u;
+        return;
+    }
+    if (now - s.loweredAt < SDL_NS_PER_MS * 100)
+        return;
+    if (queued > s.ahead)
+    {
+        s.quietFrom = now;
+        s.quietLeast = ~0u;
+        return;
+    }
+    s.ahead -= kStep;
+    s.quietLeast -= kStep;
+    s.loweredAt = now;
 }
 
 }  // namespace
@@ -367,6 +455,8 @@ void startAudioProbe()
     std::lock_guard<std::mutex> guard(s.lock);
     if (s.device)
         return;
+    if (framesAsked() > 0)
+        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, SDL_getenv("NFS_AUDIO_FRAMES"));
     SDL_AudioSpec output = outputSpec();
     s.device = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &output);
     if (!s.device)
@@ -438,19 +528,21 @@ u32 start(App*, u32 flags, u32)
     if (!s.mixMap)
         s.mixMap = new nfs::MemMap(kMixFrames * 4);
     SDL_ClearAudioStream(s.stream);
+    const bool otherRate = s.rate != rate;
     s.rate = rate;
     s.frameBytes = nfs::u32(SDL_AUDIO_BYTESIZE(game.format) * game.channels);
     /* eacsnd's write-ahead on a card that is not emulated: 20 ms, in whole
      * 16-frame steps -- or two of the device's buffers, where a device asks
-     * for more at a time than that and would run dry on every one of them;
-     * the most, a quarter of a second, and a late serve's 120 ms. */
+     * for more at a time than that and would run dry on every one of them, or
+     * where NFS_AUDIO_FRAMES set them, to measure with less than 20 ms; the
+     * most, a quarter of a second, and a late serve's 120 ms. */
     s.aheadMost = (rate / 4) & ~0xfu;
     s.aheadLateMost = (rate * 120 / 1000) & ~0xfu;
-    s.aheadLeast = (rate * 20 / 1000) & ~0xfu;
+    s.aheadLeast = framesAsked() > 0 && s.deviceFrames > 0 ? 0 : (rate * 20 / 1000) & ~0xfu;
     const nfs::u32 twoBuffers = (2 * s.deviceFrames + 0xf) & ~0xfu;
     if (twoBuffers > s.aheadLeast)
         s.aheadLeast = twoBuffers < s.aheadMost ? twoBuffers : s.aheadMost;
-    if (s.ahead < s.aheadLeast || s.ahead > s.aheadMost)
+    if (otherRate || s.ahead < s.aheadLeast || s.ahead > s.aheadMost)
         s.ahead = s.aheadLeast;
     SDL_Log("[SND] write-ahead from %u frames (%u ms), the device's buffer %u", s.ahead, s.ahead * 1000 / rate,
             s.deviceFrames);
@@ -529,7 +621,8 @@ namespace eacsnd
  * write-ahead has to bridge such a pause if it comes again, so it is raised to
  * the pause's length, up to 120 ms.  Late by more than 150 ms, the game was
  * busy elsewhere -- a race loading -- and that leaves it be, or one load would
- * keep the sound that much behind for good.  0. */
+ * put the sound that much behind.  lowerAhead brings it down again when the
+ * pauses do not come back.  0. */
 u32 serve(App* app)
 {
     Sound& s = sound();
@@ -567,6 +660,7 @@ u32 serve(App* app)
     const int queuedBytes = SDL_GetAudioStreamQueued(stream);
     const nfs::u32 queued = queuedBytes > 0 ? nfs::u32(queuedBytes) / s.frameBytes : 0;
     rateCheck(s, queued, missing, stalled, now);
+    lowerAhead(s, queued, missing > 0 && !stalled, stalled, now);
     s.heldAfter = queued;
     if (queued >= s.ahead)
         return 0;

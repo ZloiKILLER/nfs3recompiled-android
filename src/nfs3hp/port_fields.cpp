@@ -29,6 +29,7 @@
 #include "native_graphics.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <optional>
@@ -2983,6 +2984,18 @@ int32_t shapeOf(App* app, u32 name)
     return int32_t(made);
 }
 
+/* port: a part's width of the kinds' table as a race's pause screens take it: the art's own shape kept on a wide
+ * screen (pauseArtScale).  The parts' places, the thumbs' ways and what the pointer finds all go by it.  A track is
+ * drawn in two halves: an even width stays even. */
+int32_t pauseWidth(App* app, int32_t width)
+{
+    const float across = draw2d::pauseArtScale(app).across;
+    if (across == 1.0f || width <= 0)
+        return width;
+    const float narrowed = float(width) * across;
+    return width % 2 == 0 ? std::max(2 * int32_t(narrowed * 0.5f + 0.5f), 2) : std::max(int32_t(narrowed + 0.5f), 1);
+}
+
 int32_t partSizes(App* app, u32 item)
 {
     for (int32_t i = 0;; ++i)
@@ -2997,7 +3010,7 @@ int32_t partSizes(App* app, u32 item)
         {
             setHalf(app, a, -1);
             setHalf(app, b, -1);
-            p.width = half(app, sizes);
+            p.width = int16_t(pauseWidth(app, half(app, sizes)));
             p.height = half(app, sizes + 2);
         }
         else
@@ -3180,21 +3193,31 @@ void greyed(App* app, u32 item)
         slider(app, item).state |= menu::kGreyed;
 }
 
+/* port: the shape a slider's art keeps on a narrow screen: lower, about the row its parts stand on (`track`: its
+ * track or its area).  Across nothing moves: its parts are as wide as they are to be already (pauseWidth). */
+draw2d::ArtShape partsShape(App* app, const SliderPart& track)
+{
+    draw2d::ArtShape shape;
+    shape.middle = float(track.y) + float(track.height) * 0.5f;
+    shape.scale.down = draw2d::pauseArtScale(app).down;
+    return shape;
+}
+
 /* A quad of the art's texture, its corners from (x0, y0) round, its texture's
  * places the 8 words at `places`, in `colour`. */
-void artQuad(App* app, int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t x2, int32_t y2,
-             int32_t x3, int32_t y3, u32 places, u32 colour)
+void artQuad(App* app, const draw2d::ArtShape& shape, int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t x2,
+             int32_t y2, int32_t x3, int32_t y3, u32 places, u32 colour)
 {
     const auto t = [&](u32 i) { return word(app, places + 4 * i); };
     draw2d::host::texturedQuad(app, draw2d::ArtQuad{{x0, x1, x2, x3}, {y0, y1, y2, y3}, {t(0), t(2), t(4), t(6)}, {t(1), t(3), t(5), t(7)},
-                        kArtTexture(app), colour});
+                        kArtTexture(app), colour, shape});
 }
 
 /* A quad of four colours, its corners from (x0, y0) round. */
-void colourQuad(App* app, int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t x2, int32_t y2,
-                int32_t x3, int32_t y3, u32 c0, u32 c1, u32 c2, u32 c3)
+void colourQuad(App* app, const draw2d::ArtShape& shape, int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t x2,
+                int32_t y2, int32_t x3, int32_t y3, u32 c0, u32 c1, u32 c2, u32 c3)
 {
-    draw2d::host::shadedQuad(app, draw2d::ShadedQuad{{x0, x1, x2, x3}, {y0, y1, y2, y3}, {c0, c1, c2, c3}});
+    draw2d::host::shadedQuad(app, draw2d::ShadedQuad{{x0, x1, x2, x3}, {y0, y1, y2, y3}, {c0, c1, c2, c3}, shape});
 }
 
 /* The clip set to a rectangle of the screen's own. */
@@ -3233,6 +3256,7 @@ int32_t sliderDrawn(App* app, u32 item, u32 hot)
     }
     else
         colour = 0xff649dfd;
+    const draw2d::ArtShape own = partsShape(app, slider(app, item).parts[1]);
     const auto drawPart = [&](int32_t part) {
         const int32_t kind = slider(app, item).kind;
         const SliderPart p = slider(app, item).parts[part];
@@ -3258,13 +3282,14 @@ int32_t sliderDrawn(App* app, u32 item, u32 hot)
             // The track.
             const SliderPart& track = slider(app, item).parts[1];
             const SliderPart& thumb = slider(app, item).parts[0];
-            const int32_t left = track.x + 0x10, top = track.y + 2, right = track.x + track.width - 1;
-            const int32_t inner = track.x + track.width - 0x10, bottom = track.height + track.y - 2;
+            const int32_t slant = pauseWidth(app, 0x10);  // its ends' (the port's: the art's shape kept)
+            const int32_t left = track.x + slant, top = track.y + 2, right = track.x + track.width - 1;
+            const int32_t inner = track.x + track.width - slant, bottom = track.height + track.y - 2;
             if (kOverRace(app) != 0)
             {
                 const int32_t hw = halved(w), middle = x + hw, foot = y + h;
-                artQuad(app, x, y, middle, y, middle, foot, x, foot, places, alpha);
-                artQuad(app, middle + hw, y, middle, y, middle, foot, middle + hw, foot, places, alpha);
+                artQuad(app, own, x, y, middle, y, middle, foot, x, foot, places, alpha);
+                artQuad(app, own, middle + hw, y, middle, y, middle, foot, middle + hw, foot, places, alpha);
                 u32 light, dark;
                 if (slider(app, item).alphaOn != 0 && (kRenderFlags(app) & 2) == 0)
                 {
@@ -3286,7 +3311,7 @@ int32_t sliderDrawn(App* app, u32 item, u32 hot)
                 const u32 clipTop = onScreen(u32(y - 2) * H, kPerHeight(app));
                 const u32 clipLeft = onScreen(W * u32(x), kPerWidth(app));
                 clipped(app, clipLeft, clipTop, clipRight, clipBottom);
-                colourQuad(app, left, top, inner, top, right, bottom, track.x + 1, bottom, dark,
+                colourQuad(app, own, left, top, inner, top, right, bottom, track.x + 1, bottom, dark,
                                    light, light, dark);
                 (void)thumb;
                 return restore();
@@ -3305,7 +3330,7 @@ int32_t sliderDrawn(App* app, u32 item, u32 hot)
                 const u32 clipTop = onScreen(u32(y - 2) * H, kPerHeight(app));
                 const u32 clipLeft = onScreen(W * u32(x), kPerWidth(app));
                 clipped(app, clipLeft, clipTop, clipRight, clipBottom);
-                colourQuad(app, left, top, inner, top, right, bottom, track.x + 1, bottom,
+                colourQuad(app, own, left, top, inner, top, right, bottom, track.x + 1, bottom,
                                      0xff15052d, 0xff00ff40, 0xff00ff40, 0xff15052d);
                 restore();
                 return;
@@ -3352,14 +3377,14 @@ int32_t sliderDrawn(App* app, u32 item, u32 hot)
         if (part == under && hot != 0)
         {
             if (kOverRace(app) != 0)
-                return artQuad(app, x0, y, x1, y, x2, y + h, x3, y + h,
+                return artQuad(app, own, x0, y, x1, y, x2, y + h, x3, y + h,
                                kHotPartQuads + 0xc0 * u32(kind) + 0x20 * u32(part), alpha);
             if (half(app, shapeAt(kind, part, 0)) != -1)
                 shapes::host::drawArt(app, u32(int32_t(half(app, shapeAt(kind, part, 0)))), u32(x), u32(y), alpha);
             return;
         }
         if (kOverRace(app) != 0)
-            return artQuad(app, x0, y, x1, y, x2, y + h, x3, y + h, places, alpha);
+            return artQuad(app, own, x0, y, x1, y, x2, y + h, x3, y + h, places, alpha);
         if (half(app, shapeAt(kind, part, 1)) != -1)
             shapes::host::drawArt(app, u32(int32_t(half(app, shapeAt(kind, part, 1)))), u32(x), u32(y), alpha);
     };
@@ -3518,6 +3543,7 @@ int32_t twoAxisDrawn(App* app, u32 item, u32 hot)
         shapes::host::drawShape(app, u32(shape), placeX, placeY);
     };
     const u32 W = u32(kScreenWidth(app)), H = u32(kScreenHeight(app));
+    const draw2d::ArtShape own = partsShape(app, slider(app, item).parts[5]);
     const auto drawPart = [&](int32_t part) {
         const SliderPart p = slider(app, item).parts[part];
         placeX = u32(int32_t(p.x));
@@ -3534,8 +3560,8 @@ int32_t twoAxisDrawn(App* app, u32 item, u32 hot)
             if (kOverRace(app) != 0)
             {
                 if (part < 2)
-                    return artQuad(app, x, y, x + w, y, x + w, y + h, x, y + h, quadsOf(part, lit), 0xffffffff);
-                return artQuad(app, x + w, y, x, y, x, y + h, x + w, y + h, quadsOf(part, lit), 0xffffffff);
+                    return artQuad(app, own, x, y, x + w, y, x + w, y + h, x, y + h, quadsOf(part, lit), 0xffffffff);
+                return artQuad(app, own, x + w, y, x, y, x, y + h, x + w, y + h, quadsOf(part, lit), 0xffffffff);
             }
             const int16_t shape = half(app, shapeAt(kind, part, lit ? 0 : 1));
             if (shape == -1)
@@ -3546,7 +3572,7 @@ int32_t twoAxisDrawn(App* app, u32 item, u32 hot)
         {
             // The bar's thumb.
             if (kOverRace(app) != 0)
-                return artQuad(app, x, y, x + w, y, x + w, y + h, x, y + h, quadsOf(4, false), 0xffffffff);
+                return artQuad(app, own, x, y, x + w, y, x + w, y + h, x, y + h, quadsOf(4, false), 0xffffffff);
             const int16_t shape = half(app, shapeAt(kind, 4, 1));
             if (shape == -1)
                 return;
@@ -3558,21 +3584,23 @@ int32_t twoAxisDrawn(App* app, u32 item, u32 hot)
         if (kOverRace(app) != 0)
         {
             const int32_t hw = halved(w), middle = x + hw;
-            artQuad(app, x, y, middle, y, middle, y + h, x, y + h, quadsOf(5, false), 0xffffffff);
-            artQuad(app, middle + hw, y, middle, y, middle, y + h, middle + hw, y + h,
+            artQuad(app, own, x, y, middle, y, middle, y + h, x, y + h, quadsOf(5, false), 0xffffffff);
+            artQuad(app, own, middle + hw, y, middle, y, middle, y + h, middle + hw, y + h,
                             quadsOf(5, false), 0xffffffff);
             const u32 a = 0x98900010, b = 0x98186a02;
             const int32_t top = slider(app, item).parts[5].y + 4;
             const int32_t foot = slider(app, item).parts[5].y + slider(app, item).parts[5].height - 4;
             const SliderItem& t = slider(app, item);
-            const int32_t e0 = t.parts[0].x + t.parts[0].width - 3, e1 = t.parts[1].x + t.parts[1].width - 3;
-            const int32_t e3 = t.parts[3].x + 3, e2 = t.parts[2].x + 3;
-            const int32_t areaLeft = t.parts[5].x + 0x10, areaRight = t.parts[5].x + t.parts[5].width - 0x10;
-            colourQuad(app, areaLeft, top, e0, top, e0, foot, areaLeft, foot, a, a, a, a);
-            colourQuad(app, e0, top, e1, top, e1, foot, e0, foot, b, b, b, b);
-            colourQuad(app, e1, top, e3, top, e3, foot, e1, foot, a, a, a, a);
-            colourQuad(app, e3, top, e2, top, e2, foot, e3, foot, b, b, b, b);
-            colourQuad(app, e2, top, areaRight, top, areaRight, foot, e2, foot, a, a, a, a);
+            // Under the thumbs' edges and within the area's ends (the port's: the art's shape kept).
+            const int32_t in = pauseWidth(app, 3), end = pauseWidth(app, 0x10);
+            const int32_t e0 = t.parts[0].x + t.parts[0].width - in, e1 = t.parts[1].x + t.parts[1].width - in;
+            const int32_t e3 = t.parts[3].x + in, e2 = t.parts[2].x + in;
+            const int32_t areaLeft = t.parts[5].x + end, areaRight = t.parts[5].x + t.parts[5].width - end;
+            colourQuad(app, own, areaLeft, top, e0, top, e0, foot, areaLeft, foot, a, a, a, a);
+            colourQuad(app, own, e0, top, e1, top, e1, foot, e0, foot, b, b, b, b);
+            colourQuad(app, own, e1, top, e3, top, e3, foot, e1, foot, a, a, a, a);
+            colourQuad(app, own, e3, top, e2, top, e2, foot, e3, foot, b, b, b, b);
+            colourQuad(app, own, e2, top, areaRight, top, areaRight, foot, e2, foot, a, a, a, a);
             return;
         }
         if ((kRenderFlags(app) & 2) != 0)
@@ -3586,11 +3614,11 @@ int32_t twoAxisDrawn(App* app, u32 item, u32 hot)
             const int32_t e0 = t.parts[0].x + t.parts[0].width - 3, e1 = t.parts[1].x + t.parts[1].width - 3;
             const int32_t e3 = t.parts[3].x + 3, e2 = t.parts[2].x + 3;
             const int32_t areaLeft = t.parts[5].x + 0x10, areaRight = t.parts[5].x + t.parts[5].width - 0x11;
-            colourQuad(app, areaLeft, top, e0, top, e0, foot, areaLeft, foot, a, a, a, a);
-            colourQuad(app, e0, top, e1, top, e1, foot, e0, foot, b, b, b, b);
-            colourQuad(app, e1, top, e3, top, e3, foot, e1, foot, a, a, a, a);
-            colourQuad(app, e3, top, e2, top, e2, foot, e3, foot, b, b, b, b);
-            colourQuad(app, e2, top, areaRight, top, areaRight, foot, e2, foot, a, a, a, a);
+            colourQuad(app, own, areaLeft, top, e0, top, e0, foot, areaLeft, foot, a, a, a, a);
+            colourQuad(app, own, e0, top, e1, top, e1, foot, e0, foot, b, b, b, b);
+            colourQuad(app, own, e1, top, e3, top, e3, foot, e1, foot, a, a, a, a);
+            colourQuad(app, own, e3, top, e2, top, e2, foot, e3, foot, b, b, b, b);
+            colourQuad(app, own, e2, top, areaRight, top, areaRight, foot, e2, foot, a, a, a, a);
             return;
         }
         const int16_t shapeB = half(app, shapeAt(kind, 5, 1)), shapeA = half(app, shapeAt(kind, 5, 0));
@@ -3713,7 +3741,7 @@ int32_t sliderDrawOf(App* app, u32 item, u32 hot)
     return 0;
 }
 
-/* 0x46cb80's: key `keyWord` (its low word: the game's code reads cx, which the menu loop's call leaves 0)
+/* 0x46cb80's: key `keyWord` (its low word: the game's code reads cx, set from the key the menu loop hands in ebx)
  * on the slider `item`: a two-axis one's or a slider's answer, 0 for none. */
 int32_t sliderWidgetKeyOf(App* app, u32 item, u32 keyWord)
 {

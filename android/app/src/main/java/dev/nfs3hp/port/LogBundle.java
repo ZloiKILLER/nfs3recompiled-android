@@ -1,5 +1,7 @@
 package dev.nfs3hp.port;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
@@ -12,8 +14,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.zip.ZipEntry;
@@ -21,14 +26,17 @@ import java.util.zip.ZipOutputStream;
 
 /** What the Logs screen exports and clears: the files the game's diagnostics
  *  write in its folder (logs/, and cars.bin and ai.bin from the traces that
- *  came before it), the app's own lines of the system log, and a few lines
- *  about the phone and this build -- one zip for whoever reads it.  The system
- *  log has lines only while debug mode is on (AppLog, NFS_LOG). */
+ *  came before it), the app's own lines of the system log, what Android has on
+ *  record of how the app's processes last ended, and a few lines about the
+ *  phone and this build -- one zip for whoever reads it.  The system log has
+ *  lines only while debug mode is on (AppLog, NFS_LOG); the ends and the
+ *  game's crash.txt are there without it. */
 final class LogBundle
 {
     static final String DIRECTORY = "logs";
     private static final String[] LOOSE = { "cars.bin", "ai.bin" };
     private static final int LOGCAT_LIMIT = 8 << 20;
+    private static final int EXITS = 10;
 
     private LogBundle()
     {
@@ -78,6 +86,8 @@ final class LogBundle
             byte[] log = logcat();
             if (log.length > 0)
                 put(zip, "logcat.txt", log);
+            if (Build.VERSION.SDK_INT >= 30)
+                putExits(context, zip);
             byte[] buffer = new byte[64 << 10];
             for (File file : files)
             {
@@ -125,20 +135,100 @@ final class LogBundle
         try
         {
             Process process = new ProcessBuilder("logcat", "-d", "-v", "threadtime").redirectErrorStream(true).start();
-            ByteArrayOutputStream text = new ByteArrayOutputStream();
-            byte[] buffer = new byte[64 << 10];
+            byte[] text;
             try (InputStream in = process.getInputStream())
             {
-                int n;
-                while ((n = in.read(buffer)) > 0 && text.size() < LOGCAT_LIMIT)
-                    text.write(buffer, 0, n);
+                text = read(in);
             }
             process.destroy();
-            return text.toByteArray();
+            return text;
         }
         catch (IOException e)
         {
             return new byte[0];
+        }
+    }
+
+    private static byte[] read(InputStream in) throws IOException
+    {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[64 << 10];
+        int n;
+        while ((n = in.read(buffer)) > 0 && out.size() < LOGCAT_LIMIT)
+            out.write(buffer, 0, n);
+        return out.toByteArray();
+    }
+
+    /** exits.txt: how the app's processes last ended, as Android keeps it from 11
+     *  on -- a crash, a freeze, or the phone taking the memory back, which leaves
+     *  no trace of the game's own.  With it, where Android has one, the trace of
+     *  a freeze (text) or of a native crash (a tombstone, protobuf). */
+    @android.annotation.TargetApi(30)
+    private static void putExits(Context context, ZipOutputStream zip) throws IOException
+    {
+        List<ApplicationExitInfo> exits;
+        try
+        {
+            ActivityManager activities = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            exits = activities.getHistoricalProcessExitReasons(context.getPackageName(), 0, EXITS);
+        }
+        catch (RuntimeException refused)
+        {
+            put(zip, "exits.txt", ("not told: " + refused + "\n").getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        SimpleDateFormat time = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.ROOT);
+        StringBuilder text = new StringBuilder();
+        for (int i = 0; i < exits.size(); ++i)
+        {
+            ApplicationExitInfo exit = exits.get(i);
+            text.append(i + 1).append(". ").append(time.format(new Date(exit.getTimestamp())))
+                .append(' ').append(exit.getProcessName()).append(" (").append(exit.getPid()).append("): ")
+                .append(reason(exit.getReason())).append(", status ").append(exit.getStatus())
+                .append(", importance ").append(exit.getImportance())
+                .append(", memory ").append(exit.getPss()).append(" KB pss, ").append(exit.getRss()).append(" KB rss");
+            if (exit.getDescription() != null)
+                text.append("\n   ").append(exit.getDescription());
+            boolean freeze = exit.getReason() == ApplicationExitInfo.REASON_ANR;
+            if (freeze || Build.VERSION.SDK_INT >= 31 && exit.getReason() == ApplicationExitInfo.REASON_CRASH_NATIVE)
+            {
+                String name = "exit-" + (i + 1) + (freeze ? "-anr.txt" : "-tombstone.pb");
+                try (InputStream in = exit.getTraceInputStream())
+                {
+                    byte[] trace = in == null ? new byte[0] : read(in);
+                    if (trace.length > 0)
+                    {
+                        put(zip, name, trace);
+                        text.append("\n   trace: ").append(name);
+                    }
+                }
+                catch (IOException | RuntimeException e)
+                {
+                    text.append("\n   no trace: ").append(e);
+                }
+            }
+            text.append('\n');
+        }
+        put(zip, "exits.txt", text.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String reason(int reason)
+    {
+        switch (reason)
+        {
+            case ApplicationExitInfo.REASON_EXIT_SELF: return "ended itself";
+            case ApplicationExitInfo.REASON_SIGNALED: return "killed by a signal";
+            case ApplicationExitInfo.REASON_LOW_MEMORY: return "killed for low memory";
+            case ApplicationExitInfo.REASON_CRASH: return "Java crash";
+            case ApplicationExitInfo.REASON_CRASH_NATIVE: return "native crash";
+            case ApplicationExitInfo.REASON_ANR: return "froze (ANR)";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE: return "failed to start";
+            case ApplicationExitInfo.REASON_PERMISSION_CHANGE: return "a permission changed";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "too much used";
+            case ApplicationExitInfo.REASON_USER_REQUESTED: return "ended by the player";
+            case ApplicationExitInfo.REASON_USER_STOPPED: return "the user stopped";
+            case ApplicationExitInfo.REASON_DEPENDENCY_DIED: return "a dependency died";
+            default: return "reason " + reason;
         }
     }
 

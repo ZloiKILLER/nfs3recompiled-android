@@ -16,9 +16,8 @@ namespace time
 {
 
 /* The game's milliseconds.  They stand still while the app is in the background
- * (nfs::suspendTime), and run faster for a replay checked at speed.  A thread that asks for them
- * at the rate of a loop that only waits on them has the context let go for a millisecond each time,
- * for the others to run. */
+ * (nfs::suspendTime), and run faster for a replay checked at speed.  A loop that waits on them
+ * sleeps for itself (ea::sleepFor). */
 nfs::u32 ticks(App* app);
 
 /* The local date and time.  The port tells no time zone, and no milliseconds (0). */

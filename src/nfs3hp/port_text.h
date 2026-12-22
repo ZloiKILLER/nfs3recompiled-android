@@ -132,6 +132,11 @@ void dimmed(App* app, u32& shade);
 int32_t menuKey(App* app, u32 repeating);
 // The game's 0x451500: the mouse read to the four places of the game's memory.
 void mouseRead(App* app, u32 buttons, u32 x, u32 y, u32 wheel);
+// The menus' pointer put where the mouse was last read to be, what the mouse has buffered left alone; not while
+// a click waits for the menu, which is for where it was made.
+void pointerFollowed(App* app);
+// A race's pause opens: a click made before it is not its menu's, nor the one a button still held ends in.
+void clicksForgotten(App* app);
 // quadQueued's, quadUnqueued's.
 int32_t quadQueued(App* app, u32 list, u32 a, u32 b, u32 c, u32 d);
 int32_t quadUnqueued(App* app, u32 list, u32 a, u32 b, u32 c, u32 d);

@@ -1158,6 +1158,36 @@ constexpr uint32_t kQuadTemplate[32] = {
     0, 0, 0x37800080, 0x3f7fff00, 0, 0, 0, 0, 0, 0, 0x37800080, 0x3f7fff00, 0, 0, 0, 0,
     0, 0, 0x37800080, 0x3f7fff00, 0, 0, 0, 0, 0, 0, 0x37800080, 0x3f7fff00, 0, 0, 0, 0 };
 
+ArtScale pauseArtScale(App* app)
+{
+    ArtScale scale;
+    const float width = float(kScreenWidth(app)), height = float(kScreenHeight(app));
+    if (kOverRace(app) == 0 || width <= 0 || height <= 0)
+        return scale;
+    if (width * 3 > height * 4)
+        scale.across = height * 4 / (width * 3);
+    else if (width * 3 < height * 4)
+        scale.down = width * 3 / (height * 4);
+    return scale;
+}
+
+/* port: the corners of `quad`, on the screen at `xs` and `ys`, where its shape has them (ArtShape); left as the
+ * game's code works them out where it keeps them all. */
+template <typename Quad>
+static void shaped(App* app, const Quad& quad, Float (&xs)[4], Float (&ys)[4])
+{
+    const ArtShape& shape = quad.shape;
+    for (int32_t i = 0; i < 4; ++i)
+    {
+        const float x = float(quad.x[i]), y = float(quad.y[i]);
+        const float edge = x < shape.left ? shape.left : x > shape.right ? shape.right : x;
+        if (shape.scale.across != 1.0f && x != edge)
+            xs[i] = Float((edge + (x - edge) * shape.scale.across) * float(kScreenWidth(app)) / 640.0f);
+        if (shape.scale.down != 1.0f)
+            ys[i] = Float((shape.middle + (y - shape.middle) * shape.scale.down) * float(kScreenHeight(app)) / 480.0f);
+    }
+}
+
 int32_t texturedQuad(App* app, const ArtQuad& quad)
 {
     // Its corners start as the code's template has them.
@@ -1176,7 +1206,8 @@ int32_t texturedQuad(App* app, const ArtQuad& quad)
     const Float y2 = fp::mul(fp::mul(Float(quad.y[2]), sh), perHeight);
     const Float x3 = fp::mul(fp::mul(sw, Float(quad.x[3])), perWidth);
     const Float y3 = fp::mul(fp::mul(Float(quad.y[3]), sh), perHeight);
-    const Float xs[4] = {x0, x1, x2, x3}, ys[4] = {y0, y1, y2, y3};
+    Float xs[4] = {x0, x1, x2, x3}, ys[4] = {y0, y1, y2, y3};
+    shaped(app, quad, xs, ys);
     for (int32_t i = 0; i < 4; ++i)
     {
         Vertex& c = corners[i];
@@ -1227,7 +1258,8 @@ int32_t shadedQuad(App* app, const ShadedQuad& quad)
     const Float y2 = fp::mul(fp::mul(Float(quad.y[2]), sh), perHeight);
     const Float x3 = fp::mul(fp::mul(sw, Float(quad.x[3])), perWidth);
     const Float y3 = fp::mul(fp::mul(Float(quad.y[3]), sh), perHeight);
-    const Float xs[4] = {x0, x1, x2, x3}, ys[4] = {y0, y1, y2, y3};
+    Float xs[4] = {x0, x1, x2, x3}, ys[4] = {y0, y1, y2, y3};
+    shaped(app, quad, xs, ys);
     for (int32_t i = 0; i < 4; ++i)
     {
         Vertex& c = corners[i];

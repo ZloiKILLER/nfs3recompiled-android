@@ -3,19 +3,16 @@
 Need for Speed III: Hot Pursuit, the 1998 PC game, running natively on Android
 phones.
 
-Not a recompile anymore. The game is C++ that runs on the phone's own processor,
-with no x86 emulated: it started as a static recompilation of the original
-Windows executable
-([motor-dev/nfs-recompiled](https://github.com/motor-dev/nfs-recompiled)) and
-was rewritten from there into the port's own code. What it asked of Windows
-and DirectX is answered on SDL3 and OpenGL ES, and its 3dfx driver is
-rewritten to draw with OpenGL ES itself. This
-project makes it a phone game: a launcher, touch controls, two
-gamepads with split screen, vibration, widescreen races at up to the
-display's full refresh rate, and full-colour textures.
+The game is C++ that runs on the phone's own processor, with no x86 emulated,
+and every function of it is the port's own. What it asked of Windows and DirectX
+is answered on SDL3 and OpenGL ES, and its 3dfx driver is rewritten to draw with
+OpenGL ES itself. Around it is what a phone game needs: a launcher, touch
+controls, two gamepads with split screen, vibration, widescreen races at up to
+the display's full refresh rate, and full-colour textures.
 
 Network races work: phone with phone over Wi-Fi (IPX or TCP/IP), and phone
-with a PC over TCP/IP, as host or client.
+with a PC over TCP/IP, as host or client. On Android 17 allow the access to nearby
+devices when the game asks: without it no race on the Wi-Fi is found.
 
 Racing online against PC players on the Modern Patch works, and the race stays
 in sync. On the TCP/IP connection screen, set Network Mode to:
@@ -53,7 +50,7 @@ You need:
    `.bin`.
 3. Play.
 
-How it works, building it, and every setting: [TECHNICAL.md](TECHNICAL.md).
+How it works, building it, every setting, and the credits: [TECHNICAL.md](TECHNICAL.md).
 
 Need for Speed III: Hot Pursuit is the property of Electronic Arts. This
 repository contains no game content.

@@ -417,11 +417,12 @@ struct Tape
         const double value = a.value + other;
         // Exact if taking either off leaves the other: the larger's is Dekker's proof.  Sums of floats
         // mostly are, and lie on a tie between two floats too often to be sent to the tape.  With an
-        // operand that is not the register's own the x87 still rounds, to 64 bits: 2^-11 of a 2^-53th.
+        // operand that is not the register's own the register may lie just off such a tie: the sum has
+        // the bound of any other then, for kReach to tell the two apart.
         const bool exact = value - a.value == other && value - other == a.value;
         if (exact && a.error == 0 && b.error == 0)
             return Extended(value, 0, Extended::kDouble);
-        return record(op, value, a.error + b.error + (exact ? magnitude(value) * 0x1p-11 : magnitude(value)), a, b);
+        return record(op, value, a.error + b.error + magnitude(value), a, b);
     }
 
     constexpr Extended add(const Extended& a, const Extended& b) { return sum(Op::Add, a, b); }

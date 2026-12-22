@@ -9,6 +9,9 @@
 #include <cstring>
 #include <lib/memmap.h>
 #include <new>
+#ifndef _WIN32
+# include <sys/mman.h>
+#endif
 
 namespace nfs3hp
 {
@@ -52,7 +55,13 @@ nfs::u32 allocate(App* app, nfs::u32 bytes)
         SDL_Log("[API] VirtualAlloc failed: size=%u", unsigned(bytes));
         return 0;
     }
-    std::memset(&app->getMemory<char>(map->getBlockStart()), 0, bytes);
+    char* const start = &app->getMemory<char>(map->getBlockStart());
+#ifndef _WIN32
+    // The block is whole pages: given back to the kernel, they come back as zeros when first touched, and what the
+    // game never touches takes no memory.
+    if (madvise(start, map->getBlockSize(), MADV_DONTNEED) != 0)
+#endif
+        std::memset(start, 0, bytes);
     if (App::traceApi())
         SDL_Log("[API] VirtualAlloc size=%u -> 0x%x..0x%x", unsigned(bytes), unsigned(map->getBlockStart()),
                 unsigned(map->getBlockStart() + map->getBlockSize()));

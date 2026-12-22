@@ -56,6 +56,9 @@
     <string name="saves_export_complete">Exported %1$d save files.</string>
     <string name="saves_import_complete">Saves imported. Previous saves backed up as %1$s.</string>
     <string name="saves_import_complete_no_backup">Saves imported. There were no previous saves to back up.</string>
+    <string name="saves_restore">Restore previous saves</string>
+    <string name="saves_restore_message">The saves replaced on %1$s come back from their backup. The present ones are backed up first, so restoring again undoes this. Files the import added stay.</string>
+    <string name="saves_restored">Previous saves restored.</string>
     <string name="data_error">Data operation failed: %1$s</string>
     <string name="delete_data_title">Delete data set?</string>
     <string name="delete_data_message">Delete %1$s from this device? This cannot be undone.</string>
@@ -71,7 +74,7 @@
     <string name="touch_pointer_label">Pointer in menus</string>
     <string name="touch_pointer_tap">Where the finger lands</string>
     <string name="touch_pointer_touchpad">Touchpad</string>
-    <string name="touch_pointer_note">Touchpad: slide anywhere to move the cursor, tap to click, hold still to grab and drag. Applies the next time the game starts.</string>
+    <string name="touch_pointer_note">Touchpad: slide anywhere to move the cursor, tap to click, hold still to grab and drag.</string>
     <string name="opacity_label">Button opacity</string>
     <string name="size_label">Button size</string>
     <string name="auto_hide_label">Auto-hide after 4 seconds idle</string>
@@ -90,7 +93,7 @@
          screen is in English everywhere (it is for the people testing). -->
     <string name="advanced_title" translatable="false">Advanced</string>
     <string name="debug_mode" translatable="false">Debug mode</string>
-    <string name="debug_mode_note" translatable="false">Off: nothing is written to the log and the game starts as a player has it. On: the log is open and the switches below reach the game when it next starts. Launch extras (adb, the names under each switch) still win for that one start.</string>
+    <string name="debug_mode_note" translatable="false">Off: nothing is written to the log, only a record if the game crashes, and the game starts as a player has it. On: the log is open and the switches below reach the game when it next starts. Launch extras (adb, the names under each switch) still win for that one start.</string>
     <string name="debug_traces" translatable="false">Traces</string>
     <string name="debug_reset" translatable="false">Reset every switch</string>
     <!-- The Logs screen under Data: in English in every language, like Advanced
@@ -127,6 +130,8 @@
     <string name="update_permission_title">Allow installing updates</string>
     <string name="update_permission_message">Android asks once whether the launcher may install apps. Allow it for NFS3 on the next screen and come back: the update goes on. Your game data and saves stay where they are.</string>
     <string name="update_permission_open">Open settings</string>
+    <string name="local_network_title">Allow access to the local network</string>
+    <string name="local_network_message">Android blocks races with phones and PCs on your Wi-Fi until you allow it: Local WiFi and Network (TCP) find no one there. In the settings, open Permissions, allow Nearby devices, and come back. Races over the internet work without it.</string>
     <string name="update_version">Version %1$s</string>
     <string name="update_check_at_start">Check for updates at start</string>
     <string name="update_check_note">Once a day, from the project\'s releases on GitHub.</string>

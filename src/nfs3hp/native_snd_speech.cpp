@@ -17,8 +17,8 @@ namespace port
 
 /* 0x4c9240's: the description bank `base` (".bnk" added) loaded, if it is
  * there and none is: its handle kept (0x7dd844), the header copied out of the
- * file where SND asks (0x7dd84c); 1, or 0.  SNDbankadd writes the handle on
- * every way it is read. */
+ * file where SND asks (0x7dd84c); 1, or 0 (for an empty file too).  SNDbankadd
+ * writes the handle on every way it is read. */
 int32_t descriptionLoaded(App* app, const char* base)
 {
     if (arena::at(app, 0x55290c) == 0)
@@ -28,6 +28,8 @@ int32_t descriptionLoaded(App* app, const char* base)
     if (!there || arena::at(app, 0x7dd838) != 0)
         return 0;
     const u32 file = ea::host::loadWhole(app, name.c_str(), 0);
+    if (file == 0)
+        return 0;
     u32 handle = 0;
     const int32_t added = addBank(app, file, handle);
     u32 kept = file;

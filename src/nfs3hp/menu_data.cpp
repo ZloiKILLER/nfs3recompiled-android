@@ -48,12 +48,14 @@
  * rows of the hidden modem and serial; port_connect.cpp fills them in.
  *
  * MENUS/CONTROL1.MNU and PSCNTL1.MNU, the Controllers screens of the front end
- * and of the pause menu: a Touchscreen button over Dead Zone, made from Dead
- * Zone's own section -- the front end's in the empty row above it, the pause
- * menu's a button's height higher -- without the screen it leads to;
- * port_controls_menu.cpp gives it its handler.  The front end's has no
- * Function Keys button, and the buttons under it close up: the function keys
- * open from Predefined Keys (the user's word, 2026-12-16).
+ * and of the pause menu: a Touchscreen and a Gamepads button over Dead Zone,
+ * made from Dead Zone's own section without the screen it leads to --
+ * port_controls_menu.cpp gives them their handlers.  The pause menu's stand a
+ * button's height over each other.  The front end's has no Function Keys
+ * button, and the buttons under it close up: the function keys open from
+ * Predefined Keys (the user's word, 2026-12-16).  The port's two take the empty
+ * row over Dead Zone and Dead Zone's own, and the buttons from there on go a
+ * row down, to the first empty one.
  *
  * MENUS/HARDKEYS.MNU, Predefined Keys: no Alt+P, the screen capture, which the
  * port does not have; in its row under Keypad Minus a Function Keys button to
@@ -570,32 +572,50 @@ std::string fixConnectMenu(const std::string& original)
     return joinLines(joinSections(out), endOfLine(original));
 }
 
-/* The CD's CONTROL1.MNU or PSCNTL1.MNU with the Touchscreen button: Dead Zone's
- * section again, its row `row` (front end) or its y moved by `raise` (pause
- * menu); empty when Dead Zone is not where it should be. */
-std::string addTouchButton(const std::string& original, int row, int raise)
+/* The CD's CONTROL1.MNU or PSCNTL1.MNU with the port's two buttons before Dead
+ * Zone, each Dead Zone's section again: in row `row`, an empty one, and the
+ * next, what stands from there to the next empty row moved down by one (front
+ * end), or on its line, from the left edge Done stands at and in the middle
+ * (pause menu, `row` -1: the list of keys reaches down to that line and, in
+ * split screen, takes the taps on anything over it); empty when Dead Zone is
+ * not where it should be. */
+std::string addControlsButtons(const std::string& original, int row)
 {
+    struct Button { const char* codelink; const char* text; const char* x; const char* align; };
+    constexpr Button kButtons[] = { { "CTRL1_TOUCH", "Touchscreen...", "64", "0" },
+                                    { "CTRL1_GAMEPADS", "Gamepads...", "320", "2" } };
+    constexpr int kCount = int(std::size(kButtons));
     bool made = false;
-    std::vector<Section> out;
-    for (const Section& section : splitSections(splitLines(original)))
+    std::vector<Section> sections = splitSections(splitLines(original)), out;
+    // The front end's rows: the second button's freed.
+    const auto rowOf = [](const Section& section) { return std::atoi(valueOf(section, "ypos").c_str()); };
+    int empty = row + 1;
+    while (row >= 0 && std::any_of(sections.begin(), sections.end(),
+                                   [&](const Section& section) { return rowOf(section) == empty; }))
+        ++empty;
+    for (Section& section : sections)
+        if (row >= 0 && rowOf(section) > row && rowOf(section) < empty
+            && !setValue(section, "ypos", std::to_string(rowOf(section) + 1)))
+            return std::string();
+    for (const Section& section : sections)
     {
         if (!made && valueOf(section, "codelink") == "ctrl1_deadzone")
         {
-            Section touch;
-            for (const std::string& line : section)
-                if (lower(line).rfind("nextmenu=", 0) != 0)
-                    touch.push_back(line);
-            made = setValue(touch, "codelink", "CTRL1_TOUCH") && setValue(touch, "text", "Touchscreen...");
-            if (made && row >= 0)
-                made = setValue(touch, "ypos", std::to_string(row));
-            if (made && raise != 0)
+            for (int i = 0; i < kCount; ++i)
             {
-                const std::string y = valueOf(touch, "y");
-                made = !y.empty() && setValue(touch, "y", std::to_string(std::atoi(y.c_str()) - raise));
+                Section button;
+                for (const std::string& line : section)
+                    if (lower(line).rfind("nextmenu=", 0) != 0)
+                        button.push_back(line);
+                made = setValue(button, "codelink", kButtons[i].codelink) && setValue(button, "text", kButtons[i].text);
+                if (made && row >= 0)
+                    made = setValue(button, "ypos", std::to_string(row + i));
+                else if (made)
+                    made = setValue(button, "x", kButtons[i].x) && setValue(button, "align", kButtons[i].align);
+                if (!made)
+                    return std::string();
+                out.push_back(button);
             }
-            if (!made)
-                return std::string();
-            out.push_back(touch);
         }
         out.push_back(section);
     }
@@ -636,9 +656,9 @@ std::string withoutFunctionKeys(const std::string& original)
     return joinLines(joinSections(out), endOfLine(original));
 }
 
-// Dead Zone stands in row 2 of the front end's table, row 1 is empty; the pause menu's buttons are 26 apart.
-std::string fixControls(const std::string& original) { return withoutFunctionKeys(addTouchButton(original, 1, 0)); }
-std::string fixPauseControls(const std::string& original) { return addTouchButton(original, -1, 26); }
+// Dead Zone stands in row 2 of the front end's table, row 1 is empty.
+std::string fixControls(const std::string& original) { return addControlsButtons(withoutFunctionKeys(original), 1); }
+std::string fixPauseControls(const std::string& original) { return addControlsButtons(original, -1); }
 
 /* The CD's FORCE.MNU or PSFORCE.MNU with the Vibration button: Done's section,
  * restyled `style` (none: kept) and placed in row `row` (front end) or at

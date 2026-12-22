@@ -37,6 +37,11 @@
 
 namespace nfs3hp
 {
+
+// nfs3hp_main.cpp: the port's control set over the game's defaults, one player's
+// or split screen's; whether it laid it.
+bool controlsReset(nfs::App* app, bool splitScreen);
+
 namespace
 {
 
@@ -888,6 +893,7 @@ nfs::u32 frontend::options::onControlsEnter(App* app, u32 menu)
         itemAt(app, cancel.address()).onKey = menu::id::controlsCancelKey;
     const nfs::u32 controls = controls::controlSets(app, gameSettings(arena).playMode);
     copyBytes(arena, kControlsKept, controls, kControlsBytes);
+    frontend::menulists::controlsKeptAt(app, kControlsKept);
 
     // The file's path and the shapes' names are host strings.
     const nfs::u32 art = arena.dword(kFrontendArt);
@@ -920,11 +926,13 @@ nfs::u32 frontend::options::onControlsEnter(App* app, u32 menu)
 nfs::u32 frontend::options::onControlsExit(App* app)
 {
     Arena arena(app);
+    frontend::menulists::waitingBindingPutBack(app);
     const nfs::u32 controls = controls::controlSets(app, gameSettings(arena).playMode);
     if (arena.dword(kControlsCancelled) != 0)
     {
         const std::uint32_t bytes = gameSettings(arena).playMode == 1 ? kControlsBytes : kOnePlayersControls;
         copyBytes(arena, controls, kControlsKept, bytes);
+        frontend::menulists::controlsPutBack(app);
     }
     else if (!inRace(arena))
     {
@@ -980,7 +988,9 @@ nfs::u32 frontend::options::onResetAnswered(App* app, u32 answer, u32 close)
         const std::uint32_t focus = fe::dialogFocus(arena);
         if (focus == 0)
         {
-            controls::defaultSets(app, gameSettings(arena).playMode == 1 ? 1u : 0u);
+            const bool splitScreen = gameSettings(arena).playMode == 1;
+            controls::defaultSets(app, splitScreen ? 1u : 0u);
+            controlsReset(app, splitScreen);  // port: the port's set over them, on the phone
             arena.setByte(close, 1);
         }
         else if (focus == 1)

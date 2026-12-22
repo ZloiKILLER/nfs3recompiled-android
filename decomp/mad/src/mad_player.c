@@ -22,6 +22,22 @@ static int32_t rd16s(const uint8_t *p)
 /* frame queue                                                         */
 /* ------------------------------------------------------------------ */
 
+/* The port's: rows of memory before and after a frame's picture.  A motion
+ * vector is 16 pixels at most each way (mad_read_small), so one at the
+ * picture's edge -- a broken movie's -- reads up to 17 rows outside it. */
+#define MAD_MARGIN_ROWS 17u
+
+static uint32_t margin_bytes(const MadPlayerState *s)
+{
+    return (uint32_t)s->disp_w * 2u * MAD_MARGIN_ROWS;
+}
+
+/* A frame's block given back: it begins a margin before the picture. */
+static void release_frame(MadPlayer *p, uint8_t *frame)
+{
+    p->host->release_memory(p->host->user, frame - margin_bytes(&p->s));
+}
+
 /* sub_4957a0, EA's initrender: `buffers` frame buffers (at most 16) and the display.
  * The port's: 1, or 0 when a buffer could not be had -- those that were given
  * back, the display not opened (the original went on with a null buffer). */
@@ -48,18 +64,20 @@ int32_t mad_queue_open(MadPlayer *p, int32_t x, int32_t y, int32_t w, int32_t h,
     /* The port's: room for whole macroblocks, should the height not be a
      * multiple of 16 (the decoder writes 16 rows at a time). */
     const uint32_t rows = (uint32_t)((s->disp_h + 15) & ~15);
+    const uint32_t margin = margin_bytes(s);
     int32_t got = 1;
     for (int32_t i = 0; i < s->buffers; i++)
     {
-        s->queue[i].frame = (uint8_t *)h_->alloc(h_->user, (uint32_t)s->disp_w * 2u * rows);
-        if (!s->queue[i].frame)
+        uint8_t *block = (uint8_t *)h_->alloc(h_->user, (uint32_t)s->disp_w * 2u * rows + 2u * margin);
+        s->queue[i].frame = block ? block + margin : NULL;
+        if (!block)
             got = 0;
     }
     if (!got)
     {
         for (int32_t i = 0; i < s->buffers; i++)
             if (s->queue[i].frame)
-                h_->release_memory(h_->user, s->queue[i].frame);
+                release_frame(p, s->queue[i].frame);
         s->buffers = 0;
         h_->fatal(h_->user, "showmad - no memory for the movie's frames\n");
         return 0;
@@ -72,7 +90,7 @@ int32_t mad_queue_open(MadPlayer *p, int32_t x, int32_t y, int32_t w, int32_t h,
 void mad_queue_close(MadPlayer *p)
 {
     for (int32_t i = 0; i < p->s.buffers; i++)
-        p->host->release_memory(p->host->user, p->s.queue[i].frame);
+        release_frame(p, p->s.queue[i].frame);
     p->host->display_close(p->host->user);
 }
 
@@ -419,7 +437,8 @@ void mad_player_play(MadPlayer *p, const char *path, int32_t *skip_extra, int32_
 
         /* A free buffer, showing frames until one is. */
         while ((frame = mad_queue_free_buffer(p)) == NULL)
-            mad_queue_show(p, mad_clock_now(p));
+            if (!mad_queue_show(p, mad_clock_now(p)))
+                h->wait(h->user);
 
         decode_frame(p, chunk, frame, ref, 1);
         if (rd32(chunk) != MAD_EXTRA)
@@ -439,7 +458,8 @@ void mad_player_play(MadPlayer *p, const char *path, int32_t *skip_extra, int32_
         const int32_t now = mad_clock_now(p);
         if (now >= time)
             break;
-        mad_queue_show(p, now);
+        if (!mad_queue_show(p, now))
+            h->wait(h->user);
         h->pump(h->user);
     }
     if (sound_handle >= 0)
@@ -452,6 +472,7 @@ void mad_player_play(MadPlayer *p, const char *path, int32_t *skip_extra, int32_
             mad_check_key(p);
             if (status[0] == 3 || s->stop)
                 break;
+            h->wait(h->user);
         }
     }
     if (sound_made)

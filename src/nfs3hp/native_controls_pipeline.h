@@ -18,6 +18,9 @@ void readControls(nfs::App* app);
 nfs::u32 playersBound(nfs::App* app);
 // The game's 0x48f4f0: the race's controls started; eax as the code leaves it.
 nfs::u32 raceControlsStarted(nfs::App* app);
+// port: whether the player is away, the app in the background.  A network race goes on without them, and their
+// car is sent no throttle, no brake and wheels straight.  From any thread.
+void playerAway(bool away);
 
 }  // namespace controls
 }  // namespace nfs3hp

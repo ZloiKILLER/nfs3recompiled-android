@@ -127,7 +127,7 @@ u32 tcpCloseConnection(App* app, u32 connection);
 // The game's 0x4f7220: whether two addresses are the same: a dword, two words and 8 bytes.
 u32 tcpSameAddressParts(App* app, u32 first, u32 second);
 // The game's 0x4f7280: a game hosted over a network: `player` the player's address, `address` what it is opened with.
-u32 tcpHostGame(App* app, u32 net, u32 player, u32 address, u32 gameName, u32 playerName);
+u32 tcpHostGame(App* app, u32 net, u32 player, u32 address, u32 port, u32 gameName, u32 playerName);
 // The game's 0x4f7320: the game of a NET object ended: its players told, its game closed.
 u32 tcpEndGame(App* app, u32 net);
 // The game's 0x4f7370: what the kinds' tables hold for a function a kind has no need of.

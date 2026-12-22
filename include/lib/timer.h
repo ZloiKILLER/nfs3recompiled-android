@@ -17,6 +17,10 @@ nfs::u32 gameClockMs();
  * background, false on the way back. */
 void suspendTime(bool suspended);
 
+/* Whether it stands still: a loop that waits for the game's clock has nothing
+ * to wait for until the app is back, and sleeps longer at a time. */
+bool timeSuspended();
+
 /* A one-shot timer.  Once its callback has returned, `finished` is called with
  * `handle`, on SDL's timer thread and without the context, for the owner to let
  * the timer go; the callback may have been stopped, and the Timer deleted, by

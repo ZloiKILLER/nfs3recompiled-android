@@ -775,6 +775,12 @@ void readInputs(App* app, u32 car)
         putByte(app, car + kCarGear, u8(kNeutral));
         putByte(app, car + kCarClutchSlipping, 1);
         putByte(app, car + kCarBrake, 0xff);
+        /* A gear change under way ends here.  The game leaves its frames, which only a car still racing
+         * counts down: crossing the line in the middle of a change, the engine took it for a change up
+         * that never ends, its revs climbing to the top and staying there (engineRunsFree).  In neutral
+         * the revs move nothing but the sound, the gauges and the vibration, so a PC in the same race
+         * still agrees. */
+        putHalf(app, car + kCarGearChangeFrames, 0);
         if (half(app, car + kCarRaceStage) == 0)
             for (const u32 vector : {kCarSpeedVector, kCarSpinVector})
                 scaleVector(app, car + vector, kSlowing);

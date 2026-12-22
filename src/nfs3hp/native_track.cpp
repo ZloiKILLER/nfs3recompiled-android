@@ -69,8 +69,8 @@
  *
  * The port's change these functions carry: the rear-view mirror drawn as the
  * main view (the port's mirror detail change, modelByDistance,
- * headlightsOnPoints, drawTrackBlocks), through nfs3hp::mirrorAsMain as the
- * game's code had them. */
+ * headlightsOnPoints, headlightsOnRoad, drawTrackBlocks), through
+ * nfs3hp::mirrorAsMain. */
 namespace nfs3hp
 {
 
@@ -1267,15 +1267,14 @@ u32 drawLitGroup(App* app, u32 camera, u32 light, u32 index, u32 group, u32 lit,
  * `screen`) -- the second light dimmer for each car's lit before -- and its
  * polygon groups `model`, +1, 7, 8, 9 (and 6 for model 4): the first light's
  * raising the corners' colours (lightPolygons), the second's drawn
- * (drawLitGroup) into the ordered list of `tails` and `heads`.  None in the
- * mirror's pass (its kind, not asked through mirrorAsMain), nor outside a
- * split-screen race.  The polygons drawn. */
+ * (drawLitGroup) into the ordered list of `tails` and `heads`.  None by day,
+ * nor in the mirror's pass -- the port's change: asked through
+ * nfs3hp::mirrorAsMain, as the main view would have it.  The polygons drawn. */
 u32 headlightsOnRoad(App* app, u32 camera, u32 count, u32 index, u32 screen,
                                       u32 tails, u32 heads, u32 block, u32 model)
 {
-    const u32 kind = at(app, camera + kCameraKind);
     u32 drawn = 0;
-    if (kind == kMirrorPass || gameSettings(app).night == 0)
+    if (mirrorAsMain(at(app, camera + kCameraKind)) == kMirrorPass || gameSettings(app).night == 0)
         return drawn;
     u32 lit;
     arenaRoom(app, &lit, count * kLitCornerSize);

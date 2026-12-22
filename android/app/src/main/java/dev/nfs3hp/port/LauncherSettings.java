@@ -54,6 +54,7 @@ final class LauncherSettings {
         GamePreferences.TOUCH_VIBRATION,
         GamePreferences.FORCE_FEEDBACK,
         GamePreferences.GAMEPAD_DIGITAL[0], GamePreferences.GAMEPAD_DIGITAL[1],
+        GamepadButtons.DEFAULTS_MOVED,
         GamePreferences.SAVES_INCLUDE_SETTINGS,
         GamePreferences.NETWORK_PORT,
     };

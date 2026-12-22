@@ -66,11 +66,14 @@ nfs::u32 cosineOf(nfs::App* app, nfs::u32 angle);
 
 // The game's 0x44f510: the records' table loaded if it is not.
 void recordsTableLoaded(nfs::App* app);
-// The game's 0x44f5f0: the records' table saved and freed; the length of the path printed (0 for no table).
+// The game's 0x44f5f0: the records' table saved and freed; the length of the path printed (0 for no table,
+// or for one not saved, which stays loaded).
 nfs::u32 recordsTableSaved(nfs::App* app);
+// The records' table freed and not saved, for one loaded only to be looked at.
+void recordsTableFreed(nfs::App* app);
 // The game's 0x446990: the kept replay named `name` made the race's; 1 if it was.
 nfs::u32 keptReplayLoaded(nfs::App* app, const char* name);
-// The game's 0x446780: the ghost kept as "<name>.gst" in the replays' folder; 1 if it was kept, else the answer of the check that refused it.
+// The game's 0x446780: the ghost kept as "<name>.gst" in the replays' folder; 1 if it was kept, else 0.
 nfs::u32 ghostKeptAs(nfs::App* app, nfs::u32 name);
 // The game's 0x446a10: the last race's replay kept as "<name>.rp3" in the replays' folder; the same.
 nfs::u32 replayKeptAs(nfs::App* app, nfs::u32 name);
@@ -81,21 +84,30 @@ nfs::u32 replaysListed(nfs::App* app, nfs::u32 list,
                                         nfs::u32 extension);
 // The game's 0x472820: config.dat saved.
 void configSaved(nfs::App* app);
+// config.dat saved if the settings are not what it holds and have stood still for a moment: for the menus'
+// loop, on every pass.
+void configSavedIfChanged(nfs::App* app);
 // The game's 0x472980: config.dat loaded.
 void configLoaded(nfs::App* app);
 // The game's 0x4bd1e0: the race's replay saved.
 void replaySaved(nfs::App* app);
+// The port's: that failed after the last race: replay.rp3, if there is one, is an older race's.
+bool replayNotSaved();
 // The game's 0x4bd2e0: the race's replay read; its answer.
 nfs::u32 replayRead(nfs::App* app);
+// The port's: the replay read last keeps the steering's flag of every tick (raceloop::replayCarTask).
+bool replayKeepsSteering();
+// The port's: the replay read last is of a race at the Modern Patch's 64 bits (gamesession's RacePrecision).
+bool replayAt64Bits();
 // The game's 0x472300: the race's camera views made from the ones chosen; the last.
 nfs::u32 cameraViewsSet(nfs::App* app);
 // The game's 0x4e9f00, EA's typeofbigfile: the kind of the BIG archive at `archive`.
 nfs::u32 bigFileKindOf(nfs::App* app, nfs::u32 archive);
-// The game's 0x4eeae0, EA's savefileadr: `count` bytes at `bytes` written to the file named `name`; how many.
+// The game's 0x4eeae0, EA's savefileadr: `count` bytes at `bytes` made the file named `name`; how many, 0
+// for a file not saved.
 nfs::u32 blockSaved(nfs::App* app, nfs::u32 name, nfs::u32 bytes,
                                      nfs::u32 count);
-// The same on a host string, the file's name: opened by openToWrite's host version, in the arena only
-// for the Errors' words, which take it by address.
+// The same on a host string, the file's name.
 namespace host
 {
 nfs::u32 blockSaved(nfs::App* app, const char* name, nfs::u32 bytes,

@@ -2,6 +2,7 @@
 #include "native_frontend_raceloading.h"
 #include "port_snd_calls.h"
 #include "port_snd_play.h"
+#include "port_snd_sources.h"
 #include "port_snd_voices.h"
 #include "port_sound_effects.h"
 #include "port_sound_slice.h"
@@ -81,7 +82,7 @@ void raceBankLoadOf(App* app)
     bankLoaded(app, name.c_str(), 0, 0x10);
 }
 
-/* 0x4129c0's: the race's sound set up: the slots emptied, the engines started,
+/* 0x4129c0's: the race's sound set up: the slots emptied, the sirens off, the engines started,
  * the cops' radio's banks picked (by the car, the second set for 0x6fd4c0),
  * the speech reset; for each of 8 cars (0x4a33d0 between) its sounds'
  * state cleared; the music's state, a random pick of 0x6fd4b4, the volumes
@@ -92,6 +93,8 @@ Result raceSoundsSetUp(App* app)
     {
         app->getMemory<uint8_t>(0x552858) = 4;
         slotsEmptied(app);
+        // port: a siren still on from the race before kept quiet until its next tone.
+        sources::sirensReset(app);
         engineSoundsStarted(app);
         const int32_t car = gameSettings(app).track;
         if (car < 0xa)
@@ -186,6 +189,19 @@ int32_t raceSoundEndOf(App* app)
     gameSettings(app).engineVolume = kEngineKept(app);
     kMusicOn.set(app, kMusicOnKept(app));
     return kMusicOnKept(app);
+}
+
+/* port: a load stopped on the way (Escape) never comes to raceSoundEndOf, and the next race's banks and
+ * script were loaded over the pointers to these, their memory lost.  The banks go from SND first (which
+ * stops their sounds), as SND reads their headers in the copies.  The volumes and the music are left. */
+void raceSoundLoadStopped(App* app)
+{
+    if (kEffectsOn(app) != 0)
+    {
+        removeEveryBank(app, -1);
+        banksFreed(app);
+    }
+    speechScriptFreed(app);
 }
 
 }  // namespace port

@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -55,9 +56,21 @@ struct Tick
 };
 
 Tick s_previous, s_last;
-// How many ticks are kept (two is enough), and when the last was.
+// How many ticks are kept (two is enough).
 int s_ticks = 0;
-Uint64 s_lastNs = 0;
+// When this pass of the race's loop began, and when the newest step was due (SDL_GetTicksNS).
+Uint64 s_passNs = 0;
+Uint64 s_dueNs = 0;
+// From the pass before to this one.
+Uint64 s_gapNs = 0;
+// Whether a step ran since s_dueNs was last set right.
+bool s_ran = false;
+// The steps so far, and the ticks of the race in the newest (0: only the cameras moved).
+Uint64 s_steps = 0;
+int s_ticksOfNewest = 0;
+// The frame being drawn: whether it stands between two steps, and how far from the one to the other (0 to 1).
+bool s_drawing = false;
+float s_along = 0.0f;
 // The records' own poses while a frame between is drawn.
 std::vector<Kept> s_own;
 
@@ -165,13 +178,25 @@ bool unlimited()
     return chosen;
 }
 
-void ticked(nfs::App* app)
+void passBegins()
+{
+    if (!unlimited())
+        return;
+    const Uint64 now = SDL_GetTicksNS();
+    s_gapNs = now - s_passNs;
+    s_passNs = now;
+}
+
+void ticked(nfs::App* app, int ticks)
 {
     if (!unlimited())
         return;
     s_previous = std::move(s_last);
     s_last = take(app);
-    s_lastNs = SDL_GetTicksNS();
+    s_dueNs = s_ticks == 0 ? s_passNs : s_dueNs + kTickNs;
+    s_ran = true;
+    s_ticksOfNewest = ticks;
+    ++s_steps;
     if (s_ticks < 2)
         ++s_ticks;
 }
@@ -186,12 +211,42 @@ bool drawsBetweenTicks()
     return unlimited() && s_ticks >= 2;
 }
 
+bool drawing()
+{
+    return s_drawing;
+}
+
+float ticksBehind()
+{
+    return s_drawing ? float(s_ticksOfNewest) * (1.0f - s_along) : 0.0f;
+}
+
+double stepsDrawn()
+{
+    return double(s_steps) - 1.0 + double(s_along);
+}
+
 Between::Between(nfs::App* app, bool paused) : m_app(app)
 {
     if (paused || !drawsBetweenTicks())
         return;
-    const Uint64 since = SDL_GetTicksNS() - s_lastNs;
+    if (s_ran)
+    {
+        /* Once a frame, however many steps the pass ran.  Not yet due, or a tick or more late (a stall): it counts
+         * from this pass.  Else a little of the lateness is let go each time, so that steps which come later from
+         * now on do not leave the frames at the newest step for good.  Where a pass is as long as a tick (60 Hz, a
+         * slow phone) the newest step may well be a whole tick old: a quarter more is let by there. */
+        s_ran = false;
+        const Uint64 most = s_gapNs >= kTickNs ? kTickNs + kTickNs / 4 : kTickNs;
+        if (s_dueNs > s_passNs || s_passNs - s_dueNs >= most)
+            s_dueNs = s_passNs;
+        else
+            s_dueNs += std::min<Uint64>(s_passNs - s_dueNs, kTickNs / 128);
+    }
+    const Uint64 since = s_passNs - s_dueNs;
     const float f = since >= kTickNs ? 1.0f : float(double(since) / double(kTickNs));
+    s_along = f;
+    s_drawing = true;
     // A camera that changed from one tick to the other is drawn at the last tick's.
     const bool cameraCut = s_previous.cameraOf[0] != s_last.cameraOf[0] || s_previous.cameraOf[1] != s_last.cameraOf[1];
     s_own.clear();
@@ -213,6 +268,7 @@ Between::~Between()
 {
     if (!m_active)
         return;
+    s_drawing = false;
     for (const Kept& own : s_own)
         putPose(m_app, own, own.pose);
     s_own.clear();

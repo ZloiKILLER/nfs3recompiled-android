@@ -50,7 +50,8 @@ typedef struct MadDecoder
     /* Not in the original.  Bit 0: a corrupt stream made the original write
      * outside the coefficient block (it would corrupt other data; this
      * version stops the block instead).  Bit 1: a coefficient past the end
-     * of the scan, which stayed inside the block and is reproduced. */
+     * of the scan, which stayed inside the block and is reproduced.  Of the
+     * frame being decoded: mad_begin_frame clears it. */
     int32_t  overflow;
 
     /* Not in the original either: where the frame's chunk ends (set by the
@@ -70,7 +71,8 @@ void mad_begin_frame(MadDecoder *d, const uint8_t *data, int32_t inter, uint32_t
 /* sub_4f3600: decode one 16x16 macroblock into `cur`, predicting from `ref`
  * (both point at the macroblock's top-left word, rows `width` pixels apart,
  * 2 bytes a pixel).  `ref` may be read outside the picture by a motion vector,
- * exactly as the original does. */
+ * exactly as the original does: 16 pixels each way at most, so up to 17 rows
+ * before the picture and after it, which the caller keeps readable. */
 void mad_decode_macroblock(MadDecoder *d, const uint8_t *ref, uint8_t *cur, int32_t width);
 
 /* Lower-level pieces, exported for the tests. */

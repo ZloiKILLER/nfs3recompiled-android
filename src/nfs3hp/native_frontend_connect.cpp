@@ -24,6 +24,7 @@
 #include "menu_records.h"
 #include "port.h"
 #include <lib/app.h>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <optional>
@@ -81,8 +82,9 @@ namespace nfs3hp
 {
 
 /* The TCP/IP port a race is hosted and joined on, the launcher's (nfs3hp_main.cpp,
- * the port's network port change). */
+ * the port's network port change), and whether its Network Mode is the Modern Patch's. */
 nfs::u32 networkPort();
+bool networkModern();
 
 namespace
 {
@@ -365,6 +367,8 @@ nfs::u32 frontend::connect::addressAnswer(App* app, u32 answer, u32 closes)
                 flush(arena);
                 return kMenuGoOn;
             }
+            // port: joinSession's message of why stays up; the original closes it here, never drawn.
+            arena.setByte(closes, 0);
         }
     }
     flush(arena);
@@ -376,9 +380,13 @@ nfs::u32 frontend::connect::tcpAnswer(App* app, u32 answer, u32 closes)
 {
     Arena arena(app);
     arena.setByte(closes, 0);
+    const bool leaves = answer == fe::kDialogEscape || (answer == fe::kDialogEnter && fe::dialogFocus(arena) == 2);
     if (useTcp(app, SETTINGS_ADDRESS(players[0].name)) == 0)
     {
-        arena.setByte(closes, 1);
+        // port: its message of why stays up, but for an answer that only leaves; the original closes it here always,
+        // never drawn.
+        if (leaves)
+            arena.setByte(closes, 1);
         return 0;
     }
     if (answer == fe::kDialogEnter)
@@ -1037,6 +1045,28 @@ nfs::u32 enqueuePeerNamed(App* app, const char* name, nfs::u32 address)
     return nfs::u32(next / kMostQueued);
 }
 
+/* port: the message of a TCP/IP join that reached no game, at `address` as the player typed it.  The two Network
+ * Modes are on different ports, so a host in the other mode is not found either. */
+void noGameAt(App* app, const char* address)
+{
+    constexpr nfs::u32 kLineRoom = 64, kMessageTime = 0x400;
+    // The message draws its lines from here while it is up: their two addresses, then the lines.
+    static const nfs::u32 s_lines = crt::malloc(app, 8 + 2 * kLineRoom);
+    Arena arena(app);
+    if (s_lines == 0 || *address == 0)
+    {
+        fe::messageBox(arena, kNoConnection);
+        return;
+    }
+    const nfs::u32 first = s_lines + 8, second = first + kLineRoom;
+    std::snprintf(&app->getMemory<char>(first), kLineRoom, "No game at %s.", address);
+    std::snprintf(&app->getMemory<char>(second), kLineRoom, "Network Mode must match (yours: %s).",
+                  networkModern() ? "Modern Patch" : "Original");
+    arena.setDword(s_lines, first);
+    arena.setDword(s_lines + 4, second);
+    frontend::dialogs::openMessage(app, 2, s_lines, kMessageTime, 1, 0);
+}
+
 }  // namespace
 
 /* 0x49e360: whether the machine has a connection of this kind, the connections
@@ -1233,7 +1263,9 @@ nfs::u32 frontend::connect::sessionFound(App* app, u32 comm, u32 session, u32 ad
         }
     }
     const nfs::u32 game = list + nfs::u32(count) * kGameSize;
-    arena.copyString(game, session);
+    // The name is what the answering machine sent, maybe with no end: no more than its field takes.
+    crt::strncpy(arena.app(), game, session, kSessionWords - 1);
+    arena.setByte(game + kSessionWords - 1, 0);
     for (nfs::u32 i = 0; i < 4; ++i)
         arena.setDword(game + kSessionWords + 4 * i, arena.byte(session + i + 0x20));
     copyBytes(arena, game + kSessionAddress, address, kPeerAddressSize);
@@ -1353,7 +1385,10 @@ nfs::u32 frontend::connect::joinSession(App* app, u32 endpoint)
     const nfs::u32 record = setUpEndpoint(app, kEndpoint, 0);
     if (frontend::netsession::sendQueued(app, record, 0xd2, 7, kComm) == 0)
     {
-        fe::messageBox(arena, kNoConnection);
+        if (arena.dword(kCurrentConnection) == kKindTcp)
+            noGameAt(app, gameSettings(arena).tcpAddress);
+        else
+            fe::messageBox(arena, kNoConnection);
         arena.setWord(kConnectionLost, 1);
         ea::networkGameEnded(app);
         ea::connectionsRestored(arena.app());
@@ -1422,7 +1457,7 @@ nfs::u32 frontend::connect::host::findAddress(App* app, u32 host, std::uint8_t* 
         std::memcpy(address, &app->getMemory<std::uint8_t>(kEndpoint), kPeerAddressSize);
         return 1;
     }
-    fe::messageBox(arena, kNoConnection);
+    noGameAt(app, arena::text(app, host));
     return 0;
 }
 
@@ -1515,7 +1550,9 @@ nfs::u32 frontend::connect::host::enqueuePeer(App* app, u32 name, const nfs::u8*
     Arena arena(app);
     const nfs::u32 tail = arena.dword(kQueueTail);
     const nfs::u32 place = kQueue + tail * kQueuedSize;
-    arena.copyString(place, name);
+    // The name is what the peer sent, maybe with no end: no more than there is room for before the address.
+    crt::strncpy(arena.app(), place, name, kQueuedAddress - 1);
+    arena.setByte(place + kQueuedAddress - 1, 0);
     std::memcpy(&app->getMemory<nfs::u8>(place + kQueuedAddress), address, kPeerAddressSize);
     const std::int32_t next = std::int32_t(tail + 1);
     arena.setDword(kQueueLength, arena.dword(kQueueLength) + 1);
@@ -1752,7 +1789,14 @@ nfs::u32 frontend::connect::applyPlayerVector(App* app, u32 packet)
 {
     constexpr nfs::u32 kRecordSize = 108;
     Arena arena(app);
-    const nfs::u32 record = kRecordSize * arena.byte(packet + 1);
+    constexpr nfs::u32 kRecords = 16;
+    const nfs::u32 player = arena.byte(packet + 1);
+    if (player >= kRecords)
+    {
+        frontend::netsession::packetRefused(9);
+        return 0;
+    }
+    const nfs::u32 record = kRecordSize * player;
     gameSettings(arena).entryAt(record).digital[0] = arena.dword(packet + 4);
     gameSettings(arena).entryAt(record).digital[1] = arena.dword(packet + 8);
     const nfs::u32 last = arena.dword(packet + 0xc);

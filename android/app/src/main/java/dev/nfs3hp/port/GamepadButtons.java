@@ -8,17 +8,17 @@ import java.util.Locale;
 /**
  * What each button of each pad does.
  *
- * A pad's sticks and triggers are the game's axes; its buttons are keys.  A
- * button is set to an action rather than to a key, and the key behind the
- * action depends on the player: the first pad sends player one's keys, the
- * second pad player two's -- the keys ControlProfile writes into the game's
- * settings.  That is what lets both pads share one list of actions and one
- * set of defaults.
+ * A pad's sticks and triggers are the game's axes; its buttons are set to
+ * actions.  What is behind an action the native side finds as it is pressed:
+ * the key or the axis the game has bound to it for the pad's player, player one
+ * for the first pad and split screen's second player for the second.  That is
+ * what lets both pads share one list of actions and one set of defaults, and
+ * what a player binds in the game's Controllers screen go on working.
  *
  * A pad set to Digital drives a race as a keyboard does instead: its D-pad
- * steers, accelerates and brakes and its triggers work the pedals, each one
- * sending its player's key for that (ControlProfile.drivingKeys), whatever the
- * D-pad is set to here.  Only in a race: the menus are the same either way.
+ * steers, accelerates and brakes and its triggers work the pedals, whatever the
+ * D-pad is set to here, and the game has them on keys (ControlProfile.wanted).
+ * Only in a race: the menus are the same either way.
  *
  * Resolved here into final values for the native side, which reads them as
  * NFS_GAMEPAD<n>_<BUTTON> (s_padButtons in sdl-backend/gamepad.cpp).
@@ -41,13 +41,16 @@ final class GamepadButtons
     };
 
     /* The triggers, which the native table lists after the buttons.  They are
-     * the pedals' axis and no button -- except on a pad set to Digital, where
-     * in a race they press its player's brake and accelerate keys. */
+     * the pedals' axis, and where the game has the pedals on keys -- always on a
+     * pad set to Digital -- they press those. */
     static final String[] TRIGGER_IDS = { "left_trigger", "right_trigger" };
     private static final String[] TRIGGER_ACTIONS = { "brake", "accelerate" };
 
-    /* The four driving actions in the order ControlProfile keeps their keys. */
-    private static final String[] DRIVING_ACTIONS = { "steer_right", "steer_left", "accelerate", "brake" };
+    /* The stick pushed left and right, which the native table lists last.  It
+     * is the steering axis, and presses the steering's keys where the game has
+     * those; on a pad set to Digital it does nothing. */
+    static final String[] STICK_IDS = { "stick_left", "stick_right" };
+    private static final String[] STICK_ACTIONS = { "steer_left", "steer_right" };
 
     static final String NONE = "none";
 
@@ -88,15 +91,22 @@ final class GamepadButtons
      * Share and confirm on Start, which a race has no use for either way, and
      * the handbrake, the spikes and the reset one button to the left of where
      * they are now.  A pad still on exactly that set is moved to the new one;
-     * a pad the player has arranged themselves is left alone. */
+     * a pad the player has arranged themselves is left alone.  Once: from then
+     * on one button set to what it was then is the player's choice too. */
     private static final String[] SUPERSEDED_ACTIONS = {
         "handbrake", "spike_strip", "recover", "camera", "gear_down", "gear_up",
         "horn", "headlights", "pause", "confirm",
         "menu_up", "menu_down", "menu_left", "menu_right",
     };
 
+    /** Set once the pads are on the new set; goes with an export of the
+     *  launcher's settings, so one from before that is moved as well. */
+    static final String DEFAULTS_MOVED = "gamepad_buttons_moved";
+
     static void migrateDefaults(SharedPreferences preferences)
     {
+        if (preferences.getBoolean(DEFAULTS_MOVED, false))
+            return;
         for (int slot = 0; slot < GamepadSlots.COUNT; ++slot)
         {
             boolean asShipped = true;
@@ -108,6 +118,7 @@ final class GamepadButtons
             if (asShipped)
                 reset(preferences, slot);
         }
+        preferences.edit().putBoolean(DEFAULTS_MOVED, true).apply();
     }
 
     private GamepadButtons() {}
@@ -159,50 +170,27 @@ final class GamepadButtons
         return DIGITAL_ACTIONS[button];
     }
 
-    /** What a button sends while a race is driven (NFS_GAMEPAD&lt;n&gt;_&lt;BUTTON&gt;):
-     *  the action set for it, as its player's key -- or, on a pad set to
-     *  Digital, the D-pad's driving.  Digital, steering and the pedals are
-     *  keys wherever they are set, never the pad's axes.
-     *
-     *  The second pad never sends a key player one drives with.  Its D-pad's
-     *  menu actions are the arrows, and the arrows steer player one whenever
-     *  player one drives on keys -- on the touch controls, or with a first pad
-     *  set to Digital: sent in split screen they would steer the other car. */
+    /** What a button does while a race is driven (NFS_GAMEPAD&lt;n&gt;_&lt;BUTTON&gt;):
+     *  what it is set to, or on a pad set to Digital the D-pad's driving. */
     static String raceValue(SharedPreferences preferences, int slot, int button)
     {
-        String action = action(preferences, slot, button);
-        if (digital(preferences, slot) && DIGITAL_ACTIONS[button] != null)
-            action = DIGITAL_ACTIONS[button];
-        return forPlayer(preferences, slot, drivingValue(preferences, slot, action));
+        boolean driving = digital(preferences, slot) && DIGITAL_ACTIONS[button] != null;
+        return environmentValue(driving ? DIGITAL_ACTIONS[button] : action(preferences, slot, button));
     }
 
-    /** What a trigger sends in a race: its pedal's key on a pad set to Digital,
-     *  nothing otherwise -- the trigger then works the pedals' axis. */
-    static String triggerRaceValue(SharedPreferences preferences, int slot, int trigger)
+    /** Everything a slot's pad does in a race, in the native table's order:
+     *  BUTTON_IDS, TRIGGER_IDS, STICK_IDS. */
+    static String[] raceValues(SharedPreferences preferences, int slot)
     {
-        if (!digital(preferences, slot))
-            return "";
-        return forPlayer(preferences, slot, drivingValue(preferences, slot, TRIGGER_ACTIONS[trigger]));
-    }
-
-    /* Steering and the pedals as keys on a pad set to Digital, and every other
-     * action as it always is. */
-    private static String drivingValue(SharedPreferences preferences, int slot, String action)
-    {
-        if (digital(preferences, slot))
-            for (int i = 0; i < DRIVING_ACTIONS.length; ++i)
-                if (DRIVING_ACTIONS[i].equals(action))
-                    return ControlProfile.drivingKeys(preferences, slot)[i].sdlName;
-        return environmentValue(slot, action);
-    }
-
-    private static String forPlayer(SharedPreferences preferences, int slot, String value)
-    {
-        if (slot != 0)
-            for (ControlProfile.Key key : ControlProfile.drivingKeys(preferences, 0))
-                if (key.sdlName.equals(value))
-                    return "";
-        return value;
+        String[] values = new String[BUTTON_IDS.length + TRIGGER_IDS.length + STICK_IDS.length];
+        int at = 0;
+        for (int button = 0; button < BUTTON_IDS.length; ++button)
+            values[at++] = raceValue(preferences, slot, button);
+        for (String action : TRIGGER_ACTIONS)
+            values[at++] = environmentValue(action);
+        for (String action : STICK_ACTIONS)
+            values[at++] = digital(preferences, slot) ? "" : environmentValue(action);
+        return values;
     }
 
     static String environmentName(int slot, String buttonId)
@@ -222,39 +210,23 @@ final class GamepadButtons
         return MENU_KEYS[button];
     }
 
-    /** An SDL key name; "axis:" and a steering or pedal action; or "" for a
-     *  button that does nothing. */
-    static String environmentValue(int slot, String action)
+    /** "race:" and an action of driving, for the native side to look up what the
+     *  game has bound to it; an SDL key name; or "" for a button that does
+     *  nothing. */
+    static String environmentValue(String action)
     {
+        if (ControlProfile.function(action) >= 0)
+            return "race:" + action;
         switch (action)
         {
-        case "steer_left":
-        case "steer_right":
-        case "accelerate":
-        case "brake":
-            return "axis:" + action;
-        case "handbrake":   return key(slot, ControlProfile.HANDBRAKE);
-        case "gear_up":     return key(slot, ControlProfile.GEAR_UP);
-        case "gear_down":   return key(slot, ControlProfile.GEAR_DOWN);
-        case "camera":      return key(slot, ControlProfile.CAMERA);
-        case "horn":        return key(slot, ControlProfile.HORN);
-        case "look_behind": return key(slot, ControlProfile.LOOK_BEHIND);
-        case "recover":     return key(slot, ControlProfile.RECOVER);
-        case "spike_strip": return key(slot, ControlProfile.SPIKE_STRIP);
-        case "headlights":  return key(slot, ControlProfile.HEADLIGHTS);
-        case "menu_up":     return ControlProfile.UP.sdlName;
-        case "menu_down":   return ControlProfile.DOWN.sdlName;
-        case "menu_left":   return ControlProfile.LEFT.sdlName;
-        case "menu_right":  return ControlProfile.RIGHT.sdlName;
+        case "menu_up":     return "Up";
+        case "menu_down":   return "Down";
+        case "menu_left":   return "Left";
+        case "menu_right":  return "Right";
         case "confirm":     return "Return";
         case "pause":       return "Escape";
         default:            return "";
         }
-    }
-
-    private static String key(int slot, int function)
-    {
-        return ControlProfile.playerKey(slot, function).sdlName;
     }
 
     /* Labels live in res/values/mapping_labels.xml, index-parallel to the id

@@ -14,7 +14,13 @@
  * orientations, by how far the time has gone from the last tick to the next.  Those are put into the
  * game's records for the drawing only and the ticks' own put back at once after it, so what the race
  * computes never sees them: the physics, the replays and a network race are the same in both modes.  The
- * picture runs a tick behind the race (1/64 s) for it. */
+ * picture runs a tick behind the race (1/64 s) for it.
+ *
+ * How far the time has gone is counted from when the tick was due, a 64th of a second after the one before,
+ * not from when it ran: a pass finds a tick up to a refresh late, and the tick's own work takes its time.
+ * The ghost and the particles, which are not among those records, are drawn ticksBehind() before their
+ * newest place, and the streaks of sparks and rain get their length by stepsDrawn(); the rain's and the
+ * snow's own fall stays at the ticks' places. */
 namespace nfs3hp
 {
 namespace port
@@ -25,15 +31,27 @@ namespace frames
 // Whether the player chose Unlimited.
 bool unlimited();
 
-// After a tick of the race (or a pass of a slowed replay that moves only the cameras): the cars' and the
-// cameras' places and orientations kept, the newest two.
-void ticked(nfs::App* app);
+// A pass of the race's loop begins: the time its frame is drawn for.
+void passBegins();
+
+// After a step of the race, a tick (or a half frame of a slowed replay that moves only the cameras, `ticks`
+// 0): the cars' and the cameras' places and orientations kept, the newest two.
+void ticked(nfs::App* app, int ticks = 1);
 
 // The race started, restarted, paused or left: nothing to draw between until two ticks are kept again.
 void forget();
 
 // Whether the race draws on a pass of its loop that runs no tick: in Unlimited, once two ticks are kept.
 bool drawsBetweenTicks();
+
+// Whether the frame being drawn stands between two steps: a Between lives and is in use.
+bool drawing();
+
+// How many ticks of the race (0 to 1) the frame being drawn stands behind the newest; 0 when not drawing().
+float ticksBehind();
+
+// While drawing(): the time the frame stands at, in steps of the race; it never starts anew.
+double stepsDrawn();
 
 /* For one frame of the race: the cars and the cameras between the last two ticks put into their records
  * while it lives (Unlimited, two ticks kept, the race not paused), the last tick's put back when it ends. */

@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -357,7 +358,12 @@ void enter(App* app, nfs::u32 section)
     app->unlockContext();
     lock.lock();
     app->lockContext();
-    nfs::stopIfAsked();
+    // The caller, thrown out of here, would never give the lock back, and whoever waited for it next would hang.
+    if (nfs::thisThread().stopAsked)
+    {
+        lock.unlock();
+        nfs::throwStopped();
+    }
 }
 
 void leave(App* app, nfs::u32 section)
@@ -435,6 +441,35 @@ bool close(Handle thread)
     return releaseHeld(thread, Held::Kind::thread);
 }
 
+namespace
+{
+
+/* What shutdown and the thread that watches over it share, under `lock`: the thread now waited for, and
+ * whether all of them have ended. */
+struct EndWatch
+{
+    std::mutex lock;
+    std::condition_variable signal;
+    nfs::u32 waitedFor = 0;
+    bool over = false;
+};
+
+/* A thread that never ends would keep the game on a black screen for good: 3 s after shutdown began to wait
+ * for the threads still left, the process ends without them.  The waits of the game's own exit functions,
+ * before that, are not watched.  The game has saved what it saves by then. */
+int watchEnd(void* data)
+{
+    EndWatch& watch = *static_cast<EndWatch*>(data);
+    std::unique_lock<std::mutex> guard(watch.lock);
+    if (watch.signal.wait_for(guard, std::chrono::seconds(3), [&] { return watch.over; }))
+        return 0;
+    SDL_LogCritical(SDL_LOG_CATEGORY_APPLICATION, "[EXIT] thread 0x%x has not ended: the process ends without it",
+                    unsigned(watch.waitedFor));
+    _exit(0);
+}
+
+}  // namespace
+
 void shutdown()
 {
     std::vector<std::shared_ptr<Thread>> threads;
@@ -442,8 +477,22 @@ void shutdown()
         const std::lock_guard<std::mutex> guard(s_heldLock);
         threads = s_threads;
     }
+    EndWatch watch;
+    SDL_Thread* const watcher = SDL_CreateThread(&watchEnd, "end watch", &watch);
     for (const std::shared_ptr<Thread>& thread : threads)
+    {
+        {
+            const std::lock_guard<std::mutex> guard(watch.lock);
+            watch.waitedFor = thread->id;
+        }
         stopThread(*thread);
+    }
+    {
+        const std::lock_guard<std::mutex> guard(watch.lock);
+        watch.over = true;
+    }
+    watch.signal.notify_all();
+    SDL_WaitThread(watcher, nullptr);
 }
 
 Handle current(App* app)

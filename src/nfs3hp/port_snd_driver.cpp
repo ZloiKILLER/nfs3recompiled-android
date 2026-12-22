@@ -10,6 +10,7 @@
 #include "port_snd_voices.h"
 
 #include <SDL3/SDL.h>
+#include <lib/timer.h>
 #include <cstdint>
 
 /* EA's SND library's start and end (cmn\sinit.c, win\sdriver.c) and the sound
@@ -300,7 +301,7 @@ int32_t stopSoundDriver(App* app)
         while (kMessageDone(app) == 0)
         {
             safepoint(app);
-            ea::sleepFor(app, 0u);
+            ea::sleepFor(app, nfs::timeSuspended() ? 50u : 0u);  // port: the window's thread sleeps till the app is back
         }
     unloadDriver(app);
     kLeaveAll.set(app, 0);
@@ -333,11 +334,12 @@ int32_t startSoundDriver(App* app, u32 mode)
     kMessageDone.set(app, 0);
     frontend::appwindow::postMessage(app, kMessageNumber, 0u, 0u, 0u);
     // The message thread's answer waited for, as the code waits: a slice
-    // given up a time.
+    // given up a time; port: longer with the app in the background, where the
+    // window's thread sleeps till it is back.
     while (kMessageDone(app) == 0)
     {
         safepoint(app);
-        ea::sleepFor(app, 0u);
+        ea::sleepFor(app, nfs::timeSuspended() ? 50u : 0u);
     }
     return int32_t(kDriverResult(app));
 }

@@ -8,6 +8,7 @@
 #include "native_arena.h"
 
 #include <SDL3/SDL.h>
+#include <atomic>
 #include <optional>
 #include <type_traits>
 
@@ -96,6 +97,9 @@ constexpr u32 kRaceMenuToo = 0x7d36a8;
 constexpr u32 kReplayFrames = 0x560104;
 constexpr u32 kQueueStopped = 0x560108;
 constexpr s32 kReplayShown = 2;
+
+std::atomic<bool> s_playerAway{false};  // port: playerAway
+
 /* `bytes` at `from` cleared (0x4e070c); where the clearing stopped, as it
  * leaves eax. */
 u32 zeroFill(App* app, u32 from, u32 bytes)
@@ -464,6 +468,9 @@ void handOnActions(App* app)
         controls::queuePlayerInput(app, gameSettings(app).localPlayer, kActions);
         return;
     }
+    // port: whatever was held when the player left the app would go on being held: nothing let it go.
+    if (s_playerAway)
+        put(app, kActions, 0);
     controls::sendInput(app, kActions);
 }
 
@@ -540,6 +547,11 @@ u32 playersBound(App* app)
 u32 raceControlsStarted(App* app)
 {
     return startControls(app);
+}
+
+void playerAway(bool away)
+{
+    s_playerAway = away;
 }
 
 }  // namespace controls

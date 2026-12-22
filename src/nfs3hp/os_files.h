@@ -51,6 +51,11 @@ bool read(App* app, Handle file, void* buffer, nfs::u32 length, nfs::u32& done);
  * not all could be written. */
 bool write(App* app, Handle file, const void* buffer, nfs::u32 length, nfs::u32& done);
 
+/* The file at `path` made anew of the `length` bytes at `data`: the file that was there stays when they
+ * cannot be written, but where the folder refuses the move into its place (File::replaceWith).  The other
+ * threads run while the disk is waited for.  False when it was not saved. */
+bool save(App* app, const char* path, const void* data, nfs::u32 length);
+
 /* Where a seek counts from. */
 enum class From
 {
