@@ -24,6 +24,7 @@ PFNGLVERTEXATTRIBPOINTERPROC     glVertexAttribPointer;
 PFNGLGENVERTEXARRAYSPROC         glGenVertexArrays;
 PFNGLBINDVERTEXARRAYPROC         glBindVertexArray;
 PFNGLBUFFERDATAPROC              glBufferData;
+PFNGLDRAWRANGEELEMENTSPROC       glDrawRangeElements;
 PFNGLGENBUFFERSPROC              glGenBuffers;
 PFNGLBINDBUFFERPROC              glBindBuffer;
 PFNGLENABLEVERTEXATTRIBARRAYPROC glEnableVertexAttribArray;
@@ -100,6 +101,7 @@ void loadGlFunctions()
     load(glVertexAttribPointer,     "glVertexAttribPointer");
     load(glGenVertexArrays,         "glGenVertexArrays");
     load(glBindVertexArray,         "glBindVertexArray");
+    load(glDrawRangeElements,       "glDrawRangeElements");
     load(glBufferData,              "glBufferData");
     load(glGenBuffers,              "glGenBuffers");
     load(glBindBuffer,              "glBindBuffer");

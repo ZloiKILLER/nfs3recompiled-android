@@ -1891,6 +1891,10 @@ struct Finger
     nfs::s32 downX = 0, downY = 0, lastY = 0, lastX = 0;
     nfs::s32 slop = 8;
     float mm = 4.0f;
+    // Where the picture stood as it landed: its whole gesture is placed on that.  A press off a text's line puts
+    // the keyboard away, and the picture sliding back down under a still finger was taken for the finger moving,
+    // which lost the tap on the box's Ok or Cancel.
+    int rectX = 0, rectY = 0, rectW = 0, rectH = 0;
     Uint64 downMs = 0;
     nfs::u32 list = 0;      // the list it landed on (an open cascade's, drop list's or select list's item), or 0
     bool caught = false;    // it landed on that list as it was still rolling: it stops it, and clicks nothing
@@ -2213,10 +2217,25 @@ void pointerTick(nfs::App* app)
         }
         if (touch && driving)
             continue;
+        int onX = rectX, onY = rectY, onW = rectW, onH = rectH;
+        if (touch && input.action == kFingerDown)
+        {
+            s_finger.rectX = rectX;
+            s_finger.rectY = rectY;
+            s_finger.rectW = rectW;
+            s_finger.rectH = rectH;
+        }
+        else if (touch && input.action > kFingerDown && s_finger.rectW > 0 && s_finger.rectH > 0)
+        {
+            onX = s_finger.rectX;
+            onY = s_finger.rectY;
+            onW = s_finger.rectW;
+            onH = s_finger.rectH;
+        }
         nfs::s32 toX = clampAxis(
-            lowX + nfs::s32(SDL_lround(double(input.x - rectX) * double(highX - lowX) / double(rectW))), lowX, highX);
+            lowX + nfs::s32(SDL_lround(double(input.x - onX) * double(highX - lowX) / double(onW))), lowX, highX);
         nfs::s32 toY = clampAxis(
-            lowY + nfs::s32(SDL_lround(double(input.y - rectY) * double(highY - lowY) / double(rectH))), lowY, highY);
+            lowY + nfs::s32(SDL_lround(double(input.y - onY) * double(highY - lowY) / double(onH))), lowY, highY);
         if (touch && input.action >= kFingerDown)
         {
             s_fingerDrives = true;
@@ -2717,7 +2736,7 @@ void raceControlsTick(nfs::App* app)
  * keyboard left up over a race would be a keyboard nobody could put away.
  *
  * The keyboard is the kind the text wants (androidInputType): a network address
- * or a phone number on the whole keyboard with its digits, a name or a word with no
+ * or a phone number on the digits with a dot, a name or a word with no
  * suggestions -- each letter goes in as it is typed, and nothing corrects a
  * name -- a chat message as a message is typed anywhere.
  *
@@ -2727,7 +2746,7 @@ enum class Typing
 {
     None,
     Words,    // a name or a word: the game's line to type in, the car editor's box
-    Address,  // a network address or name, or a phone number
+    Address,  // a network address or a phone number
     Message,  // the chat panel's line
 };
 // What is typed now, for nativeToggleKeyboard on Android's thread (textEntryTick keeps it).
@@ -2760,7 +2779,7 @@ bool chatPanelOpen(nfs::App* app)
 }
 
 /* What the game is taking typed now.  The line to type in keeps the buffer it was opened on ([0x558c58]): the
- * network address's or the phone number's are addresses. */
+ * network address's or the phone number's take digits. */
 Typing typingNow(nfs::App* app)
 {
     if (playerDriving(app))
@@ -3169,21 +3188,19 @@ static SDL_Window* keyboardWindow()
     return window;
 }
 
-/* The Android keyboard for what is typed (textEntryTick's Typing), as an EditorInfo input type: the whole
- * keyboard with its row of digits for an address, which may be a name -- the digits' own pad has no letters, and
- * keyboards keep a size and a place for it apart from the rest's, small or floating over the box; a message as a
- * message is typed; anything else -- a name, a word, a cheat typed on the
+/* The Android keyboard for what is typed (textEntryTick's Typing), as an EditorInfo input type: digits with a
+ * dot for an address; a message as a message is typed; anything else -- a name, a word, a cheat typed on the
  * main menu with the overlay's button -- with each word's first letter up for a name and no suggestions, so
  * that each letter goes in as it is typed and nothing corrects it. */
 static Sint64 androidInputType(int typing)
 {
-    constexpr Sint64 kClassText = 0x1, kVisiblePassword = 0x90;
+    constexpr Sint64 kClassText = 0x1, kClassNumber = 0x2, kNumberDecimal = 0x2000;
     constexpr Sint64 kCapWords = 0x2000, kCapSentences = 0x4000, kAutoCorrect = 0x8000, kNoSuggestions = 0x80000;
     constexpr Sint64 kShortMessage = 0x40;
     switch (Typing(typing))
     {
     case Typing::Address:
-        return kClassText | kVisiblePassword | kNoSuggestions;
+        return kClassNumber | kNumberDecimal;
     case Typing::Message:
         return kClassText | kShortMessage | kCapSentences | kAutoCorrect;
     case Typing::Words:

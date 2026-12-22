@@ -19,7 +19,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
-#if defined(__aarch64__)
+#if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 #ifdef __ANDROID__
@@ -105,6 +105,30 @@ inline nfs::u32 asBits(float value)
     nfs::u32 bits;
     std::memcpy(&bits, &value, sizeof bits);
     return bits;
+}
+
+/* The cache line at an arena address asked for from memory ahead of its use: a hint and nothing more, for any
+ * address.  The small in-order cores of the slowest phones stand still for a line that is not there. */
+inline void ahead(App* app, u32 address)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(app->memoryBase() + address);
+#else
+    (void)app;
+    (void)address;
+#endif
+}
+
+/* On the way down a list of polygons, each one's next at +0 and its `corners` vertices from +8, at `polygon`:
+ * the vertices of the next, and the record of the one after it, asked for ahead. */
+inline void listAhead(App* app, u32 polygon, u32 corners)
+{
+    const u32 next = app->getMemory<u32>(polygon);
+    if (next == 0)
+        return;
+    ahead(app, app->getMemory<u32>(next));
+    for (u32 i = 0; i < corners; ++i)
+        ahead(app, app->getMemory<u32>(next + 8 + 4 * i));
 }
 
 /* The arithmetic as floats: exact at the game's single precision to nearest (24 bits, fp::) while
@@ -548,6 +572,93 @@ void objectVertexList(App* app, i32 count, u32 in, const float* matrix, const fl
     app->getMemory<nfs::u8>(out + 0x14) = objectClip(app, out);
 }
 
+/* A point `v` turned by the 3x3 matrix `m`, stored as floats, then moved by `t`, stored again: `p`. */
+template <typename Math>
+inline void turnAndMove(const Math& math, const float* v, const float* m, const float* t, float* p)
+{
+    for (int j = 0; j < 3; ++j)
+        p[j] = float(math.add(math.add(math.mul(v[0], m[j]), math.mul(v[1], m[3 + j])), math.mul(v[2], m[6 + j])));
+    for (int j = 0; j < 3; ++j)
+        p[j] = float(math.add(p[j], t[j]));
+}
+
+/* turnAndMove for the drawing's points one by one: as floats where the matrix, the move and the point are in
+ * chainBand -- products of two, 2^-80 or more, whose sums are multiples of 2^-103: the x87's bits, as in
+ * objectMoveFits -- the emulated FPU's way otherwise. */
+struct PointTurn
+{
+    const float* m;
+    const float* t;
+    bool fits = true;
+
+    PointTurn(const float* matrix, const float* move) : m(matrix), t(move)
+    {
+        for (int i = 0; i < 9; ++i)
+            fits = fits && chainBand(m[i]);
+        for (int i = 0; i < 3; ++i)
+            fits = fits && chainBand(t[i]);
+    }
+
+    void operator()(const float* v, float* p) const
+    {
+        if (fits && chainBand(v[0]) && chainBand(v[1]) && chainBand(v[2])) [[likely]]
+            turnAndMove(FloatMath(), v, m, t, p);
+        else
+            turnAndMove(SingleMath(), v, m, t, p);
+    }
+};
+
+/* The projection's scales and centre on the screen, [0x56009c] to [0x5600a8], and whether they are in
+ * chainBand (projectToScreenOf). */
+struct ScreenScales
+{
+    float k1, k2, c1, c2;
+    bool fits;
+
+    explicit ScreenScales(App* app)
+        : k1(app->getMemory<float>(nfs::u32(0x56009c))), k2(app->getMemory<float>(nfs::u32(0x5600a0))),
+          c1(app->getMemory<float>(nfs::u32(0x5600a4))), c2(app->getMemory<float>(nfs::u32(0x5600a8))),
+          fits(chainBand(k1) && chainBand(k2) && chainBand(c1) && chainBand(c2))
+    {
+    }
+};
+
+/* The projection inline in the game's drawing: x, y, z in view space to the
+ * screen record's first four words -- x, y on the screen, z, 1/z -- as
+ * 0x41bf30 and the rest write it, z of zero first made 0x37800080. */
+inline void projectToScreenOf(const SingleMath& M, const ScreenScales& s, nfs::u32* record, float x, float y, float& z)
+{
+    if (!(asBits(z) & 0x7fffffff))
+        z = asFloat(0x37800080);
+    float inverse;
+    /* As floats where all of it is in chainBand: 1/z, a scale times it and that times x or y stay within
+     * 2^-121 .. 2^122 or are zero (objectProjectionFits). */
+    if (s.fits && chainBand(x) && chainBand(y) && chainBand(z)) [[likely]]
+    {
+        inverse = 1.0f / z;
+        record[0] = asBits(s.k1 * inverse * x + s.c1);
+        record[1] = asBits(s.k2 * inverse * y + s.c2);
+    }
+    else
+    {
+        inverse = float(M.div(1.0, z));
+        record[0] = asBits(float(M.add(M.mul(M.mul(s.k1, inverse), x), s.c1)));
+        record[1] = asBits(float(M.add(M.mul(M.mul(s.k2, inverse), y), s.c2)));
+    }
+    record[2] = asBits(z);
+    record[3] = asBits(inverse);
+}
+
+/* projectToScreenOf to the record at `record` in the game's memory. */
+inline void projectToScreen(nfs::App* app, const SingleMath& M, const ScreenScales& s, nfs::u32 record, float x, float y,
+                            float& z)
+{
+    nfs::u32 words[4];
+    projectToScreenOf(M, s, words, x, y, z);
+    for (nfs::u32 k = 0; k < 4; ++k)
+        app->getMemory<nfs::u32>(record + 4 * k) = words[k];
+}
+
 /* 0x4e03b0: vectors turned by a 3x3 matrix, the row vector on the left.
  *   count; the vectors in; the matrix; the vectors out
  * All three of a vector are read before it is written, so it turns in place as
@@ -571,7 +682,7 @@ inline bool overlapping(const void* a, std::uintptr_t bytes, const void* b, std:
     return bytes != 0 && otherBytes != 0 && from < other + otherBytes && other < from + bytes;
 }
 
-#if defined(__aarch64__)
+#if defined(__ARM_NEON)
 /* NFS_EXACT_CHECK (the Advanced screen's check_exact): what the NEON lists work out four at a time worked
  * out one by one too, a difference logged -- [EXACT] lines; for a check run only. */
 bool exactCheck()
@@ -598,13 +709,71 @@ void exactCount(const char* what, bool same)
                     s_differ.load(std::memory_order_relaxed));
 }
 
-/* inBand of four floats: all ones in each lane that is in it. */
-inline uint32x4_t inBandLanes(float32x4_t values)
+/* What 32-bit ARM's NEON has not by itself.  Nor has it a division or a root, only estimates of them: those
+ * are the FPU's there, one lane at a time, exact as arm64's.  And it takes a denormal for a zero, in and out,
+ * which none of the lists below comes to: each says why. */
+
+// Whether every lane is all ones.
+inline bool allLanes(uint32x4_t lanes)
+{
+#if defined(__aarch64__)
+    return vminvq_u32(lanes) == 0xffffffffu;
+#else
+    const uint32x2_t both = vand_u32(vget_low_u32(lanes), vget_high_u32(lanes));
+    return (vget_lane_u32(both, 0) & vget_lane_u32(both, 1)) == 0xffffffffu;
+#endif
+}
+
+inline uint32x4_t zeroLanes(uint32x4_t values)
+{
+    return vceqq_u32(values, vdupq_n_u32(0));
+}
+
+// 1 / each lane.
+inline float32x4_t reciprocals(float32x4_t values)
+{
+#if defined(__aarch64__)
+    return vdivq_f32(vdupq_n_f32(1.0f), values);
+#else
+    float32x4_t r = vdupq_n_f32(1.0f / vgetq_lane_f32(values, 0));
+    r = vsetq_lane_f32(1.0f / vgetq_lane_f32(values, 1), r, 1);
+    r = vsetq_lane_f32(1.0f / vgetq_lane_f32(values, 2), r, 2);
+    return vsetq_lane_f32(1.0f / vgetq_lane_f32(values, 3), r, 3);
+#endif
+}
+
+/* chainBand of four floats: all ones in each lane that is in it; `zero` whether a zero is. */
+inline uint32x4_t chainBandLanes(float32x4_t values, bool zero)
 {
     const uint32x4_t magnitude = vandq_u32(vreinterpretq_u32_f32(values), vdupq_n_u32(0x7fffffff));
     const uint32x4_t within =
+        vcltq_u32(vsubq_u32(magnitude, vdupq_n_u32(0x2b800000)), vdupq_n_u32(0x54000000 - 0x2b800000));
+    return zero ? vorrq_u32(within, zeroLanes(magnitude)) : within;
+}
+
+/* The numbers rotateVectorList turns four at a time: inBand on arm64.  Of those the sum of two products may
+ * come out a denormal; of chainBand's, 2^-40 and up, products are 2^-80 and up and whole multiples of 2^-103,
+ * and so are their sums: zero or a normal float. */
+inline bool turnBand(float value)
+{
+#if defined(__aarch64__)
+    return inBand(value);
+#else
+    return chainBand(value);
+#endif
+}
+
+// turnBand of four floats: all ones in each lane that is in it.
+inline uint32x4_t turnBandLanes(float32x4_t values)
+{
+#if defined(__aarch64__)
+    const uint32x4_t magnitude = vandq_u32(vreinterpretq_u32_f32(values), vdupq_n_u32(0x7fffffff));
+    const uint32x4_t within =
         vcltq_u32(vsubq_u32(magnitude, vdupq_n_u32(0x21800000)), vdupq_n_u32(0x5e000000 - 0x21800000));
-    return vorrq_u32(within, vceqzq_u32(magnitude));
+    return vorrq_u32(within, zeroLanes(magnitude));
+#else
+    return chainBandLanes(values, true);
+#endif
 }
 #endif
 
@@ -617,22 +786,26 @@ void rotateVectorList(i32 count, const float* in, const float* m, float* out)
     bool matrixInBand = !overlapping(out, count > 0 ? std::uintptr_t(count) * 0xc : 0, m, 36);
     for (int i = 0; i < 9; ++i)
         matrixInBand = matrixInBand && inBand(m[i]);
-#if defined(__aarch64__)
-    /* Four vectors at a time where the four and the matrix are in band: rotateVector's FloatMath, the
+#if defined(__ARM_NEON)
+    bool turns = matrixInBand;
+    for (int i = 0; i < 9; ++i)
+        turns = turns && turnBand(m[i]);
+    /* Four vectors at a time where the four and the matrix are in band (turnBand): rotateVector's FloatMath, the
      * same products and sums in the same order, each a float's to nearest (vmulq, vaddq; no fused
      * multiply-add).  Only where the vectors are turned in place or into a list apart from theirs, so
      * that reading four before writing four is what one by one does. */
-    if (matrixInBand && count >= 4
+    if (turns && count >= 4
         && (in == out || !overlapping(in, std::uintptr_t(count) * 0xc, out, std::uintptr_t(count) * 0xc)))
     {
         const float32x4_t m0 = vdupq_n_f32(m[0]), m1 = vdupq_n_f32(m[1]), m2 = vdupq_n_f32(m[2]),
                           m3 = vdupq_n_f32(m[3]), m4 = vdupq_n_f32(m[4]), m5 = vdupq_n_f32(m[5]),
                           m6 = vdupq_n_f32(m[6]), m7 = vdupq_n_f32(m[7]), m8 = vdupq_n_f32(m[8]);
+        const bool check = exactCheck();
         for (; count >= 4; count -= 4, in += 12, out += 12)
         {
             const float32x4x3_t v = vld3q_f32(in);
-            if (vminvq_u32(vandq_u32(vandq_u32(inBandLanes(v.val[0]), inBandLanes(v.val[1])),
-                                     inBandLanes(v.val[2]))) != 0xffffffffu)
+            if (!allLanes(vandq_u32(vandq_u32(turnBandLanes(v.val[0]), turnBandLanes(v.val[1])),
+                                    turnBandLanes(v.val[2]))))
             {
                 for (int k = 0; k < 4; ++k)  // one by one, as below
                 {
@@ -648,7 +821,7 @@ void rotateVectorList(i32 count, const float* in, const float* m, float* out)
             r.val[0] = vaddq_f32(vaddq_f32(vmulq_f32(v.val[0], m0), vmulq_f32(v.val[1], m3)), vmulq_f32(v.val[2], m6));
             r.val[1] = vaddq_f32(vaddq_f32(vmulq_f32(v.val[0], m1), vmulq_f32(v.val[1], m4)), vmulq_f32(v.val[2], m7));
             r.val[2] = vaddq_f32(vaddq_f32(vmulq_f32(v.val[0], m2), vmulq_f32(v.val[1], m5)), vmulq_f32(v.val[2], m8));
-            if (exactCheck())
+            if (check)
                 for (int k = 0; k < 4; ++k)
                 {
                     float plain[3];
@@ -714,6 +887,74 @@ void envMapLoop(nfs::App* app, nfs::u32 count, nfs::u32 in, nfs::u32 out)
     const float centre = app->getMemory<float>(nfs::u32(0x53c6b8));
     const bool constantsInBand = chainBand(scale) && chainBand(centre)
                                  && (wide == 0.0 || (std::fabs(wide) >= 0x1p-40 && std::fabs(wide) < 0x1p41));
+#if defined(__ARM_NEON)
+    /* Four at a time where the four and the constants are in band: envMapVertex's FloatMath, the same
+     * operations in the same order.  The one product with a double, [0x53c6b0], is on arm64 worked out in
+     * doubles and rounded to a float, as fp::mul does it but where the double lies exactly half way between two
+     * floats (fp:: then asks which side the exact product is on): four with one of those go one by one.  On 32
+     * bits, whose NEON has no doubles, it and the root under it are done as envMapVertex does them. */
+    if (constantsInBand)
+    {
+        const float32x4_t one = vdupq_n_f32(1.0f), scales = vdupq_n_f32(scale), centres = vdupq_n_f32(centre);
+#if defined(__aarch64__)
+        const float64x2_t wides = vdupq_n_f64(wide);
+        const uint64x2_t dropped = vdupq_n_u64(nfs::FloatEnv::kSingleDropped);
+        const uint64x2_t half = vdupq_n_u64(nfs::FloatEnv::kSingleHalf);
+#endif
+        const bool check = exactCheck();
+        for (; count >= 4; count -= 4, in += 4 * 0xc, out += 4 * 0x20)
+        {
+            const float32x4x3_t v = vld3q_f32(&app->getMemory<float>(in));
+            const uint32x4_t fits = vandq_u32(vandq_u32(chainBandLanes(v.val[0], true), chainBandLanes(v.val[1], true)),
+                                              chainBandLanes(v.val[2], true));
+            const float32x4_t squared = vmulq_f32(vaddq_f32(one, vabsq_f32(v.val[2])), scales);
+#if defined(__aarch64__)
+            const float32x4_t inverse = reciprocals(vsqrtq_f32(squared));
+            const float64x2_t low = vmulq_f64(vcvt_f64_f32(vget_low_f32(inverse)), wides);
+            const float64x2_t high = vmulq_f64(vcvt_high_f64_f32(inverse), wides);
+            const uint64x2_t halfWay =
+                vorrq_u64(vceqq_u64(vandq_u64(vreinterpretq_u64_f64(low), dropped), half),
+                          vceqq_u64(vandq_u64(vreinterpretq_u64_f64(high), dropped), half));
+            const bool whole = allLanes(fits) && (vgetq_lane_u64(halfWay, 0) | vgetq_lane_u64(halfWay, 1)) == 0;
+#else
+            const bool whole = allLanes(fits);
+#endif
+            if (whole)
+            {
+#if defined(__aarch64__)
+                const float32x4_t s = vcvt_high_f32_f64(vcvt_f32_f64(low), high);
+#else
+                float products[4];
+                vst1q_f32(products, squared);
+                for (float& product : products)
+                    product = float(SingleMath().mul(double(1.0f / std::sqrt(product)), wide));
+                const float32x4_t s = vld1q_f32(products);
+#endif
+                const float32x4_t us = vaddq_f32(vmulq_f32(v.val[0], s), centres);
+                const float32x4_t vs = vaddq_f32(vmulq_f32(s, v.val[1]), centres);
+                const float32x4x2_t uv = vzipq_f32(us, vs);
+                vst1_f32(&app->getMemory<float>(out + 0x18), vget_low_f32(uv.val[0]));
+                vst1_f32(&app->getMemory<float>(out + 0x38), vget_high_f32(uv.val[0]));
+                vst1_f32(&app->getMemory<float>(out + 0x58), vget_low_f32(uv.val[1]));
+                vst1_f32(&app->getMemory<float>(out + 0x78), vget_high_f32(uv.val[1]));
+                if (!check)
+                    continue;
+            }
+            for (nfs::u32 k = 0; k < 4; ++k)
+            {
+                nfs::u32* const uv = &app->getMemory<nfs::u32>(out + k * 0x20 + 0x18);
+                const nfs::u32 quick[2] = { uv[0], uv[1] };
+                const float* normal = &app->getMemory<float>(in + k * 0xc);
+                if (chainBand(normal[0]) && chainBand(normal[1]) && chainBand(normal[2]))
+                    envMapVertex(app, FloatMath(), scale, wide, centre, in + k * 0xc, out + k * 0x20);
+                else
+                    envMapVertex(app, SingleMath(), scale, wide, centre, in + k * 0xc, out + k * 0x20);
+                if (whole)
+                    exactCount("chrome", quick[0] == uv[0] && quick[1] == uv[1]);
+            }
+        }
+    }
+#endif
     for (nfs::u32 left = count; left != 0; --left, in += 0xc, out += 0x20)
     {
         const float* normal = &app->getMemory<float>(in);
@@ -728,16 +969,120 @@ void envMapLoop(nfs::App* app, nfs::u32 count, nfs::u32 in, nfs::u32 out)
     }
 }
 
+/* A model part's dots and colours: what shadeNormalsOf does of `count` vertices in a row, the sun's
+ * direction, colours and slopes read once -- nothing written here lies over them. */
+struct SunLight
+{
+    nfs::u32 base[3], slope[3], cap[3];  // red, green, blue
+    nfs::u32 alpha;
+    double factor;                       // [0x53c6a0], 65536
+
+    explicit SunLight(App* app)
+    {
+        for (nfs::u32 c = 0; c < 3; ++c)
+        {
+            base[c] = app->getMemory<nfs::u32>(0x55e6b8 + 4 * c);
+            cap[c] = app->getMemory<nfs::u32>(0x55e6c4 + 4 * c);
+            slope[c] = app->getMemory<nfs::u32>(0x55e6d0 + 4 * c);
+        }
+        alpha = app->getMemory<nfs::u32>(0x55e6e4);
+        factor = app->getMemory<double>(nfs::u32(0x53c6a0));
+    }
+
+    /* The colour of a vertex whose normal's dot with the light is `d`: facing it, or not a number,
+     *   n = round(d * factor);  each of r, g and b  base + (n * slope >> 16), capped;
+     * the base colour alone facing away. */
+    nfs::u32 colourOf(double d) const
+    {
+        if (!(0.0 < d || d != d))
+            return (base[1] << 8) | alpha | (base[0] << 16) | base[2];
+        nfs::u32 n;
+        if (factor == 65536.0 && d < 32.0)
+        {
+            /* A float times 65536 is exact, and under 2^21 here; 1.5 * 2^23 added to it leaves no place for
+             * a fraction, so the sum's own rounding is fistp's, to nearest and even. */
+            n = asBits(float(d) * 65536.0f + 12582912.0f) - 0x4b400000;
+        }
+        else
+        {
+            // fmul qword, fistp: the FPU's rounding, then the control word's
+            n = nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(SingleMath().mul(d, factor))));
+        }
+        nfs::u32 lit[3];
+        for (int c = 0; c < 3; ++c)
+            lit[c] = std::min(base[c] + ((n * slope[c]) >> 16), cap[c]);
+        return (lit[0] << 16) | alpha | (lit[1] << 8) | lit[2];
+    }
+};
+
+void shadeVertexList(App* app, const SunLight& sun, nfs::u32 count, nfs::u32 dots, nfs::u32 out)
+{
+#if defined(__ARM_NEON)
+    /* Four at a time where each of the four dots is under 2^13 (so not a NaN): colourOf's integers side by
+     * side; the product by 65536 is exact and under 2^29, vcvtnq rounds to nearest and even as fistp does, and
+     * one not above 0 takes the base colour.  On 32 bits, which has no vcvtnq, under 32 and rounded as
+     * colourOf does it.  Above 0 is asked of the bits: a denormal is, and its n is 0. */
+    if (sun.factor == 65536.0)
+    {
+#if defined(__aarch64__)
+        const float32x4_t limit = vdupq_n_f32(8192.0f);
+#else
+        const float32x4_t limit = vdupq_n_f32(32.0f);
+#endif
+        const uint32x4_t alpha = vdupq_n_u32(sun.alpha);
+        const bool check = exactCheck();
+        for (; count >= 4; count -= 4, dots += 4 * 4, out += 4 * 0x20)
+        {
+            const float32x4_t d = vld1q_f32(&app->getMemory<float>(dots));
+            if (!allLanes(vcltq_f32(d, limit)))
+            {
+                for (nfs::u32 k = 0; k < 4; ++k)
+                    app->getMemory<nfs::u32>(out + k * 0x20 + 0x10) = sun.colourOf(app->getMemory<float>(dots + k * 4));
+                continue;
+            }
+            const uint32x4_t facing = vcgtq_s32(vreinterpretq_s32_f32(d), vdupq_n_s32(0));
+            const float32x4_t raised = vmulq_n_f32(d, 65536.0f);
+#if defined(__aarch64__)
+            const uint32x4_t n = vcvtnq_u32_f32(raised);
+#else
+            const uint32x4_t n = vsubq_u32(vreinterpretq_u32_f32(vaddq_f32(raised, vdupq_n_f32(12582912.0f))),
+                                           vdupq_n_u32(0x4b400000));
+#endif
+            auto channel = [&](int c) {
+                const uint32x4_t base = vdupq_n_u32(sun.base[c]);
+                const uint32x4_t lit = vminq_u32(vaddq_u32(base, vshrq_n_u32(vmulq_n_u32(n, sun.slope[c]), 16)),
+                                                 vdupq_n_u32(sun.cap[c]));
+                return vbslq_u32(facing, lit, base);
+            };
+            const uint32x4_t colour = vorrq_u32(vorrq_u32(vshlq_n_u32(channel(0), 16), alpha),
+                                                vorrq_u32(vshlq_n_u32(channel(1), 8), channel(2)));
+            nfs::u32 colours[4];
+            vst1q_u32(colours, colour);
+            for (nfs::u32 k = 0; k < 4; ++k)
+            {
+                if (check)
+                    exactCount("shade", sun.colourOf(app->getMemory<float>(dots + k * 4)) == colours[k]);
+                app->getMemory<nfs::u32>(out + k * 0x20 + 0x10) = colours[k];
+            }
+        }
+    }
+#endif
+    for (; count != 0; --count, dots += 4, out += 0x20)
+        app->getMemory<nfs::u32>(out + 0x10) = sun.colourOf(app->getMemory<float>(dots));
+}
+
 }  // namespace
 
 /* 0x49db70's work: `count` normals at `normals` turned by `matrix` into `turned`, then the
  * coordinates of the vertices at `vertices` from them (envMapLoop), at the game's single precision to
- * nearest. */
-void envMapCoordsOf(App* app, u32 count, u32 normals, u32 turned, u32 vertices,
+ * nearest; of the vertices `faces` has, no others. */
+void envMapCoordsOf(App* app, const PartFaces& faces, u32 count, u32 normals, u32 turned, u32 vertices,
                     const float* matrix)
 {
-    turnVectorsBy(app, i32(count), normals, matrix, turned);
-    envMapLoop(app, count, turned, vertices);
+    faces.eachRun(count, [&](u32 first, u32 run) {
+        turnVectorsBy(app, i32(run), normals + first * 0xc, matrix, turned + first * 0xc);
+        envMapLoop(app, run, turned + first * 0xc, vertices + first * 0x20);
+    });
 }
 
 /* 0x49da30: a car's vertices lit by the sun.
@@ -749,38 +1094,69 @@ void envMapCoordsOf(App* app, u32 count, u32 normals, u32 turned, u32 vertices,
  *   n = round(d * [0x53c6a0]), a double;  each of r, g and b
  *   base + (n * slope >> 16), capped
  * at +0x10, the others the base colour alone. */
-void shadeNormalsOf(App* app, u32 car, u32 count, u32 normals, u32 turned, u32 vertices,
+void shadeNormalsOf(App* app, const PartFaces& faces, u32 car, u32 count, u32 normals, u32 turned, u32 vertices,
                     const float* matrix)
 {
-    auto global = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
-    const nfs::u32 dots = global(car) + global(car + 4) * 0x84;
-    turnVectorsBy(app, i32(count), normals, matrix, turned);
-    dotProductsOf(app, i32(count), turned, 0x55e6a0, dots);
+    const nfs::u32 dots = app->getMemory<nfs::u32>(car) + app->getMemory<nfs::u32>(car + 4) * 0x84;
+    const SunLight sun(app);
+    faces.eachRun(count, [&](u32 first, u32 run) {
+        turnVectorsBy(app, i32(run), normals + first * 0xc, matrix, turned + first * 0xc);
+        dotProductsOf(app, i32(run), turned + first * 0xc, 0x55e6a0, dots + first * 4);
+        shadeVertexList(app, sun, run, dots + first * 4, vertices + first * 0x20);
+    });
+}
 
-    const double factor = app->getMemory<double>(nfs::u32(0x53c6a0));
-    nfs::u32 in = dots;
-    nfs::u32 out = vertices;
-    for (nfs::u32 left = count; left != 0; --left, out += 0x20, in += 4)
+namespace
+{
+
+/* Whether a part's polygon, the record at `polygon`, is drawn: it faces the view -- the cross product of its
+ * corners on the screen says so, flipped by [0x554e4c], or bit 0 of +7 makes it two-sided -- and its corners
+ * are not all off one side of the screen. */
+inline bool polygonShows(App* app, nfs::u32 polygon)
+{
+    auto floatAt = [app](nfs::u32 address) -> float { return app->getMemory<float>(address); };
+    const nfs::u32 a = app->getMemory<nfs::u32>(polygon + 8);
+    const nfs::u32 b = app->getMemory<nfs::u32>(polygon + 0xc);
+    const nfs::u32 c = app->getMemory<nfs::u32>(polygon + 0x10);
+    if (!(app->getMemory<nfs::u8>(polygon + 7) & 1))
     {
-        const double d = app->getMemory<float>(in);
-        if (0.0 < d || d != d)
+        const CrossProducts cross = crossProducts(floatAt(c + 4), floatAt(b + 4), floatAt(a), floatAt(b),
+                                                  floatAt(a + 4), floatAt(b + 4), floatAt(c), floatAt(b));
+        if ((app->getMemory<nfs::u32>(0x554e4c) ^ (cross.two > cross.one ? 1 : 0)) != 0)
+            return false;
+    }
+    return (app->getMemory<nfs::u8>(a + 0x14) & app->getMemory<nfs::u8>(b + 0x14) & app->getMemory<nfs::u8>(c + 0x14)) == 0;
+}
+
+}  // namespace
+
+/* The port's: which of a part's polygons are drawn, worked out before its vertices are lit rather than after,
+ * so that shadeNormalsOf and envMapCoordsOf leave out those no drawn polygon stands on (about half a car
+ * faces away).  Only the vertices' places on the screen and clip codes are read, which the lighting does not
+ * write, so it is the answer cullPolygonsOf would have found.  What a vertex left out keeps -- its colour at
+ * +0x10, its coordinates at +0x18 -- shows nowhere: cullPolygonsOf takes them from the drawn polygons'
+ * vertices only, and the drawing writes a vertex's colour, and its coordinates for a texture, before it uses
+ * them; without a texture the coordinates are not looked at.  A part too large for the marks is lit whole, as
+ * the game does it. */
+void PartFaces::find(App* app, u32 object, u32 part, u32 vertices, u32 count)
+{
+    const nfs::u32 polygons = app->getMemory<nfs::u32>(object + part * 4 + 0x6fc);
+    known = polygons <= kPolygons && count <= kVertices;
+    if (!known)
+        return;
+    std::memset(used, 0, (count + 3) / 4);
+    nfs::u32 polygon = app->getMemory<nfs::u32>(object + part * 4 + 0x5fc) * 0x84 + app->getMemory<nfs::u32>(object);
+    for (nfs::u32 i = 0; i < polygons; ++i, polygon += 0x84)
+    {
+        shown[i] = polygonShows(app, polygon);
+        if (!shown[i])
+            continue;
+        for (nfs::u32 corner = 8; corner <= 0x10; corner += 4)
         {
-            // fmul qword, fistp: the FPU's rounding, then the control word's
-            const nfs::u32 n = nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(SingleMath().mul(d, factor))));
-            nfs::u32 red = global(0x55e6b8) + ((n * global(0x55e6d0)) >> 16);
-            if (red > global(0x55e6c4))
-                red = global(0x55e6c4);
-            nfs::u32 green = global(0x55e6bc) + ((global(0x55e6d4) * n) >> 16);
-            if (green > global(0x55e6c8))
-                green = global(0x55e6c8);
-            nfs::u32 blue = ((global(0x55e6d8) * n) >> 16) + global(0x55e6c0);
-            if (blue > global(0x55e6cc))
-                blue = global(0x55e6cc);
-            app->getMemory<nfs::u32>(out + 0x10) = (red << 16) | global(0x55e6e4) | (green << 8) | blue;
+            const nfs::u32 index = (app->getMemory<nfs::u32>(polygon + corner) - vertices) >> 5;
+            if (index < count)
+                used[index / 4] = 1;
         }
-        else
-            app->getMemory<nfs::u32>(out + 0x10) =
-                (global(0x55e6bc) << 8) | global(0x55e6e4) | (global(0x55e6b8) << 16) | global(0x55e6c0);
     }
 }
 
@@ -789,44 +1165,19 @@ void shadeNormalsOf(App* app, u32 car, u32 count, u32 normals, u32 turned, u32 v
  *   the car or object: polygons of 0x84 bytes at its start, the part's first
  *   at +part*4+0x5fc, how many at +part*4+0x6fc;  the part
  *   nonzero to take the vertices' texture coordinates into the polygon
- * A polygon faces away when its corners' cross product on the screen says so,
- * flipped by [0x554e4c]; bit 0 of +7 makes it two-sided.  The draw list runs
+ * `faces` has which those are, or leaves polygonShows to say.  The draw list runs
  * from [0x7a3d0c] through each polygon's first dword to [0x7a3d08]. */
-void cullPolygonsOf(App* app, u32 object, u32 part, u32 flag)
+void cullPolygonsOf(App* app, const PartFaces& faces, u32 object, u32 part, u32 flag)
 {
     auto reg32At = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
     auto reg8At = [app](nfs::u32 address) { return app->getMemory<nfs::u8>(address); };
-    auto floatAt = [app](nfs::u32 address) -> float { return app->getMemory<float>(address); };
     const nfs::u32 slot = object + part * 4;
     const nfs::u32 count = reg32At(slot + 0x6fc);
-    if (count == 0)
-        return;
-
-    // 0 when the cross product of a, b and c says the polygon faces the view.
-    auto facing = [&](nfs::u32 polygon) -> nfs::u32 {
-        const nfs::u32 a = reg32At(polygon + 8);
-        const nfs::u32 b = reg32At(polygon + 0xc);
-        const nfs::u32 c = reg32At(polygon + 0x10);
-        const CrossProducts cross = crossProducts(floatAt(c + 4), floatAt(b + 4), floatAt(a), floatAt(b),
-                                                  floatAt(a + 4), floatAt(b + 4), floatAt(c), floatAt(b));
-        return reg32At(0x554e4c) ^ (cross.two > cross.one ? 1 : 0);
-    };
-
     nfs::u32 polygon = reg32At(slot + 0x5fc) * 0x84 + reg32At(object);
-    nfs::u32 ahead = polygon;
-    nfs::u32 current = (reg8At(polygon + 7) & 1) ? 0 : facing(polygon);
-    for (nfs::s32 i = 0; i < nfs::s32(count); ++i)
+    for (nfs::s32 i = 0; i < nfs::s32(count); ++i, polygon += 0x84)
     {
-        nfs::u32 next = 0;
-        if (i < nfs::s32(count - 1))
-        {
-            const bool twoSided = reg8At(ahead + 0x8b) & 1;
-            ahead += 0x84;
-            next = twoSided ? 0 : facing(ahead);
-        }
         const nfs::u32 record = polygon;
-        if (current == 0
-            && !(reg8At(reg32At(record + 8) + 0x14) & reg8At(reg32At(record + 0xc) + 0x14) & reg8At(reg32At(record + 0x10) + 0x14)))
+        if (faces.known ? faces.shown[i] : polygonShows(app, record))
         {
             if (reg32At(0x7a3d0c) == 0)
                 reg32At(0x7a3d0c) = record;
@@ -874,8 +1225,6 @@ void cullPolygonsOf(App* app, u32 object, u32 part, u32 flag)
                 reg32At(record + 0x7c) = shade;
             }
         }
-        current = next;
-        polygon = ahead;
     }
 }
 
@@ -925,7 +1274,7 @@ struct DepthScale
 };
 
 /* The depth for Glide of the 1/w whose bits are `w`: depthSteps' last float. */
-inline float depthOf(nfs::u32 w, const DepthScale& d)
+[[gnu::always_inline]] inline float depthOf(nfs::u32 w, const DepthScale& d)
 {
     return d.asFloats ? depthSteps(FloatMath(), w, d.scale, d.offset).depth
                       : depthSteps(SingleMath(), w, d.scale, d.offset).depth;
@@ -933,20 +1282,13 @@ inline float depthOf(nfs::u32 w, const DepthScale& d)
 
 /* A vertex's depth for Glide from its 1/z, as 0x434380 (and the clipper)
  * write it over z (depthSteps). */
-inline void polygonDepth(nfs::App* app, nfs::u32 vertex, const DepthScale& d)
+[[gnu::always_inline]] inline void polygonDepth(nfs::App* app, nfs::u32 vertex, const DepthScale& d)
 {
     app->getMemory<float>(vertex + 8) = depthOf(app->getMemory<nfs::u32>(vertex + 0xc), d);
 }
 
-/* polygonDepth of each vertex, with [0x560094] and [0x560098] as the drawing reads them. */
-void cornerDepths(App* app, std::initializer_list<u32> vertices)
-{
-    const DepthScale d(app);
-    for (const u32 vertex : vertices)
-        polygonDepth(app, vertex, d);
-}
-
-/* cornerDepths for vertex records (eight words) the caller holds. */
+/* The depth of each vertex record (eight words) the caller holds, as polygonDepth's, with [0x560094] and
+ * [0x560098] as the drawing reads them. */
 void cornerDepths(App* app, std::initializer_list<nfs::u32*> vertices)
 {
     const DepthScale d(app);
@@ -970,6 +1312,7 @@ u32 submitPolygonsOf(App* app, u32 first)
     auto reg32At = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
     auto reg8At = [app](nfs::u32 address) { return app->getMemory<nfs::u8>(address); };
 
+    const DepthScale depth(app);  // the frame's: nothing drawn here changes it
     nfs::u32 polygon = first;
     for (int pass = 0; pass < 2; ++pass)
     {
@@ -991,15 +1334,16 @@ u32 submitPolygonsOf(App* app, u32 first)
                     reg32At(0x554e58) = blend;
                     port::driver::setState(app, 0x68, blend);
                 }
+                const nfs::u32 corners[3] = { reg32At(polygon + 8), reg32At(polygon + 0xc), reg32At(polygon + 0x10) };
                 for (int i = 0; i < 3; ++i)
-                    reg32At(reg32At(polygon + 8 + 4 * i) + 0x10) = reg32At(polygon + colours + 4 * i);
+                    reg32At(corners[i] + 0x10) = reg32At(polygon + colours + 4 * i);
                 const nfs::u32 texture = reg32At(polygon + texturing);
                 if (texture != 0)
                 {
                     for (int i = 0; i < 3; ++i)
                     {
-                        reg32At(reg32At(polygon + 8 + 4 * i) + 0x18) = reg32At(polygon + coordinates + 8 * i);
-                        reg32At(reg32At(polygon + 8 + 4 * i) + 0x1c) = reg32At(polygon + coordinates + 8 * i + 4);
+                        reg32At(corners[i] + 0x18) = reg32At(polygon + coordinates + 8 * i);
+                        reg32At(corners[i] + 0x1c) = reg32At(polygon + coordinates + 8 * i + 4);
                     }
                 }
                 if (reg32At(0x554e54) != texture)
@@ -1007,7 +1351,6 @@ u32 submitPolygonsOf(App* app, u32 first)
                     reg32At(0x554e54) = texture;
                     port::driver::setState(app, 1, texture);
                 }
-                const nfs::u32 corners[3] = { reg32At(polygon + 8), reg32At(polygon + 0xc), reg32At(polygon + 0x10) };
                 if (reg32At(corners[0] + 0x14) != 0 || reg32At(corners[1] + 0x14) != 0
                     || reg32At(corners[2] + 0x14) != 0)
                 {
@@ -1015,7 +1358,8 @@ u32 submitPolygonsOf(App* app, u32 first)
                 }
                 else
                 {
-                    cornerDepths(app, { corners[0], corners[1], corners[2] });
+                    for (const nfs::u32 corner : corners)
+                        polygonDepth(app, corner, depth);
                     port::driver::drawTri(app, corners[0], corners[1], corners[2]);
                 }
             }
@@ -1650,16 +1994,7 @@ u32 quadMeshOf(App* app, nfs::s32 count, u32 vertices, u32 quads)
     return nfs::u32(count);
 }
 
-#if defined(__aarch64__)
-/* chainBand of four floats: all ones in each lane that is in it; `zero` whether a zero is. */
-inline uint32x4_t chainBandLanes(float32x4_t values, bool zero)
-{
-    const uint32x4_t magnitude = vandq_u32(vreinterpretq_u32_f32(values), vdupq_n_u32(0x7fffffff));
-    const uint32x4_t within =
-        vcltq_u32(vsubq_u32(magnitude, vdupq_n_u32(0x2b800000)), vdupq_n_u32(0x54000000 - 0x2b800000));
-    return zero ? vorrq_u32(within, vceqzq_u32(magnitude)) : within;
-}
-
+#if defined(__ARM_NEON)
 void checkClip(App* app, u32 vertex, nfs::u8 code)
 {
     exactCount("clip code", objectClip(app, vertex) == code);
@@ -1672,12 +2007,13 @@ void objectVertexOne(App* app, const ObjectFrame& f, u32 from, u32 to)
     app->getMemory<nfs::u8>(to + 0x14) = objectClip(app, to);
 }
 
-/* objectVertexList four vertices at a time in NEON: the same operations in the same order, each a
- * float's to nearest (no fused multiply-add: vmulq then vaddq, as -ffp-contract=off keeps the scalar
- * one), so the same bits where the four fit (objectMoveFits, objectProjectionFits); four that do not
- * go one by one.  Where the vertices written could be among those read, or over the matrix or the
- * position (none the game has, but the scalar one's order is then what counts), and for the last one
- * to three, the scalar one. */
+/* objectVertexList four vertices at a time in NEON: the same operations in the same order, each a float's to
+ * nearest (no fused multiply-add: vmulq then vaddq, as -ffp-contract=off keeps the scalar one), so the same
+ * bits where the four fit (objectMoveFits, objectProjectionFits), where nothing worked out is a denormal
+ * either: a moved coordinate is a whole multiple of 2^-103, and a projected one is a product of 2^-121 or
+ * more, or that and a centre of 2^-40 or more; four that do not fit go one by one.  Where the vertices written
+ * could be among those read, or over the matrix or the position (none the game has, but the scalar one's order
+ * is then what counts), and for the last one to three, the scalar one. */
 void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, const float* position, u32 out)
 {
     const nfs::u64 outEnd = nfs::u64(out) + 0x20ull * nfs::u64(count);
@@ -1702,7 +2038,7 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
     auto clipCodes = [&](float32x4_t x, float32x4_t y, float32x4_t inverse) {
         const int32x4_t xi = vreinterpretq_s32_f32(x), yi = vreinterpretq_s32_f32(y);
         const int32x4_t wi = vreinterpretq_s32_f32(inverse);
-        const uint32x4_t behind = vorrq_u32(vcltzq_s32(wi), vcgeq_s32(wi, far));
+        const uint32x4_t behind = vorrq_u32(vcltq_s32(wi, zero), vcgeq_s32(wi, far));
         auto axis = [](int32x4_t value, int32x4_t low, int32x4_t high, u32 under, u32 over) {
             const uint32x4_t below = vcltq_s32(value, low);
             const uint32x4_t past = vbicq_u32(vcgtq_s32(value, high), below);
@@ -1722,8 +2058,8 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
     const float32x4_t scaleY = vdupq_n_f32(f.scaleY);
     const float32x4_t centreX = vdupq_n_f32(f.centreX);
     const float32x4_t centreY = vdupq_n_f32(f.centreY);
-    const float32x4_t one = vdupq_n_f32(1.0f);
     const uint32x4_t exactlyOne = vdupq_n_u32(0x3f800000), tiny = vdupq_n_u32(0x37800080);
+    const bool check = exactCheck();
     i32 done = 0;
     for (; done + 4 <= count; done += 4)
     {
@@ -1741,28 +2077,31 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
             vandq_u32(vandq_u32(chainBandLanes(v.val[0], true), chainBandLanes(v.val[1], true)),
                       vandq_u32(chainBandLanes(v.val[2], true), chainBandLanes(x, true))),
             vandq_u32(chainBandLanes(y, true), chainBandLanes(z, false)));
-        if (!f.inBand || vminvq_u32(fits) != 0xffffffffu)
+        if (!f.inBand || !allLanes(fits))
         {
             for (u32 k = 0; k < 4; ++k)
                 objectVertexOne(app, f, in + 0xc * (u32(done) + k), out + 0x20 * (u32(done) + k));
             continue;
         }
-        const float32x4_t inverse = vdivq_f32(one, z);
+        const float32x4_t inverse = reciprocals(z);
         const float32x4_t sx = vaddq_f32(vmulq_f32(vmulq_f32(scaleX, inverse), x), centreX);
         const float32x4_t sy = vaddq_f32(vmulq_f32(vmulq_f32(scaleY, inverse), y), centreY);
         // Four vertices' x, y, z, 1/z, each at its own 0x20 bytes.
-        const float32x4_t xy01 = vzip1q_f32(sx, sy), xy23 = vzip2q_f32(sx, sy);
-        const float32x4_t zw01 = vzip1q_f32(z, inverse), zw23 = vzip2q_f32(z, inverse);
+        const float32x4x2_t xy = vzipq_f32(sx, sy), zw = vzipq_f32(z, inverse);
         const u32 at = out + 0x20 * u32(done);
-        vst1q_f32(&app->getMemory<float>(at), vcombine_f32(vget_low_f32(xy01), vget_low_f32(zw01)));
-        vst1q_f32(&app->getMemory<float>(at + 0x20), vcombine_f32(vget_high_f32(xy01), vget_high_f32(zw01)));
-        vst1q_f32(&app->getMemory<float>(at + 0x40), vcombine_f32(vget_low_f32(xy23), vget_low_f32(zw23)));
-        vst1q_f32(&app->getMemory<float>(at + 0x60), vcombine_f32(vget_high_f32(xy23), vget_high_f32(zw23)));
+        vst1q_f32(&app->getMemory<float>(at),
+                  vcombine_f32(vget_low_f32(xy.val[0]), vget_low_f32(zw.val[0])));
+        vst1q_f32(&app->getMemory<float>(at + 0x20),
+                  vcombine_f32(vget_high_f32(xy.val[0]), vget_high_f32(zw.val[0])));
+        vst1q_f32(&app->getMemory<float>(at + 0x40),
+                  vcombine_f32(vget_low_f32(xy.val[1]), vget_low_f32(zw.val[1])));
+        vst1q_f32(&app->getMemory<float>(at + 0x60),
+                  vcombine_f32(vget_high_f32(xy.val[1]), vget_high_f32(zw.val[1])));
         u32 codes[4];
         vst1q_u32(codes, clipCodes(sx, sy, inverse));
         for (u32 k = 0; k < 4; ++k)
         {
-            if (exactCheck())
+            if (check)
                 checkClip(app, at + 0x20 * k, nfs::u8(codes[k]));
             app->getMemory<nfs::u8>(at + 0x20 * k + 0x14) = nfs::u8(codes[k]);
         }
@@ -1772,10 +2111,10 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
 }
 #endif
 
-/* objectVertexList, in NEON on arm64, each vertex as floats where they are the x87's. */
+/* objectVertexList, in NEON, each vertex as floats where they are the x87's. */
 void objectVerticesExactly(App* app, i32 count, u32 in, const float* matrix, const float* position, u32 out)
 {
-#if defined(__aarch64__)
+#if defined(__ARM_NEON)
     objectVertexListNeon(app, count, in, matrix, position, out);
 #else
     objectVertexList(app, count, in, matrix, position, out);
@@ -2194,6 +2533,7 @@ u32 quadListOf(App* app, u32 quad)
     {
         const nfs::u32 a = word(quad + 8), b = word(quad + 0xc), c = word(quad + 0x10), d = word(quad + 0x14);
         const nfs::u8 bits = app->getMemory<nfs::u8>(quad + 6);
+        listAhead(app, quad, 4);
         polygonState(app, bits, word(quad + 0x18), { a, b, c, d });
         depth.hold(word(quad + 0x18));
         if (bits & 0x10)
@@ -2219,6 +2559,7 @@ u32 triangleListOf(App* app, u32 triangle)
     {
         const nfs::u32 a = word(triangle + 8), b = word(triangle + 0xc), c = word(triangle + 0x10);
         const nfs::u8 bits = app->getMemory<nfs::u8>(triangle + 6);
+        listAhead(app, triangle, 3);
         polygonState(app, bits, word(triangle + 0x18), { a, b, c });
         depth.hold(word(triangle + 0x18));
         if (bits & 0x10)
@@ -2810,7 +3151,6 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
 
     const nfs::u32 alphaScale = nfs::u32(fp::toInteger<nfs::s32>(
         nfs::Float(M.mul(gameSettings(app).alphaIntensity, app->getMemory<double>(nfs::u32(0x540448))))));
-    const float camera[3] = { floatAt(view + 0x38), floatAt(view + 0x3c), floatAt(view + 0x40) };
     const nfs::u32 player = word(view + 4);
 
     u32 slot = 0;  // Render_GetTm's
@@ -2820,7 +3160,8 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
     const nfs::u32 first = slot;
     nfs::u32 cursor = first;
     nfs::u32 count = 0;
-    const double k1 = floatAt(0x56009c), k2 = floatAt(0x5600a0), c1 = floatAt(0x5600a4), c2 = floatAt(0x5600a8);
+    const ScreenScales screen(app);
+    const PointTurn toView(&app->getMemory<float>(matrix), &app->getMemory<float>(view + 0x38));
     const nfs::u32 viewLevel = gameSettings(app).viewDistance;
     // View Distance's factors by setting (nfs3.exe 0x4ca480): 1, 1, 0.85, 0.7; a setting past them reads 0.
     constexpr nfs::u32 kViewFactors[4] = { 0x3f800000, 0x3f800000, 0x3f59999a, 0x3f333333 };
@@ -2828,9 +3169,6 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
     for (nfs::u32 i = 0; i < 0x258; ++i)
     {
         const nfs::u32 particle = 0x7ddfd0 + i * 0x80;
-        const float position[3] = { floatAt(particle + 0xc), floatAt(particle + 0x10), floatAt(particle + 0x14) };
-        float sizeX = float(M.mul(floatAt(particle + 0x24), k1));
-        float sizeY = float(M.mul(floatAt(particle + 0x24), k2));
         const nfs::u32 kind = word(particle + 4);
         const nfs::u32 pass = word(view);
         const nfs::u32 flag = particle + 0x78 + player * 2 + (pass == 1 ? 1 : 0);
@@ -2839,24 +3177,20 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
             app->getMemory<nfs::u8>(flag) = 0;
             continue;
         }
-        const float* m = &app->getMemory<float>(matrix);
-        float x = float(M.add(M.add(M.mul(position[0], m[0]), M.mul(position[1], m[3])), M.mul(position[2], m[6])));
-        float y = float(M.add(M.add(M.mul(position[0], m[1]), M.mul(position[1], m[4])), M.mul(position[2], m[7])));
-        float z = float(M.add(M.add(M.mul(position[0], m[2]), M.mul(position[1], m[5])), M.mul(position[2], m[8])));
-        x = float(M.add(x, camera[0]));
-        y = float(M.add(y, camera[1]));
-        z = float(M.add(z, camera[2]));
+        float place[3];
+        toView(&app->getMemory<float>(particle + 0xc), place);
+        const float x = place[0], y = place[1];
+        float z = place[2];
         if (0.0 >= z || !(M.mul(floatAt(0x560bc4 + (kind << 7)), viewFactor) >= z))
         {
             app->getMemory<nfs::u8>(flag) = 0;
             continue;
         }
-        if (!(asBits(z) & 0x7fffffff))
-            z = asFloat(0x37800080);
-        const float inverse = float(M.div(1.0, z));
         // The centre on the screen: x, y, z, 1/z (its clip code, which the code works out too, is not read).
-        const float centre[2] = { float(M.add(M.mul(M.mul(k1, inverse), x), c1)),
-                                  float(M.add(M.mul(M.mul(k2, inverse), y), c2)) };
+        nfs::u32 projected[4];
+        projectToScreenOf(M, screen, projected, x, y, z);
+        const float inverse = asFloat(projected[3]);
+        const float centre[2] = { asFloat(projected[0]), asFloat(projected[1]) };
         if (nfs::s32(asBits(z)) < 0x40400000 && pass == 0)
         {
             // a particle on the camera: 0x4ca500 may splash it over the view (ret 0x10), its four words
@@ -2897,9 +3231,11 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
             if (footprint != nullptr ? alpha * (footprint->mostAlpha + 1) <= kInvisibleProduct : alpha <= kInvisibleAlpha)
                 continue;
         }
+        float sizeX = float(M.mul(floatAt(particle + 0x24), screen.k1));
+        float sizeY = float(M.mul(floatAt(particle + 0x24), screen.k2));
         if (!(1.0 > z))
         {
-            const float scale = float(M.div(1.0, z));
+            const float scale = inverse;
             sizeX = float(fp::toInteger<nfs::s32>(nfs::Float(M.mul(sizeX, scale))));
             sizeY = float(fp::toInteger<nfs::s32>(nfs::Float(M.mul(sizeY, scale))));
         }
@@ -3186,31 +3522,6 @@ namespace
 
 nfs::u32 scaleColour(nfs::u32 colour, nfs::u32 scale);
 
-/* The projection inline in the game's drawing: x, y, z in view space to the
- * screen record's first four words -- x, y on the screen, z, 1/z -- as
- * 0x41bf30 and the rest write it, z of zero first made 0x37800080. */
-inline void projectToScreenOf(nfs::App* app, const SingleMath& M, nfs::u32* record, float x, float y, float& z)
-{
-    if (!(asBits(z) & 0x7fffffff))
-        z = asFloat(0x37800080);
-    const float inverse = float(M.div(1.0, z));
-    const double k1 = app->getMemory<float>(nfs::u32(0x56009c));
-    const double k2 = app->getMemory<float>(nfs::u32(0x5600a0));
-    record[0] = asBits(float(M.add(M.mul(M.mul(k1, inverse), x), app->getMemory<float>(nfs::u32(0x5600a4)))));
-    record[1] = asBits(float(M.add(M.mul(M.mul(k2, inverse), y), app->getMemory<float>(nfs::u32(0x5600a8)))));
-    record[2] = asBits(z);
-    record[3] = asBits(inverse);
-}
-
-/* projectToScreenOf to the record at `record` in the game's memory. */
-inline void projectToScreen(nfs::App* app, const SingleMath& M, nfs::u32 record, float x, float y, float& z)
-{
-    nfs::u32 words[4];
-    projectToScreenOf(app, M, words, x, y, z);
-    for (nfs::u32 k = 0; k < 4; ++k)
-        app->getMemory<nfs::u32>(record + 4 * k) = words[k];
-}
-
 /* A screen record of the game's (0x20 bytes) held here: its words, and its clip code's byte at +0x14. */
 struct ScreenRecord
 {
@@ -3257,7 +3568,7 @@ u32 lightGlowOf(App* app, u32 view, u32 (&words)[7])
     if (0.0 >= z)
         return 0;
     ScreenRecord record;
-    projectToScreenOf(app, M, record.words, x, y, z);
+    projectToScreenOf(M, ScreenScales(app), record.words, x, y, z);
     const float projectedZ = z;
     record.setCode(screenCodeOf(app, record.words));
     const nfs::u32 lightInverse = record.words[3];
@@ -3430,34 +3741,32 @@ void headlightBeamOf(App* app, u32 view, u32 lampX, u32 lampY, u32 lampZ, u32 ca
                                          nfs::Float(M.mul(alpha, app->getMemory<double>(nfs::u32(0x53bd20)))))));
     const float step = float(M.div(1.0, double(n)));
 
-    // The two rings: points round the beam, to the car, the world, the view, the screen.
-    auto ring = [&](ScreenRecord* records, float radius, bool lit) {
-        const float* m = &app->getMemory<float>(carMatrix);
-        const float* v = &app->getMemory<float>(view + 0x44);
-        const float camera[3] = { floatAt(view + 0x38), floatAt(view + 0x3c), floatAt(view + 0x40) };
+    // The two rings: points round the beam, to the car, the world, the view, the screen; at the same angles.
+    double cosines[13], sines[13];
+    {
+        const nfs::Float cosineTurn(app->getMemory<double>(nfs::u32(0x54b6b8)));
+        const nfs::Float sineTurn(app->getMemory<double>(nfs::u32(0x54b6b0)));
         float a = start;
         for (nfs::s32 i = 0; i < count; ++i)
         {
-            const double c = M.mul(double(fp::cos(fp::mul(nfs::Float(a),
-                                                                   nfs::Float(app->getMemory<double>(nfs::u32(0x54b6b8)))))),
-                                    radius);
-            const double s = M.mul(double(fp::sin(fp::mul(nfs::Float(a),
-                                                                   nfs::Float(app->getMemory<double>(nfs::u32(0x54b6b0)))))),
-                                    radius);
-            const float p[3] = { float(c), float(s), lit ? 0.0f : asFloat(lengthBits) };
+            cosines[i] = double(fp::cos(fp::mul(nfs::Float(a), cosineTurn)));
+            sines[i] = double(fp::sin(fp::mul(nfs::Float(a), sineTurn)));
             a = float(M.add(a, step));
-            float q[3];
-            for (int j = 0; j < 3; ++j)
-                q[j] = float(M.add(M.add(M.mul(p[0], m[j]), M.mul(p[1], m[3 + j])), M.mul(p[2], m[6 + j])));
-            for (int j = 0; j < 3; ++j)
-                q[j] = float(M.add(q[j], lamp[j]));
-            float w[3];
-            for (int j = 0; j < 3; ++j)
-                w[j] = float(M.add(M.add(M.mul(q[0], v[j]), M.mul(q[1], v[3 + j])), M.mul(q[2], v[6 + j])));
-            for (int j = 0; j < 3; ++j)
-                w[j] = float(M.add(camera[j], w[j]));
+        }
+    }
+    const PointTurn toWorld(&app->getMemory<float>(carMatrix), lamp);
+    const PointTurn toView(&app->getMemory<float>(view + 0x44), &app->getMemory<float>(view + 0x38));
+    const ScreenScales screen(app);
+    auto ring = [&](ScreenRecord* records, float radius, bool lit) {
+        for (nfs::s32 i = 0; i < count; ++i)
+        {
+            const float p[3] = { float(M.mul(cosines[i], radius)), float(M.mul(sines[i], radius)),
+                                 lit ? 0.0f : asFloat(lengthBits) };
+            float q[3], w[3];
+            toWorld(p, q);
+            toView(q, w);
             ScreenRecord& record = records[i];
-            projectToScreenOf(app, M, record.words, w[0], w[1], w[2]);
+            projectToScreenOf(M, screen, record.words, w[0], w[1], w[2]);
             record.setCode(screenCodeOf(app, record.words));
             record.words[4] = lit ? colour : 0;
             record.words[6] = asBits(float(M.div(double(i), double(n))));
@@ -3562,29 +3871,23 @@ u32 carDetailOf(App* app, u32 view, u32 car, u32 out)
                                   { -e0, -e1, e2 }, { e0, -e1, e2 }, { e0, -e1, -e2 }, { -e0, -e1, -e2 } };
     // the car's place in the view (0x4e0430) and its matrix turned by the view's (0x4e0280)
     const float* v = &app->getMemory<float>(view + 0x44);
-    const float* position = &app->getMemory<float>(car + 0x98);
     float place[3];
-    for (int j = 0; j < 3; ++j)
-        place[j] = float(M.add(M.add(M.mul(position[0], v[j]), M.mul(position[1], v[3 + j])), M.mul(position[2], v[6 + j])));
-    for (int j = 0; j < 3; ++j)
-        place[j] = float(M.add(place[j], floatAt(view + 0x38 + nfs::u32(j) * 4)));
+    PointTurn(v, &app->getMemory<float>(view + 0x38))(&app->getMemory<float>(car + 0x98), place);
     const float* turn = &app->getMemory<float>(car + 0xc0);
     float r[9];
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j)
             r[i * 3 + j] = float(M.add(M.add(M.mul(turn[i * 3], v[j]), M.mul(turn[i * 3 + 1], v[3 + j])),
                                         M.mul(turn[i * 3 + 2], v[6 + j])));
+    const PointTurn toView(r, place);
+    const ScreenScales screen(app);
     float sum = 0.0f;
     for (int i = 0; i < 8; ++i)
     {
         float p[3];
-        for (int j = 0; j < 3; ++j)
-            p[j] = float(M.add(M.add(M.mul(corners[i][0], r[j]), M.mul(corners[i][1], r[3 + j])),
-                                M.mul(corners[i][2], r[6 + j])));
-        for (int j = 0; j < 3; ++j)
-            p[j] = float(M.add(p[j], place[j]));
+        toView(corners[i], p);
         const nfs::u32 record = 0x7a3bf0 + nfs::u32(i) * 0x20;
-        projectToScreen(app, M, record, p[0], p[1], p[2]);
+        projectToScreen(app, M, screen, record, p[0], p[1], p[2]);
         app->getMemory<nfs::u8>(record + 0x14) = screenCode(app, record);
         sum = float(M.add(sum, p[2]));
     }
@@ -3623,16 +3926,14 @@ void objectVerticesListOf(App* app, const float* m, const float* t, u32 count, u
             app->getMemory<u32>(out + 0x10) = word(colours);
         return;
     }
+    const PointTurn toView(m, t);
+    const ScreenScales screen(app);
     nfs::u32 in = vertices;
     for (nfs::u32 left = count; left != 0; --left, colours += 4, out += 0x20, in += 0xc)
     {
-        const float* v = &app->getMemory<float>(in);
         float p[3];
-        for (int j = 0; j < 3; ++j)
-            p[j] = float(M.add(M.add(M.mul(v[0], m[j]), M.mul(v[1], m[3 + j])), M.mul(v[2], m[6 + j])));
-        for (int j = 0; j < 3; ++j)
-            p[j] = float(M.add(p[j], t[j]));
-        projectToScreen(app, M, out, p[0], p[1], p[2]);
+        toView(&app->getMemory<float>(in), p);
+        projectToScreen(app, M, screen, out, p[0], p[1], p[2]);
         app->getMemory<nfs::u8>(out + 0x14) = screenCode(app, out);
         app->getMemory<u32>(out + 0x10) = word(colours);
     }
@@ -3851,29 +4152,40 @@ u32 boxOutsideOf(App* app, u32 view, u32 corners, u32 matrix, u32 move)
     const nfs::s32 nearest = nfs::s32(word(0x7d34f8));
     const nfs::s32 top = nfs::s32(word(0x7d3504)), bottom = nfs::s32(word(0x7d3500));
     const nfs::s32 left = nfs::s32(word(0x7d34fc)), right = nfs::s32(word(0x7d350c));
+    const float* m = &app->getMemory<float>(matrix);
+    const float* t = &app->getMemory<float>(move);
+    // Corner `i`'s place along the view's axis `j`: turned, then moved.
+    auto along = [&](int i, int j) {
+        const float* v = &app->getMemory<float>(corners + nfs::u32(i) * 12);
+        return float(M.add(t[j], float(M.add(M.add(M.mul(v[0], m[j]), M.mul(v[1], m[3 + j])), M.mul(v[2], m[6 + j])))));
+    };
+    /* A box is outside only when all four corners pass both tests, and nothing but the answer is kept: so the
+     * first corner that fails ends it, the cheap test of all four first. */
     float xs[4], zs[4];
-    nfs::u8 codes[4];
     for (int i = 0; i < 4; ++i)
     {
-        const float* v = &app->getMemory<float>(corners + nfs::u32(i) * 12);
-        const float v0 = v[0], v1 = v[1], v2 = v[2];
-        const float* m = &app->getMemory<float>(matrix);
-        float x = float(M.add(M.add(M.mul(v0, m[0]), M.mul(v1, m[3])), M.mul(v2, m[6])));
-        float y = float(M.add(M.add(M.mul(v0, m[1]), M.mul(v1, m[4])), M.mul(v2, m[7])));
-        float z = float(M.add(M.add(M.mul(v0, m[2]), M.mul(v1, m[5])), M.mul(v2, m[8])));
-        const float* t = &app->getMemory<float>(move);
-        x = float(M.add(t[0], x));
-        y = float(M.add(t[1], y));
-        z = float(M.add(t[2], z));
+        const float x = along(i, 0);
+        float z = along(i, 2);
         if (!(asBits(z) & 0x7fffffff))
             z = asFloat(0x37800080);
+        const float size = (0.0 <= x || x != x) ? x : -x;
+        if (!(float(M.mul(size, scale)) > z))
+            return 0;
+        xs[i] = x;
+        zs[i] = z;
+    }
+    nfs::u8 shared = 0xff;
+    for (int i = 0; i < 4; ++i)
+    {
+        const float x = xs[i], z = zs[i];
         const float inverse = float(M.div(1.0, z));
-        const float sx = float(M.add(M.mul(M.mul(k1, inverse), x), c1));
-        const float sy = float(M.add(M.mul(M.mul(k2, inverse), y), c2));
         const nfs::u32 inverseBits = asBits(inverse);
         nfs::u8 code = 0x10;
         if (!(inverseBits & 0x80000000) && nfs::s32(inverseBits) < nearest)
         {
+            const float y = along(i, 1);
+            const float sx = float(M.add(M.mul(M.mul(k1, inverse), x), c1));
+            const float sy = float(M.add(M.mul(M.mul(k2, inverse), y), c2));
             code = 0;
             const nfs::u32 yb = asBits(sy);
             if ((yb & 0x80000000) || nfs::s32(yb) < top)
@@ -3886,16 +4198,11 @@ u32 boxOutsideOf(App* app, u32 view, u32 corners, u32 matrix, u32 move)
             else if (nfs::s32(xb) > right)
                 code |= 2;
         }
-        codes[i] = code;
-        const float size = (0.0 <= x || x != x) ? x : -x;
-        xs[i] = float(M.mul(size, scale));
-        zs[i] = z;
-    }
-
-    for (int i = 0; i < 4; ++i)
-        if (!(xs[i] > zs[i]))
+        shared &= code;
+        if (!shared)
             return 0;
-    return (codes[0] & codes[1] & codes[2] & codes[3]) ? 1 : 0;
+    }
+    return 1;
 }
 
 /* The brightness the projected light is scaled by (0x41a120), applied to a

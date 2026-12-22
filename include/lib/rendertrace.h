@@ -76,8 +76,9 @@ enum Cut : std::uint32_t
     kCutChroma = 1u << 8,
     kCutScissor = 1u << 9,
     kCutGamma = 1u << 10,
+    kCutFull = 1u << 11,    // of kCutPage's, those to a page of the same shape: the textures did not fit on one
 };
-constexpr int kCutKinds = 11;
+constexpr int kCutKinds = 12;
 void cut(std::uint32_t reasons);
 void frameDone();                  // after the swap: the frame counted, the line written now and then
 

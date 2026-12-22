@@ -1205,14 +1205,17 @@ frontend::renderobjects::Nearest frontend::renderobjects::modelTransformPart(App
                                                                             allThree, placed, colour);
 
     const u32 shading = arena.dword(kModelShading);
+    vertices::PartFaces faces;
+    if (shading == 1 || environment != 0)
+        faces.find(app, model, part, vertices, count);
     if (shading == 1)
-        vertices::shadeNormalsOf(app, model, count, normals, coords, vertices, firstTwo);
+        vertices::shadeNormalsOf(app, faces, model, count, normals, coords, vertices, firstTwo);
     if (environment != 0)
     {
         vertices::vec::multiply(firstTwo, vertices::vec::floats(app, kEnvironmentMatrix), forEnvironment);
-        vertices::envMapCoordsOf(app, count, normals, coords, vertices, forEnvironment);
+        vertices::envMapCoordsOf(app, faces, count, normals, coords, vertices, forEnvironment);
     }
-    vertices::cullPolygonsOf(app, model, part, environment);
+    vertices::cullPolygonsOf(app, faces, model, part, environment);
     return { double(nearest) };
 }
 

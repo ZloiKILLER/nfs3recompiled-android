@@ -1825,6 +1825,7 @@ constexpr u32 kTyping = 0x5f3fdc;
 constexpr u32 kMessageBuffer = 0x5f3fd0;
 constexpr u32 kCursorBlink = 0x5f40bc;
 constexpr u32 kKeyPressed = 0x664654;
+constexpr u32 kScreenUp = 0x8b7630;            // a screen up and taking keys; 0 as it is left
 
 // The network's state.
 constexpr u32 kNetState = 0x7a229c;            // word
@@ -2084,13 +2085,17 @@ nfs::u32 frontend::menulists::panelFrame(App* app)
     }
     frontend::menulists::drawPanelMessages(app, arena.dword(kPanelLeft) + 0x30, 0x11fu);
 
-    if (arena.word(kNetClosing) == 0 && arena.word(kNetLeft) == 0 && arena.word(kNetState) == 0x21)
+    // The port's: a screen drawn on as it is left drops what this returns (buttons::slideFinished, and port_loop.cpp's
+    // leaveScreenCore), and a ready machine may leave one (readyMayGoBack there): the race's start waits for the next
+    // screen's pass, which finds the host still at its barrier.
+    const bool leaving = arena.dword(kScreenUp) == 0;
+    if (!leaving && arena.word(kNetClosing) == 0 && arena.word(kNetLeft) == 0 && arena.word(kNetState) == 0x21)
     {
         frontend::netsession::barrier(app, 0x28, 0x21);
         port::dialogs::closeDialogOf(app);
         return 0xb;
     }
-    if (arena.dword(kTyping) != 0 && frontend::netsession::lobbyChanged(app) == 0
+    if (arena.dword(kTyping) != 0 && frontend::netsession::lobbyChanged(app) == 0 && !leaving
         && frontend::netsession::allReady(app) != 0)
     {
         if (const u32 typing = arena.dword(kTyping))

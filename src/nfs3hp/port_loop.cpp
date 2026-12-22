@@ -66,7 +66,8 @@
  * opens (+0x24) and closes (+0x28), to draw it (+0x2c, told whether it is the
  * one selected), for a key (+0x30), once it is up (+0x34) and on every pass
  * (+0x38).  An item can be greyed (its state's bit 0), hidden (kHidden), or,
- * in a network race's lobby, closed to all but the "racenow" button.
+ * in a network race's lobby, closed to all but the "racenow" button (and the
+ * port's: to Back, on the screens opened from the lobby, readyMayGoBack).
  *
  * The same screens serve a race as its pause screens (0x559234 set, their
  * own loop at 0x44bac0): no fades then, no art of their own, and only the
@@ -128,6 +129,7 @@ constexpr Var<u32> kInRace{0x559234};       // the menus are a race's pause scre
 constexpr Var<u32> kAfterRace{0x662968};    // the menus opened on "postgame"
 constexpr Var<int16_t> kNetworkGame{0x7a22dc};        // set up to race others over a network
 constexpr Var<u32> kNetworkConnected{0x7a22e0};
+constexpr Var<int16_t> kNetworkHost{0x7a22da};        // this machine sets the network race up
 constexpr Var<u32> kMouseX{0x55e5e4};
 constexpr Var<u32> kMouseY{0x55e5e8};
 constexpr Var<u32> kMouseBlocked{0x5556d0};  // the network screens have the mouse
@@ -242,6 +244,7 @@ constexpr u32 kVolumeTick = 0x2d;
 
 // The game's strings.
 constexpr u32 kRaceNow = 0x538fb4, kEscape = 0x538fbc, kIpx = 0x538fc4, kPostGame = 0x539048;
+constexpr u32 kMainMult = 0x537944;  // the lobby's screen, "mainmult"
 constexpr u32 kMmnu = 0x538fc8, kQfsFormat = 0x538fd0, kFshFormat = 0x538fdc;
 constexpr u32 kOpponent = 0x538fe8, kCar1 = 0x538ff4, kCar2 = 0x538ffc;
 constexpr u32 kShowcaseScreen = 0x539084, kInteriorScreen = 0x539090, kHistoryScreen = 0x53909c;
@@ -392,15 +395,32 @@ u32 screenFrameBy(Game& g, u32 handler, u32 screen)
 
 /* ---- The selection ---- */
 
+/* The port's: whether a machine that said it is ready may go back from the screen shown.  The game closes every
+ * screen to all but RACE then, so from the car screen there was no way back to the lobby's players, and nothing
+ * told why.  Not the host, whose race is starting; not the lobby itself nor the screen after a race, whose Back
+ * leaves the others.  The screen gone back to opens not ready, as every screen does (screen::loadScreenArt), and
+ * the others are told (netsession::lobbyChanged).  A race the host starts meanwhile waits for that screen
+ * (menulists::panelFrame). */
+bool readyMayGoBack(Game& g, u32 menu)
+{
+    App* app = g.app;
+    return menu != 0 && kNetworkHost(app) == 0 && kAfterRace(app) == 0
+        && crt::strcmp(g.app, screen(app, menu).name, kMainMult) != 0;
+}
+
 /* 0x4499b0's: whether an item can be used: in a network race's locked lobby,
- * only the one whose codelink names "racenow". */
+ * only the one whose codelink names "racenow" -- and the port's, Back where
+ * readyMayGoBack lets it. */
 int32_t itemUsableCore(Game& g, u32 at)
 {
     App* app = g.app;
     if (kNetworkConnected(app) == 0 || gameSettings(app).networkLobby == 0 || kInRace(app) != 0)
         return 1;
     const u32 matched = menus::codelinkMatched(g.app, item(app, at).codelink, kRaceNow);
-    return matched != 0 ? 1 : 0;
+    if (matched != 0)
+        return 1;
+    return readyMayGoBack(g, kCurrentMenu(app))
+            && menus::codelinkMatched(g.app, item(app, at).codelink, kEscape) != 0 ? 1 : 0;
 }
 
 /* An item's state word as selection reads it: greyed out too when it is not
@@ -415,7 +435,8 @@ int32_t selectionState(Game& g, u32 at)
 }
 
 /* 0x4499f0's: whether a key may act on a screen: always, but in a locked
- * lobby while the network is idle only on a usable item, and never Escape. */
+ * lobby while the network is idle only on a usable item, and never Escape
+ * (the port's: but where readyMayGoBack lets it). */
 int32_t keyAllowedCore(Game& g, u32 menu, uint16_t key)
 {
     App* app = g.app;
@@ -424,8 +445,10 @@ int32_t keyAllowedCore(Game& g, u32 menu, uint16_t key)
     const u32 busy = frontend::menulists::panelBusy(g.app);
     if (busy != 0)
         return 1;
+    if (key == kKeyEscape)
+        return readyMayGoBack(g, menu) ? 1 : 0;
     const Screen& s = screen(app, menu);
-    if (s.selected == kNoItem || key == kKeyEscape)
+    if (s.selected == kNoItem)
         return 0;
     const int32_t usable = itemUsableCore(g, menuItem(app, menu, s.selected));
     return usable != 0 ? 1 : 0;

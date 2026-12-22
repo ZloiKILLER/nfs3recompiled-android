@@ -133,6 +133,17 @@ public:
     }
     void finishTriangle(ThrashVertex* corners);
 
+    /* A quad, triangles a b c and c d a: its four corners filled in that order, as reserveTriangle's are.
+     * finishQuad keeps the four, drawn through indices (Batch::quadEnd), where the triangles would have had
+     * the same corners a and c; else it lays out the two triangles, for which there is room. */
+    ThrashVertex* reserveQuad()
+    {
+        if (m_vertexCount + 6 > s_maxVertices)
+            renderPending();
+        return m_vertices + m_vertexCount;
+    }
+    void finishQuad(ThrashVertex* corners);
+
     static const nfs::u32 s_maxVertices = 128000;
 
     /* The counters since the last look, and those counted into. */
@@ -143,7 +154,9 @@ public:
     struct Batch
     {
         nfs::u32 end;
+        nfs::u32 quadEnd;     // the quads of the draw (ThrashDraw::quads) up to its end
         nfs::u32 page;        // the texture's page: index into m_glPages on the GL thread
+        nfs::u32 shape;       // the first page of that page's shape (Page::shape), for trace_render
         nfs::u32 levels;      // its mipmap levels, for the hand-filtered chroma key
         int format;             // 0 RGBA8, 1 565, 2 1555, 3 4444: how the chroma key compares
         bool wrapS, wrapT;
@@ -159,9 +172,9 @@ public:
         bool solid = false;
     };
 
-    /* A triangle's work left to the finisher's thread (finishDraw): from its first corner, the far wrapped
-     * texture coordinates brought back (kWrapS, kWrapT) and the fog from the frame's table `fogTable`
-     * (kFogged). */
+    /* A triangle's or a quad's (kQuad, four corners) work left to the finisher's thread (finishDraw): from its
+     * first corner, the far wrapped texture coordinates brought back (kWrapS, kWrapT) and the fog from the frame's
+     * table `fogTable` (kFogged). */
     struct Finish
     {
         nfs::u32 first;
@@ -169,7 +182,7 @@ public:
         nfs::u16 fogView;  // the frame's projection fogTable is looked up through (setFogProjection)
         nfs::u8 flags;
     };
-    static constexpr nfs::u8 kWrapS = 1, kWrapT = 2, kFogged = 4;
+    static constexpr nfs::u8 kWrapS = 1, kWrapT = 2, kFogged = 4, kQuad = 8;
 
     /* What a watcher of the renderer sees: all it hands the GL thread, as it hands it.  None
      * in the game. */
@@ -219,6 +232,7 @@ private:
     {
         nfs::u32 width, height, levels;
         TextureFormat format;
+        nfs::u32 shape;      // the first page of this size, level count and format: its own index, or an earlier one
         nfs::u32 capacity;
         std::vector<nfs::u32> free;  // layers to hand out, the lowest last
     };
@@ -251,8 +265,10 @@ private:
     void clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clipMinY,
                     nfs::u32 clipMaxX, nfs::u32 clipMaxY);
     void flush();
+    void finishCorners(ThrashVertex* corners, nfs::u32 count, bool opaque);
     void renderPending();
     void drawPending(const ThrashDraw& draw);
+    std::size_t placeIndices(const ThrashDraw& draw, nfs::u32 base);
     void upload(Slot slot, nfs::u32 capacity, nfs::u32 width, nfs::u32 height, nfs::u32 levels,
                 TextureFormat format, std::vector<nfs::u8>& texels);
 
@@ -271,6 +287,9 @@ private:
      * the old, and the driver keeps it for that. */
     std::size_t             m_ringBytes = 0;
     std::size_t             m_ringAt = 0;
+    // The indices of the draws with quads in them, a ring as the vertices' is.
+    unsigned int            m_indexBuffer = 0;
+    std::size_t             m_indexRingAt = 0;
     unsigned int            m_vertexShader = 0;
     Program                 m_programs[kVariants];
     unsigned                m_drawSerial = 0;
@@ -306,6 +325,7 @@ private:
     nfs::u32              m_renderStamp;
     std::vector<std::array<float, 64>> m_fogTables;
     std::vector<Finish>     m_finishes;
+    std::vector<nfs::u32>   m_quads;  // the first corners of the quads among the vertices, in order
     int                     m_fogTableIndex;
     std::vector<std::array<float, 4>> m_fogViews;  // centre x, y, scale x, y; the first none
     int                     m_fogViewIndex = 0;
@@ -348,6 +368,8 @@ struct ThrashDraw
     nfs::u32                          width;
     nfs::u32                          height;
     std::vector<ThrashRenderer::Finish> finishes;
+    // The first corners of its quads, each four vertices for two triangles; the rest are three a triangle.
+    std::vector<nfs::u32>             quads;
     // Set by the finisher's thread once the triangles are done; the GL thread waits for it.
     std::mutex                          finishing;
     std::condition_variable             finished;

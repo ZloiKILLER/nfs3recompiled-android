@@ -291,6 +291,72 @@ public class NFS3Activity extends SDLActivity
             System.exit(0);
     }
 
+    /* The game over, its activity stays until the launcher is on the screen.
+     *
+     * Android may have ended the launcher's process while a race was on, and
+     * then takes seconds to start it again.  An activity already finishing has
+     * no say in how the screen lies, and the launcher none before its window is
+     * up, so for those seconds the screen turned to portrait and back.  So the
+     * launcher is asked for first, with the game's black window left in front of
+     * it holding landscape, and the game finishes once it is covered (onStop).
+     *
+     * Only for the game's own end (mSDLMainFinished) with the player looking at
+     * it; anything else finishes at once, as does a launcher that would not
+     * start or has not come up in LEAVE_MS. */
+    private static final long LEAVE_MS = 10000;
+    private boolean inFront;
+    private boolean leaving;
+    private final Runnable leaveAnyway = this::finishNow;
+
+    @Override
+    public void finish()
+    {
+        // SDL's thread calls this as the game's main returns (SDLMain).
+        runOnUiThread(this::finishBehindLauncher);
+    }
+
+    private void finishBehindLauncher()
+    {
+        if (leaving)
+            return;
+        if (!mSDLMainFinished || !inFront || isFinishing() || DesktopMode.active(this))
+        {
+            finishNow();
+            return;
+        }
+        leaving = true;
+        // Nothing left to press: the game no longer listens.
+        if (touchControlsOverlay != null)
+            touchControlsOverlay.setVisibility(android.view.View.GONE);
+        try
+        {
+            startActivity(new android.content.Intent(this, LauncherActivity.class)
+                .setFlags(android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    | android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION));
+        }
+        catch (RuntimeException refused)
+        {
+            AppLog.w(TAG, "the launcher not asked for: " + refused);
+            finishNow();
+            return;
+        }
+        backHandler.postDelayed(leaveAnyway, LEAVE_MS);
+    }
+
+    private void finishNow()
+    {
+        backHandler.removeCallbacks(leaveAnyway);
+        super.finish();
+    }
+
+    @Override
+    protected void onStop()
+    {
+        super.onStop();
+        if (leaving)
+            finishNow();
+    }
+
     /* Tells the native side which physical pad sits in each game slot.  It is
      * resolved here, by the launcher's rules, rather than natively, so the pad
      * the game reads and the pad GameHaptics vibrates are always the same one:
@@ -438,6 +504,13 @@ public class NFS3Activity extends SDLActivity
     protected void onResume()
     {
         super.onResume();
+        inFront = true;
+        if (leaving)
+        {
+            // Back in front with the game over: the launcher did not cover it.
+            finishNow();
+            return;
+        }
         if(haptics!=null)haptics.resume();
         attachTouchControls();
         if(touchSettingsOpen){
@@ -451,6 +524,7 @@ public class NFS3Activity extends SDLActivity
     @Override
     protected void onPause()
     {
+        inFront = false;
         if (touchControlsOverlay != null)
             touchControlsOverlay.releaseAll();
         if (gameSurface != null) gameSurface.cancelPointer();
@@ -555,6 +629,7 @@ public class NFS3Activity extends SDLActivity
     }
 
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        if(leaving)return true;
         /* MAD playback has its own event loop and never sees the menu pointer.
          * Claim only gestures that began while a movie was playing. A short,
          * stationary tap requests the player's normal cleanup/exit path. */
@@ -663,6 +738,7 @@ public class NFS3Activity extends SDLActivity
     /* A gamepad in the player's hands: the on-screen controls get out of the way
      * at the first press, and come back with the next touch on the screen. */
     @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if(leaving)return false;
         if(touchControlsOverlay!=null&&event.getAction()==android.view.KeyEvent.ACTION_DOWN
            &&fromFirstPlayersPad(event.getDevice()))
             touchControlsOverlay.hideForGamepad();
@@ -740,6 +816,7 @@ public class NFS3Activity extends SDLActivity
     }
 
     @Override public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+        if(leaving)return true;
         if(touchControlsOverlay!=null&&isGamepadMotion(event)&&fromFirstPlayersPad(event.getDevice()))touchControlsOverlay.hideForGamepad();
         /* The rest of a real pointer: moving with no button down, and buttons
          * pressed while another is held, which Android reports here rather than
@@ -1048,6 +1125,9 @@ public class NFS3Activity extends SDLActivity
         @Override
         public void surfaceChanged(SurfaceHolder holder, int format, int width, int height)
         {
+            // The game over, SDL would take a surface made again for a new game's and start one (handleNativeState).
+            if (leaving)
+                return;
             super.surfaceChanged(holder, format, width, height);
             post(NFS3Activity.this::attachTouchControls);
             /* Normal: the game keeps 64 frames a second by the clock

@@ -51,6 +51,11 @@ App::App(nfs::u32 baseAddress, const std::vector<Section>& sections)
     ,   m_executionContext(new Mutex("ExecutionContext"))
     ,   m_ts{}
 {
+#if (defined(__aarch64__) || defined(__arm__)) && defined(__GNUC__)
+    /* memoryBase() reads m_memory without telling the compiler: told here that it is read, or it might leave
+     * the store out as one nothing looks at. */
+    __asm__ volatile("" : : "r"(&m_memory) : "memory");
+#endif
 }
 
 App::~App()

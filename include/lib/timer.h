@@ -17,10 +17,16 @@ nfs::u32 gameClockMs();
  * background, false on the way back. */
 void suspendTime(bool suspended);
 
+/* A one-shot timer.  Once its callback has returned, `finished` is called with
+ * `handle`, on SDL's timer thread and without the context, for the owner to let
+ * the timer go; the callback may have been stopped, and the Timer deleted, by
+ * then, so nothing of it is read after the callback. */
 class Timer
 {
 public:
-    Timer(nfs::u32 delay, App* app, EntryFunction callback, nfs::u32 param);
+    using Finished = void (*)(nfs::u32 handle);
+
+    Timer(nfs::u32 delay, App* app, EntryFunction callback, nfs::u32 param, Finished finished, nfs::u32 handle);
     ~Timer();
 
     void cancel();
@@ -31,6 +37,8 @@ private:
     App* m_app;
     EntryFunction   m_callback;
     nfs::u32      m_parameter;
+    Finished        m_finished;
+    nfs::u32      m_handle;
     SDL_TimerID     m_id;
 };
 

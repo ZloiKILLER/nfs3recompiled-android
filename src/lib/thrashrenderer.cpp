@@ -6,7 +6,7 @@
 #include <lib/glthread.h>
 #include <lib/rendertrace.h>
 #include <algorithm>
-#if defined(__aarch64__)
+#if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 #include <atomic>
@@ -194,6 +194,10 @@ static const nfs::u32 s_maxVertices = ThrashRenderer::s_maxVertices;
 static constexpr nfs::u32 kRingVertices = 1u << 17;
 static_assert(kRingVertices >= ThrashRenderer::s_maxVertices, "a draw must fit in the vertex ring");
 
+// The index ring's size: six indices for each four vertices at most.
+static constexpr nfs::u32 kRingIndices = 1u << 18;
+static_assert(kRingIndices >= ThrashRenderer::s_maxVertices / 4 * 6, "a draw's indices must fit in their ring");
+
 /* Below this alpha reference an opaque triangle's alpha, 1 give or take its interpolation's last bit, is never
  * cut by the alpha test (program). */
 static constexpr float kOpaqueRef = 0.99f;
@@ -259,8 +263,7 @@ static const std::array<float, 64> s_fogW = []() {
     return w;
 }();
 
-/* fogByte with w, 1/oow, worked out by the caller (finishDraw, four at a time where it can); w is read
- * only when oow is above 0. */
+/* fogByte with w, 1/oow, worked out by the caller; w is read only when oow is above 0. */
 static nfs::u8 fogByteOf(const std::array<float, 64>& table, float oow, float w)
 {
     const std::array<float, 64>& s_w = s_fogW;
@@ -341,8 +344,9 @@ ThrashRenderer::ThrashRenderer(Renderer* renderer)
 ThrashRenderer::~ThrashRenderer()
 {
     const unsigned int framebuffer = m_framebuffer, depthBuffer = m_depthBuffer;
-    const unsigned int vertexBuffer = m_vertexBuffer, vertexArray = m_vertexArray;
-    glthread::post(m_renderer, [this, framebuffer, depthBuffer, vertexBuffer, vertexArray]() {
+    const unsigned int buffers[2] = { m_vertexBuffer, m_indexBuffer };
+    const unsigned int vertexArray = m_vertexArray;
+    glthread::post(m_renderer, [this, framebuffer, depthBuffer, buffers, vertexArray]() {
         for (unsigned int& page : m_glPages)
             if (page)
                 glDeleteTextures(1, &page);
@@ -355,7 +359,7 @@ ThrashRenderer::~ThrashRenderer()
         glDeleteSamplers(8, m_samplers);
         glDeleteFramebuffers(1, &framebuffer);
         glDeleteRenderbuffers(1, &depthBuffer);
-        glDeleteBuffers(1, &vertexBuffer);
+        glDeleteBuffers(2, buffers);
         glDeleteVertexArrays(1, &vertexArray);
     });
     glthread::finish();
@@ -443,6 +447,9 @@ void ThrashRenderer::initGl()
     glVertexAttribPointer(kLayer, 1, GL_FLOAT, GL_FALSE, sizeof(ThrashVertex), (const void*)offsetof(ThrashVertex, layer));
     for (const GLuint attribute : {kPosition, kColor, kTexCoord, kCombine, kLayer})
         glEnableVertexAttribArray(attribute);
+    glGenBuffers(1, &m_indexBuffer);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_indexBuffer);  // kept by the vertex array
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(kRingIndices * sizeof(GLuint)), nullptr, GL_STREAM_DRAW);
     glBindVertexArray(0);
 }
 
@@ -593,13 +600,17 @@ void ThrashRenderer::render(nfs::u32 buffer)
     m_renderer->m_currentBuffer = buffer;
 }
 
+// A texture coordinate more than four repeats from the origin (rebase).
+static inline bool isFar(float coord, float oow)
+{
+    return std::fabs(coord) > 1024.f * oow;
+}
+
 /* Far wrapped texture coordinates brought back by whole repeats: the GPU
  * interpolates them in floats, which lose the fraction far from the origin. */
 static void rebase(float coord[3], const float oow[3])
 {
-    const float limit = 1024.f;
-    if (!(std::fabs(coord[0]) > limit * oow[0] || std::fabs(coord[1]) > limit * oow[1]
-          || std::fabs(coord[2]) > limit * oow[2]))
+    if (!(isFar(coord[0], oow[0]) || isFar(coord[1], oow[1]) || isFar(coord[2], oow[2])))
         return;
     if (!(oow[0] > 0.f && oow[1] > 0.f && oow[2] > 0.f))
         return;
@@ -610,7 +621,7 @@ static void rebase(float coord[3], const float oow[3])
         coord[i] = float(double(coord[i]) - shift * double(oow[i]));
 }
 
-/* NFS_EXACT_CHECK (the Advanced screen's check_exact): every fog worked out the quick way (fogDistances,
+/* NFS_EXACT_CHECK (the Advanced screen's check_exact): every fog worked out the quick way (fogBytes,
  * the one-value tables) worked out the plain way too, and a difference logged -- [EXACT] lines; for a
  * check run, nothing a player needs. */
 static bool exactCheck()
@@ -655,51 +666,160 @@ static void checkFog(const ThrashVertex& v, const std::array<float, 4>* view, co
                     s_differ.load(std::memory_order_relaxed));
 }
 
-/* A triangle's three corners' 1/w for the fog (plainFog's) and w, 1/that: the same operations in the same
- * order as plainFog's, each a float's to nearest, the three side by side in NEON on arm64 (its division and
- * root are IEEE's, as the scalar ones; the fourth lane repeats the third). */
-static void fogDistances(const ThrashVertex* out, const std::array<float, 4>* view, float (&oow)[3], float (&w)[3])
+/* A fog projection (setFogProjection) made ready for its triangles: its centre, and one over its scales,
+ * each as x, y, x, y; `fits` whether fogBytes may use it -- both scales within 2^-30 .. 2^30, the centre
+ * under 2^30. */
+struct FogView
+{
+    const std::array<float, 4>* view = nullptr;  // none: fogged by the depth alone
+    float centre[4] = {};
+    float inverse[4] = {};
+    bool fits = true;
+
+    FogView() = default;
+    explicit FogView(const std::array<float, 4>& v)
+        : view(&v), centre{ v[0], v[1], v[0], v[1] },
+          inverse{ 1.0f / v[2], 1.0f / v[3], 1.0f / v[2], 1.0f / v[3] }
+    {
+        for (int i = 0; i < 2; ++i)
+            fits = fits && std::fabs(v[i]) < 0x1p30f && std::fabs(v[i + 2]) > 0x1p-30f && std::fabs(v[i + 2]) < 0x1p30f;
+    }
+};
+
+#if defined(__ARM_NEON)
+/* Whether every lane is all ones. */
+static inline bool allLanes(uint32x4_t lanes)
 {
 #if defined(__aarch64__)
-    const float o4[4] = { out[0].oow, out[1].oow, out[2].oow, out[2].oow };
-    float32x4_t o = vld1q_f32(o4);
-    if (view)
-    {
-        const float x4[4] = { out[0].x, out[1].x, out[2].x, out[2].x };
-        const float y4[4] = { out[0].y, out[1].y, out[2].y, out[2].y };
-        const float32x4_t across = vdivq_f32(vsubq_f32(vld1q_f32(x4), vdupq_n_f32((*view)[0])), vdupq_n_f32((*view)[2]));
-        const float32x4_t down = vdivq_f32(vsubq_f32(vld1q_f32(y4), vdupq_n_f32((*view)[1])), vdupq_n_f32((*view)[3]));
-        const float32x4_t length =
-            vaddq_f32(vaddq_f32(vdupq_n_f32(1.0f), vmulq_f32(across, across)), vmulq_f32(down, down));
-        o = vdivq_f32(o, vsqrtq_f32(length));
-    }
-    const float32x4_t inverse = vdivq_f32(vdupq_n_f32(1.0f), o);
-    float o3[4], w3[4];
-    vst1q_f32(o3, o);
-    vst1q_f32(w3, inverse);
-    for (int i = 0; i < 3; ++i)
-    {
-        oow[i] = o3[i];
-        w[i] = w3[i];
-    }
+    return vminvq_u32(lanes) == 0xffffffffu;
 #else
-    for (int i = 0; i < 3; ++i)
-    {
-        float d = out[i].oow;
-        if (view)
-        {
-            const float across = (out[i].x - (*view)[0]) / (*view)[2];
-            const float down = (out[i].y - (*view)[1]) / (*view)[3];
-            d /= std::sqrt(1.0f + across * across + down * down);
-        }
-        oow[i] = d;
-        w[i] = d > 0.0f ? 1.0f / d : 0.0f;
-    }
+    const uint32x2_t both = vand_u32(vget_low_u32(lanes), vget_high_u32(lanes));
+    return (vget_lane_u32(both, 0) & vget_lane_u32(both, 1)) == 0xffffffffu;
 #endif
 }
 
+/* The root of `squared` over `oow`, both positive and well within a float's range, to 2^-20 of it or better:
+ * on arm64 its own root and division, on 32 bits, which has neither four at a time, the estimates and two of
+ * Newton's steps each. */
+static inline float32x4_t rootOver(float32x4_t squared, float32x4_t oow)
+{
+#if defined(__aarch64__)
+    return vdivq_f32(vsqrtq_f32(squared), oow);
+#else
+    float32x4_t root = vrsqrteq_f32(squared);
+    root = vmulq_f32(root, vrsqrtsq_f32(vmulq_f32(squared, root), root));
+    root = vmulq_f32(root, vrsqrtsq_f32(vmulq_f32(squared, root), root));
+    float32x4_t inverse = vrecpeq_f32(oow);
+    inverse = vmulq_f32(inverse, vrecpsq_f32(oow, inverse));
+    inverse = vmulq_f32(inverse, vrecpsq_f32(oow, inverse));
+    return vmulq_f32(vmulq_f32(squared, root), inverse);
+#endif
+}
+
+/* The fogs of a triangle's three corners or a quad's four at once: the byte plainFog gives each corner,
+ * without its divisions one by one. The fog, 255 times what the table's two entries mix to, is worked out here
+ * with other roundings than plainFog's.  Both lie next to the exact one: w within 2^-19 of itself, its place
+ * between two of the table's w's (never nearer each other than an eighth of w) within 2^-16, and so the fog
+ * within 255 times that, 2^-8, of plainFog's.  So where it is further than twice that, kClose, from a half,
+ * where the byte changes, the byte is plainFog's; a corner closer than that is given to plainFog itself, one
+ * in sixty or so.  The line through the table has no steps, so a w taken to the segment beside its own changes
+ * none of this. `constant` the byte of a table of one value (finishDraw), or -1.  False, and nothing worked
+ * out, for corners one of which has a 1/w not positive, or anything out of the range this holds in. */
+template <int kCorners>
+static inline bool fogBytes(const ThrashVertex* out, const FogView& view, const std::array<float, 64>& table,
+                            int constant, nfs::u8 (&fog)[4])
+{
+    static_assert(kCorners == 3 || kCorners == 4, "a triangle or a quad");
+    constexpr int kLast = kCorners == 4 ? 3 : 0;  // the fourth lane: a triangle repeats its first corner
+    constexpr float kClose = 0x1p-7f;
+    if (!view.fits)
+        return false;
+    float32x4_t oow = vld1q_dup_f32(&out[kLast].oow);
+    oow = vld1q_lane_f32(&out[0].oow, oow, 0);
+    oow = vld1q_lane_f32(&out[1].oow, oow, 1);
+    oow = vld1q_lane_f32(&out[2].oow, oow, 2);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    // The length of (x/z, y/z, 1), squared.
+    float32x4_t squared = one;
+    if (view.view)
+    {
+        const float32x4_t centre = vld1q_f32(view.centre), inverse = vld1q_f32(view.inverse);
+        const float32x4_t xy01 = vcombine_f32(vld1_f32(&out[0].x), vld1_f32(&out[1].x));
+        const float32x4_t xy23 = vcombine_f32(vld1_f32(&out[2].x), vld1_f32(&out[kLast].x));
+        const float32x4_t a = vmulq_f32(vsubq_f32(xy01, centre), inverse);
+        const float32x4_t b = vmulq_f32(vsubq_f32(xy23, centre), inverse);
+        const float32x4_t aa = vmulq_f32(a, a), bb = vmulq_f32(b, b);
+        squared = vaddq_f32(one, vcombine_f32(vpadd_f32(vget_low_f32(aa), vget_high_f32(aa)),
+                                              vpadd_f32(vget_low_f32(bb), vget_high_f32(bb))));
+    }
+    // 2^-40 <= 1/w < 2^40 and 1 <= squared < 2^40, by their bits: no zero, no negative, no infinity, no NaN.
+    const uint32x4_t oowFits = vcltq_u32(vsubq_u32(vreinterpretq_u32_f32(oow), vdupq_n_u32(0x2b800000)),
+                                         vdupq_n_u32(0x53800000 - 0x2b800000));
+    const uint32x4_t squaredFits = vcltq_u32(vsubq_u32(vreinterpretq_u32_f32(squared), vdupq_n_u32(0x3f800000)),
+                                             vdupq_n_u32(0x53800000 - 0x3f800000));
+    if (!allLanes(vandq_u32(oowFits, squaredFits)))
+        return false;
+    if (constant >= 0)
+    {
+        fog[0] = fog[1] = fog[2] = fog[3] = nfs::u8(constant);
+        return true;
+    }
+    /* w held between the table's first w, 1, and the float before its last.  Its place among them (fogW):
+     * four to an octave, at 1, 8/7, 8/6 and 8/5 of it, each a float of the same digits in every octave. */
+    const float32x4_t w = vminq_f32(vmaxq_f32(rootOver(squared, oow), one), vdupq_n_f32(0x1.999998p15f));
+    const uint32x4_t bits = vreinterpretq_u32_f32(w);
+    const float32x4_t within = vreinterpretq_f32_u32(
+        vorrq_u32(vandq_u32(bits, vdupq_n_u32(0x7fffff)), vdupq_n_u32(0x3f800000)));
+    constexpr float k1 = float(8.0 / 7.0), k2 = float(8.0 / 6.0), k3 = float(8.0 / 5.0);
+    const uint32x4_t past1 = vcgeq_f32(within, vdupq_n_f32(k1));
+    const uint32x4_t past2 = vcgeq_f32(within, vdupq_n_f32(k2));
+    const uint32x4_t past3 = vcgeq_f32(within, vdupq_n_f32(k3));
+    auto chosen = [&](float first, float second, float third, float fourth) {
+        return vbslq_f32(past3, vdupq_n_f32(fourth),
+                         vbslq_f32(past2, vdupq_n_f32(third),
+                                   vbslq_f32(past1, vdupq_n_f32(second), vdupq_n_f32(first))));
+    };
+    const float32x4_t t = vmulq_f32(vsubq_f32(within, chosen(1.0f, k1, k2, k3)),
+                                    chosen(1.0f / (k1 - 1.0f), 1.0f / (k2 - k1), 1.0f / (k3 - k2), 1.0f / (2.0f - k3)));
+    // The segment: four times the octave, and one for each place passed (a comparison's all ones is -1).
+    const uint32x4_t segment = vsubq_u32(vshlq_n_u32(vsubq_u32(vshrq_n_u32(bits, 23), vdupq_n_u32(127)), 2),
+                                         vaddq_u32(vaddq_u32(past1, past2), past3));
+    const float* const entries = table.data();
+    const float32x4_t pairs01 = vcombine_f32(vld1_f32(entries + vgetq_lane_u32(segment, 0)),
+                                             vld1_f32(entries + vgetq_lane_u32(segment, 1)));
+    const float32x4_t pairs23 = vcombine_f32(vld1_f32(entries + vgetq_lane_u32(segment, 2)),
+                                             vld1_f32(entries + vgetq_lane_u32(segment, 3)));
+    const float32x4x2_t ends = vuzpq_f32(pairs01, pairs23);
+    const float32x4_t mixed = vaddq_f32(ends.val[0], vmulq_f32(vsubq_f32(ends.val[1], ends.val[0]), t));
+    const float32x4_t raised = vaddq_f32(vmulq_f32(mixed, vdupq_n_f32(255.0f)), vdupq_n_f32(0.5f));
+    const uint32x4_t whole = vcvtq_u32_f32(raised);  // the byte, but for a corner too close to a half
+    const float32x4_t over = vsubq_f32(raised, vcvtq_f32_u32(whole));
+    fog[0] = nfs::u8(vgetq_lane_u32(whole, 0));
+    fog[1] = nfs::u8(vgetq_lane_u32(whole, 1));
+    fog[2] = nfs::u8(vgetq_lane_u32(whole, 2));
+    fog[3] = nfs::u8(vgetq_lane_u32(whole, 3));
+    const uint32x4_t clear = vandq_u32(vcgtq_f32(over, vdupq_n_f32(kClose)), vcltq_f32(over, vdupq_n_f32(1.0f - kClose)));
+    if (!allLanes(clear))
+    {
+        const nfs::u32 clears[4] = { vgetq_lane_u32(clear, 0), vgetq_lane_u32(clear, 1), vgetq_lane_u32(clear, 2),
+                                     vgetq_lane_u32(clear, 3) };
+        for (int i = 0; i < kCorners; ++i)
+            if (!clears[i])
+                fog[i] = plainFog(out[i], view.view, table);
+    }
+    return true;
+}
+#else
+template <int kCorners>
+static inline bool fogBytes(const ThrashVertex*, const FogView&, const std::array<float, 64>&, int, nfs::u8 (&)[4])
+{
+    return false;
+}
+#endif
+
 /* A draw's corners finished, off the game's thread and the GL one: each triangle's far wrapped texture
- * coordinates brought back and its fog from the table it was drawn under (fogByte). */
+ * coordinates brought back (a quad has none: finishQuad) and its or a quad's fog from the table it was drawn
+ * under (fogBytes, fogByte). */
 static void finishDraw(ThrashDraw& draw)
 {
     // Each fog table's one value as its byte when all 64 entries are alike, else -1.
@@ -715,10 +835,13 @@ static void finishDraw(ThrashDraw& draw)
                            ? int(std::lround(std::clamp(table[0], 0.0f, 1.0f) * 255.0f)) : -1;
     }
     const bool check = exactCheck();
+    FogView view;  // the last triangle's, `viewIndex` its number
+    nfs::u32 viewIndex = 0;
     for (const ThrashRenderer::Finish& f : draw.finishes)
     {
         ThrashVertex* out = draw.vertices + f.first;
-        if (f.flags & (ThrashRenderer::kWrapS | ThrashRenderer::kWrapT))
+        const bool quad = (f.flags & ThrashRenderer::kQuad) != 0;
+        if (!quad && (f.flags & (ThrashRenderer::kWrapS | ThrashRenderer::kWrapT)))
         {
             const float oow[3] = { out[0].oow, out[1].oow, out[2].oow };
             if (f.flags & ThrashRenderer::kWrapS)
@@ -738,26 +861,28 @@ static void finishDraw(ThrashDraw& draw)
         }
         if ((f.flags & ThrashRenderer::kFogged) && f.fogTable < draw.fogTables.size())
         {
-            const std::array<float, 4>* view =
-                f.fogView != 0 && f.fogView < draw.fogViews.size() ? &draw.fogViews[f.fogView] : nullptr;
-            const std::array<float, 64>& table = draw.fogTables[f.fogTable];
-            if (f.fogTable >= 64)
+            if (f.fogView != viewIndex)
             {
-                for (int i = 0; i < 3; ++i)  // past what constants holds: the plain way
-                    out[i].combine[2] = plainFog(out[i], view, table);
-                continue;
+                viewIndex = f.fogView;
+                view = viewIndex != 0 && viewIndex < draw.fogViews.size() ? FogView(draw.fogViews[viewIndex]) : FogView();
             }
-            float oow[3], w[3];
-            fogDistances(out, view, oow, w);
-            const int constant = constants[f.fogTable];
-            for (int i = 0; i < 3; ++i)
+            const std::array<float, 64>& table = draw.fogTables[f.fogTable];
+            // A table of one value gives it at every w (fogByteOf mixes two equal entries), 0 at none.
+            const int constant = f.fogTable < 64 ? constants[f.fogTable] : -1;
+            nfs::u8 fog[4] = {};
+            const int corners = quad ? 4 : 3;
+            if (constant != 0)
             {
-                // A table of one value gives it at every w (fogByteOf mixes two equal entries), 0 at none.
-                const nfs::u8 fog = constant >= 0 ? (oow[i] > 0.0f ? nfs::u8(constant) : nfs::u8(0))
-                                                  : fogByteOf(table, oow[i], w[i]);
+                const bool quick = quad ? fogBytes<4>(out, view, table, constant, fog)
+                                        : fogBytes<3>(out, view, table, constant, fog);
+                for (int i = 0; i < corners && !quick; ++i)
+                    fog[i] = plainFog(out[i], view.view, table);
+            }
+            for (int i = 0; i < corners; ++i)
+            {
                 if (check)
-                    checkFog(out[i], view, table, fog);
-                out[i].combine[2] = fog;
+                    checkFog(out[i], view.view, table, fog[i]);
+                out[i].combine[2] = fog[i];
             }
         }
     }
@@ -834,7 +959,7 @@ static std::uint32_t cutReasons(const ThrashRenderer::Batch& a, const ThrashRend
 {
     std::uint32_t r = 0;
     if (a.page != b.page)
-        r |= rendertrace::kCutPage;
+        r |= a.shape == b.shape ? rendertrace::kCutPage | rendertrace::kCutFull : rendertrace::kCutPage;
     if (a.levels != b.levels || a.format != b.format)
         r |= rendertrace::kCutFormat;
     if (a.wrapS != b.wrapS || a.wrapT != b.wrapT)
@@ -866,7 +991,9 @@ void ThrashRenderer::flush()
     }
     Batch batch;
     batch.end = m_vertexCount;
+    batch.quadEnd = nfs::u32(m_quads.size());
     batch.page = m_texturePage;
+    batch.shape = m_texturePage < m_pages.size() ? m_pages[m_texturePage].shape : kNoPage;
     batch.levels = m_textureLevels;
     batch.format = m_textureFormat;
     batch.wrapS = m_wrapS;
@@ -893,6 +1020,7 @@ void ThrashRenderer::flush()
     {
         Batch& last = m_batches.back();
         last.end = batch.end;
+        last.quadEnd = batch.quadEnd;
         last.mayKill = last.mayKill || batch.mayKill;
         last.fogged = last.fogged || batch.fogged;
         ++counters.merged;
@@ -920,6 +1048,8 @@ void ThrashRenderer::renderPending()
     draw->height = m_renderer->m_height;
     draw->finishes.swap(m_finishes);
     m_finishes.clear();
+    draw->quads.swap(m_quads);
+    m_quads.clear();
     // A watcher reads the draw finished: finished here, on the game's thread.
     if (s_watcher)
     {
@@ -950,6 +1080,83 @@ void ThrashRenderer::renderPending()
     for (const Slot& slot : m_heldSlots)
         m_pages[slot.page].free.push_back(slot.layer);
     m_heldSlots.clear();
+}
+
+/* The indices of the batches with quads in them, one batch after another, into `out`: a triangle's three
+ * vertices as they lie, a quad's a b c and c d a, the order both were drawn in as two triangles.  `base` the
+ * draw's first vertex in the ring.  Returns how many. */
+static std::size_t quadIndices(const ThrashDraw& draw, nfs::u32 base, GLuint* out)
+{
+    GLuint* const start = out;
+    nfs::u32 first = 0, quad = 0;
+    for (const ThrashRenderer::Batch& batch : draw.batches)
+    {
+        if (batch.quadEnd != quad)
+        {
+            nfs::u32 at = first;
+            while (at != batch.end)
+            {
+                const bool atQuad = quad != batch.quadEnd && draw.quads[quad] == at;
+                const GLuint v = base + at;
+                out[0] = v;
+                out[1] = v + 1;
+                out[2] = v + 2;
+                out += 3;
+                at += 3;
+                if (atQuad)
+                {
+                    out[0] = v + 2;
+                    out[1] = v + 3;
+                    out[2] = v;
+                    out += 3;
+                    ++at;
+                    ++quad;
+                }
+            }
+        }
+        first = batch.end;
+    }
+    return std::size_t(out - start);
+}
+
+/* quadIndices after the last draw's in the index ring, written as the vertices are (drawPending); its vertex
+ * array is bound, and the buffer with it.  Returns the place of the first. */
+std::size_t ThrashRenderer::placeIndices(const ThrashDraw& draw, nfs::u32 base)
+{
+    // How many: three for each three vertices, six for each quad's four, the batches with quads alone.
+    std::size_t count = 0;
+    nfs::u32 first = 0, quad = 0;
+    for (const Batch& batch : draw.batches)
+    {
+        if (batch.quadEnd != quad)
+            count += batch.end - first + (batch.quadEnd - quad) * 2;
+        first = batch.end;
+        quad = batch.quadEnd;
+    }
+    if (m_indexRingAt + count > kRingIndices)
+    {
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(kRingIndices * sizeof(GLuint)), nullptr, GL_STREAM_DRAW);
+        m_indexRingAt = 0;
+    }
+    const std::size_t at = m_indexRingAt;
+    const GLintptr offset = GLintptr(at * sizeof(GLuint));
+    const GLsizeiptr bytes = GLsizeiptr(count * sizeof(GLuint));
+    void* mapped = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, offset, bytes,
+                                    GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+    bool written = false;
+    if (mapped)
+    {
+        quadIndices(draw, base, static_cast<GLuint*>(mapped));
+        written = glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER) == GL_TRUE;
+    }
+    if (!written)
+    {
+        std::vector<GLuint> indices(count);
+        quadIndices(draw, base, indices.data());
+        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, offset, bytes, indices.data());
+    }
+    m_indexRingAt += count;
+    return at;
 }
 
 void ThrashRenderer::drawPending(const ThrashDraw& draw)
@@ -994,9 +1201,11 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
         glBufferSubData(GL_ARRAY_BUFFER, GLintptr(m_ringAt), GLsizeiptr(bytes), draw.vertices);
     const GLint base = GLint(m_ringAt / sizeof(ThrashVertex));
     m_ringAt += bytes;
+    // The first index of the draw's in their ring, moved on batch by batch.
+    std::size_t indexAt = draw.quads.empty() ? 0 : placeIndices(draw, nfs::u32(base));
 
-    nfs::u32 first = 0;
-    nfs::u32 solidVertices = 0;
+    nfs::u32 first = 0, firstQuad = 0;
+    nfs::u32 solidCorners = 0;
     const Batch* previous = nullptr;
     Program* current = nullptr;
     bool scissor = false;
@@ -1073,8 +1282,10 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
             else
                 glEnable(GL_BLEND);
         }
+        // Its triangles' corners: a quad has six, of four vertices.
+        const nfs::u32 corners = batch.end - first + (batch.quadEnd - firstQuad) * 2;
         if (batch.solid)
-            solidVertices += batch.end - first;
+            solidCorners += corners;
         if (!previous || batch.alphaBlend != previous->alphaBlend)
         {
             if (batch.alphaBlend)
@@ -1125,13 +1336,24 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
                       batch.clipMaxY - batch.clipMinY);
         scissor = clipped;
         previous = &batch;
-        glDrawArrays(GL_TRIANGLES, base + GLint(first), GLsizei(batch.end - first));
+        if (batch.quadEnd != firstQuad)
+        {
+            // Told which vertices the indices name: a driver that has to know looks for them otherwise.
+            glDrawRangeElements(GL_TRIANGLES, GLuint(base) + first, GLuint(base) + batch.end - 1, GLsizei(corners),
+                                GL_UNSIGNED_INT, reinterpret_cast<const void*>(indexAt * sizeof(GLuint)));
+            indexAt += corners;
+        }
+        else
+        {
+            glDrawArrays(GL_TRIANGLES, base + GLint(first), GLsizei(corners));
+        }
         first = batch.end;
+        firstQuad = batch.quadEnd;
     }
     glBindSampler(0, 0);
     glBindVertexArray(0);
     glEnable(GL_BLEND);  // as initGl left it, for whoever draws next
-    rendertrace::triangles(draw.vertexCount / 3, solidVertices / 3);
+    rendertrace::triangles((draw.vertexCount + nfs::u32(draw.quads.size()) * 2) / 3, solidCorners / 3);
 }
 
 void ThrashRenderer::swap()
@@ -1178,10 +1400,13 @@ void ThrashRenderer::snapshot(std::vector<nfs::u32>& out) const
         std::memcpy(words, &m_vertices[i], sizeof words);
         out.insert(out.end(), words, words + sizeof words / 4);
     }
+    word(nfs::u32(m_quads.size()));
+    for (const nfs::u32 quad : m_quads)
+        word(quad);
     word(nfs::u32(m_batches.size()));
     for (const Batch& b : m_batches)
     {
-        for (const nfs::u32 w : {b.end, b.page, b.levels, nfs::u32(b.format), nfs::u32(b.wrapS),
+        for (const nfs::u32 w : {b.end, b.quadEnd, b.page, b.levels, nfs::u32(b.format), nfs::u32(b.wrapS),
                                    nfs::u32(b.wrapT), nfs::u32(b.zTest), nfs::u32(b.zTestAlways),
                                    nfs::u32(b.zBuffer), nfs::u32(b.alphaBlend), nfs::u32(b.cull),
                                    nfs::u32(b.chromaKey), b.cullMode, b.clipMinX, b.clipMinY, b.clipMaxX,
@@ -1408,14 +1633,19 @@ void ThrashRenderer::setTexture(nfs::u32, nfs::u32 address)
 
 /* A free layer of a page of this shape, a new page made if none has one.  A page holds about 2 MB, all its
  * levels counted, at most 256 layers (the least OpenGL ES 3.0 allows): the game keeps few textures of one
- * shape at a time -- the Voodoo2 it was made for held 8 MB of them in all. */
+ * shape at a time -- the Voodoo2 it was made for held 8 MB of them in all.  Larger pages did not save a draw
+ * in test2's race: its draws are cut between shapes, not between two pages of one (trace_render's "full page"). */
 ThrashRenderer::Slot ThrashRenderer::takeSlot(nfs::u32 width, nfs::u32 height, nfs::u32 levels, TextureFormat format)
 {
+    nfs::u32 alike = 0, shape = nfs::u32(m_pages.size());
     for (nfs::u32 i = 0; i < m_pages.size(); ++i)
     {
         Page& page = m_pages[i];
-        if (page.width == width && page.height == height && page.levels == levels && page.format == format
-            && !page.free.empty())
+        if (page.width != width || page.height != height || page.levels != levels || page.format != format)
+            continue;
+        if (!alike++)
+            shape = i;
+        if (!page.free.empty())
         {
             const nfs::u32 layer = page.free.back();
             page.free.pop_back();
@@ -1426,7 +1656,12 @@ ThrashRenderer::Slot ThrashRenderer::takeSlot(nfs::u32 width, nfs::u32 height, n
     for (nfs::u32 across = width, down = height, lod = 0; lod < levels; ++lod, across >>= 1, down >>= 1)
         layerBytes += std::size_t(std::max(across, 1u)) * std::max(down, 1u) * (format == TF_ARGB_8888 ? 4 : 2);
     const std::size_t fit = layerBytes ? (std::size_t(2) << 20) / layerBytes : 256;
-    Page page = {width, height, levels, format, nfs::u32(std::clamp<std::size_t>(fit, 1, 256)), {}};
+    Page page = {width, height, levels, format, shape, nfs::u32(std::clamp<std::size_t>(fit, 1, 256)), {}};
+    if (rendertrace::on())
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                    "[RENDER] texture page %u: %ux%u, %u levels, format %d, %u layers, %.1f MB, page %u of its shape",
+                    unsigned(m_pages.size()), unsigned(width), unsigned(height), unsigned(levels), int(format),
+                    unsigned(page.capacity), double(layerBytes) * page.capacity / 1048576.0, unsigned(alike + 1));
     for (nfs::u32 layer = page.capacity; layer-- > 1;)
         page.free.push_back(layer);
     m_pages.push_back(std::move(page));
@@ -1703,23 +1938,53 @@ void ThrashRenderer::resetTextures()
     // The pages stay, their layers free for the next textures; the GL thread has nothing to give up.
 }
 
-/* What a triangle needs of the renderer's state, taken now; the work on its corners -- the texture
- * coordinates brought back, the fog -- left to the finisher's thread (finishDraw), off the game's. */
+static inline bool opaqueCorner(const ThrashVertex& corner)
+{
+    return (corner.color >> 24) == 0xff;
+}
+
 void ThrashRenderer::finishTriangle(ThrashVertex* out)
+{
+    finishCorners(out, 3, opaqueCorner(out[0]) && opaqueCorner(out[1]) && opaqueCorner(out[2])
+                          && (m_alphaFactor == 0.f || m_textureOpaque));
+}
+
+/* The four corners serve both triangles where all that is worked out by the triangle comes out the same for
+ * the two: whether it is opaque -- corner b tells one, d the other, when a and c are -- and no wrapped texture
+ * coordinate to bring back (rebase), which moves a triangle's corners by its own nearest repeat. */
+void ThrashRenderer::finishQuad(ThrashVertex* out)
+{
+    const bool shared = opaqueCorner(out[0]) && opaqueCorner(out[2]) && (m_alphaFactor == 0.f || m_textureOpaque);
+    bool apart = shared && opaqueCorner(out[1]) != opaqueCorner(out[3]);
+    for (int i = 0; i < 4; ++i)
+        apart = apart || (m_wrapS && isFar(out[i].u, out[i].oow)) || (m_wrapT && isFar(out[i].v, out[i].oow));
+    if (apart)
+    {
+        out[5] = out[0];
+        out[4] = out[3];
+        out[3] = out[2];
+        finishTriangle(out);
+        finishTriangle(out + 3);
+        return;
+    }
+    finishCorners(out, 4, shared && opaqueCorner(out[1]));
+}
+
+/* What a triangle or a quad needs of the renderer's state, taken now; the work on its corners -- the texture
+ * coordinates brought back, the fog -- left to the finisher's thread (finishDraw), off the game's.  `opaque`
+ * whether the alpha test cannot cut it: all its corners are opaque and so is the texture, or its alpha is not
+ * used (program). */
+void ThrashRenderer::finishCorners(ThrashVertex* out, nfs::u32 count, bool opaque)
 {
     const bool fogged = (m_fogMode & 0x3) == 0x2;
     const nfs::u8 combine[4] = { nfs::u8(m_colorFactor != 0.f), nfs::u8(m_alphaFactor != 0.f), 0,
                                    nfs::u8(fogged) };
     const float layer = float(m_textureLayer);
-    for (int i = 0; i < 3; ++i)
+    for (nfs::u32 i = 0; i < count; ++i)
     {
         std::memcpy(out[i].combine, combine, sizeof combine);
         out[i].layer = layer;
     }
-    /* Whether the alpha test may cut it: unless all three corners are opaque and so is the texture, or its
-     * alpha is not used (program). */
-    const bool opaque = (out[0].color >> 24) == 0xff && (out[1].color >> 24) == 0xff && (out[2].color >> 24) == 0xff
-                        && (m_alphaFactor == 0.f || m_textureOpaque);
     /* Solid: opaque under the normal blend, drawn with blending off.  Its alpha is exactly 1 -- three
      * corners of 1 interpolate to 1, a texture's 1 times 1 is 1 -- so blending gave source x 1 + destination
      * x 0, the source itself, and the alpha written is the same 1.  Off, a tiled GPU can drop what it hides
@@ -1734,15 +1999,21 @@ void ThrashRenderer::finishTriangle(ThrashVertex* out)
         m_pendingKill = true;
     if (fogged)
         m_pendingFog = true;
-    const nfs::u8 flags = nfs::u8((m_wrapS ? kWrapS : 0) | (m_wrapT ? kWrapT : 0) | (fogged ? kFogged : 0));
+    const bool quad = count == 4;
+    // A quad has nothing to bring back (finishQuad): the fog alone.
+    const nfs::u8 flags = quad ? nfs::u8(fogged ? kFogged | kQuad : 0)
+                               : nfs::u8((m_wrapS ? kWrapS : 0) | (m_wrapT ? kWrapT : 0) | (fogged ? kFogged : 0));
     if (flags)
         m_finishes.push_back({m_vertexCount, nfs::u16(m_fogTableIndex),
                               nfs::u16(m_fogViews[size_t(m_fogViewIndex)][2] != 0.f ? m_fogViewIndex : 0), flags});
-    m_vertexCount += 3;
+    if (quad)
+        m_quads.push_back(m_vertexCount);
+    m_vertexCount += count;
     DrawCounters& counters = s_counters;
-    ++counters.triangles;
+    const unsigned triangles = quad ? 2 : 1;
+    counters.triangles += triangles;
     if (fogged)
-        ++counters.fogged;
+        counters.fogged += triangles;
 }
 
 }

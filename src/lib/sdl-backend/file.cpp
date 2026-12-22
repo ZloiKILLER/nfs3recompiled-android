@@ -610,6 +610,42 @@ nfs::u32 File::remove(const char *filename)
     }
 }
 
+/* The game's path as the host writes it, its case kept. */
+static std::string hostPath(const char* path)
+{
+    std::string f = moveToRoot(path);
+    std::replace(f.begin(), f.end(), '\\', '/');
+    return f;
+}
+
+nfs::u32 File::removeDirectory(const char* path)
+{
+    const std::string f = resolvePathCaseInsensitive(hostPath(path));
+#ifdef _WIN32
+    const int result = ::_rmdir(f.c_str());
+#else
+    const int result = ::rmdir(f.c_str());
+#endif
+    if (result != 0)
+    {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "unable to remove directory %s (errno %d)",
+                     f.c_str(), errno);
+        return 0;
+    }
+    SDL_LogDebug(SDL_LOG_CATEGORY_APPLICATION, "removed directory %s", f.c_str());
+#ifndef _WIN32
+    invalidateCaseInsensitiveCache();
+#endif
+    return 1;
+}
+
+bool File::directoryExists(const char* path)
+{
+    const std::string f = resolvePathCaseInsensitive(hostPath(path));
+    struct stat st;
+    return stat(f.c_str(), &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR;
+}
+
 /* The game creates its save directory on first run; before this existed the
  * call was a stub that only ever reported failure, so nothing was created and
  * every later save into it failed to open.  Only the leaf is created, and an
@@ -617,13 +653,11 @@ nfs::u32 File::remove(const char *filename)
  * copes with that, since on a normal install the directory is always there. */
 nfs::u32 File::createDirectory(const char* path)
 {
-    std::string f = moveToRoot(path);
-    std::transform(f.begin(), f.end(), f.begin(), ::tolower);
-    for (std::string::iterator it = f.begin(); it != f.end(); ++it)
-        if (*it == '\\') *it = '/';
     /* Resolves the parents that do exist to their real casing and leaves the
-     * leaf alone, which is exactly what has to be created. */
-    f = resolvePathCaseInsensitive(f);
+     * leaf alone, which is exactly what has to be created -- with the case the
+     * game wrote it in, as Win32 makes it: the game knows its own car folders,
+     * "P000" and on, by their capital P. */
+    const std::string f = resolvePathCaseInsensitive(hostPath(path));
 #ifdef _WIN32
     const int result = ::_mkdir(f.c_str());
 #else

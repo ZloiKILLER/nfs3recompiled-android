@@ -114,11 +114,24 @@ public:
         if (address - 0x6fbb40u < 0x20f0u)
             settingsTouched(address);
 #endif
-        return MemoryAccessor<T>{m_memory + address};
+        return MemoryAccessor<T>{memoryBase() + address};
     }
 
-    /* The arena's first byte, for a block reached by its own pointer (gameSettings), not by an address. */
-    inline nfs::u8* memoryBase() const { return m_memory; }
+    /* The arena's first byte, for getMemory and for a block reached by its own pointer (gameSettings).
+     * m_memory is set once, in the constructor, but the compiler does not know that: without type-based
+     * aliasing any store into the arena might have changed it, and it was read again after every one.  Read
+     * by an asm that tells of no memory, it is the same for the same App all along, and one read serves a
+     * whole function; the constructor sees to it that the store is there to be read. */
+    inline nfs::u8* memoryBase() const
+    {
+#if (defined(__aarch64__) || defined(__arm__)) && defined(__GNUC__)
+        nfs::u8* base;
+        __asm__("ldr %0, [%1]" : "=r"(base) : "r"(&m_memory));
+        return base;
+#else
+        return m_memory;
+#endif
+    }
 
 #ifdef NFS_MEMORY_CHECK
     /* A diagnostic build's: an access by address to the settings block (0x6fbb40, 0x20f0 bytes), which
@@ -133,7 +146,7 @@ public:
      * from "our layer read the wrong place". */
     inline nfs::u32 arenaAddress(const void* pointer) const
     {
-        return pointer ? nfs::u32(static_cast<const nfs::u8*>(pointer) - m_memory) : 0;
+        return pointer ? nfs::u32(static_cast<const nfs::u8*>(pointer) - memoryBase()) : 0;
     }
 
     /* The program's start, `function`, run on the main thread's game thread state (m_ts, thisThread):

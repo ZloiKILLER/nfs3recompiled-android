@@ -442,11 +442,18 @@ public final class TouchControlsOverlay extends View {
             invalidate();return true;
         }
         if(action==MotionEvent.ACTION_MOVE) {
+            // A held finger sends these all the time: drawn again only when a button lights up or goes out.
+            boolean changed=false;
             for(int i=0;i<e.getPointerCount();i++) {
                 Contact c=contacts.get(e.getPointerId(i));
-                if(c!=null&&!c.control.pulse) update(c,(e.getX(i)-getPaddingLeft()-originX)/scale,(e.getY(i)-getPaddingTop()-originY)/scale);
+                if(c!=null&&!c.control.pulse) {
+                    boolean inside=c.inside;
+                    update(c,(e.getX(i)-getPaddingLeft()-originX)/scale,(e.getY(i)-getPaddingTop()-originY)/scale);
+                    changed|=c.inside!=inside;
+                }
             }
-            invalidate();return true;
+            if(changed) invalidate();
+            return true;
         }
         if(action==MotionEvent.ACTION_CANCEL) { releaseAll();scheduleHide();return true; }
         if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_POINTER_UP) {

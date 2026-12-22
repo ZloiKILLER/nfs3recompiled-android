@@ -20,6 +20,7 @@
 #include "native_graphics.h"
 #include "native_load_track.h"
 #include "native_vertices.h"
+#include "os_files.h"
 #include "native_render.h"
 #include <nfs3hp.h>
 #include <game_float.h>
@@ -251,8 +252,21 @@ void backslashEnded(nfs::App* app, std::string& path)
 
 }  // namespace
 
+namespace
+{
+
+/* Whether `name` is a folder 0.88 and before left: a small p and three digits or more, nothing else. */
+bool leftByOldPort(const char* name)
+{
+    return name[0] == 'p' && std::strlen(name) >= 4 && std::strspn(name + 1, "0123456789") == std::strlen(name + 1);
+}
+
+}  // namespace
+
 /* 0x43bcf0: every folder under the cars' folder named P and three digits, removed, each path
- * made on the host.  What is left in eax is the last answer, which is 0. */
+ * made on the host.  What is left in eax is the last answer, which is 0.  The port's own: until 0.88 the
+ * port made these with a small p, without end when a car came over the network; those go too, but only
+ * empty ones, as a car of the player's own may be called so ("p911"). */
 nfs::u32 frontend::simeffects::removeNumberedFolders(App* app)
 {
     Arena arena(app);
@@ -265,6 +279,13 @@ nfs::u32 frontend::simeffects::removeNumberedFolders(App* app)
             backslashEnded(app, path);
             path += arena::text(app, name);
             load::host::folderRemoved(app, path.c_str());
+        }
+        else if (leftByOldPort(arena::text(app, name)))
+        {
+            std::string path = arena::text(app, kCarsFolder);
+            backslashEnded(app, path);
+            path += arena::text(app, name);
+            os::files::removeDirectory(path.c_str());
         }
         name = load::nextSubfolderFound(app);
     }

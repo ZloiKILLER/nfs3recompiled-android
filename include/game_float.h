@@ -250,8 +250,19 @@ namespace fp
     {
         std::uint64_t bits;
         std::memcpy(&bits, &value, sizeof bits);
+#if defined(__arm__)
+        /* The two halves apart, in two registers here: the digits dropped are all in the low one, and the high
+         * one doubled has the exponent on top and the sign gone, so that one comparison says it is
+         * 0x381 .. 0x47d. */
+        const std::uint32_t low = std::uint32_t(bits);
+        const std::uint32_t high = std::uint32_t(bits >> 32) << 1;
+        if ((low & std::uint32_t(nfs::FloatEnv::kSingleDropped)) != std::uint32_t(nfs::FloatEnv::kSingleHalf)
+            && high - (0x381u << 21) < ((0x47eu - 0x381u) << 21)) [[likely]]
+#else
         const std::uint64_t exponent = (bits >> 52) & 0x7ff;
         if ((bits & nfs::FloatEnv::kSingleDropped) != nfs::FloatEnv::kSingleHalf && exponent - 0x381 < 0x47e - 0x381)
+            [[likely]]
+#endif
             return double(float(value));
         if ((bits << 1) == 0)
             return value;  // either zero
@@ -293,7 +304,14 @@ namespace fp
     template <typename Int>
     inline Int toInteger(double value)
     {
+#if defined(__arm__)
+        /* 32-bit ARM's nearbyint is a call that saves and restores the FPU's state.  Under 2^51 the same comes of
+         * 1.5 * 2^52 added and taken away: the sum has no place for a fraction, and its own rounding is to
+         * nearest and even.  (Past it, and for a NaN, no integer here holds the value: any answer out of range.) */
+        const double rounded = std::fabs(value) < 0x1p51 ? (value + 0x1.8p52) - 0x1.8p52 : value;
+#else
         const double rounded = std::nearbyint(value);
+#endif
         const double lowest = double(std::numeric_limits<Int>::min());
         if (!(rounded >= lowest && rounded < -lowest))
         {

@@ -49,10 +49,12 @@ nfs::u32 gameClockMs()
     return result;
 }
 
-Timer::Timer(nfs::u32 delay, App* app, EntryFunction callback, nfs::u32 param)
+Timer::Timer(nfs::u32 delay, App* app, EntryFunction callback, nfs::u32 param, Finished finished, nfs::u32 handle)
     :   m_app(app)
     ,   m_callback(callback)
     ,   m_parameter(param)
+    ,   m_finished(finished)
+    ,   m_handle(handle)
     ,   m_id(SDL_AddTimer(delay / timeScale() > 0 ? delay / timeScale() : 1, &timerCallback, this))
 {
     //SDL_Log("Started timer %d (%d ms)", m_id, delay);
@@ -65,11 +67,10 @@ Timer::~Timer()
 
 void Timer::cancel()
 {
-    NFS_MSG_TRACE("timer cancel  sdl_id=%u", unsigned(m_id));
     SDL_RemoveTimer(m_id);
 }
 
-Uint32 Timer::timerCallback(void* data, SDL_TimerID /*timerID*/, Uint32 interval)
+Uint32 Timer::timerCallback(void* data, [[maybe_unused]] SDL_TimerID timerID, Uint32 interval)
 {
     NFS2_USE(interval);
     Timer* t = (Timer*)data;
@@ -79,7 +80,10 @@ Uint32 Timer::timerCallback(void* data, SDL_TimerID /*timerID*/, Uint32 interval
      * good; one that fires late only runs late. */
     if (s_suspended.load())
         return 10;
-    //SDL_Log("Timer callback: %d", t->m_id);
+    //SDL_Log("Timer callback: %d", timerID);
+    // Read before the callback: the game may stop this timer, which deletes it, while it runs.
+    const Finished finished = t->m_finished;
+    const nfs::u32 handle = t->m_handle;
 #ifdef NFS_TRACE_MSG
     /* Whether this fires once or keeps coming back is the whole question for a
      * TIME_ONESHOT timer the game is expected to re-arm; the sdl_id
@@ -89,15 +93,16 @@ Uint32 Timer::timerCallback(void* data, SDL_TimerID /*timerID*/, Uint32 interval
     const bool trace = nfs::eventTraceRateLimit(hits);
     if (trace)
         NFS_MSG_TRACE("timer fire    sdl_id=%u param=0x%08x (fire %u) -> arena",
-                      unsigned(t->m_id), unsigned(t->m_parameter), hits);
+                      unsigned(timerID), unsigned(t->m_parameter), hits);
 #endif
     t->m_app->runCallback(t->m_callback, t->m_parameter);
 #ifdef NFS_TRACE_MSG
     if (trace)
         NFS_MSG_TRACE("timer done    sdl_id=%u (fire %u), not re-armed by us",
-                      unsigned(t->m_id), hits);
+                      unsigned(timerID), hits);
 #endif
-    //SDL_Log("Timer callback done: %d", t->m_id);
+    //SDL_Log("Timer callback done: %d", timerID);
+    finished(handle);
     return 0;
 }
 

@@ -91,7 +91,11 @@ The orientation is the launcher's as well as the game's: **Auto-rotate** is
 `USER_LANDSCAPE`, both landscape directions as long as the system's rotation
 lock lets apps turn, and the two fixed choices pin one direction each
 (`GamePreferences.screenOrientation`). A DeX window takes the shape the player
-gives it.
+gives it. Leaving the game, `NFS3Activity` asks for the launcher first and
+finishes only once the launcher covers it (`finishBehindLauncher`, `onStop`; 10
+seconds at most): Android may have ended the launcher's process during a race,
+and while it started again no window asked for landscape and the screen turned
+to portrait and back.
 
 The frame rate is one of two modes (`NFS_FPS_CAP`, `src/nfs3hp/port_frames.h`).
 **Normal** is the game as it was: the race runs in ticks of 1/64 s, the cars'
@@ -262,7 +266,7 @@ over a race -- and it follows the touch size and opacity settings. When the game
 a name, a tap on the line being typed in brings up the phone's keyboard and a
 tap beside it puts it away; a box opened from a pad brings the keyboard up at
 once, and with a real keyboard connected it never comes up. An address gets the
-whole keyboard and not the digits' pad, since a name may stand there too. A tap on the
+keyboard's digits with a dot. A tap on the
 player's name beside its tab opens the same box. A pad's buttons follow the same
 two worlds — the racing set while a race is driven, confirm and back everywhere
 else.
@@ -533,6 +537,18 @@ Modern Patch keeps in its data. The network the game's code calls is the port's
 `src/nfs3hp/os_net.cpp` (TCP, and IPX carried on UDP) over the phone's sockets
 (`src/lib/socket.cpp`); `NFS_NET_TRACE=1` writes a
 join into the log in debug mode (switch `net_trace`).
+
+A car one machine does not have is sent to it before the race: its `carp.txt`
+comes over the network and is put, with a placeholder model
+(`fedata/plac/car.viv`), into the first free folder `P000`, `P001`... of
+`gamedata/carmodel`. The game removes these folders when it starts, when it
+comes back to its menus and when it quits.
+
+A player who joined and tapped RACE is ready, and the game then closes every
+button but RACE. The port leaves Back open on the screens entered from the
+lobby, so a ready player can return to the list of players
+(`readyMayGoBack`, `src/nfs3hp/port_loop.cpp`). The mark goes as the next
+screen opens, as it always did, so RACE is tapped again there.
 
 ### The x87's precision
 
@@ -916,7 +932,7 @@ from the phone; the rest keep their defaults.
 | `NFS_NET_TRACE` | off | `1` (extra `net_trace`) writes a network race into the log: EA's comm library events and packet sends (`[COMM]`), up to 400 datagrams per socket instead of 16 (`[NET]`). For finding where two machines stop on the way into a race. |
 | `NFS_REPLAY_TRACE` | off | `1` (debug mode, Traces: `replay_trace`) every car at every physics step to `logs/trace-*.bin` (see Comparing builds by a replay). |
 | `NFS_AUTO_REPLAY` | off | `1` (debug mode, launch extra `auto_replay`) no movies, and from the first menu straight into the replay in `replay.rp3`. |
-| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads and the 2D frame; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`; and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide. The line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
+| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads and the 2D frame; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`; and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide. The line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut; "full page" is the part of "page" that went to another page of the same shape, the first being full. Each texture page made has a line of its own. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
 | `NFS_QCOM_BINNING` | unset | `gpu` (debug mode, Traces: `binning_gpu`) or `direct` (`binning_direct`) sets `GL_QCOM_binning_control` on an Adreno: GPU-optimised tiling, or none. Only how the GPU goes through the frame, never what it draws; a `[GFX]` line says what was set. |
 | `NFS_EXACT_CHECK` | unset | `1` (debug mode, Traces: `check_exact`) works out what the NEON paths do four at a time -- the Finisher's fog, the vector turn (0x4e03b0) and the object clip codes (0x4bf4c0) -- the plain way too and logs `[EXACT]` lines: a count every 200000 and each power-of-two difference. For a check run only. |
 | `NFS_FUNC_LOG` | off | `1` (debug mode, switch `live_counter`) samples which functions run, to `functions.bin` (see Live functions log). |

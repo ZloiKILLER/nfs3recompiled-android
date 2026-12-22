@@ -466,9 +466,22 @@ void triangle(const Drawing& d, const u32* a, const u32* b, const u32* c)
         plainTriangle(a, b, c);
 }
 
-/* A quad: triangles a b c and c d a. */
+/* A quad: triangles a b c and c d a, in the batch as its four corners -- but traced, squeezed towards each
+ * triangle's own corner, or in two passes, as the two triangles they are. */
 void quad(const Drawing& d, const u32* a, const u32* b, const u32* c, const u32* e)
 {
+    if (!d.twoPass && !d.smooth && s_renderer && !s_trace && s_squeezeScale == 1.0f && s_squeezeScaleY == 1.0f)
+    {
+        nfs::ThrashVertex* out = s_renderer->reserveQuad();
+        readVertex(a, out[0]);
+        readVertex(b, out[1]);
+        readVertex(c, out[2]);
+        readVertex(e, out[3]);
+        for (int i = 0; i < 4; ++i)
+            fit(out[i]);
+        s_renderer->finishQuad(out);
+        return;
+    }
     triangle(d, a, b, c);
     triangle(d, c, e, a);
 }

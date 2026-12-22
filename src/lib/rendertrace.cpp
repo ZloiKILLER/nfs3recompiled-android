@@ -388,7 +388,7 @@ void frameDone()
                  f ? double(s.triangles) / f : 0.0);
     // The draws' cuts, the commonest first.
     static const char* const kCutNames[kCutKinds] = { "pass",  "page", "format", "wrap",    "depth", "blend",
-                                                      "solid", "cull", "chroma", "scissor", "gamma" };
+                                                      "solid", "cull", "chroma", "scissor", "gamma", "full page" };
     char cuts[256] = "; cuts a frame:";
     {
         int order[kCutKinds];

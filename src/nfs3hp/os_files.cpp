@@ -238,9 +238,12 @@ bool makeDirectory(const char* path)
 
 bool removeDirectory(const char* path)
 {
-    NFS2_USE(path);
-    NFS2_ASSERT(false);
-    return false;
+    return path && nfs::File::removeDirectory(path) != 0;
+}
+
+bool isDirectory(const char* path)
+{
+    return path && nfs::File::directoryExists(path);
 }
 
 void setCurrentDirectory(const char* path)

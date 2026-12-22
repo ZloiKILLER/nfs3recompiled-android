@@ -74,6 +74,10 @@ public:
     /* Creates the leaf only, and reports failure when the directory is
      * already there, exactly as the original's CreateDirectory does. */
     static nfs::u32 createDirectory(const char* path);
+    /* Removes an empty directory; one with anything in it stays, and is reported as a failure. */
+    static nfs::u32 removeDirectory(const char* path);
+    /* Whether there is a directory at `path`, whatever the case of its name. */
+    static bool directoryExists(const char* path);
 
     operator void*() { return reinterpret_cast<void*>(static_cast<intptr_t>(m_file)+1); }
 private:

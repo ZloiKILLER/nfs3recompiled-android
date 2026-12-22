@@ -294,9 +294,13 @@ void endHostPath(App* app, char* path)
 }
 
 /* 0x438350's: whether the folder can be written to -- its exist.nam made
- * (fopen "wb"), closed and removed: 1, else fopen's 0. */
+ * (fopen "wb"), closed and removed: 1, else fopen's 0.  A folder not there is
+ * asked for first: the port's files make the folders a file written needs
+ * (file.cpp), where Windows' open fails, and a free folder would never be found. */
 u32 writable(App* app, const char* folder)
 {
+    if (!os::files::isDirectory(folder))
+        return 0;
     char path[0x12c];
     std::strcpy(path, folder);
     endHostPath(app, path);

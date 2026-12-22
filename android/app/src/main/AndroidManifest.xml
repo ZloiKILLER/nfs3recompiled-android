@@ -98,12 +98,15 @@
              SDLThread with SEGV_ACCERR a tenth of a second in, which the player
              saw as the game not opening on the first press of Play.  With its
              own process the game starts clean every time, and ending it leaves
-             the launcher, which stays in the main process, where it was. -->
+             the launcher, which stays in the main process, where it was.
+             Either landscape way up, as the launcher: "landscape" is one way,
+             and turned a phone held the other way round and back again as the
+             game opened, until NFS3Activity asked for the player's choice. -->
         <activity android:name="dev.nfs3hp.port.NFS3Activity"
             android:process=":game"
             android:label="@string/app_name"
             android:alwaysRetainTaskState="true"
-            android:screenOrientation="landscape"
+            android:screenOrientation="userLandscape"
             android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true"
             android:exported="false"

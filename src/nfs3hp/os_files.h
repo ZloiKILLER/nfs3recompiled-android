@@ -90,8 +90,11 @@ bool remove(const char* path);
  * already. */
 bool makeDirectory(const char* path);
 
-/* The port removes no directory: false, always. */
+/* The directory at `path` removed: false when it cannot be, or has anything in it. */
 bool removeDirectory(const char* path);
+
+/* Whether there is a directory at `path`. */
+bool isDirectory(const char* path);
 
 /* The current directory: set to `path`, and as it is (with a \ at its end).  Relative paths are
  * not resolved against it: they start at the data's root. */

@@ -33,6 +33,7 @@ extern PFNGLVERTEXATTRIBPOINTERPROC     glVertexAttribPointer;
 extern PFNGLGENVERTEXARRAYSPROC         glGenVertexArrays;
 extern PFNGLBINDVERTEXARRAYPROC         glBindVertexArray;
 extern PFNGLBUFFERDATAPROC              glBufferData;
+extern PFNGLDRAWRANGEELEMENTSPROC       glDrawRangeElements;
 extern PFNGLGENBUFFERSPROC              glGenBuffers;
 extern PFNGLBINDBUFFERPROC              glBindBuffer;
 extern PFNGLENABLEVERTEXATTRIBARRAYPROC glEnableVertexAttribArray;
