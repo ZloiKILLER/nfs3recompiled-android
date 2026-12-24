@@ -120,7 +120,9 @@ left out of the APK. A language chosen in the launcher overrides the language on
 The orientation is the launcher's as well as the game's: **Auto-rotate** is
 `USER_LANDSCAPE`, both landscape directions as long as the system's rotation
 lock lets apps turn, and the two fixed choices pin one direction each
-(`GamePreferences.screenOrientation`). A DeX window takes the shape the player
+(`GamePreferences.screenOrientation`). In the game the turn is told to SDL from
+the display (`NFS3Activity.tellRotation`), not from the accelerometer, which is never
+switched on. A DeX window takes the shape the player
 gives it. Leaving the game, `NFS3Activity` asks for the launcher first and
 finishes only once the launcher covers it (`finishBehindLauncher`, `onStop`; 10
 seconds at most): Android may have ended the launcher's process during a race,
@@ -316,9 +318,18 @@ from one came back with no line of the game in it, nor of its death.
   game giving it none; the second is not said while the game loads, plays a
   movie, has another window in front or, outside a race, holds a network socket
   (`src/nfs3hp/port_log_watch.h`).
+  Every five seconds of a network race a `[NET]` line sums up what the sockets
+  moved: how evenly the other machines' input packets came, the longest gap and
+  those over 45 ms; how long a packet lay on this device before the game took it
+  (Local WiFi only, by the system's own time of arrival); and how many were lost
+  and asked for again, here and by the others. A long gap with nothing lying here
+  is the network's doing, not the game's.
 - `game-java.log` and `launcher.log`: the Java side's lines (`AppLog.java`),
   the game's process and the launcher's. The game's file is begun anew the
   same way; the launcher's is begun anew past 4 MB.
+  From the first Connect Players on it also
+  says when the Wi-Fi is lost and connected again, and its frequency, signal and
+  link speed as they change (`NFS3Activity.sayWifi`), never which network it is.
 - `crash.txt`: a record for each death, in debug mode or not. One grown past
   256 KB is kept as `crash-previous.txt` at the next start and begun anew.
   - A signal (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGTRAP, SIGSYS): the
@@ -393,10 +404,13 @@ port laid them last: it notes those in a place of the settings the game uses for
 nothing (`GameSettings::portDriving`), and any others were bound by the player in
 the game's Controllers screen and stay. Nor are they changed onto a key another
 control has. With a Controllers screen open, what its Cancel puts back changes
-alike. It waits for the end of a race against another machine, which knows this
-one's kind of steering from the start, and of a replay. In a race the steering
+alike. It waits for the end of a replay. In a race the steering
 follows at once (`steeringTick`; a race's record has it for every tick); how the
-brake is eased stays as the race began, since the record has that once.
+brake is eased stays as the race began, since the record has that once. In a race
+against another machine the bindings change as well, but both kinds of easing stay as
+the race began, since the other machines were told of them then: a pad that wakes
+after such a race has started steers by how far its stick is held, and the wheels
+get there a little later than in a race begun with it.
 
 A file that describes other devices than the port's two pads, a PC's, gets the
 port's set whole, with the description of both: the game regenerates every binding
@@ -866,12 +880,14 @@ what the game needs from the answer. Its parts:
   modules loaded by name, text (capitals, the code page, wide characters),
   message boxes, the debugger's log, the settings and the executable's version.
 - `os_threads`: threads, locks and events. The game's threads share one context
-  and hand it over whenever one waits. At the game's end the threads still left are
+  and hand it over whenever one waits. An event set wakes the threads that wait on
+  it and no others. At the game's end the threads still left are
   waited for 3 seconds, then the process ends without them. It ends with its
   activity too, whatever ended that: a second SDL main in one process does not start.
 - `os_time`: the game's millisecond clock, which stands still while the app is
   in the background (reading it never sleeps: a loop that waits on it does so
-  itself), the date and time, and one-shot timers that call the game back.
+  itself), the date and time, and one-shot timers that call the game back, on
+  a thread of the port's (`lib/timer.h`).
 - `os_net`: TCP connections, and IPX carried on UDP inside the local network.
 - `os_window`: the one window, and the keys, typed text and the game's own
   messages as the port's events.
@@ -971,7 +987,9 @@ pictures are checked by eye on a phone.
   glide2x.dll and no DirectDraw under it. Triangles of one state are one draw
   whatever their texture on the page, the layer the vertex's own; the fragment
   shader is compiled in variants with only the blocks a batch needs (chroma key,
-  alpha test, fog, the game's gamma, the hard edges of the track's cut-outs);
+  alpha test, fog, the game's gamma, the hard edges of the track's cut-outs, and,
+  for the smoke and the spray, a colour that is the triangle's own and not worked
+  out at each pixel);
   opaque triangles under the normal blend are drawn with blending off, which
   gives the same colour and lets a tiled GPU drop what they hide; the track's
   cut-outs (leaves, fences, lattices: its 1555 textures with hidden texels, told
@@ -1005,13 +1023,37 @@ pictures are checked by eye on a phone.
   and the vector turn (0x4e03b0) go four at a time; each is the same IEEE
   operations in the same order, checked against the plain way with
   `NFS_EXACT_CHECK`. Leaving one of the game's locks hands the context over only
-  when a thread waits for it. What the game sees of the driver stays in
+  when a thread waits for it. The Finisher also plans each draw (`DrawPlan`):
+  a batch joins an earlier one of its state when nothing drawn between them lies
+  on the same place, or both are opaque there with their depths apart -- some
+  40 % fewer calls to the GPU --, and the sky, which the game draws first, goes
+  after all that hides it, only where the depth is still the clear's, but for up
+  to three rectangles of it that lie under something blended: the same picture
+  with over a third fewer pixels coloured. The track's cut-outs go nearest first,
+  the game's order turned round: a pixel of theirs is whole or nothing, so the
+  depth alone decides which is seen (where two lie at one depth, a pixel here and
+  there takes the other's colour). A car goes to the renderer by its
+  parts (`ModelPart`, `submitPartsOf` in `native_vertices.cpp`): their
+  polygons' corners, numbered when the model is loaded, are each put down once
+  and drawn through their indices (`ThrashRenderer::openRun`). A block of the
+  track whose road is all off the screen is left out before its vertices are
+  turned (`blockOffScreen`, `native_track.cpp`). What the game sees of the driver stays in
   voodoo2a's data, where the game patches its mode table; its records come from
   voodoo2a's own heap. It draws as voodoo2a did: Glide's triangles, its lines as
   four triangles, trilinear mipmapping's two passes. The port's own features are
   in it: the 4:3 fit of the loading screen, the dialog emblem's narrowing, the
   Screen Size shapes and Render Scale resolution, full-colour textures.
   softtria, the software renderer, is not part of the port.
+- The polygon lists are drawn by the game's thread as it makes them, or, once a
+  frame's work takes three quarters of a frame's time, on a thread of their own,
+  NFSLists (`port_lists.h`, `port_lists.cpp`), until it is back under half: the
+  game then leaves each list there and goes on with the next, and what it changes or draws itself in between -- render
+  states, the clip, single triangles, quads and lines -- waits its turn among
+  them. A call the game needs the answer to, a frame's end and a view pass's
+  start wait until all is drawn; the thread that waits draws what is left
+  itself. The threads a frame is made on -- the game's own, the GL thread, the
+  Finisher, NFSLists -- and the sound's run one step above the others, and
+  Android's performance hint has those of the frame (`lib/drawthreads.h`).
 - The drawing: vertices turned and projected, clipping, the track's and
   objects' polygons and their depth sorting, particles, the cars' lights and
   detail (`native_vertices.cpp`); the triangles and quads clipped and drawn,
@@ -1027,14 +1069,14 @@ pictures are checked by eye on a phone.
   for the filter's rounding, comes to 4064 or less, just under 16 x 255 (15 or less for a
   texture not worked out); fading as it grows, it is the particle at its
   largest. A square of 32 x 32 pixels or more is drawn as the part of it inside
-  its texture's footprint, three quads (`trimmedParticle`): an octagon by x, y,
-  x + y and x - y round what the bilinear filter can read of the texels above
-  an alpha -- 0, 7, 15, 31 or 63, the highest that the square's own alpha makes
-  invisible -- which `port::driver::spriteFootprint` works out, with the
-  texture's most alpha, as a texture of 64 or less a side is downloaded.
-  Outside it no pixel passes the alpha test, so the picture is the same. On
-  test2 the two take about 15 and 16 per cent of the particles' pixels on the
-  screen. A new particle looks for its
+  its texture's outline, three quads (`trimmedParticle`): an octagon by x, y,
+  x + y and x - y, an eighth of a texel at most outside the place where the
+  bilinear filter gives more than an alpha -- the highest that the square's own
+  alpha makes invisible -- which `port::driver::spriteOutline` works out when it
+  is first asked for, for textures of 64 or less a side, and keeps. Outside it no
+  pixel passes the alpha test; at its sides the GPU steps the texture and the
+  colour from other corners, and one pixel in a thousand or two comes out a step
+  or a few of 255 away. A new particle looks for its
   slot only once its tick and the Effects level let it be made
   (`simeffects::spawnParticle`); the look writes nothing.
 - The sound: eacsnd, the driver, puts what the game mixes straight onto an SDL
@@ -1180,6 +1222,24 @@ another commit than the port's, and Gradle's own download is checked by its sum
 | `NFS2_ASSERT_TRAP` | `OFF` | Unsupported-path asserts break into the debugger instead of logging. |
 | `NFS_MEMORY_CHECK` | `OFF` | Logs what still reaches the settings block and the constants by address (see The data map). For a check build only. |
 | `NFS_THINLTO` | `ON` | Links the Android game with ThinLTO. |
+| `NFS_PROFILE_RECORD` | `OFF` | Makes the arm64 Android game record the profile it is optimised by (see below). `build.bat -PrecordProfile` sets it. |
+
+### The profile
+
+The arm64 game is compiled with a profile, `tools/profile/arm64-v8a.profdata`: how
+often its branches and calls were taken in two recorded races on a phone, test2 by
+day and the same by night, both in the rain. The compiler inlines and lays out the
+code by it, which takes some of the game thread's time off; the arithmetic is the
+same, and test2 matches to the bit. Code changed since is compiled as without a
+profile, so it need not be made anew for each change, but is worth it before a
+release that changed much:
+
+1. `build.bat -PrecordProfile`, sign and install it. It counts all it runs: not for playing.
+2. `python tools/replay_run.py out.bin --replay <recording>.rp3 --extra replay_fast`
+   for each recording, and after each pull `logs/game.profraw` from the game's
+   folder, which it writes at the replay's end (`replay_trace.cpp`).
+3. The NDK's `llvm-profdata merge -o tools/profile/arm64-v8a.profdata *.profraw`,
+   then the ordinary build.
 
 ## Environment variables
 

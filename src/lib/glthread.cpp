@@ -1,3 +1,4 @@
+#include <lib/drawthreads.h>
 #include <lib/glthread.h>
 #include <lib/renderer.h>
 #include <SDL3/SDL.h>
@@ -43,6 +44,12 @@ bool                    s_offWindow = false;
 /* Another thread is making a context (creating), and the event that wakes it (wakeAgain). */
 std::atomic<bool>       s_creating{false};
 Uint32                  s_wakeEvent = 0;
+/* The GL thread's own: when the job under way began, or what is counted of it; the frame's work before it, and
+ * how much of both was waiting.  Then the last frame's work, for any thread (frameWork). */
+Uint64                  s_jobFromNs = 0;
+Uint64                  s_workNs = 0;
+Uint64                  s_waitedNs = 0;
+std::atomic<Uint64>     s_frameWorkNs{0};
 
 void dropCurrent()
 {
@@ -56,6 +63,7 @@ void dropCurrent()
 
 void loop()
 {
+    drawthreads::join();
     std::unique_lock<std::mutex> lock(s_mutex);
     for (;;)
     {
@@ -86,7 +94,9 @@ void loop()
                 job.renderer->setCurrentAway();
             s_current = job.renderer;
         }
+        s_jobFromNs = SDL_GetTicksNS();
         job.work();
+        s_workNs += SDL_GetTicksNS() - s_jobFromNs;
         job.work = nullptr;
         lock.lock();
         s_busy = false;
@@ -218,9 +228,24 @@ unsigned long long presentPosted(int frames, bool movie)
     return SDL_GetTicksNS() - start;
 }
 
+void waited(std::uint64_t ns)
+{
+    s_waitedNs += ns;
+}
+
+std::uint64_t frameWork()
+{
+    return s_frameWorkNs.load(std::memory_order_relaxed);
+}
+
 void presentDone()
 {
     started();
+    const Uint64 now = SDL_GetTicksNS();
+    const Uint64 spent = s_workNs + (now - s_jobFromNs);
+    s_frameWorkNs.store(spent > s_waitedNs ? spent - s_waitedNs : 0, std::memory_order_relaxed);
+    s_jobFromNs = now;
+    s_workNs = s_waitedNs = 0;
     std::lock_guard<std::mutex> lock(s_mutex);
     --s_presents;
     ++s_framesDone;

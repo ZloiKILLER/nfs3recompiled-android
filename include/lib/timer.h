@@ -21,30 +21,14 @@ void suspendTime(bool suspended);
  * to wait for until the app is back, and sleeps longer at a time. */
 bool timeSuspended();
 
-/* A one-shot timer.  Once its callback has returned, `finished` is called with
- * `handle`, on SDL's timer thread and without the context, for the owner to let
- * the timer go; the callback may have been stopped, and the Timer deleted, by
- * then, so nothing of it is read after the callback. */
-class Timer
-{
-public:
-    using Finished = void (*)(nfs::u32 handle);
-
-    Timer(nfs::u32 delay, App* app, EntryFunction callback, nfs::u32 param, Finished finished, nfs::u32 handle);
-    ~Timer();
-
-    void cancel();
-private:
-    static Uint32 timerCallback(void* data, SDL_TimerID timerID, Uint32 interval);
-
-private:
-    App* m_app;
-    EntryFunction   m_callback;
-    nfs::u32      m_parameter;
-    Finished        m_finished;
-    nfs::u32      m_handle;
-    SDL_TimerID     m_id;
-};
+/* The game's timers, all of them on one thread made with the first: a timer goes off once, `callback` called on that
+ * thread with `param` `delay` milliseconds on, and is forgotten.  The game sets the next from inside the callback, 128
+ * times a second; SDL would make and drop one of its own each time. */
+nfs::u32 startTimer(App* app, nfs::u32 delay, EntryFunction callback, nfs::u32 param);  // its number, 1 on
+/* Whether timer `number` was still to go off; it does not any more. */
+bool stopTimer(nfs::u32 number);
+/* None of them goes off any more, and none is going off once it returns: for the game's end, on another thread. */
+void stopTimers();
 
 }
 

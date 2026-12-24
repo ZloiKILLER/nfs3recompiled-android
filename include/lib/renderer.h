@@ -42,6 +42,8 @@ public:
     void unlock(nfs::u32 index);
 
     void swap();
+    /* How long a frame may take, in nanoseconds: the pace's own period, or with no cap the display's. */
+    Uint64 framePeriod() const;
     void setVideoMode(nfs::u32 w, nfs::u32 h, nfs::u32 bpp);
     void updatePalette(nfs::u32 colorCount, const nfs::u32* colors);
     nfs::u32 getVideoMemorySize() const { return m_videoMemory->getBlockSize(); }

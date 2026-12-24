@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 #ifdef __ANDROID__
@@ -445,10 +446,49 @@ int Socket::sendTo(const void* data, int size, uint32_t address, uint16_t port)
     return sent < 0 ? fail() : sent;
 }
 
-int Socket::recvFrom(void* data, int size, uint32_t* address, uint16_t* port)
+void Socket::stampArrivals()
+{
+#ifndef _WIN32
+    m_stamped = m_kind == Datagram && setInt(native(m_handle), SOL_SOCKET, SO_TIMESTAMPNS, 1) == 0;
+#endif
+}
+
+int Socket::recvFrom(void* data, int size, uint32_t* address, uint16_t* port, int64_t* heldNs)
 {
     sockaddr_in from;
     std::memset(&from, 0, sizeof(from));
+    if (heldNs)
+        *heldNs = -1;
+#ifndef _WIN32
+    if (m_stamped && heldNs)
+    {
+        iovec room = {data, size_t(size)};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(timespec)) + 64];
+        msghdr message;
+        std::memset(&message, 0, sizeof(message));
+        message.msg_name = &from;
+        message.msg_namelen = sizeof(from);
+        message.msg_iov = &room;
+        message.msg_iovlen = 1;
+        message.msg_control = control;
+        message.msg_controllen = sizeof(control);
+        const int taken = int(::recvmsg(native(m_handle), &message, 0));
+        if (taken < 0)
+            return fail();
+        for (cmsghdr* note = CMSG_FIRSTHDR(&message); note; note = CMSG_NXTHDR(&message, note))
+        {
+            if (note->cmsg_level != SOL_SOCKET || note->cmsg_type != SCM_TIMESTAMPNS)
+                continue;
+            timespec came, now;
+            std::memcpy(&came, CMSG_DATA(note), sizeof(came));
+            clock_gettime(CLOCK_REALTIME, &now);
+            const int64_t held = int64_t(now.tv_sec - came.tv_sec) * 1000000000 + (now.tv_nsec - came.tv_nsec);
+            *heldNs = held > 0 ? held : 0;  // the clock may be set back meanwhile
+        }
+        readAddress(from, address, port);
+        return taken;
+    }
+#endif
     AddressLength length = sizeof(from);
     const int got = int(::recvfrom(native(m_handle), static_cast<char*>(data), size, 0,
                                    reinterpret_cast<sockaddr*>(&from), &length));

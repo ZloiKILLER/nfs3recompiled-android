@@ -346,51 +346,50 @@ nfs::u32 rendersky::fogAmount(App* app)
 }
 
 /* 0x470aa0: state 0xf, eax, kept, on a driver with a depth bias. */
-nfs::u32 rendersky::fogColour(App* app, u32 colour)
+void rendersky::fogColour(App* app, u32 colour)
 {
     Arena arena(app);
     if (arena.dword(kDepthBias) == 0)
-        return colour;
+        return;
     arena.setDword(kFogColourKept, colour);
-    return graphics::stateAnswer(app, kStateFogColour, colour);
+    graphics::sendState(app, kStateFogColour, colour);
 }
 
 /* 0x470ad0: the fog's amount, eax, kept, on a driver with a depth bias: state 0xe,
  * five times what is left of a hundred, none for none. */
-nfs::u32 rendersky::fogDensity(App* app, u32 amount)
+void rendersky::fogDensity(App* app, u32 amount)
 {
     Arena arena(app);
     if (arena.dword(kDepthBias) == 0)
-        return amount;
+        return;
     arena.setDword(kFogAmountKept, amount);
     const u32 share = amount != 0 ? fogShare(amount) : 0;
-    return graphics::stateAnswer(app, kStateFogDensity, share * 5);
+    graphics::sendState(app, kStateFogDensity, share * 5);
 }
 
 /* 0x470b20: state 0xe likewise, times edx, the amount not kept. */
-nfs::u32 rendersky::fogDensityTimes(App* app, u32 amount, u32 times)
+void rendersky::fogDensityTimes(App* app, u32 amount, u32 times)
 {
     Arena arena(app);
     if (arena.dword(kDepthBias) == 0)
-        return amount;
-    return graphics::stateAnswer(app, kStateFogDensity, fogShare(amount) * 5 * times);
+        return;
+    graphics::sendState(app, kStateFogDensity, fogShare(amount) * 5 * times);
 }
 
 /* 0x470b70: both: eax the colour, edx the amount. */
-nfs::u32 rendersky::fogBoth(App* app, u32 colour, u32 amount)
+void rendersky::fogBoth(App* app, u32 colour, u32 amount)
 {
-    Arena arena(app);
     fogDensity(app, amount);
-    return fogColour(app, colour);
+    fogColour(app, colour);
 }
 
 /* 0x470b90: as a race starts: the amount unknown, the colour none, state 0xe 0. */
-nfs::u32 rendersky::fogReset(App* app)
+void rendersky::fogReset(App* app)
 {
     Arena arena(app);
     arena.setDword(kFogAmountKept, 0xffffffff);
     arena.setDword(kFogColourKept, 0);
-    return graphics::stateAnswer(app, kStateFogDensity, 0);
+    graphics::sendState(app, kStateFogDensity, 0);
 }
 
 /* ---------------------------------------------------------------------------

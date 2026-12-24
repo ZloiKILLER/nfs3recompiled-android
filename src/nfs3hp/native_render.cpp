@@ -6,6 +6,7 @@
 #include "native_load_cardb.h"
 #include "native_load_carmodels.h"
 #include "native_load_track.h"
+#include "port_lists.h"
 #include "port_thrash.h"
 #include "port_frames.h"
 #include "thrash.h"
@@ -4653,6 +4654,7 @@ void lineOf(App* app, u32* a, u32* b)
         port::driver::drawLine(app, a, b);
         return;
     }
+    port::lists::finish();  // the edges it is cut by are theirs
     // the copies the code makes on its frame, as C++ vertices of eight words: the originals, the clipped
     u32 original[16] = {}, clipped[16] = {};
     for (u32 k = 0; k < 8; ++k)
@@ -6850,6 +6852,7 @@ void barGaugesDrawn(nfs::App* app, u32 view)
 
 void clippedByZ(nfs::App* app, const u32* corners, const u8* codes, u32 any)
 {
+    port::lists::finish();  // its room in the arena and the edges it cuts by are theirs
     clipByZOf(app, corners, u8(any), codes);
 }
 

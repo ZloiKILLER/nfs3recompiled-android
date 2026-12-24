@@ -10,16 +10,21 @@
 #include "native_track.h"
 #include "native_vertices.h"
 #include "port_frames.h"
+#include "port_lists.h"
 #include "port_thrash.h"
+#include "port_vertex.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
+#include <vector>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
@@ -1372,6 +1377,271 @@ u32 submitPolygonsOf(App* app, u32 first)
     return polygon;
 }
 
+/* ---- The cars' models by parts ----
+ *
+ * The game puts each polygon of a car it draws into its list as a record of 0x84 bytes, its three colours, its
+ * texture and its coordinates copied there, and the drawing writes them back into the corners' vertices and hands
+ * these to the driver, polygon after polygon: some four thousand times a frame.  But a model's polygons, their
+ * corners, textures and coordinates are the same from the day it is loaded; a picture only tells which polygons
+ * show, and where and in what colours the vertices are.  So a part goes into the list as one record
+ * (PartRecord) with the numbers of its polygons that show, and is drawn from tables made once (ModelPart), each
+ * corner put down once for all the polygons that have it: the same triangles, in the same order. */
+
+/* A part of a model, from its records (loader's modelReadyOf). */
+struct ModelPart
+{
+    // A record's flags, its byte 7: drawn from behind too; see-through, of the one colour [0x55e6e8]; without the
+    // second layer, the environment; and that layer in the bright one of its two shades.
+    static constexpr nfs::u8 kTwoSided = 1, kGlass = 2, kPlain = 4, kBright = 8;
+    // Its coordinates may have to be brought back by the triangle (ThrashRenderer::toBringBack).
+    static constexpr nfs::u8 kFar = 0x10;
+    struct Facet
+    {
+        nfs::u16 vertex[3];  // among the part's
+        nfs::u16 corner[3];  // among `corners`
+        nfs::u8 flags;
+        nfs::u8 texture;     // which of the model's
+    };
+    /* A vertex with a polygon's coordinates, texture and see-throughness: what the first layer puts down. */
+    struct Corner
+    {
+        nfs::u32 u, v;
+        nfs::u16 vertex;
+        nfs::u8 texture;
+        bool glass;
+    };
+    nfs::u32 vertices = 0, count = 0;
+    std::vector<Facet> facets;
+    std::vector<Corner> corners;
+
+    /* Made of `polygons` records from `record` on; false when they do not fit. */
+    bool make(App* app, nfs::u32 record, nfs::u32 polygons)
+    {
+        constexpr nfs::u32 kNone = 0xffffffff;
+        if (polygons > kMostFacets || count > 0x8000)
+            return false;
+        facets.resize(polygons);
+        std::vector<nfs::u32> last(count, kNone), before;  // each vertex's corners, one leading to another
+        for (Facet& facet : facets)
+        {
+            facet.flags = app->getMemory<nfs::u8>(record + 7) & 0xf;
+            facet.texture = app->getMemory<nfs::u8>(record + 6) & 0x3f;
+            for (nfs::u32 i = 0; i < 3; ++i)
+            {
+                const nfs::u32 offset = app->getMemory<nfs::u32>(record + 8 + 4 * i) - vertices;
+                const nfs::u32 vertex = offset >> 5;
+                if ((offset & 0x1f) != 0 || vertex >= count)
+                    return false;
+                const Corner corner = { app->getMemory<nfs::u32>(record + 0x20 + 8 * i),
+                                        app->getMemory<nfs::u32>(record + 0x24 + 8 * i), nfs::u16(vertex),
+                                        facet.texture, (facet.flags & kGlass) != 0 };
+                if (!(std::fabs(asFloat(corner.u)) < 4.0f && std::fabs(asFloat(corner.v)) < 4.0f))
+                    facet.flags |= kFar;
+                nfs::u32 known = last[vertex];
+                while (known != kNone && std::memcmp(&corners[known], &corner, sizeof corner) != 0)
+                    known = before[known];
+                if (known == kNone)
+                {
+                    known = nfs::u32(corners.size());
+                    if (known > 0xffff)
+                        return false;
+                    corners.push_back(corner);
+                    before.push_back(last[vertex]);
+                    last[vertex] = known;
+                }
+                facet.vertex[i] = nfs::u16(vertex);
+                facet.corner[i] = nfs::u16(known);
+            }
+            record += 0x84;
+        }
+        return true;
+    }
+
+    // A polygon's number and, on top, whether one of its corners is off the screen (kCut).
+    static constexpr nfs::u32 kMostFacets = 0x7fff;
+    static constexpr nfs::u16 kCut = 0x8000;
+};
+static_assert(sizeof(ModelPart::Corner) == 12, "compared whole");
+
+struct Model
+{
+    nfs::u32 records = 0;
+    bool whole = false;  // every part of it was made
+    std::vector<ModelPart> parts;
+};
+
+/* The models made, by their place in the game's memory; the game thread's. */
+std::unordered_map<nfs::u32, std::unique_ptr<Model>> s_models;
+
+// Whether the parts drawn now go into the list whole (ListedByParts).
+bool s_byParts = false;
+
+/* A part in the draw list. */
+struct PartRecord
+{
+    nfs::u32 next;
+    nfs::u16 kind, unused;        // kPartKind
+    nfs::u32 part[2];             // the ModelPart's address, the port's own
+    nfs::u32 vertices, textures;  // the part's vertices, the model's textures
+    nfs::u32 environment;         // the second layer's texture, or 0
+    nfs::u32 glass, dark, bright; // the colours of ModelPart's flags
+    nfs::u32 shown;               // how many polygons, whose numbers follow
+};
+
+u32 clipTriangleWords(App* app, u32* a, u32* b, u32* c, u32 place);
+
+/* A part's polygon drawn by itself, not in a run: its corners as the game's code has them, handed to the
+ * clipper or to the driver. */
+void partPolygonAlone(App* app, const ModelPart& part, const ModelPart::Facet& facet, const nfs::u8* vertices,
+                      bool second, bool own, u32 colour)
+{
+    u32 words[3][8];
+    for (u32 i = 0; i < 3; ++i)
+    {
+        std::memcpy(words[i], vertices + facet.vertex[i] * 0x20u, sizeof words[i]);
+        if (!own)
+            words[i][4] = colour;
+        if (!second)
+        {
+            words[i][6] = part.corners[facet.corner[i]].u;
+            words[i][7] = part.corners[facet.corner[i]].v;
+        }
+    }
+    clipTriangleWords(app, words[0], words[1], words[2], 0);
+}
+
+/* The first layer of the part at `at` in the list, or the second: submitPolygonsOf's work for its polygons.
+ * `batch` where a triangle goes into the renderer's batch as it is (port::driver::plainBatch), or none. */
+void partLayer(App* app, u32 at, bool second, const DepthScale& depth, nfs::ThrashRenderer* batch,
+               const port::driver::Fit& fitted)
+{
+    PartRecord record;
+    std::memcpy(&record, app->memoryBase() + at, sizeof record);
+    if (second && record.environment == 0)
+        return;
+    const ModelPart* made;
+    std::memcpy(&made, record.part, sizeof made);
+    const ModelPart& part = *made;
+    const nfs::u8* const vertices = app->memoryBase() + record.vertices;
+    const nfs::u16* const shown = &app->getMemory<const nfs::u16>(at + sizeof(PartRecord));
+    // By a polygon's two flags' place: what its corners are coloured, but for the first layer's own colours.
+    const u32 colours[2] = { second ? record.dark : 0, second ? record.bright : record.glass };
+    const auto opaque = [](u32 colour) { return colour >> 24 == 0xff; };
+    u32 own;  // the vertices' own alpha is one for all that are drawn (SunLight, colourObjectNearest)
+    std::memcpy(&own, vertices + part.facets[shown[0] & ModelPart::kMostFacets].vertex[0] * 0x20u + 0x10, sizeof own);
+    const bool full[2] = { opaque(second ? record.dark : own), opaque(colours[1]) };
+    const nfs::u8 flag = second ? ModelPart::kBright : ModelPart::kGlass;
+
+    auto blendNow = app->getMemory<u32>(0x554e58);
+    auto textureNow = app->getMemory<u32>(0x554e54);
+    const u32 blend = second ? 1 : 0;
+    u32 texture = textureNow;
+    bool begun = false, open = false, openFull = false;
+    nfs::ThrashRenderer::OpenRun run = {};
+    const auto close = [&]() {
+        if (open)
+            batch->closeRun(run);
+        open = false;
+    };
+    if (batch)
+        batch->forgetCorners(second ? part.count * 2 : u32(part.corners.size()));
+    for (u32 i = 0; i < record.shown; ++i)
+    {
+        const ModelPart::Facet& facet = part.facets[shown[i] & ModelPart::kMostFacets];
+        if (second && (facet.flags & ModelPart::kPlain) != 0)
+            continue;
+        if (!begun)
+        {
+            begun = true;
+            if (blendNow != blend)
+            {
+                blendNow = blend;
+                port::driver::setState(app, 0x68, blend);
+            }
+        }
+        const u32 wanted = second ? record.environment : app->getMemory<u32>(record.textures + facet.texture * 4u);
+        if (wanted != texture)
+        {
+            close();
+            texture = wanted;
+            textureNow = wanted;
+            port::driver::setState(app, 1, wanted);
+        }
+        const u32 way = (facet.flags & flag) != 0 ? 1 : 0;
+        const bool ownColour = !second && way == 0;
+        if (!batch || (shown[i] & ModelPart::kCut) != 0 || (!second && (facet.flags & ModelPart::kFar) != 0))
+        {
+            close();
+            partPolygonAlone(app, part, facet, vertices, second, ownColour, colours[way]);
+            continue;
+        }
+        if (!open || openFull != full[way])
+        {
+            close();
+            openFull = full[way];
+            run = batch->openRun(openFull, record.shown - i);
+            open = true;
+        }
+        u32 places[3];
+        bool far = false;
+        for (u32 k = 0; k < 3; ++k)
+        {
+            const u32 number = second ? facet.vertex[k] * 2u + way : facet.corner[k];
+            if (run.known[number].stamp != run.stamp)
+            {
+                u32 words[8];
+                std::memcpy(words, vertices + facet.vertex[k] * 0x20u, sizeof words);
+                words[2] = asBits(depthOf(words[3], depth));
+                if (!ownColour)
+                    words[4] = colours[way];
+                if (!second)
+                {
+                    words[6] = part.corners[number].u;
+                    words[7] = part.corners[number].v;
+                }
+                nfs::ThrashVertex& corner = run.corner(number);
+                port::driver::readVertex(words, corner);
+                fitted(corner);
+                far = far || (second && batch->toBringBack(corner));
+            }
+            places[k] = run.known[number].vertex;
+        }
+        if (far)
+        {
+            // Its corners stay, named by no triangle, and are not to be found by another.
+            close();
+            batch->forgetCorners(0);
+            partPolygonAlone(app, part, facet, vertices, second, ownColour, colours[way]);
+            continue;
+        }
+        run.index[0] = places[0];
+        run.index[1] = places[1];
+        run.index[2] = places[2];
+        run.index += 3;
+    }
+    close();
+}
+
+/* The parts from `first` on, while the list goes on with parts: the first layer of all of them, then the second,
+ * as submitPolygonsOf draws the polygons in a row.  The record the list goes on with, or 0. */
+u32 submitPartsOf(App* app, u32 first)
+{
+    const DepthScale depth(app);  // the frame's: nothing drawn here changes it
+    port::driver::Fit fitted;
+    nfs::ThrashRenderer* const batch = depth.asFloats ? port::driver::plainBatch(app, fitted) : nullptr;
+    u32 at = first;
+    for (const bool second : { false, true })
+    {
+        at = first;
+        do
+        {
+            partLayer(app, at, second, depth, batch, fitted);
+            at = app->getMemory<u32>(at);
+        } while (at != 0 && app->getMemory<nfs::u16>(at + 4) == kPartKind);
+    }
+    return at;
+}
+
 /* 0x41ae90: one piece of track's polygons -- four corners each -- drawn.
  *   the view, its mode at +0; handed to the drawing; the row and the column of the
  *   piece: its polygon count at 0x571370 + row*0x5c0 + column*4, the polygons,
@@ -1754,9 +2024,11 @@ std::optional<u32> clipPolygonWith(App* app, const Math& M, const u32* const* co
 }
 
 /* clipPolygonWith as floats, or the emulated FPU's way when the floats would not be the x87's (all it
- * writes is worked out from the corners, which it does not write, so the second run starts afresh). */
+ * writes is worked out from the corners, which it does not write, so the second run starts afresh).  Its room
+ * in the arena and the edges it cuts by belong to the lists still to be drawn, if there are any. */
 u32 clipPolygonOf(App* app, const u32* const* corners, const nfs::u8* cornerCodes, nfs::u8 clipCodes)
 {
+    port::lists::finish();
     if (const std::optional<u32> result = clipPolygonWith(app, FloatMath(), corners, cornerCodes, clipCodes))
         return *result;
     return *clipPolygonWith(app, SingleMath(), corners, cornerCodes, clipCodes);
@@ -2968,13 +3240,13 @@ namespace
 constexpr nfs::u32 kInvisibleProduct = 4064;
 
 /* The port's: a particle's turned square, its record at `quad` with its four corners after it, drawn
- * as the part of it inside its texture's footprint (port::driver::spriteFootprint) -- the square cut
- * by the footprint's eight sides, a convex polygon of up to 8 corners, as a fan of three quads of 0xa0
+ * as the part of it inside its texture's outline (port::driver::spriteOutline) -- the square cut
+ * by the outline's eight sides, a convex polygon of up to 8 corners, as a fan of three quads of 0xa0
  * bytes from `quad` on their shared edges -- when the square is kTrimArea pixels or more, its texture
  * worked out, the polygon at most kMostKept of it, and Render_GetTm's buffer has room for the three
- * and every particle after them.  The footprint's level is the highest whose alpha, a step more for
- * the filter's rounding, times the corners' `alpha` the alpha test cuts: outside it the filter reads
- * only texels of that alpha or less, so no pixel there shows and the picture is the square's.  Every
+ * and every particle after them.  The outline is that of the highest alpha which, a step more for
+ * the filter's rounding, times the corners' `alpha` the alpha test cuts: outside it the filter gives
+ * that alpha or less, so no pixel there shows and the picture is the square's.  Every
  * corner keeps the square's depth, 1/z and colour; its place on the screen and in the texture are the
  * square's own, in the same proportion along its sides.  The records written: 3, or 1 for the square
  * as it was. */
@@ -2992,15 +3264,6 @@ u32 trimmedParticle(App* app, u32 quad, u32 alpha)
         return 1;
     const port::driver::SpriteFootprint* f = port::driver::spriteFootprint(word(texture + 4));
     if (f == nullptr)
-        return 1;
-    // The level whose texels at or below its alpha the alpha test cuts (the corners' alpha times the
-    // texture's, the filter's rounding a step up, at or below 16 * 255 less the floats' margin).
-    int level = 0;
-    while (level + 1 < port::driver::kFootprintLevels
-           && alpha * (port::driver::kFootprintAlpha[level + 1] + 1) <= kInvisibleProduct)
-        ++level;
-    const port::driver::SpriteFootprint::Level& footprint = f->levels[level];
-    if (!footprint.shows)
         return 1;
     if (nfs::s32(quad + (3 + kParticles) * kQuad - word(kArenaStart)) > nfs::s32(word(kArenaSize)))
         return 1;
@@ -3025,7 +3288,16 @@ u32 trimmedParticle(App* app, u32 quad, u32 alpha)
     if (!(std::fabs(det) > 1e-6f))
         return 1;
 
-    // The square in (s, t), 0 to 1 along its sides, cut by the footprint's sides, each a k.(x, y) from
+    // The highest of the texture's alphas that the alpha test cuts (the corners' alpha times the
+    // texture's, the filter's rounding a step up, at or below 16 * 255 less the floats' margin).
+    if (alpha == 0 || alpha > kInvisibleProduct)
+        return 1;
+    const port::driver::SpriteOutline* outline =
+        port::driver::spriteOutline(word(texture + 4), kInvisibleProduct / alpha - 1);
+    if (outline == nullptr)
+        return 1;
+
+    // The square in (s, t), 0 to 1 along its sides, cut by the outline's sides, each a k.(x, y) from
     // a least to a most in texels: x, y, x + y, x - y.
     struct Point { float s, t; };
     Point polygon[16] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
@@ -3041,7 +3313,7 @@ u32 trimmedParticle(App* app, u32 quad, u32 alpha)
         {
             // Inside where sign * (value - limit) >= 0.
             const float sign = bound == 0 ? 1.0f : -1.0f;
-            const float limit = bound == 0 ? footprint.least[k] : footprint.most[k];
+            const float limit = bound == 0 ? outline->least[k] : outline->most[k];
             const auto inside = [&](const Point& q) { return sign * (base + q.s * along + q.t * across - limit); };
             Point kept[16];
             int count = 0;
@@ -3354,7 +3626,7 @@ void particlesOf(App* app, u32 view, u32 matrix, u32* list)
         }
         for (int c = 0; c < 4; ++c)
             app->getMemory<nfs::u8>(corners[c] + 0x14) = screenCode(app, corners[c]);
-        // The port's: a large square drawn as its texture's octagon, three quads (trimmedParticle).
+        // The port's: a large square drawn as its texture's outline, three quads (trimmedParticle).
         const nfs::u32 records = byte(particle + 0x7c) == 0 ? trimmedParticle(app, cursor, colour >> 24) : 1;
         cursor += records * 0xa0;
         ++count;
@@ -4441,6 +4713,132 @@ nfs::u32 clipQuadCore(nfs::App* app, nfs::u32 a, nfs::u32 b, nfs::u32 c,
 nfs::u32 submitPolygonsCore(nfs::App* app, nfs::u32 first)
 {
     return submitPolygonsOf(app, first);
+}
+
+nfs::u32 submitPartsCore(nfs::App* app, nfs::u32 first)
+{
+    return submitPartsOf(app, first);
+}
+
+void modelMade(nfs::App* app, nfs::u32 object)
+{
+    modelForgotten(object);
+    std::unique_ptr<Model> model = std::make_unique<Model>();
+    const auto word = [&](nfs::u32 offset) { return app->getMemory<nfs::u32>(object + offset); };
+    model->records = word(0);
+    // Its parts: their first vertices and how many, their first polygons and how many; the vertices' offset.
+    const nfs::u32 parts = std::min<nfs::u32>(word(0xf8), 64);
+    model->parts.resize(parts);
+    model->whole = true;
+    for (nfs::u32 i = 0; i < parts && model->whole; ++i)
+    {
+        ModelPart& part = model->parts[i];
+        part.vertices = object + 0x1f04 + word(0x1c) + word(0x3fc + i * 4) * 0x20;
+        part.count = word(0x4fc + i * 4);
+        model->whole = part.make(app, model->records + word(0x5fc + i * 4) * 0x84, word(0x6fc + i * 4));
+    }
+    if (!model->whole)
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[MODEL] one of %u parts is drawn polygon by polygon",
+                    unsigned(parts));
+    s_models[object] = std::move(model);
+}
+
+void modelForgotten(nfs::u32 object)
+{
+    const auto found = s_models.find(object);
+    if (found == s_models.end())
+        return;
+    port::lists::finish();  // they may still draw it
+    s_models.erase(found);
+}
+
+ListedByParts::ListedByParts(nfs::App* app) : m_before(s_byParts)
+{
+    s_byParts = app->getMemory<nfs::u32>(0x7a3a60) != 0;
+}
+
+ListedByParts::~ListedByParts()
+{
+    s_byParts = m_before;
+}
+
+bool partListed(nfs::App* app, PartFaces& faces, nfs::u32 object, nfs::u32 part, nfs::u32 vertices, nfs::u32 count,
+                nfs::u32 environment, bool lit)
+{
+    if (!s_byParts)
+        return false;
+    auto word = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
+    auto found = s_models.find(object);
+    if (found == s_models.end() || found->second->records != word(object))
+    {
+        modelMade(app, object);
+        found = s_models.find(object);
+    }
+    const Model& model = *found->second;
+    if (!model.whole || part >= model.parts.size())
+        return false;
+    const ModelPart& made = model.parts[part];
+    const nfs::u32 polygons = nfs::u32(made.facets.size());
+    if (made.vertices != vertices || made.count != count || polygons != word(object + part * 4 + 0x6fc))
+        return false;
+    u32 at = 0;
+    if (arenaHereTo(app, at) == 0
+        || at + sizeof(PartRecord) + polygons * 2 - word(0x55fe34) > word(0x7a3d04))
+        return false;
+
+    faces.known = lit && count <= PartFaces::kVertices;
+    if (faces.known)
+        std::memset(faces.used, 0, (count + 3) / 4);
+    nfs::u16* const numbers = &app->getMemory<nfs::u16>(at + nfs::u32(sizeof(PartRecord)));
+    nfs::u32 shown = 0;
+    const nfs::u8* const from = app->memoryBase() + vertices;
+    const nfs::u32 flipped = word(0x554e4c);
+    struct Seen
+    {
+        float x, y;
+        nfs::u32 code;
+        explicit Seen(const nfs::u8* vertex)
+        {
+            std::memcpy(&x, vertex, 4);
+            std::memcpy(&y, vertex + 4, 4);
+            std::memcpy(&code, vertex + 0x14, 4);
+        }
+    };
+    for (nfs::u32 i = 0; i < polygons; ++i)
+    {
+        // polygonShows, from the tables.
+        const ModelPart::Facet& facet = made.facets[i];
+        const Seen a(from + facet.vertex[0] * 0x20u), b(from + facet.vertex[1] * 0x20u);
+        const Seen c(from + facet.vertex[2] * 0x20u);
+        const CrossProducts cross = crossProducts(c.y, b.y, a.x, b.x, a.y, b.y, c.x, b.x);
+        const bool facing = (flipped ^ (cross.two > cross.one ? 1u : 0u)) == 0
+                            || (facet.flags & ModelPart::kTwoSided) != 0;
+        const bool shows = facing && (a.code & b.code & c.code & 0xff) == 0;
+        numbers[shown] = nfs::u16(i | ((a.code | b.code | c.code) != 0 ? ModelPart::kCut : 0));
+        shown += shows ? 1 : 0;
+        if (faces.known)
+        {
+            const nfs::u8 mark = shows ? 1 : 0;
+            faces.used[facet.vertex[0] / 4] |= mark;
+            faces.used[facet.vertex[1] / 4] |= mark;
+            faces.used[facet.vertex[2] / 4] |= mark;
+        }
+    }
+    if (shown == 0)
+        return true;
+    commitArena(app, at, u32(sizeof(PartRecord)) + shown * 2);
+    PartRecord record = { 0, kPartKind, 0, {}, vertices, object + 0x1e04, environment, word(0x55e6e8), word(0x55e6dc),
+                          word(0x55e6e0), shown };
+    const ModelPart* const address = &made;
+    std::memcpy(record.part, &address, sizeof address);
+    std::memcpy(app->memoryBase() + at, &record, sizeof record);
+    // The open list's end, as cullPolygonsOf adds to it.
+    if (word(0x7a3d0c) == 0)
+        word(0x7a3d0c) = at;
+    else
+        word(word(0x7a3d08)) = at;
+    word(0x7a3d08) = at;
+    return true;
 }
 
 }  // namespace vertices

@@ -102,7 +102,7 @@ Handle current(App* app);
 nfs::u32 currentId(App* app);
 
 /* The port's id of the host thread that asks: a thread's of start's, its id; 1 for any other (the
- * game's main thread, SDL's timer and sound threads).  A thread told to stop while it waits for
+ * game's main thread, the timer's and SDL's sound threads).  A thread told to stop while it waits for
  * the window's events is woken by it (nfs::g_threadStopEvent). */
 nfs::u32 hostId();
 

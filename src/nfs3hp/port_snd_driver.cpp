@@ -10,6 +10,7 @@
 #include "port_snd_voices.h"
 
 #include <SDL3/SDL.h>
+#include <lib/drawthreads.h>
 #include <lib/timer.h>
 #include <cstdint>
 
@@ -429,6 +430,7 @@ int32_t libraryStarted(App* app, u32 mode, u32 second)
 /* The sound thread's function (0x48ec40). */
 void soundThread(App* app)
 {
+    nfs::drawthreads::raise();
     serveSounds(app);
 }
 

@@ -791,8 +791,8 @@ void Gamepad::setAxisResponse(nfs::u32 axis, const AxisResponse& response)
  * travel along it, blended into what the pad itself reports (getState).  The
  * other way round too: the first pad's stick and triggers are the slot's two
  * axes and need nothing said, but where the game has the steering or a pedal on
- * a key -- the player's own binding, or a race against another machine that was
- * begun without the pad -- they press it, past a third of their travel.
+ * a key -- the player's own binding, or the moment before a pad that has just
+ * come is taken up (controlsTick) -- they press it, past a third of their travel.
  *
  * On a pad set to Digital the D-pad steers and works the pedals in a race,
  * whatever it is set to, and the stick does nothing (GamepadButtons.java).

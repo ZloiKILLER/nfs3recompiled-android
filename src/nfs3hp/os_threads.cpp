@@ -1,10 +1,12 @@
 #include "os_threads.h"
 
+#include <lib/drawthreads.h>
 #include <lib/memmap.h>
 #include <lib/mutex.h>
 #include <lib/window.h>
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -65,14 +67,20 @@ struct Thread
     unsigned handles = 0;
 };
 
+/* A thread waiting on events (events::waitOn), and what wakes it. */
+struct Waiter
+{
+    std::condition_variable signal;
+};
+
 /* An event: set or not, cleared by the wait that finds it unless it is manual; pulsed (set for
- * those waiting then); how many waits are on it now.  Under s_eventLock. */
+ * those waiting then); who waits on it now.  Under s_eventLock. */
 struct Event
 {
     bool manual = false;
     bool set = false;
     bool pulsed = false;
-    unsigned waiting = 0;
+    std::vector<Waiter*> waiting;
 };
 
 /* What follows is never destroyed: the process may end (System.exit) with the game's threads
@@ -89,9 +97,11 @@ nfs::u32 s_lastId = 1;
 /* The port's id of the host thread running. */
 thread_local nfs::u32 t_hostId = 1;
 
-/* One lock and one condition for every event: a wait on several sees each of them change. */
+/* One lock for every event: a wait on several sees each of them change.  Each thread that waits has a
+ * condition of its own, so that an event wakes those waiting on it and no others: with one condition for
+ * them all, two wakes in three were of threads with nothing to do.  s_waiters is every thread waiting. */
 std::mutex& s_eventLock = *new std::mutex;
-std::condition_variable& s_eventSignal = *new std::condition_variable;
+std::vector<Waiter*>& s_waiters = *new std::vector<Waiter*>;
 
 /* A handle for `held`.  Under s_heldLock. */
 Handle holdLocked(Held held)
@@ -111,7 +121,8 @@ Handle hold(Held held)
 void wakeEventWaiters()
 {
     const std::lock_guard<std::mutex> guard(s_eventLock);
-    s_eventSignal.notify_all();
+    for (Waiter* waiter : s_waiters)
+        waiter->signal.notify_one();
 }
 
 /* `thread` let go to run. */
@@ -163,6 +174,7 @@ int runThread(void* data)
 {
     Thread& thread = *static_cast<Thread*>(data);
     t_hostId = thread.id;
+    nfs::drawthreads::settle();
     {
         std::unique_lock<std::mutex> guard(thread.goLock);
         thread.goSignal.wait(guard, [&] { return thread.letGo; });
@@ -531,17 +543,32 @@ namespace
 /* What a wait finds: the place of the event set, or the time up. */
 constexpr nfs::u32 kTimeUp = 0x102;
 
+/* `waiter`, once in `list`, taken out of it. */
+void waiterGone(std::vector<Waiter*>& list, const Waiter* waiter)
+{
+    list.erase(std::find(list.begin(), list.end(), waiter));
+}
+
+/* `event` set: every thread waiting on it woken.  Under s_eventLock. */
+void wakeWaiters(const Event& event)
+{
+    for (Waiter* waiter : event.waiting)
+        waiter->signal.notify_one();
+}
+
 /* The events at [begin, end) waited on, `ms` at most (negative as a 32-bit number: for ever),
  * as each wait goes: every one of them found set taken (cleared, unless manual), the first one's
- * place answered; the time up with none set (a wake counts the time again), or the thread asked
- * to stop (its caller throws).  A pulsed event others still wait on is cleared once this one has
- * seen it. */
+ * place answered; the time up with none set, or the thread asked to stop (its caller throws).  A
+ * pulsed event others still wait on is cleared once this one has seen it. */
 nfs::u32 waitOn(Event* const* begin, Event* const* end, nfs::u32 ms)
 {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(nfs::s32(ms) < 0 ? 0 : ms);
+    Waiter self;
     std::unique_lock<std::mutex> guard(s_eventLock);
     nfs::u32 result = kTimeUp;
     for (Event* const* e = begin; e < end; ++e)
-        ++(*e)->waiting;
+        (*e)->waiting.push_back(&self);
+    s_waiters.push_back(&self);
     for (;;)
     {
         for (Event* const* e = begin; e < end; ++e)
@@ -557,16 +584,17 @@ nfs::u32 waitOn(Event* const* begin, Event* const* end, nfs::u32 ms)
         if (result != kTimeUp || ms == 0 || nfs::thisThread().stopAsked)
             break;
         if (nfs::s32(ms) < 0)
-            s_eventSignal.wait(guard);
-        else if (s_eventSignal.wait_for(guard, std::chrono::milliseconds(ms)) == std::cv_status::timeout)
+            self.signal.wait(guard);
+        else if (self.signal.wait_until(guard, until) == std::cv_status::timeout)
             break;
     }
     for (Event* const* e = begin; e < end; ++e)
     {
-        --(*e)->waiting;
-        if ((*e)->pulsed && (*e)->waiting != 0)
+        waiterGone((*e)->waiting, &self);
+        if ((*e)->pulsed && !(*e)->waiting.empty())
             (*e)->set = false;
     }
+    waiterGone(s_waiters, &self);
     return result;
 }
 
@@ -599,10 +627,7 @@ bool set(App* app, Handle event)
     const std::lock_guard<std::mutex> guard(s_eventLock);
     e->pulsed = false;
     e->set = true;
-    /* Every event shares one condition, so a wake reaches every thread waiting on any of them;
-     * with none waiting on this one, there is nobody to wake. */
-    if (e->waiting != 0)
-        s_eventSignal.notify_all();
+    wakeWaiters(*e);
     return true;
 }
 
@@ -621,11 +646,11 @@ void pulse(App* app, Handle event)
     if (!e)
         return;
     const std::lock_guard<std::mutex> guard(s_eventLock);
-    if (e->waiting != 0)
+    if (!e->waiting.empty())
     {
         e->pulsed = true;
         e->set = true;
-        s_eventSignal.notify_all();
+        wakeWaiters(*e);
     }
 }
 

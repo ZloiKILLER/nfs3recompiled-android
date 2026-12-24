@@ -22,11 +22,14 @@
 #include "os_system.h"
 #include "native_render.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "race_float.h"
 
@@ -567,12 +570,21 @@ u32 readFrd(App* app, u32 to, u32 bytes)
 // The driver's bit (kDriverBits) of a grey track.
 constexpr u8 kDriverGrey = 2;
 
+/* The port's: the box around a block's vertices, found when the block is first drawn (blockOffScreen). */
+struct BlockBox
+{
+    bool found = false;
+    float low[3], high[3];
+};
+std::vector<BlockBox> s_blockBoxes;  // by the blocks' numbers
+
 /* 0x41a100's: the track's geometry loaded (the .frd read), its colours
  * tinted and, on a driver that wants it, made grey.  What the code leaves in
  * eax (tintTrackColours' or greyTrackColours'). */
 u32 loadTrackGeometry(App* app)
 {
     loader::frdLoaded(app);
+    s_blockBoxes.clear();
     u32 left = tintTrackColours(app);
     if ((byte(app, kDriverBits) & kDriverGrey) != 0)
         left = greyTrackColours(app);
@@ -1534,6 +1546,45 @@ constexpr u32 kBlockModelVertices = 0x5c, kBlockObjectLists = 0x564, kModelSize 
 constexpr u32 kNoBlock = 0xffffffff, kNoModel = 0xffffffff;
 constexpr u32 kMinusOne = 0xbf800000;  // -1 as a float: the world's end a block's lists are drawn to
 
+/* The port's: whether all the road of block `index` (its record at `block`) is off the screen on one side for the
+ * camera, so that none of its polygons would be drawn (trackRecords leaves out one whose corners are): its box's
+ * eight corners go the way its vertices would (`room` kBoxRoom bytes for them) and share a clip code.  The box is a
+ * tenth of a metre wider than the vertices, for each of those is rounded its own way.  The game's own look at the
+ * block (boxOutside) goes by four corners, and lets by many a block with no road in view. */
+constexpr u32 kBoxCorners = 8, kBoxRoom = kBoxCorners * (12 + 0x20);
+bool blockOffScreen(App* app, u32 camera, u32 index, u32 block, u32 room)
+{
+    if (index >= s_blockBoxes.size())
+        s_blockBoxes.resize(index + 1);
+    BlockBox& box = s_blockBoxes[index];
+    if (!box.found)
+    {
+        box.found = true;
+        for (u32 k = 0; k < 3; ++k)
+        {
+            box.low[k] = std::numeric_limits<float>::max();
+            box.high[k] = std::numeric_limits<float>::lowest();
+        }
+        const u32 count = at(app, block + kBlockVertexCount), vertices = at(app, block + kBlockVertices);
+        for (u32 vertex = 0; vertex < count; ++vertex)
+            for (u32 k = 0; k < 3; ++k)
+            {
+                const float value = app->getMemory<float>(vertices + vertex * 12 + k * 4);
+                box.low[k] = std::min(box.low[k], value - 0.1f);
+                box.high[k] = std::max(box.high[k], value + 0.1f);
+            }
+    }
+    const u32 corners = room + kBoxCorners * 0x20;
+    for (u32 corner = 0; corner < kBoxCorners; ++corner)
+        for (u32 k = 0; k < 3; ++k)
+            app->getMemory<float>(corners + corner * 12 + k * 4) = (corner >> k & 1) != 0 ? box.high[k] : box.low[k];
+    vertices::objectVerticesOf(app, kBoxCorners, corners, camera + kCameraMatrix, camera + kCameraBox, room);
+    u32 shared = 0xff;
+    for (u32 corner = 0; corner < kBoxCorners; ++corner)
+        shared &= byte(app, room + corner * 0x20 + kVertexOutcode);
+    return shared != 0;
+}
+
 /* 0x41cdc0's: the track drawn for the camera, its polygons into the buckets
  * at `buckets`: each block of the list at `list` (the view's, up to the last
  * block: a word of the block, -1 none, and a word of its model, -1 by its
@@ -1553,8 +1604,8 @@ void drawTrackBlocks(App* app, u32 camera, u32 list, u32 buckets)
 {
     // The six lists' first and last records (words) lie in the game's memory: vertices' trackRecordsCore has
     // no host version.
-    const arena::Locals frame(app, 0x18 + 0x18);
-    const u32 heads = frame.address(), tails = heads + 0x18;
+    const arena::Locals frame(app, 0x18 + 0x18 + kBoxRoom);
+    const u32 heads = frame.address(), tails = heads + 0x18, boxRoom = tails + 0x18;
     // A block's group of polygons into the lists `k` bytes in.
     const auto groupInto = [&](u32 index, u32 group, u32 screen, u32 k) {
         const u32 made = vertices::trackRecordsCore(app, screen, index, group, tails + k,
@@ -1610,34 +1661,39 @@ void drawTrackBlocks(App* app, u32 camera, u32 list, u32 buckets)
         const Float nz = fp::sub(f32(app, camera + kCameraPlace + 8), f32(app, next + 8));
         const Float nx = fp::sub(f32(app, camera + kCameraPlace), f32(app, next));
         modelAt(app, camera, float(fp::add(fp::mul(nz, nz), fp::mul(nx, nx))));  // asked for, not taken
-        // Its vertices into view.
         const u32 count = at(app, block + kBlockModelVertices + at(app, record) * 4);
-        u32 screen = 0;
-        arenaRoom(app, &screen, count << 5);
-        if (screen == 0)
-            continue;
-        vertices::colouredVerticesOf(app, camera, count, at(app, block + kBlockVertices),
-                                                              at(app, block + kBlockColours), screen);
-        // Its polygon groups: the model's, the next, 7, 8, 9, into the lists 0, 1, 1, 3, 2.
-        const u32 groups[][2] = {{model, 0}, {model + 1, 4}, {7, 4}, {8, 0xc}, {9, 8}};
-        for (const auto& group : groups)
+        // The port's: a road all off the screen gives no polygon (the headlights, where they are, have their own way).
+        const bool unlit = gameSettings(app).night == 0 || mirrorAsMain(at(app, camera + kCameraKind)) == kMirrorPass;
+        if (!(unlit && blockOffScreen(app, camera, index, block, boxRoom)))
         {
-            const u32 added = groupInto(index, group[0], screen, group[1]);
-            drawn += added;
+            // Its vertices into view.
+            u32 screen = 0;
+            arenaRoom(app, &screen, count << 5);
+            if (screen == 0)
+                continue;
+            vertices::colouredVerticesOf(app, camera, count, at(app, block + kBlockVertices),
+                                                                  at(app, block + kBlockColours), screen);
+            // Its polygon groups: the model's, the next, 7, 8, 9, into the lists 0, 1, 1, 3, 2.
+            const u32 groups[][2] = {{model, 0}, {model + 1, 4}, {7, 4}, {8, 0xc}, {9, 8}};
+            for (const auto& group : groups)
+            {
+                const u32 added = groupInto(index, group[0], screen, group[1]);
+                drawn += added;
+            }
+            if (gameSettings(app).night == 0 && gameSettings(app).weather == 0)
+            {
+                const u32 added = groupInto(index, 0xa, screen, 0);
+                drawn += added;
+            }
+            if (model == 4)
+            {
+                const u32 added = groupInto(index, 6, screen, 0x10);
+                drawn += added;
+            }
+            // The headlights on it, its lights.
+            const u32 lit = headlightsOnRoad(app, camera, count, index, screen, tails, heads, block, model);
+            drawn += lit;
         }
-        if (gameSettings(app).night == 0 && gameSettings(app).weather == 0)
-        {
-            const u32 added = groupInto(index, 0xa, screen, 0);
-            drawn += added;
-        }
-        if (model == 4)
-        {
-            const u32 added = groupInto(index, 6, screen, 0x10);
-            drawn += added;
-        }
-        // The headlights on it, its lights.
-        const u32 lit = headlightsOnRoad(app, camera, count, index, screen, tails, heads, block, model);
-        drawn += lit;
         if (at(app, block + kBlockLightCount) != 0)
             glowBlockLights(app, camera, index);
         // Its object lists: three into the lists 1, 3, 2; a fourth into 0 outside split screen and

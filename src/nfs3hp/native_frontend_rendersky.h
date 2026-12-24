@@ -22,15 +22,15 @@ using u32 = nfs::u32;
 // The game's 0x470a60: the fog's amount, as fogDensity was last given it.
 u32 fogAmount(App* app);
 // The game's 0x470aa0: render state 0xf, the fog's colour, set and kept on a driver with a depth bias.
-u32 fogColour(App* app, u32 colour);
+void fogColour(App* app, u32 colour);
 // The game's 0x470ad0: render state 0xe for the fog's amount, kept, on a driver with a depth bias.
-u32 fogDensity(App* app, u32 amount);
+void fogDensity(App* app, u32 amount);
 // The game's 0x470b20: the same, times `times`, the amount not kept; edx left the state's value.
-u32 fogDensityTimes(App* app, u32 amount, u32 times);
+void fogDensityTimes(App* app, u32 amount, u32 times);
 // The game's 0x470b70: the fog's colour and amount both.
-u32 fogBoth(App* app, u32 colour, u32 amount);
+void fogBoth(App* app, u32 colour, u32 amount);
 // The game's 0x470b90: the fog as a race starts: the amount unknown, no colour, state 0xe 0.
-u32 fogReset(App* app);
+void fogReset(App* app);
 // The game's 0x476fb0: how wide the string at `text` is drawn in the race's font.
 u32 stringWidth(App* app, const char* text);
 // The game's 0x4774b0: the current spark set's sparks put on the screen, those run out gone.

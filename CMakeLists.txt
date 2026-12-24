@@ -129,6 +129,33 @@ else()
     set(NFS_LTO_COMPILE "")
     set(NFS_LTO_LINK "")
 endif()
+# The arm64 game is optimised by a profile (tools/profile/arm64-v8a.profdata): how often each branch and call was
+# taken in recorded races on a phone, so that the compiler inlines and lays out what a race runs.  It decides
+# speed alone, never a result, and what has changed since it was made is compiled as without it.  A build with
+# NFS_PROFILE_RECORD counts them instead and writes the counts at a replay's end (replay_trace.cpp); TECHNICAL.md
+# has the steps.  -pgso=false: what the recorded races never ran is not made small and slow for that.
+# -static-func-full-module-prefix=false: a file's own functions are known by the file's name without its folder, so
+# that the profile is right in any clone.
+option(NFS_PROFILE_RECORD "Make the arm64 Android game record its profile" OFF)
+set(NFS_PROFILE "${NFS_ROOT_DIR}/tools/profile/arm64-v8a.profdata")
+set(NFS_PROFILE_COMPILE "")
+set(NFS_PROFILE_LINK "")
+if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+    set(NFS_PROFILE_NAMES "SHELL:-mllvm -static-func-full-module-prefix=false")
+    if(NFS_PROFILE_RECORD)
+        set(NFS_PROFILE_COMPILE "-fprofile-generate" "-DNFS_PROFILE_RECORD" "${NFS_PROFILE_NAMES}")
+        set(NFS_PROFILE_LINK "-fprofile-generate")
+    elseif(EXISTS "${NFS_PROFILE}")
+        # The file's sum among the flags: another profile makes everything be compiled again.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NFS_PROFILE}")
+        file(MD5 "${NFS_PROFILE}" NFS_PROFILE_SUM)
+        set(NFS_PROFILE_COMPILE "-fprofile-use=${NFS_PROFILE}" "-DNFS_PROFILE_SUM=${NFS_PROFILE_SUM}"
+            "-Wno-profile-instr-unprofiled" "-Wno-profile-instr-out-of-date" "-Wno-backend-plugin"
+            "SHELL:-mllvm -pgso=false" "${NFS_PROFILE_NAMES}")
+        set(NFS_PROFILE_LINK "-fprofile-use=${NFS_PROFILE}" "-Wl,-mllvm,-pgso=false")
+    endif()
+endif()
+target_compile_options(nfs_core PRIVATE ${NFS_PROFILE_COMPILE})
 if(NFS_TRACE_MSG)
     target_compile_definitions(nfs_core PRIVATE NFS_TRACE_MSG)
 endif()
@@ -183,8 +210,8 @@ function(add_game_exe name)
         # of them might have been replaced by another library's.  Nothing is
         # ever interposed on it; SDL_main is still exported for SDL to find.
         target_link_options(${name} PRIVATE "-Wl,-Bsymbolic-functions")
-        target_compile_options(${name} PRIVATE ${NFS_LTO_COMPILE})
-        target_link_options(${name} PRIVATE ${NFS_LTO_LINK})
+        target_compile_options(${name} PRIVATE ${NFS_LTO_COMPILE} ${NFS_PROFILE_COMPILE})
+        target_link_options(${name} PRIVATE ${NFS_LTO_LINK} ${NFS_PROFILE_LINK})
     else()
         add_executable(${name} ${GAME_SOURCES} ${DISASM_SOURCES} ${DISASM_HEADERS})
     endif()

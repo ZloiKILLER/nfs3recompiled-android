@@ -33,6 +33,7 @@
 #include "native_frontend_appfiles.h"
 #include "native_frontend_appwindow.h"
 #include "native_graphics.h"
+#include "port_lists.h"
 #include "port_sound_calls.h"
 #include "native_load_cardb.h"
 #include "port_hud.h"
@@ -995,6 +996,7 @@ void frontend::gamesession::gameInit(App* app)
     raceloop::projectionOnly(app, 0x7cdb68, 0x5a, 0);
     raceloop::useClip(app, 0x7cdb68);
 
+    port::lists::finish();  // the lists' depth goes by these two
     arena.setDword(0x560094, 0x3f800000);
     arena.setDword(0x560098, 0);
     frontend::appwindow::handlerSet(app, kPowerMessage, frontend::appwindow::WindowHandler::DeviceAnswer);

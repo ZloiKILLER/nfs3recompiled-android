@@ -1482,6 +1482,7 @@ nfs::u32 frontend::netlinks::packetSendNak(App* app, u32 waiting, u32 self)
         return 1;
     if (traceLevel(arena) >= 3)
         trace(arena, 0x550fa0, waiting + packet::kNumber, 0, 0, 1, arena.byte(self + rely::kId));
+    os::net::sumAskedAgain(true);  // port: for debug mode's log
     return packetSendControl(app, arena.dword(self + rely::kFirstPacket), self,
                                                       arena.dword(waiting + packet::kNumber) & kSequenceMask);
 }
@@ -1528,6 +1529,7 @@ nfs::u32 frontend::netlinks::packetGotNak(App* app, u32 self, u32 sequence)
     u32 result = found;  // what the trace of the event leaves, if there is one
     if (traceLevel(arena) >= 3)
         result = traceOwn(arena, 0x550fb8, &number, 1, arena.byte(self + rely::kId));
+    os::net::sumAskedAgain(false);  // port: for debug mode's log
     arena.setDword(found + packet::kResend, 0);
     return result;
 }

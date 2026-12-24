@@ -78,7 +78,11 @@ public:
     /* `peek` leaves what it read on the socket. */
     int recv(void* data, int size, bool peek);
     int sendTo(const void* data, int size, uint32_t address, uint16_t port);
-    int recvFrom(void* data, int size, uint32_t* address, uint16_t* port);
+    /* `heldNs`, if asked for: how long the datagram had lain here since the network brought it, -1 when
+     * the system does not say (stampArrivals). */
+    int recvFrom(void* data, int size, uint32_t* address, uint16_t* port, int64_t* heldNs = nullptr);
+    /* The system asked to note when each datagram comes.  Does nothing on Windows. */
+    void stampArrivals();
     int localName(uint32_t* address, uint16_t* port);
     /* Both ways shut. */
     int shutdown();
@@ -157,6 +161,7 @@ private:
     std::atomic<bool> m_connecting{false};
     std::atomic<SocketError> m_connectError{SocketError::none};
     std::atomic<bool> m_closed{false};
+    bool m_stamped = false;
 };
 
 }

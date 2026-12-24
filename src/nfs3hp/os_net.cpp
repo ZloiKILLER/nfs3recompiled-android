@@ -190,8 +190,14 @@ struct Sums
     Error lastFailure = Error::none;
     unsigned gaps = 0, longGaps = 0;  // between two input packets of one machine; those over kLongGapNs
     Uint64 longestGap = 0;
+    // Datagrams, from the network bringing one to the game taking it; those over kLongHeldNs.  A long gap
+    // with nothing held here is the network's, not the game's.
+    unsigned held = 0, longHeld = 0;
+    Uint64 longestHeld = 0;
+    unsigned askedAgain = 0, askedOfUs = 0;  // lost on the way here, and on the way from here
 };
 constexpr Uint64 kLongGapNs = 45 * SDL_NS_PER_MS;
+constexpr Uint64 kLongHeldNs = 20 * SDL_NS_PER_MS;
 
 /* When a machine's last input packet came: a TCP connection has one machine at its other end, an IPX socket
  * several, told apart by their addresses.  `at` 0 for none. */
@@ -245,6 +251,19 @@ void noteInput(Handle handle, std::uint32_t ip)
             s_sums.longestGap = gap;
     }
     *entry = InputFrom{handle, ip, now};
+}
+
+/* A datagram that lay here for `ns` before the game took it noted; below 0, the system does not say. */
+void noteHeld(std::int64_t ns)
+{
+    if (ns < 0 || !s_summing.load(std::memory_order_relaxed))
+        return;
+    const std::lock_guard<std::mutex> guard(s_sumsLock);
+    ++s_sums.held;
+    if (Uint64(ns) > kLongHeldNs)
+        ++s_sums.longHeld;
+    if (Uint64(ns) > s_sums.longestHeld)
+        s_sums.longestHeld = Uint64(ns);
 }
 
 /* A call past the traced ones: `result` the bytes it moved, or below 0 when it failed. */
@@ -447,6 +466,8 @@ std::optional<Handle> open(App* app, Kind kind)
     {
         socket->ipx = true;
         socket->setBroadcast(true);
+        if (s_summing.load(std::memory_order_relaxed))
+            socket->stampArrivals();
     }
     return hold(socket);
 }
@@ -654,9 +675,12 @@ Result receiveFrom(App* app, Handle handle, void* data, nfs::u32 size, Endpoint&
     Use use(socket);
     std::uint32_t ip = 0;
     std::uint16_t port = 0;
+    std::int64_t heldNs = -1;
     const int got = blocking(app, socket, Socket::Readable, [&]() {
-        return socket->recvFrom(data, int(size), &ip, &port);
+        return socket->recvFrom(data, int(size), &ip, &port, &heldNs);
     });
+    if (got >= 0)
+        noteHeld(heldNs);
     traceData(socket, "recvfrom", handle, data, int(size), got, ip, port);
     if (got >= 0)
         from = socket->ipx ? Endpoint::ipx(ip, port) : Endpoint::inet(ip, port);
@@ -877,6 +901,14 @@ void startSums()
     s_summing.store(true, std::memory_order_relaxed);
 }
 
+void sumAskedAgain(bool byThisMachine)
+{
+    if (!s_summing.load(std::memory_order_relaxed))
+        return;
+    const std::lock_guard<std::mutex> guard(s_sumsLock);
+    ++(byThisMachine ? s_sums.askedAgain : s_sums.askedOfUs);
+}
+
 void saySums(bool racing)
 {
     static Uint64 s_from = 0;
@@ -921,8 +953,16 @@ void saySums(bool racing)
         SDL_snprintf(inputs, sizeof(inputs), "; input packets: longest gap %.0f ms, %u of %u over 45 ms (%.1f%%)",
                      double(sums.longestGap) / 1e6, sums.longGaps, sums.gaps,
                      sums.gaps != 0 ? 100.0 * double(sums.longGaps) / double(sums.gaps) : 0.0);
-    SDL_Log("[NET] %.1f s: in %u packets (%u B), out %u (%u B)%s%s", seconds, sums.packetsIn, sums.bytesIn,
-            sums.packetsOut, sums.bytesOut, failed, inputs);
+    char held[128] = "";
+    if (sums.held != 0)
+        SDL_snprintf(held, sizeof(held), "; here before the game took them: at most %.1f ms, %u of %u over 20 ms",
+                     double(sums.longestHeld) / 1e6, sums.longHeld, sums.held);
+    char again[96] = "";
+    if (sums.askedAgain != 0 || sums.askedOfUs != 0)
+        SDL_snprintf(again, sizeof(again), "; lost and asked for again: %u by this machine, %u of it",
+                     sums.askedAgain, sums.askedOfUs);
+    SDL_Log("[NET] %.1f s: in %u packets (%u B), out %u (%u B)%s%s%s%s", seconds, sums.packetsIn, sums.bytesIn,
+            sums.packetsOut, sums.bytesOut, failed, inputs, held, again);
 }
 
 bool mayWait()

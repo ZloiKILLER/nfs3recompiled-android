@@ -226,6 +226,8 @@ Result select(App* app, SocketSet* reading, SocketSet* writing, SocketSet* faili
  * the next call. */
 void startSums();
 void saySums(bool racing);
+/* For the same sums: a packet that did not come asked for again, by this machine or of it. */
+void sumAskedAgain(bool byThisMachine);
 
 /* Whether the game may stand waiting for the network: it holds a socket, or a name is being looked up. */
 bool mayWait();

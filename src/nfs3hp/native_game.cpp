@@ -166,7 +166,7 @@ nfs::u32 errorOf(nfs::App* app, nfs::u32 ifBusy, nfs::u32 format,
     os::messageBox(arena::text(app, kErrorText), arena::text(app, kErrorCaption), os::Box::error);
     if (lock != 0)
         os::locks::leave(app, lock);
-    // SDL's word for it: SDL's timer thread, which the game's clock ticks on, has the main thread's os::threads::hostId.
+    // SDL's word for it: the timer's thread, which the game's clock ticks on, has the main thread's os::threads::hostId.
     if (SDL_IsMainThread())
         crt::exit(app, 0u);
     crt::closeStreams(app);

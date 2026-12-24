@@ -41,6 +41,7 @@
 #include "native_raceload.h"
 #include "native_track.h"
 #include "crt.h"
+#include "port_lists.h"
 #include "port_menus.h"
 #include "port_shapes.h"
 #include "port_snd_stream_calls.h"
@@ -201,17 +202,56 @@ StateSet stateSet(App* app, u32 state, u32 value, u32 answerIfUnsent)
     }
 }
 
-/* stateSet as the game's code calls 0x431900, its answer (the driver's, 1 for one not sent) back.
+/* What the driver answers to `state` set to `value`, sent or not: 1 for one it takes, 0 for a state it does not
+ * have; nothing for those not told here, where it depends. */
+std::optional<u32> answerKnown(u32 state, u32 value)
+{
+    const auto taken = [](bool is) { return is ? std::optional<u32>(1) : std::nullopt; };
+    switch (state)
+    {
+    case thrash::kStateTexture:
+    case thrash::kStateClearColour:
+    case thrash::kStateTextureAddress:
+    case thrash::kStateTextureFilter:
+        return 1;
+    case thrash::kStateDepth:
+        return taken(value == thrash::kDepthOff || value == thrash::kDepthZ || value == thrash::kDepthW);
+    case thrash::kStateBlend:
+        return taken(value == thrash::kBlendSourceAlpha || value == thrash::kBlendSourceAlphaOne
+                     || value == thrash::kBlendZeroInverseSourceAlpha
+                     || value == thrash::kBlendDestinationColourZero);
+    case 0x2bf:  // softtria's, around its text and pictures
+        return 0;
+    default:
+        return std::nullopt;
+    }
+}
+
+/* stateSet as the game's code calls 0x431900, its answer (the driver's, 1 for one not sent) back: at once for a
+ * state that waits its turn among the lists, when the answer is known.
  * (The last answer is not read here: 0 for the unsent one.) */
 u32 stateAnswer(App* app, u32 state, u32 value)
 {
+    if (port::lists::behind())
+    {
+        if (const std::optional<u32> answer = answerKnown(state, value))
+        {
+            sendState(app, state, value);
+            return *answer;
+        }
+        port::lists::finish();
+    }
     return stateSet(app, state, value, 0).answer;
 }
 
-/* stateSet for those that take no answer. */
+/* stateSet for those that take no answer: in its place among the lists still to be drawn, if there are any. */
 void sendState(App* app, u32 state, u32 value)
 {
-    stateSet(app, state, value, 0);
+    if (port::lists::behind())
+        port::lists::post(app, [](App* its, const u32* words) { stateSet(its, words[0], words[1], 0); },
+                          {state, value});
+    else
+        stateSet(app, state, value, 0);
 }
 
 /* ---- The frame ---- */
@@ -842,6 +882,7 @@ u32 raceTakenDown(App* app, u32 extra)
     // The menus' view at 90 degrees, not mirrored.
     frontend::raceloop::projectionOnly(app, kMenuView, 0x5au, 0u);
     frontend::raceloop::useClip(app, kMenuView);
+    port::lists::finish();  // the lists' depth goes by these two
     put(app, kViewScale, kMenuViewScale);
     put(app, kViewOffset, 0);
     controls::boundPointer(app, u32(0), u32(0), kPointerWidth, kPointerHeight);

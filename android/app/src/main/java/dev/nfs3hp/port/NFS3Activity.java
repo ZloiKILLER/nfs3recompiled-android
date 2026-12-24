@@ -329,6 +329,7 @@ public class NFS3Activity extends SDLActivity
     {
         super.onConfigurationChanged(newConfig);
         tellDisplayRate();  // the window may be on another display now
+        tellRotation();
         if (densityDpi == newConfig.densityDpi)
             return;
         densityDpi = newConfig.densityDpi;
@@ -337,14 +338,31 @@ public class NFS3Activity extends SDLActivity
     }
 
     /* The rate the game's display runs at, told to the game whenever it changes: SDL reads it once, as the
-     * surface comes, and the display takes up the rate asked for (GameSurface.surfaceChanged) only later.  On
-     * the UI thread. */
+     * surface comes, and the display takes up the rate asked for (GameSurface.surfaceChanged) only later.  And
+     * how it is turned: half round, from one landscape to the other, it changes no configuration, and SDL would
+     * learn of it only from the accelerometer (GameSurface.enableSensor).  On the UI thread. */
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener()
     {
         @Override public void onDisplayAdded(int id) {}
         @Override public void onDisplayRemoved(int id) {}
-        @Override public void onDisplayChanged(int id) { tellDisplayRate(); }
+        @Override public void onDisplayChanged(int id) { tellDisplayRate(); tellRotation(); }
     };
+
+    private void tellRotation()
+    {
+        int rotation = getCurrentRotation();
+        if (rotation == mCurrentRotation)
+            return;
+        try
+        {
+            onNativeRotationChanged(rotation);
+            mCurrentRotation = rotation;
+        }
+        catch (UnsatisfiedLinkError notLoaded)
+        {
+            // As in tellDisplayRate.
+        }
+    }
 
     private void tellDisplayRate()
     {
@@ -1146,11 +1164,16 @@ public class NFS3Activity extends SDLActivity
         wifiWatch=new android.net.ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(android.net.Network network) {
                 wifi=network;
+                AppLog.i(TAG,"network: Wi-Fi connected"+(wifiGone==0?"":" again, after "
+                    +(android.os.SystemClock.elapsedRealtime()-wifiGone)+" ms"));
+                wifiGone=0;
                 tellWifi();
             }
             @Override public void onLost(android.net.Network network) {
                 if(!network.equals(wifi))return;
                 wifi=null;
+                wifiGone=android.os.SystemClock.elapsedRealtime();
+                AppLog.i(TAG,"network: Wi-Fi lost");
                 tellWifi();
             }
         };
@@ -1165,6 +1188,32 @@ public class NFS3Activity extends SDLActivity
         } catch(RuntimeException refused) {
             AppLog.w(TAG,"the Wi-Fi not watched: "+refused);
         }
+        if(AppLog.enabled())backHandler.post(wifiSaid);
+    }
+
+    /* Debug mode's log: how good the Wi-Fi is, looked at every five seconds
+     * from the first Connect Players on and written when it has changed, for a
+     * network race that goes in jerks.  Nothing of which network it is. */
+    private static final long WIFI_SAY_MS=5000;
+    private long wifiGone;  // when it was lost, 0 while it is there
+    private int saidFrequency, saidSignal, saidSpeed;
+    private final Runnable wifiSaid=this::sayWifi;
+
+    @SuppressWarnings("deprecation")  // the one way that Android 8 to 17 all have
+    private void sayWifi() {
+        if(wifiWatch==null)return;
+        android.net.wifi.WifiManager manager=
+            (android.net.wifi.WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        android.net.wifi.WifiInfo info=wifi==null||manager==null?null:manager.getConnectionInfo();
+        if(info!=null&&info.getFrequency()>0
+                &&(info.getFrequency()!=saidFrequency||Math.abs(info.getRssi()-saidSignal)>=4
+                    ||info.getLinkSpeed()!=saidSpeed)) {
+            saidFrequency=info.getFrequency();
+            saidSignal=info.getRssi();
+            saidSpeed=info.getLinkSpeed();
+            AppLog.i(TAG,"network: Wi-Fi at "+saidFrequency+" MHz, signal "+saidSignal+" dBm, link "+saidSpeed+" Mbit/s");
+        }
+        backHandler.postDelayed(wifiSaid,WIFI_SAY_MS);
     }
 
     private void tellWifi() {
@@ -1191,6 +1240,7 @@ public class NFS3Activity extends SDLActivity
             }
         }
         wifiWatch=defaultWatch=null;
+        backHandler.removeCallbacks(wifiSaid);
     }
 
     /** Whether the player is driving, from the game itself (nfs3hp_main.cpp):
@@ -1398,6 +1448,11 @@ public class NFS3Activity extends SDLActivity
             pointer.cancel();
             touchpad.cancel();
         }
+
+        /* No accelerometer: nothing in the game reads it, and its fifty events a second were each worked through on
+         * the UI thread and handed to SDL all race long.  SDL has the screen's turning half round from it as well:
+         * that comes from the display itself (tellRotation). */
+        @Override protected void enableSensor(int type, boolean enabled) {}
 
         /* No system arrow over the game.  The game draws its own cursor, and a
          * finger puts it exactly where it touched, so Android's pointer would be

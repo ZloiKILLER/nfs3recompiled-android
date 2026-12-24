@@ -5,6 +5,7 @@
 #include "native_load_track.h"
 #include "native_loading.h"
 #include "native_thrash.h"
+#include "native_vertices.h"
 #include <lib/memmap.h>
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -579,6 +580,7 @@ namespace loader
 
 nfs::u32 fceModelReady(nfs::App* app, nfs::u32 fce)
 {
+    vertices::modelForgotten(fce);
     return modelReadyOf(app, fce);
 }
 

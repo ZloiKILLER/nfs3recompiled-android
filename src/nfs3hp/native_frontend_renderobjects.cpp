@@ -1206,7 +1206,9 @@ frontend::renderobjects::Nearest frontend::renderobjects::modelTransformPart(App
 
     const u32 shading = arena.dword(kModelShading);
     vertices::PartFaces faces;
-    if (shading == 1 || environment != 0)
+    const bool lit = shading == 1 || environment != 0;
+    const bool listed = vertices::partListed(app, faces, model, part, vertices, count, environment, lit);
+    if (lit && !listed)
         faces.find(app, model, part, vertices, count);
     if (shading == 1)
         vertices::shadeNormalsOf(app, faces, model, count, normals, coords, vertices, firstTwo);
@@ -1215,7 +1217,8 @@ frontend::renderobjects::Nearest frontend::renderobjects::modelTransformPart(App
         vertices::vec::multiply(firstTwo, vertices::vec::floats(app, kEnvironmentMatrix), forEnvironment);
         vertices::envMapCoordsOf(app, faces, count, normals, coords, vertices, forEnvironment);
     }
-    vertices::cullPolygonsOf(app, faces, model, part, environment);
+    if (!listed)
+        vertices::cullPolygonsOf(app, faces, model, part, environment);
     return { double(nearest) };
 }
 
@@ -1421,6 +1424,7 @@ void frontend::renderobjects::host::objectsEnd(App* app, u32* out)
 nfs::u32 frontend::renderobjects::modelFree(App* app, u32 model)
 {
     Arena arena(app);
+    vertices::modelForgotten(model);
     const u32 data = arena.dword(model);
     if (data != 0)
     {

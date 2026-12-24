@@ -153,12 +153,33 @@ nfs::u32 lightGlowDrawn(nfs::App* app, nfs::u32 view, nfs::u32 w0, nfs::u32 w1,
 // The game's 0x4c1e20: `count` quads of the mesh (vertices, quad numbers) drawn; its answer.
 nfs::u32 quadMeshDrawn(nfs::App* app, nfs::s32 count, nfs::u32 vertices, nfs::u32 quads);
 
+/* The port's: a car's model, just made ready, looked over for its parts to be drawn whole (native_vertices.cpp); and
+ * what is kept of the model at that place forgotten, for it is freed or another is made there. */
+void modelMade(nfs::App* app, nfs::u32 object);
+void modelForgotten(nfs::u32 object);
+
+/* While there is one, the parts of models put into the open list go there whole, for a list that is drawn by the
+ * card's driver and nobody else reads. */
+class ListedByParts
+{
+public:
+    explicit ListedByParts(nfs::App* app);
+    ~ListedByParts();
+    ListedByParts(const ListedByParts&) = delete;
+    ListedByParts& operator=(const ListedByParts&) = delete;
+
+private:
+    bool m_before;
+};
+// The kind of such a part's record in the list, after the game's own six.
+constexpr nfs::u16 kPartKind = 6;
+
 /* The port's: which polygons of a model's part are drawn -- facing the view and on the screen -- found before the
  * part is lit, and so which of its vertices need it: shadeNormalsOf and envMapCoordsOf do the runs of vertices
  * eachRun has, cullPolygonsOf takes the polygons shown. */
 struct PartFaces
 {
-    static constexpr nfs::u32 kPolygons = 2048, kVertices = 4096;
+    static constexpr nfs::u32 kPolygons = 2048, kVertices = 16384;
 
     bool known = false;               // false: nothing left out, cullPolygonsOf finds out for itself
     bool shown[kPolygons];            // the part's polygons, in their order
@@ -190,6 +211,12 @@ struct PartFaces
         }
     }
 };
+
+/* The port's: part `part` of `object`, its `count` vertices at `vertices` on the screen, put into the open list whole,
+ * instead of cullPolygonsOf: which of its polygons show, and in `faces`, for `lit` vertices, which of these need
+ * the light.  False, and nothing done, where parts do not go whole (ListedByParts) or this one cannot. */
+bool partListed(nfs::App* app, PartFaces& faces, nfs::u32 object, nfs::u32 part, nfs::u32 vertices, nfs::u32 count,
+                nfs::u32 environment, bool lit);
 
 // The game's 0x49da30: `count` normals of car or object `car` turned by `matrix` into `turned`, lit by the sun into
 // its part's records, and the colours of the vertices at `vertices` from them; of the vertices `faces` has.
@@ -253,6 +280,8 @@ void clipTriangleByZCore(nfs::App* app, nfs::u32 a, nfs::u32 b, nfs::u32 c);
 nfs::u32 clipQuadCore(nfs::App* app, nfs::u32 a, nfs::u32 b, nfs::u32 c,
                         nfs::u32 d);
 nfs::u32 submitPolygonsCore(nfs::App* app, nfs::u32 first);
+// The port's: the parts listed whole (partListed) from `first` on drawn; what the list goes on with.
+nfs::u32 submitPartsCore(nfs::App* app, nfs::u32 first);
 }  // namespace vertices
 
 }  // namespace nfs3hp

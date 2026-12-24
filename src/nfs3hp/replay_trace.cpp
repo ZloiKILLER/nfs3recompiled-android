@@ -6,6 +6,11 @@
 #include <string>
 #include <sys/stat.h>
 
+#ifdef NFS_PROFILE_RECORD
+extern "C" void __llvm_profile_set_filename(const char*);
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
 /* NFS_REPLAY_TRACE=1 (debug mode, Traces: replay_trace): every car, every step
  * of the physics, to logs/trace-race.bin or logs/trace-replay.bin in the game's
  * folder.  A replay is the race driven again from its recorded inputs, AI and
@@ -40,6 +45,13 @@ void closeTrace(nfs::App* app)
         return;
     SDL_CloseIO(s_file);
     s_file = nullptr;
+#ifdef NFS_PROFILE_RECORD
+    // What ran up to now, for the release to be optimised by (the root CMakeLists.txt).
+    static std::string s_profile;  // the name is not copied
+    s_profile = std::string(SDL_GetAndroidExternalStoragePath()) + "/logs/game.profraw";
+    __llvm_profile_set_filename(s_profile.c_str());
+    SDL_Log("[TRACE] the profile written: %d", __llvm_profile_write_file());
+#endif
     SDL_Log("[TRACE] %s done: %u steps, %u cars, clock %u", s_what, unsigned(s_steps), unsigned(s_cars),
             unsigned(app->getMemory<nfs::u32>(kClock)));
 }

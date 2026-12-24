@@ -21,6 +21,7 @@
 #include "native_trackdata.h"
 #include "native_vertices.h"
 #include "crt.h"
+#include "port_lists.h"
 #include "port_thrash.h"
 #include "native_render.h"
 
@@ -1245,9 +1246,15 @@ constexpr u32 kTextureState = 1, kFogColourState = 3, kAlphaTestState = 0x68, kD
 // The driver's depth for the HUD (0 off the card), the card's, the race's depth bias.
 constexpr u32 kHudDepth = 0x7a3a60, kCardDepth = 0x7a3a68, kRaceDepthBias = 0x7a3a64;
 
-/* The cached render states forgotten (-1), so that each is set again. */
+/* The cached render states forgotten (-1), so that each is set again.  They are the drawing's own: in their
+ * place among the lists still to be drawn (port_lists.h). */
 void forgetStates(App* app)
 {
+    if (port::lists::behind())
+    {
+        port::lists::post(app, [](App* its, const u32*) { forgetStates(its); }, {});
+        return;
+    }
     for (const u32 state : {0x554e58u, 0x554e5cu, 0x554e60u, 0x554e64u, 0x554e68u, 0x554e6cu, 0x554e54u})
         put(app, state, 0xffffffff);
 }
@@ -1449,7 +1456,6 @@ u32 trianglesByZ(App* app, u32 record)
     render::RoadLightDepth depth(app);  // the port's: headlight pools drawn without writing depth
     for (;;)
     {
-        safepoint(app);
         const u32 first = at(app, record + kRecordCorners), second = at(app, record + kRecordCorners + 4);
         const u32 third = at(app, record + kRecordCorners + 8);
         const u8 flags = byte(app, record + kRecordFlags);
@@ -1486,7 +1492,6 @@ u32 quadsByZ(App* app, u32 record)
     render::RoadLightDepth depth(app);
     for (;;)
     {
-        safepoint(app);
         const u32 first = at(app, record + kRecordCorners), third = at(app, record + kRecordCorners + 8);
         const u32 second = at(app, record + kRecordCorners + 4), fourth = at(app, record + kRecordCorners + 0xc);
         const u8 flags = byte(app, record + kRecordFlags);
@@ -1518,11 +1523,11 @@ u32 quadsByZ(App* app, u32 record)
 }
 
 /* The triangles with colours of their own from `record` on -- the driver's
- * on the card (0x434380) or the other (0x433e30), tail-called with the
+ * on the card (0x434380), for `onCard`, or the other (0x433e30), tail-called with the
  * record in eax.  What it leaves in eax, the next record. */
-u32 ownColourTriangles(App* app, u32 record)
+u32 ownColourTriangles(App* app, u32 record, bool onCard)
 {
-    if (at(app, kHudDepth) != 0)
+    if (onCard)
     {
         const u32 next = vertices::submitPolygonsCore(app, record);
         return next;
@@ -1564,16 +1569,24 @@ constexpr Drawer kDrawersLists[kDrawerKinds] = {
 // The set chosen (render::choosePolygonDrawers); none until the drivers' abilities are known.
 static PolygonDrawers gPolygonDrawers = PolygonDrawers::None;
 
+namespace
+{
+
 /* The polygon list from `record`: state 0xd 1, then each record handed to
- * the drawer of its kind, which gives back the next.  eax as the last call
- * leaves it (0 after a drawer, the state's answer for an empty list). */
-void drawList(App* app, u32 record)
+ * the drawer of its kind, which gives back the next; `onCard` as [0x7a3a60] was
+ * when the game asked for it.  On the lists' own thread, as a rule, which runs
+ * nothing of the game's: no safepoint here or in the drawers. */
+void listDrawn(App* app, u32 record, bool onCard)
 {
     setRenderState(app, 0xd, 1);
     while (record != 0)
     {
-        safepoint(app);
         const u32 kind = u32(s32(at(app, record + 2)) >> 16);
+        if (kind == vertices::kPartKind && gPolygonDrawers != PolygonDrawers::None)
+        {
+            record = vertices::submitPartsCore(app, record);  // the port's: cars, by parts
+            continue;
+        }
         // The graphics' two drawers read the next record after the record is drawn.
         Drawer drawer = Drawer::None;
         if (kind < kDrawerKinds && gPolygonDrawers != PolygonDrawers::None)
@@ -1591,7 +1604,7 @@ void drawList(App* app, u32 record)
             next = flatTriangle(app, record);
             break;
         case Drawer::OwnColourTriangles:
-            next = ownColourTriangles(app, record);
+            next = ownColourTriangles(app, record, onCard);
             break;
         case Drawer::StateFromRecord:
             next = stateFromRecord(app, record);
@@ -1619,11 +1632,20 @@ void drawList(App* app, u32 record)
         }
         record = next;
     }
-    safepoint(app);
+}
+
+}  // namespace
+
+/* The polygon list from `record` left to be drawn after what the driver was asked for before it (port_lists.h). */
+void drawList(App* app, u32 record)
+{
+    port::lists::post(app, [](App* its, const u32* words) { listDrawn(its, words[0], words[1] != 0); },
+                      {record, at(app, kHudDepth)});
 }
 
 void polygonDrawersChosen(PolygonDrawers drawers)
 {
+    port::lists::finish();
     gPolygonDrawers = drawers;
 }
 

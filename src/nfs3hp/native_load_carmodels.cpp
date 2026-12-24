@@ -1066,6 +1066,7 @@ u32 vivModelLoaded(App* app, u32 car, const char* name, u32 most, u32 color, u32
         asked = hsv;
     }
     loadTga(app, block, tga, most, 0, asked, 1, 0);
+    vertices::modelMade(app, block);
     return block;
 }
 
@@ -1081,6 +1082,7 @@ u32 vivModelCopied(App* app, u32 car, const char* name, u32 viv)
     moveMemory(app, fce, block, size);
     put(app, block + kModelTexture, at(app, at(app, car + kCarModel) + kModelTexture));
     modelReady(app, block);
+    vertices::modelMade(app, block);
     return block;
 }
 

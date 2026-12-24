@@ -1,4 +1,6 @@
 #include "port_thrash.h"
+#include "port_lists.h"
+#include "port_vertex.h"
 #include "native_frontend_appwindow.h"
 #include "native_game.h"
 #include "native_thrash.h"
@@ -15,6 +17,8 @@
 #include <cstring>
 #include <new>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 /* voodoo2a's own arithmetic -- its vertices, its fog table -- rounds as its
  * x87 code rounds: a product rounded to float straight from a fused
@@ -114,10 +118,7 @@ constexpr Var<u32> kTexturing{0xa92354};   // 1 while a texture is selected, 0 w
 constexpr Var<u32> kTextureNext{0xa937a8}; // the next free address of texture memory
 constexpr u32 kDefaultLog = 0xa83a80;      // 0xa83a80, voodoo2a's own log, the lambda's default
 
-/* voodoo2a's constants: z to Glide's 1/z, w to the scale of s and t, and its
- * fog table's top. */
-constexpr float kDepthScale = 65536.0f;      // [0xa9235c]
-constexpr float kTexelScale = 256.0f;        // [0xa92358]
+// voodoo2a's fog table's top.
 constexpr float kFogScale = 255.0f;          // [0xa916cc]
 
 /* Texture memory as the port's Glide gave it out: each texture takes one slot
@@ -140,16 +141,30 @@ constexpr u32 kTrackShapes = 0x5dd850;
 
 /* ---- The picture ---- */
 
+float asFloat(u32 bits)
+{
+    float value;
+    std::memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+u32 asBits(float value)
+{
+    u32 bits;
+    std::memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
 nfs::Renderer* s_screen = nullptr;        // the window, and the frame buffer the game locks
 nfs::ThrashRenderer* s_renderer = nullptr;
 SwapObserver s_swapObserver = nullptr;
 std::vector<GrVertex>* s_trace = nullptr;
 u32 s_dynamicWidth = 1920, s_dynamicHeight = 1080;  // kResolutionDynamic's, until it is set
-/* fitFourThree: x becomes s_fitOffset + x * s_fitScale for everything drawn,
- * and y s_fitOffsetY + y * s_fitScaleY; squeezeToLeft: each triangle narrowed
+/* fitFourThree: x becomes s_fit.offset + x * s_fit.scale for everything drawn,
+ * and y s_fit.offsetY + y * s_fit.scaleY; squeezeToLeft: each triangle narrowed
  * by s_squeezeScale, or on a narrow picture made lower by s_squeezeScaleY. */
-float s_fitScale = 1.0f, s_fitOffset = 0.0f, s_squeezeScale = 1.0f;
-float s_fitScaleY = 1.0f, s_fitOffsetY = 0.0f, s_squeezeScaleY = 1.0f;
+Fit s_fit;
+float s_squeezeScale = 1.0f, s_squeezeScaleY = 1.0f;
 /* The clip window as THRASH_clip last set it, put back after clearPicture. */
 u32 s_clipWindow[4];
 bool s_clipWindowSet = false;
@@ -211,41 +226,7 @@ void closePicture()
     }
 }
 
-/* ---- The game's vertices ---- */
-
-/* One of the game's vertices as voodoo2a reads it, into a slot of the renderer's batch: x and y,
- * Glide's 1/z (z times kDepthScale), s/w and t/w (u and v times w times kTexelScale), 1/w as it is,
- * and the colour's bytes b, g, r, a turned to r | g << 8 | b << 16 | a << 24 (its colour table only
- * ever held each byte's own value); u and v before finishTriangle brings far ones back.
- * voodoo2a's x87 code worked in the FPU's own type, without the precision control's rounding: each
- * product of two floats exact in a double and rounded once to a float by the store.  A float's
- * product is that same rounding, and the scalings by powers of two are exact, so floats give its
- * bits -- but where 1/w times kTexelScale goes past a float's range (1/w of 2^120 or more), which
- * the double held: that one the double's way. */
-void readVertex(const u32* in, nfs::ThrashVertex& out)
-{
-    float field[8];
-    std::memcpy(field, in, sizeof field);
-    const float wk = field[thrash::kVertexRhw / 4] * kTexelScale;
-    out.x = field[thrash::kVertexX / 4];
-    out.y = field[thrash::kVertexY / 4];
-    out.z = field[thrash::kVertexZ / 4] * kDepthScale;
-    u32 bgra;
-    std::memcpy(&bgra, &field[thrash::kVertexColour / 4], sizeof bgra);
-    out.color = (bgra & 0xff00ff00) | (bgra >> 16 & 0xff) | (bgra & 0xff) << 16;
-    if (std::isfinite(wk) || !std::isfinite(field[thrash::kVertexRhw / 4]))
-    {
-        out.u = field[thrash::kVertexU / 4] * wk;
-        out.v = wk * field[thrash::kVertexV / 4];
-    }
-    else
-    {
-        const double wide = double(field[thrash::kVertexRhw / 4]) * double(kTexelScale);
-        out.u = float(double(field[thrash::kVertexU / 4]) * wide);
-        out.v = float(wide * double(field[thrash::kVertexV / 4]));
-    }
-    out.oow = field[thrash::kVertexRhw / 4];
-}
+/* ---- The game's vertices (port_vertex.h) ---- */
 
 /* A batch slot as Glide's vertex, for the trace. */
 GrVertex traced(const nfs::ThrashVertex& v)
@@ -285,8 +266,12 @@ namespace driver
 
 void fitFourThree(bool on)
 {
-    s_fitScale = s_fitScaleY = 1.0f;
-    s_fitOffset = s_fitOffsetY = 0.0f;
+    if (lists::behind())
+    {
+        lists::post(nullptr, [](App*, const u32* words) { fitFourThree(words[0] != 0); }, {on ? 1u : 0u});
+        return;
+    }
+    s_fit = Fit();
     if (!on || !s_screen)
         return;
     const float width = float(s_screen->getWidth()), height = float(s_screen->getHeight());
@@ -294,14 +279,14 @@ void fitFourThree(bool on)
         return;
     if (width * 3 > height * 4)
     {
-        s_fitScale = height * 4 / (width * 3);
-        s_fitOffset = (width - height * 4 / 3) / 2;
+        s_fit.scale = height * 4 / (width * 3);
+        s_fit.offset = (width - height * 4 / 3) / 2;
     }
     else if (width * 3 < height * 4)
     {
         // Narrower than 4:3 (1:1, 5:4): the 4:3 rectangle between bars above and below.
-        s_fitScaleY = width * 3 / (height * 4);
-        s_fitOffsetY = (height - width * 3 / 4) / 2;
+        s_fit.scaleY = width * 3 / (height * 4);
+        s_fit.offsetY = (height - width * 3 / 4) / 2;
     }
 }
 
@@ -313,6 +298,11 @@ void fitFourThree(bool on)
  * corner, by as much as the picture is taller than 4:3. */
 void squeezeToLeft(bool on)
 {
+    if (lists::behind())
+    {
+        lists::post(nullptr, [](App*, const u32* words) { squeezeToLeft(words[0] != 0); }, {on ? 1u : 0u});
+        return;
+    }
     s_squeezeScale = on ? fourThreeFactor() : 1.0f;
     s_squeezeScaleY = 1.0f;
     if (on && s_screen)
@@ -325,6 +315,13 @@ void squeezeToLeft(bool on)
 
 void fogProjection(float centreX, float centreY, float scaleX, float scaleY)
 {
+    if (lists::behind())
+    {
+        lists::post(nullptr, [](App*, const u32* words) {
+            fogProjection(asFloat(words[0]), asFloat(words[1]), asFloat(words[2]), asFloat(words[3]));
+        }, {asBits(centreX), asBits(centreY), asBits(scaleX), asBits(scaleY)});
+        return;
+    }
     if (s_renderer)
         s_renderer->setFogProjection(centreX, centreY, scaleX, scaleY);
 }
@@ -339,15 +336,6 @@ float fourThreeFactor()
 
 namespace
 {
-
-/* A batch slot fitted to the 4:3 rectangle, while fitFourThree is on. */
-void fit(nfs::ThrashVertex& v)
-{
-    if (s_fitScale != 1.0f || s_fitOffset != 0.0f)
-        v.x = s_fitOffset + v.x * s_fitScale;
-    if (s_fitScaleY != 1.0f || s_fitOffsetY != 0.0f)
-        v.y = s_fitOffsetY + v.y * s_fitScaleY;
-}
 
 /* A triangle in the batch narrowed, then fitted. */
 void place(nfs::ThrashVertex* out)
@@ -365,7 +353,7 @@ void place(nfs::ThrashVertex* out)
             out[i].y = top + (out[i].y - top) * s_squeezeScaleY;
     }
     for (int i = 0; i < 3; ++i)
-        fit(out[i]);
+        s_fit(out[i]);
 }
 
 void batchTriangle(const nfs::ThrashVertex& a, const nfs::ThrashVertex& b, const nfs::ThrashVertex& c)
@@ -381,8 +369,8 @@ void batchTriangle(const nfs::ThrashVertex& a, const nfs::ThrashVertex& b, const
  * pixel wide on each side, the outer corners clear. */
 void batchLine(nfs::ThrashVertex a, nfs::ThrashVertex b)
 {
-    fit(a);
-    fit(b);
+    s_fit(a);
+    s_fit(b);
     float orthX = a.y - b.y;
     float orthY = b.x - a.x;
     float len = std::sqrt(orthX * orthX + orthY * orthY);
@@ -502,7 +490,7 @@ void quad(const Drawing& d, const u32* a, const u32* b, const u32* c, const u32*
         readVertex(c, out[2]);
         readVertex(e, out[3]);
         for (int i = 0; i < 4; ++i)
-            fit(out[i]);
+            s_fit(out[i]);
         s_renderer->finishQuad(out);
         return;
     }
@@ -592,17 +580,22 @@ int32_t allocateTexture(App* app, u32 width, u32 height, u32 format, u32 levelCo
     return int32_t(record);
 }
 
-/* The small textures' footprints (spriteFootprint), by their records. */
-std::unordered_map<u32, SpriteFootprint>& footprints()
+/* The small textures' footprints (spriteFootprint), by their records: each with its texels' alphas, none
+ * for a texture opaque all over, and the outlines asked for so far (spriteOutline). */
+struct Footprint
 {
-    static std::unordered_map<u32, SpriteFootprint> s_footprints;
+    SpriteFootprint footprint;
+    std::vector<nfs::u8> alphas;
+    std::vector<std::pair<u32, SpriteOutline>> outlines;  // by the alpha
+};
+std::unordered_map<u32, Footprint>& footprints()
+{
+    static std::unordered_map<u32, Footprint> s_footprints;
     return s_footprints;
 }
 
-/* The footprint of a texture of `side` texels a side, its `format`'s texels at `data`, worked out to
- * the record's place, or the place cleared for one it cannot be (spriteFootprint).  Texel j stands at
- * j + 0.5 and the filter reads it from j - 0.5 to j + 1.5: each level's octagon round every texel above
- * its alpha, grown so, and a 64th more for the corners' own rounding. */
+/* The footprint of a texture of `side` texels a side, its `format`'s texels at `data`, to the record's
+ * place, or the place cleared for one it cannot be (spriteFootprint). */
 void noteFootprint(u32 record, u32 side, u32 format, const nfs::u8* data)
 {
     footprints().erase(record);
@@ -617,47 +610,94 @@ void noteFootprint(u32 record, u32 side, u32 format, const nfs::u8* data)
             return u32(data[i * 2 + 1] >> 4) * 0x11;
         return data[i * 4 + 3];  // ARGB 8888, the bytes B, G, R, A
     };
-    SpriteFootprint f = {};
-    f.side = side;
-    int least[kFootprintLevels][4], most[kFootprintLevels][4];
-    for (int level = 0; level < kFootprintLevels; ++level)
+    Footprint f = { { side, 0 }, {}, {} };
+    u32 leastAlpha = 0xff;
+    for (u32 i = 0; i < side * side; ++i)
     {
+        const u32 alpha = alphaOf(i);
+        f.footprint.mostAlpha = std::max(f.footprint.mostAlpha, alpha);
+        leastAlpha = std::min(leastAlpha, alpha);
+    }
+    if (leastAlpha != 0xff)
+    {
+        f.alphas.resize(std::size_t(side) * side);
+        for (u32 i = 0; i < side * side; ++i)
+            f.alphas[i] = nfs::u8(alphaOf(i));
+    }
+    footprints()[record] = std::move(f);
+}
+
+/* Between four texels' middles the filter goes from one to the next along x and along y, so that in any
+ * rectangle there it gives the most at a corner.  Each such cell is cut into kFine by kFine, and one of
+ * those counts, all of it, when a corner of it is above the alpha: the outline is the least octagon round
+ * them, never within what shows, and at most a kFine-th of a texel off it; and kMore of a texel outside,
+ * for the GPU's own steps between texels and the corners' rounding.  Texel j stands at j + 0.5. */
+bool outlineOf(const nfs::u8* alphas, u32 side, u32 alpha, SpriteOutline& out)
+{
+    constexpr int kFine = 8;
+    constexpr float kMore = 1.0f / 64;
+    // In kFine-ths of a texel from the first texel's middle.
+    int least[4], most[4];
+    std::fill(least, least + 4, 1 << 20);
+    std::fill(most, most + 4, -(1 << 20));
+    // A square of `size` at (x, y): its x, y, x + y and x - y, least and most.
+    struct Span { int low[4], high[4]; };
+    const auto spanOf = [](int x, int y, int size) {
+        return Span{ { x, y, x + y, x - y - size }, { x + size, y + size, x + y + 2 * size, x - y + size } };
+    };
+    const auto within = [&](const Span& s) {
+        bool all = true;
+        for (int k = 0; k < 4; ++k)
+            all = all && s.low[k] >= least[k] && s.high[k] <= most[k];
+        return all;
+    };
+    const auto add = [&](const Span& s) {
         for (int k = 0; k < 4; ++k)
         {
-            least[level][k] = 1 << 20;
-            most[level][k] = -(1 << 20);
+            least[k] = std::min(least[k], s.low[k]);
+            most[k] = std::max(most[k], s.high[k]);
         }
-    }
-    for (u32 y = 0; y < side; ++y)
+    };
+    // The cells that show all over first: most of the others then need no closer look.
+    for (const bool whole : { true, false })
     {
-        for (u32 x = 0; x < side; ++x)
+        for (u32 y = 0; y + 1 < side; ++y)
         {
-            const u32 alpha = alphaOf(y * side + x);
-            f.mostAlpha = std::max(f.mostAlpha, alpha);
-            const int at[4] = { int(x), int(y), int(x + y), int(x) - int(y) };
-            for (int level = 0; level < kFootprintLevels && alpha > kFootprintAlpha[level]; ++level)
+            for (u32 x = 0; x + 1 < side; ++x)
             {
-                f.levels[level].shows = true;
-                for (int k = 0; k < 4; ++k)
+                const nfs::u8* const at = alphas + y * side + x;
+                const u32 a = at[0], b = at[1], c = at[side], d = at[side + 1];
+                if (std::max({ a, b, c, d }) <= alpha || (std::min({ a, b, c, d }) > alpha) != whole)
+                    continue;
+                const Span cell = spanOf(int(x) * kFine, int(y) * kFine, kFine);
+                if (within(cell))
+                    continue;
+                if (whole)
                 {
-                    least[level][k] = std::min(least[level][k], at[k]);
-                    most[level][k] = std::max(most[level][k], at[k]);
+                    add(cell);
+                    continue;
                 }
+                const auto shows = [&](int i, int j) {
+                    return (a * u32(kFine - i) + b * u32(i)) * u32(kFine - j) + (c * u32(kFine - i) + d * u32(i)) * u32(j)
+                           > alpha * u32(kFine * kFine);
+                };
+                for (int j = 0; j < kFine; ++j)
+                    for (int i = 0; i < kFine; ++i)
+                        if (shows(i, j) || shows(i + 1, j) || shows(i, j + 1) || shows(i + 1, j + 1))
+                            add(spanOf(int(x) * kFine + i, int(y) * kFine + j, 1));
             }
         }
     }
-    constexpr float kMore = 1.0f / 64;
-    // A texel's reach: x and y from -0.5 to +1.5, x + y from -1 to +3, x - y from -2 to +2.
-    const float down[4] = { 0.5f, 0.5f, 1.0f, 2.0f }, up[4] = { 1.5f, 1.5f, 3.0f, 2.0f };
-    for (int level = 0; level < kFootprintLevels; ++level)
+    if (least[0] > most[0])
+        return false;
+    // The first texel's middle is at 0.5 of x and of y: at 1 of x + y, and at 0 of x - y.
+    static const float kMiddle[4] = { 0.5f, 0.5f, 1.0f, 0.0f };
+    for (int k = 0; k < 4; ++k)
     {
-        for (int k = 0; k < 4 && f.levels[level].shows; ++k)
-        {
-            f.levels[level].least[k] = float(least[level][k]) - down[k] - kMore;
-            f.levels[level].most[k] = float(most[level][k]) + up[k] + kMore;
-        }
+        out.least[k] = float(least[k]) / kFine + kMiddle[k] - kMore;
+        out.most[k] = float(most[k]) / kFine + kMiddle[k] + kMore;
     }
-    footprints()[record] = f;
+    return true;
 }
 
 /* THRASH_treset, and a window opening: every texture given up, texture memory
@@ -798,13 +838,6 @@ u32 culling(u32 mode)
     return overrideMode >= 0 ? u32(overrideMode) : mode;
 }
 
-float asFloat(u32 bits)
-{
-    float value;
-    std::memcpy(&value, &bits, sizeof value);
-    return value;
-}
-
 /* The blend: the destination by one less the source's alpha, or whole; a
  * source factor the port's Glide did not take (1, 4, 4, 0 aside) leaves it as
  * it was. */
@@ -825,11 +858,13 @@ void blend(u32 destination)
  * does not take. */
 bool depthWriting()
 {
+    lists::finish();
     return s_renderer ? s_renderer->zWrite() : true;
 }
 
 u32 setState(App* app, u32 state, u32 value)
 {
+    lists::finish();
     nfs::ThrashRenderer* const r = s_renderer;
     u32 result = 1;
     switch (state)
@@ -1218,6 +1253,7 @@ int32_t compareText(App* app, const char* a, u32 b)
 
 void traceTriangles(std::vector<GrVertex>* trace)
 {
+    lists::finish();
     s_trace = trace;
 }
 
@@ -1243,6 +1279,7 @@ bool screenRect(int& x, int& y, int& w, int& h, int& pictureWidth, int& pictureH
 
 void clearPicture(App* app)
 {
+    lists::finish();
     if (!s_screen || !s_renderer)
         return;
     app->unlockContext();
@@ -1261,35 +1298,85 @@ void setDynamicResolution(u32 width, u32 height)
 
 /* ---- voodoo2a's exports, typed (port_thrash.h) ---- */
 
+namespace
+{
+
+constexpr u32 kCornerWords = thrash::kVertexBytes / 4;
+
+/* A draw of the game's own left in its place among the lists still to be drawn: `work` with `corners` copied, for
+ * the game may write the next one over them.  False when there are none, and it is to be drawn here and now. */
+bool leftToDraw(App* app, lists::Work work, std::initializer_list<const u32*> corners)
+{
+    if (!lists::behind())
+        return false;
+    u32 at;
+    u32* to = lists::room(u32(corners.size()) * kCornerWords, at);
+    for (const u32* const corner : corners)
+    {
+        std::memcpy(to, corner, thrash::kVertexBytes);
+        to += kCornerWords;
+    }
+    lists::post(app, work, {at});
+    return true;
+}
+
+}  // namespace
+
 /* THRASH_drawtri(a, b, c). */
 void drawTri(App* app, u32 a, u32 b, u32 c)
 {
-    triangle(Drawing(app), vertexAt(app, a), vertexAt(app, b), vertexAt(app, c));
+    drawTri(app, vertexAt(app, a), vertexAt(app, b), vertexAt(app, c));
+}
+
+nfs::ThrashRenderer* plainBatch(App* app, Fit& fitted)
+{
+    const Drawing d(app);
+    if (d.twoPass || d.smooth || s_trace || s_squeezeScale != 1.0f || s_squeezeScaleY != 1.0f)
+        return nullptr;
+    fitted = s_fit;
+    return s_renderer;
 }
 
 /* THRASH_drawtri on vertices (eight words each) the caller holds. */
 void drawTri(App* app, const u32* a, const u32* b, const u32* c)
 {
-    triangle(Drawing(app), a, b, c);
+    const auto left = [](App* its, const u32* words) {
+        const u32* const v = lists::copied(words[0]);
+        triangle(Drawing(its), v, v + kCornerWords, v + 2 * kCornerWords);
+    };
+    if (!leftToDraw(app, left, {a, b, c}))
+        triangle(Drawing(app), a, b, c);
 }
 
 /* THRASH_drawquad(a, b, c, d). */
 void drawQuad(App* app, u32 a, u32 b, u32 c, u32 d)
 {
-    quad(Drawing(app), vertexAt(app, a), vertexAt(app, b), vertexAt(app, c), vertexAt(app, d));
+    drawQuad(app, vertexAt(app, a), vertexAt(app, b), vertexAt(app, c), vertexAt(app, d));
 }
 
 /* THRASH_drawquad on vertices (eight words each) the caller holds. */
 void drawQuad(App* app, const u32* a, const u32* b, const u32* c, const u32* d)
 {
-    quad(Drawing(app), a, b, c, d);
+    const auto left = [](App* its, const u32* words) {
+        const u32* const v = lists::copied(words[0]);
+        quad(Drawing(its), v, v + kCornerWords, v + 2 * kCornerWords, v + 3 * kCornerWords);
+    };
+    if (!leftToDraw(app, left, {a, b, c, d}))
+        quad(Drawing(app), a, b, c, d);
 }
 
 /* THRASH_drawquadmesh(count, vertices, quads): four vertex indices each. */
 void drawQuadMesh(App* app, u32 count, u32 vertices, u32 quads)
 {
-    const Drawing d(app);
     u32 entry = quads;
+    if (lists::behind())
+    {
+        for (int32_t i = 0; i < int32_t(count); ++i, entry += 0x10)
+            drawQuad(app, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4),
+                     meshVertex(app, vertices, entry + 8), meshVertex(app, vertices, entry + 0xc));
+        return;
+    }
+    const Drawing d(app);
     for (int32_t i = 0; i < int32_t(count); ++i, entry += 0x10)
         quad(d, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4),
              meshVertex(app, vertices, entry + 8), meshVertex(app, vertices, entry + 0xc));
@@ -1298,6 +1385,7 @@ void drawQuadMesh(App* app, u32 count, u32 vertices, u32 quads)
 /* THRASH_drawtrimesh(count, vertices, triangles): three indices each. */
 void drawTriMesh(App* app, u32 count, u32 vertices, u32 triangles)
 {
+    lists::finish();
     const Drawing d(app);
     u32 entry = triangles;
     for (int32_t i = 0; i < int32_t(count); ++i, entry += 0xc)
@@ -1309,11 +1397,11 @@ void drawTriMesh(App* app, u32 count, u32 vertices, u32 triangles)
  * vertex, the n-th of it, n + 1 and n + 2. */
 void drawTriFan(App* app, u32 count, u32 vertices)
 {
+    lists::finish();
     const Drawing d(app);
     const u32* const fan = vertexAt(app, vertices);
-    constexpr u32 kWords = thrash::kVertexBytes / 4;
     for (int32_t i = 0; i < int32_t(count); ++i)
-        triangle(d, fan, fan + u32(i + 1) * kWords, fan + u32(i + 2) * kWords);
+        triangle(d, fan, fan + u32(i + 1) * kCornerWords, fan + u32(i + 2) * kCornerWords);
 }
 
 /* THRASH_drawtristrip(count, vertices): count triangles along the strip, the
@@ -1321,13 +1409,13 @@ void drawTriFan(App* app, u32 count, u32 vertices)
  * of them wound the same way. */
 void drawTriStrip(App* app, u32 count, u32 vertices)
 {
+    lists::finish();
     const Drawing d(app);
-    constexpr u32 kWords = thrash::kVertexBytes / 4;
     for (int32_t i = 0; i < int32_t(count); ++i)
     {
         const u32* const first = vertexAt(app, vertices + u32(i) * thrash::kVertexBytes);
-        const u32* const second = first + kWords;
-        const u32* const third = second + kWords;
+        const u32* const second = first + kCornerWords;
+        const u32* const third = second + kCornerWords;
         if (i & 1)
             triangle(d, first, third, second);
         else
@@ -1338,20 +1426,31 @@ void drawTriStrip(App* app, u32 count, u32 vertices)
 /* THRASH_drawline(a, b). */
 void drawLine(App* app, u32 a, u32 b)
 {
-    line(Drawing(app), vertexAt(app, a), vertexAt(app, b));
+    drawLine(app, vertexAt(app, a), vertexAt(app, b));
 }
 
 /* THRASH_drawline on vertices (eight words each) the caller holds. */
 void drawLine(App* app, const u32* a, const u32* b)
 {
-    line(Drawing(app), a, b);
+    const auto left = [](App* its, const u32* words) {
+        const u32* const v = lists::copied(words[0]);
+        line(Drawing(its), v, v + kCornerWords);
+    };
+    if (!leftToDraw(app, left, {a, b}))
+        line(Drawing(app), a, b);
 }
 
 /* THRASH_drawlinemesh(count, vertices, lines): two indices each. */
 void drawLineMesh(App* app, u32 count, u32 vertices, u32 lines)
 {
-    const Drawing d(app);
     u32 entry = lines;
+    if (lists::behind())
+    {
+        for (int32_t i = 0; i < int32_t(count); ++i, entry += 8)
+            drawLine(app, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4));
+        return;
+    }
+    const Drawing d(app);
     for (int32_t i = 0; i < int32_t(count); ++i, entry += 8)
         line(d, meshVertex(app, vertices, entry), meshVertex(app, vertices, entry + 4));
 }
@@ -1360,6 +1459,7 @@ void drawLineMesh(App* app, u32 count, u32 vertices, u32 lines)
  * to n + 1. */
 void drawLineStrip(App* app, u32 count, u32 vertices)
 {
+    lists::finish();
     const Drawing d(app);
     for (int32_t i = 0; i < int32_t(count); ++i)
         line(d, vertexAt(app, vertices + u32(i) * thrash::kVertexBytes),
@@ -1371,12 +1471,14 @@ void drawLineStrip(App* app, u32 count, u32 vertices)
  * none. */
 void drawPoint(App* app, u32 vertex)
 {
+    lists::finish();
     NFS2_USE(app);
     NFS2_USE(vertex);
 }
 
 void drawPointMesh(App* app, u32 count, u32 vertices, u32 points)
 {
+    lists::finish();
     NFS2_USE(app);
     NFS2_USE(count);
     NFS2_USE(vertices);
@@ -1385,6 +1487,7 @@ void drawPointMesh(App* app, u32 count, u32 vertices, u32 points)
 
 void drawPointStrip(App* app, u32 count, u32 vertices)
 {
+    lists::finish();
     NFS2_USE(app);
     NFS2_USE(count);
     NFS2_USE(vertices);
@@ -1393,6 +1496,7 @@ void drawPointStrip(App* app, u32 count, u32 vertices)
 /* THRASH_talloc(width, height, format, palette, levels). */
 u32 tAlloc(App* app, u32 width, u32 height, u32 format, u32 palette, u32 levels)
 {
+    lists::finish();
     NFS2_USE(palette);
     const int32_t record = allocateTexture(app, width, height, format, levels);
     return u32(record);
@@ -1401,6 +1505,7 @@ u32 tAlloc(App* app, u32 width, u32 height, u32 format, u32 palette, u32 levels)
 /* THRASH_treset: 1. */
 u32 tReset(App* app)
 {
+    lists::finish();
     resetTextures(app);
     return 1;
 }
@@ -1535,6 +1640,7 @@ bool pictureTaken(App* app, u32 shape)
 
 bool pictureUpdate(App* app, u32 record, u32 shape, bool blackClear)
 {
+    lists::finish();
     nfs::TextureFormat format;
     u32 width, height;
     std::vector<nfs::u8> keyed;
@@ -1564,6 +1670,7 @@ u32 pictureTexture(App* app, u32 shape, bool blackClear)
 /* THRASH_tupdate(record, texels, palette): the record. */
 u32 tUpdate(App* app, u32 texture, u32 texels, u32 palette)
 {
+    lists::finish();
     NFS2_USE(palette);
     return updateTexture(app, texture, texels);
 }
@@ -1571,6 +1678,11 @@ u32 tUpdate(App* app, u32 texture, u32 texels, u32 palette)
 /* THRASH_settexture(record): 1. */
 u32 setTexture(App* app, u32 texture)
 {
+    if (lists::behind())
+    {
+        lists::post(app, [](App* its, const u32* words) { setTexture(its, words[0]); }, {texture});
+        return 1;
+    }
     selectTexture(app, texture);
     return 1;
 }
@@ -1578,6 +1690,7 @@ u32 setTexture(App* app, u32 texture)
 /* THRASH_window(buffer): which buffer to draw into, counted from 1; 0 is 1. */
 u32 window(App* app, u32 buffer)
 {
+    lists::finish();
     if (buffer == 0)
         buffer = 1;
     kBuffer.set(app, buffer - 1);
@@ -1590,6 +1703,7 @@ u32 window(App* app, u32 buffer)
  * the arena context let go meanwhile; the depth back. */
 u32 clearWindow(App* app)
 {
+    lists::finish();
     const u32 depth = kClearDepth(app);
     if (s_renderer)
     {
@@ -1615,11 +1729,13 @@ void idle(App* app)
  * arena context let go meanwhile, then the game layer's look at the frame. */
 void pageFlip(App* app)
 {
+    lists::finish();
     if (s_renderer)
     {
         app->unlockContext();
         s_renderer->swap();
         app->lockContext();
+        lists::frameDone(s_screen->framePeriod());
         nfs::stopIfAsked();  // the frame's end: a thread asked to stop goes no further
         if (s_swapObserver)
             s_swapObserver(app);
@@ -1639,7 +1755,12 @@ u32 sync(App* app, u32 what)
 /* THRASH_clip(minX, minY, maxX, maxY): 1. */
 u32 clip(App* app, u32 minX, u32 minY, u32 maxX, u32 maxY)
 {
-    NFS2_USE(app);
+    if (lists::behind())
+    {
+        lists::post(app, [](App* its, const u32* words) { clip(its, words[0], words[1], words[2], words[3]); },
+                    {minX, minY, maxX, maxY});
+        return 1;
+    }
     s_clipWindow[0] = minX;
     s_clipWindow[1] = minY;
     s_clipWindow[2] = maxX;
@@ -1657,6 +1778,7 @@ u32 clip(App* app, u32 minX, u32 minY, u32 maxX, u32 maxY)
  * which the port's Glide refused.) */
 u32 lockWindow(App* app)
 {
+    lists::finish();
     lockHook(app, 1);
     u32 record = 0;
     if (s_screen)
@@ -1684,6 +1806,7 @@ u32 lockWindow(App* app)
  * told: 1. */
 u32 unlockWindow(App* app, u32 lock)
 {
+    lists::finish();
     if (lock != 0)
     {
         if (s_screen)
@@ -1812,6 +1935,7 @@ u32 is(App* app)
  * Win32 did anything with.) */
 u32 setVideoMode(App* app, u32 mode, u32 buffers, u32 auxiliary)
 {
+    lists::finish();
     // The lambda the port's code hands (lockHook says where; kFindWindow is 1 then): the record's +4, AcquireWindow
     // (ea::acquireWindow), which only reads the game's window.
     if (kFindWindow(app) != 0)
@@ -1823,6 +1947,7 @@ u32 setVideoMode(App* app, u32 mode, u32 buffers, u32 auxiliary)
 /* THRASH_restore: everything let go, the window first: 1. */
 u32 restore(App* app)
 {
+    lists::finish();
     if (kFlagsWord(app) != 0)
     {
         if ((kFlags(app) & kWindowOpen))
@@ -1839,13 +1964,30 @@ u32 restore(App* app)
 /* The game ends with the picture still open: the ThrashRenderer let go, then the Renderer it draws in. */
 void shutdown()
 {
+    lists::finish();
     closePicture();
 }
 
 const SpriteFootprint* spriteFootprint(u32 texture)
 {
     const auto found = footprints().find(texture);
-    return found != footprints().end() ? &found->second : nullptr;
+    return found != footprints().end() ? &found->second.footprint : nullptr;
+}
+
+const SpriteOutline* spriteOutline(u32 texture, u32 alpha)
+{
+    const auto found = footprints().find(texture);
+    if (found == footprints().end() || found->second.alphas.empty() || alpha >= found->second.footprint.mostAlpha)
+        return nullptr;
+    Footprint& f = found->second;
+    for (const auto& known : f.outlines)
+        if (known.first == alpha)
+            return &known.second;
+    SpriteOutline outline;
+    if (!outlineOf(f.alphas.data(), f.footprint.side, alpha, outline))
+        return nullptr;
+    f.outlines.emplace_back(alpha, outline);
+    return &f.outlines.back().second;
 }
 
 }  // namespace driver

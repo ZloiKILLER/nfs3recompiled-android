@@ -4,6 +4,8 @@
 #include <lib/app.h>
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <condition_variable>
 #include <mutex>
 #include <unordered_map>
@@ -132,8 +134,7 @@ public:
      * between. */
     ThrashVertex* reserveTriangle()
     {
-        if (m_vertexCount + 3 > s_maxVertices)
-            renderPending();
+        makeRoom();
         return m_vertices + m_vertexCount;
     }
     void finishTriangle(ThrashVertex* corners);
@@ -143,13 +144,55 @@ public:
      * the same corners a and c; else it lays out the two triangles, for which there is room. */
     ThrashVertex* reserveQuad()
     {
-        if (m_vertexCount + 6 > s_maxVertices)
-            renderPending();
+        makeRoom();
         return m_vertices + m_vertexCount;
     }
     void finishQuad(ThrashVertex* corners);
 
+    /* Triangles of a model's part, whose corners have numbers and stand in several of them each: a corner is put
+     * down once and the triangles name it, nothing else being drawn while the run is open.  openRun begins one of
+     * `triangles` at most, `full` whether all their corners are opaque -- another way of drawing, and another run;
+     * each triangle then adds its corners' places to `index`, `vertex` counting up for each corner put down
+     * (corner), and closeRun has the renderer take them.
+     * A corner's place is known by its number (Known) while `stamp` is that of the run: a corner put down in the
+     * batch that is open, with the texture and the state it is drawn with.  A part begins with forgetCorners, for
+     * its numbers are its own. */
+    struct Known
+    {
+        nfs::u32 stamp = 0, vertex = 0;
+    };
+    struct OpenRun
+    {
+        ThrashVertex* vertices;
+        nfs::u32 vertex;
+        nfs::u32* index;
+        nfs::u32* begun;   // where `index` began
+        Known* known;
+        nfs::u32 stamp;
+        nfs::u8 combine[4];
+        float layer;
+
+        /* The corner `number` put down, filled as reserveTriangle's are but for what this adds. */
+        ThrashVertex& corner(nfs::u32 number)
+        {
+            known[number] = { stamp, vertex };
+            ThrashVertex& out = vertices[vertex++];
+            std::memcpy(out.combine, combine, sizeof combine);
+            out.layer = layer;
+            return out;
+        }
+    };
+    /* None of the corners put down so far is to be found again; numbers under `corners` come next. */
+    void forgetCorners(nfs::u32 corners);
+    OpenRun openRun(bool full, nfs::u32 triangles);
+    void closeRun(const OpenRun& run);
+    /* A run's triangles must have no texture coordinate to bring back (rebase), which is worked out by the
+     * triangle: whether a corner has one. */
+    bool toBringBack(const ThrashVertex& corner) const;
+
     static const nfs::u32 s_maxVertices = 128000;
+    // The corners of a draw's triangles, three each, however few vertices they stand on.
+    static const nfs::u32 s_maxCorners = 1u << 18;
 
     /* The counters since the last look, and those counted into. */
     static DrawCounters takeCounters();
@@ -160,6 +203,8 @@ public:
     {
         nfs::u32 end;
         nfs::u32 quadEnd;     // the quads of the draw (ThrashDraw::quads) up to its end
+        nfs::u32 runEnd;      // and the runs (ThrashDraw::runs)
+        nfs::u32 cornerEnd;   // the corners of the draw's triangles up to its end, three each
         nfs::u32 page;        // the texture's page: index into m_glPages on the GL thread
         nfs::u32 shape;       // the first page of that page's shape (Page::shape), for trace_render
         nfs::u32 levels;      // its mipmap levels, for the hand-filtered chroma key
@@ -170,8 +215,9 @@ public:
         nfs::u32 clipMinX, clipMinY, clipMaxX, clipMaxY;
         float gamma;
         int fogTable;
-        // Of its triangles, not of the state: one may be cut by the alpha test; one is fogged (program).
-        bool mayKill = true, fogged = true;
+        // Of its triangles, not of the state: one may be cut by the alpha test; one is fogged; each blended one has
+        // the same colour at its three corners (program).
+        bool mayKill = true, fogged = true, oneColour = false;
         // The colour of the fogged ones' fog, 0xrrggbb: each view of a split screen may have its own.
         nfs::u32 fogColor = 0;
         /* Opaque, drawn without blending, which gives each pixel the colour blending gave it (finishTriangle):
@@ -180,6 +226,26 @@ public:
         /* Cut-outs of the track's (leaves, fences, lattices: finishCorners), each pixel drawn whole or not at all:
          * the program's part for them, kCut or kCut | kLift, and no blending; 0 for the rest.  A state as well. */
         int cutOut = 0;
+    };
+
+    /* A part of the target in its pixels, up to `maxX` and `maxY`; empty when they are not past the others. */
+    struct Area
+    {
+        nfs::u32 minX = 0, minY = 0, maxX = 0, maxY = 0;
+        bool empty() const { return maxX <= minX || maxY <= minY; }
+    };
+    /* One call of the GPU's: batches of one state drawn together (DrawPlan), or the sky's, which is drawn after
+     * what hides it. */
+    struct Step
+    {
+        Batch state;              // the batches', put together as flush puts together two in a row
+        nfs::u32 first, end;      // the vertices its indices name lie between these
+        nfs::u32 indexAt;         // where they begin in ThrashDraw::order
+        nfs::u32 corners;         // and how many: three a triangle
+        /* The sky's: the depth it is drawn at, 0 for all else.  1, the clear's, for all of it, seen where nothing
+         * was drawn; less for a part of it, `cut`, which leaves that depth so that it is not drawn there again. */
+        float skyDepth = 0.f;
+        Area cut;
     };
 
     /* A triangle's or a quad's (kQuad, four corners) work left to the finisher's thread (finishDraw): from its
@@ -193,6 +259,18 @@ public:
         nfs::u8 flags;
     };
     static constexpr nfs::u8 kWrapS = 1, kWrapT = 2, kFogged = 4, kQuad = 8;
+
+    /* A run of triangles that share their corners (openRun), nothing else drawn between them: the vertices
+     * put down for them, `first` to `end` -- none, where all their corners were in the batch already -- and theirs
+     * of the draw's indices, three a triangle.  All of it fogged
+     * the same way (Finish), each vertex once. */
+    struct Run
+    {
+        nfs::u32 first, end;
+        nfs::u32 indexFirst, indexEnd;
+        nfs::u16 fogTable, fogView;
+        bool fogged;
+    };
 
     /* What a watcher of the renderer sees: all it hands the GL thread, as it hands it.  None
      * in the game. */
@@ -271,7 +349,8 @@ private:
         int formatSet = -1;
         nfs::u32 fogColorSet = 0xffffffffu;  // no colour
     };
-    static constexpr int kKill = 1, kFog = 2, kGamma = 4, kChroma = 8, kCut = 16, kLift = 32, kVariants = 64;
+    static constexpr int kKill = 1, kFog = 2, kGamma = 4, kChroma = 8, kCut = 16, kLift = 32,
+                         kFlat = 64, kVariants = 128;
     Program& program(int variant);
 
     void initGl();
@@ -280,7 +359,17 @@ private:
     void clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clipMinY,
                     nfs::u32 clipMaxX, nfs::u32 clipMaxY);
     void flush();
+    void makeRoom()
+    {
+        if (m_vertexCount + 6 > s_maxVertices || m_cornerCount + 6 > s_maxCorners)
+            renderPending();
+    }
+    bool settle(bool full);
     void finishCorners(ThrashVertex* corners, nfs::u32 count, bool full);
+    nfs::u16 fogViewNow() const
+    {
+        return nfs::u16(m_fogViews[size_t(m_fogViewIndex)][2] != 0.f ? m_fogViewIndex : 0);
+    }
     void renderPending();
     void drawPending(const ThrashDraw& draw);
     std::size_t placeIndices(const ThrashDraw& draw, nfs::u32 base);
@@ -302,10 +391,10 @@ private:
      * the old, and the driver keeps it for that. */
     std::size_t             m_ringBytes = 0;
     std::size_t             m_ringAt = 0;
-    // The indices of the draws with quads in them, a ring as the vertices' is.
+    // The indices of the batches with quads or runs in them, a ring as the vertices' is.
     unsigned int            m_indexBuffer = 0;
     std::size_t             m_indexRingAt = 0;
-    unsigned int            m_vertexShader = 0;
+    unsigned int            m_vertexShader = 0, m_flatVertexShader = 0;  // the second for kFlat
     Program                 m_programs[kVariants];
     unsigned                m_drawSerial = 0;
     unsigned int            m_samplers[8];  // [wrapS + 2 * wrapT + 4 for a texture of one level]
@@ -319,6 +408,7 @@ private:
     std::size_t             m_pageBytes = 0;  // of all the pages made (upload)
 
     // The game thread's.
+    Area                    m_cleared;  // of the target, since anything was last drawn (ThrashDraw::cleared)
     ThrashVertex*           m_vertices;
     nfs::u32              m_vertexCount;
     std::vector<Batch>      m_batches;
@@ -335,9 +425,11 @@ private:
     std::vector<Page>       m_pages;
     // Layers given up while triangles that may use them are pending: free at the next renderPending.
     std::vector<Slot>       m_heldSlots;
-    // Of the triangles since the last flush: one may be cut by the alpha test; one is fogged.
+    // Of the triangles since the last flush: one may be cut by the alpha test; one is fogged; the blended ones
+    // have a colour each (Batch::oneColour).
     bool                    m_pendingKill = false;
     bool                    m_pendingFog = false;
+    bool                    m_pendingOneColour = true;
     // Whether the triangles since the last flush are solid (Batch::solid), and how they are cut (Batch::cutOut).
     bool                    m_solid = false;
     int                     m_cutOut = 0;
@@ -345,6 +437,15 @@ private:
     std::vector<std::array<float, 64>> m_fogTables;
     std::vector<Finish>     m_finishes;
     std::vector<nfs::u32>   m_quads;  // the first corners of the quads among the vertices, in order
+    nfs::u32              m_cornerCount = 0;  // the pending triangles' corners, three each
+    /* openRun's: the runs, and their indices by the draw's vertices, m_indexCount of them in m_indices, which is
+     * as long as it has had to be; the corners by their numbers. */
+    std::vector<Run>        m_runs;
+    std::vector<nfs::u32>   m_indices;
+    nfs::u32              m_indexCount = 0;
+    std::vector<Known>      m_known;
+    nfs::u32              m_cornerStamp = 1;
+    bool                    m_runFogged = false;
     int                     m_fogTableIndex;
     std::vector<std::array<float, 4>> m_fogViews;  // centre x, y, scale x, y; the first none
     int                     m_fogViewIndex = 0;
@@ -386,8 +487,17 @@ struct ThrashDraw
     nfs::u32                          width;
     nfs::u32                          height;
     std::vector<ThrashRenderer::Finish> finishes;
-    // The first corners of its quads, each four vertices for two triangles; the rest are three a triangle.
+    /* The first corners of its quads, each four vertices for two triangles; its runs, with their indices, by the
+     * draw's vertices; the rest are three vertices a triangle. */
     std::vector<nfs::u32>             quads;
+    std::vector<ThrashRenderer::Run>    runs;
+    std::vector<nfs::u32>             indices;  // the first indexCount of them
+    nfs::u32                          indexCount = 0;
+    // The part of the target just cleared, the clear's depth all over it: empty when there is none.
+    ThrashRenderer::Area                cleared;
+    // What the GPU is asked for, in order, and the vertices of all its triangles (DrawPlan).
+    std::vector<ThrashRenderer::Step>   steps;
+    std::vector<nfs::u32>             order;
     // Set by the finisher's thread once the triangles are done; the GL thread waits for it.
     std::mutex                          finishing;
     std::condition_variable             finished;

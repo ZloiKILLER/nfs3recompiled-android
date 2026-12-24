@@ -47,6 +47,11 @@ unsigned long long presentPosted(int frames, bool movie);
 /* Called by a posted present when it has run. */
 void presentDone();
 
+/* On the GL thread: `ns` of the work under way were spent waiting -- for the display, for another thread. */
+void waited(std::uint64_t ns);
+/* How long the GL thread worked on the last frame shown, its waits left out, in nanoseconds. */
+std::uint64_t frameWork();
+
 /* For work on the GL thread alone.  Whether its context is off the window --
  * the app is in the background, or the window has no surface -- where drawing
  * into textures goes on as ever and there is nothing to show a frame on; and

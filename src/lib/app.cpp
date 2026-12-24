@@ -92,7 +92,7 @@ void App::runThreadFunction(ThreadFunction function)
 
 int App::runCallback(EntryFunction callback, nfs::u32 parameter)
 {
-    /* Timer callbacks come back on SDL's timer thread about 126 times a second.
+    /* The timer's callbacks come on its own thread (lib/timer.h) about 126 times a second.
      * Mapping a fresh 1 MB room for records for each and unmapping it again took
      * half of that thread's time.  Calls never overlap on one host thread, so
      * each thread keeps its room, and its game thread state, for good. */

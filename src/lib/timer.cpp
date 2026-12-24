@@ -1,6 +1,13 @@
 #include <lib/timer.h>
-#include <lib/window.h>
+#include <lib/drawthreads.h>
+#include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <thread>
+#include <vector>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <pthread.h>
+#endif
 
 namespace nfs
 {
@@ -54,61 +61,146 @@ nfs::u32 gameClockMs()
     return result;
 }
 
-Timer::Timer(nfs::u32 delay, App* app, EntryFunction callback, nfs::u32 param, Finished finished, nfs::u32 handle)
-    :   m_app(app)
-    ,   m_callback(callback)
-    ,   m_parameter(param)
-    ,   m_finished(finished)
-    ,   m_handle(handle)
-    ,   m_id(SDL_AddTimer(delay / timeScale() > 0 ? delay / timeScale() : 1, &timerCallback, this))
+namespace
 {
-    //SDL_Log("Started timer %d (%d ms)", m_id, delay);
-}
 
-Timer::~Timer()
+struct GameTimer
 {
-    cancel();
-}
+    nfs::u32 number;
+    Uint64 due;  // SDL_GetTicksNS then
+    App* app;
+    EntryFunction callback;
+    nfs::u32 param;
+};
 
-void Timer::cancel()
+/* The timers still to go off -- one, as a rule -- and their thread, which sleeps until the first of them is due or
+ * another is set. */
+class GameTimers
 {
-    SDL_RemoveTimer(m_id);
-}
+public:
+    static GameTimers& get()
+    {
+        static GameTimers* s_timers = new GameTimers();  // for the process's life: never joined
+        return *s_timers;
+    }
 
-Uint32 Timer::timerCallback(void* data, [[maybe_unused]] SDL_TimerID timerID, Uint32 interval)
-{
-    NFS2_USE(interval);
-    Timer* t = (Timer*)data;
-    /* In the background (suspendTime) the timer waits: asked again in 10 ms,
-     * it fires once the app is back.  The game's timers are one-shot and armed
-     * again by what they call, so one that never fired would stop them for
-     * good; one that fires late only runs late. */
-    if (s_suspended.load())
-        return 10;
-    //SDL_Log("Timer callback: %d", timerID);
-    // Read before the callback: the game may stop this timer, which deletes it, while it runs.
-    const Finished finished = t->m_finished;
-    const nfs::u32 handle = t->m_handle;
-#ifdef NFS_TRACE_MSG
-    /* Whether this fires once or keeps coming back is the whole question for a
-     * TIME_ONESHOT timer the game is expected to re-arm; the sdl_id
-     * identifies which timer, so one shared rate limiter is enough.  Returning 0
-     * below is what makes it one-shot. */
-    static unsigned hits = 0;
-    const bool trace = nfs::eventTraceRateLimit(hits);
-    if (trace)
-        NFS_MSG_TRACE("timer fire    sdl_id=%u param=0x%08x (fire %u) -> arena",
-                      unsigned(timerID), unsigned(t->m_parameter), hits);
+    nfs::u32 start(App* app, nfs::u32 delay, EntryFunction callback, nfs::u32 param)
+    {
+        const nfs::u32 scaled = std::max(delay / timeScale(), nfs::u32(1));
+        nfs::u32 number;
+        {
+            const std::lock_guard<std::mutex> guard(m_lock);
+            number = ++m_last;
+            m_timers.push_back({ number, SDL_GetTicksNS() + SDL_MS_TO_NS(Uint64(scaled)), app, callback, param });
+        }
+        // One set from a callback is looked at when that has returned.
+        if (std::this_thread::get_id() != m_thread)
+            SDL_SignalSemaphore(m_wake);
+        return number;
+    }
+
+    bool stop(nfs::u32 number)
+    {
+        const std::lock_guard<std::mutex> guard(m_lock);
+        const auto found = std::find_if(m_timers.begin(), m_timers.end(),
+                                        [number](const GameTimer& timer) { return timer.number == number; });
+        if (found == m_timers.end())
+            return false;
+        m_timers.erase(found);
+        return true;
+    }
+
+    void stopAll()
+    {
+        // One may be going off, and set the next: its turn first, which with the game's end is a short one.
+        for (int waited = 0; waited < 1000; ++waited)
+        {
+            {
+                const std::lock_guard<std::mutex> guard(m_lock);
+                m_timers.clear();
+                if (!m_goingOff)
+                    return;
+            }
+            SDL_Delay(1);
+        }
+    }
+
+private:
+    GameTimers() : m_wake(SDL_CreateSemaphore(0))
+    {
+        std::thread thread([this]() { run(); });
+        m_thread = thread.get_id();
+        thread.detach();
+    }
+
+    void run()
+    {
+#if defined(__ANDROID__) || defined(__linux__)
+        pthread_setname_np(pthread_self(), "NFSTimer");
 #endif
-    t->m_app->runCallback(t->m_callback, t->m_parameter);
-#ifdef NFS_TRACE_MSG
-    if (trace)
-        NFS_MSG_TRACE("timer done    sdl_id=%u (fire %u), not re-armed by us",
-                      unsigned(timerID), hits);
-#endif
-    //SDL_Log("Timer callback done: %d", timerID);
-    finished(handle);
-    return 0;
+        drawthreads::settle();  // made from the game's raised thread, maybe
+        for (;;)
+        {
+            GameTimer timer;
+            const int wait = next(timer);
+            if (wait == 0)
+            {
+                timer.app->runCallback(timer.callback, timer.param);
+                const std::lock_guard<std::mutex> guard(m_lock);
+                m_goingOff = false;
+            }
+            else if (wait < 0)
+                SDL_WaitSemaphore(m_wake);
+            else
+                SDL_WaitSemaphoreTimeout(m_wake, Sint32(wait));
+        }
+    }
+
+    /* The first that is due taken out into `timer`, and 0; or how many milliseconds until there is one, below 0
+     * for as long as none is set.  In the background (suspendTime) they wait, looked at again in 10 ms, and go off once the app is
+     * back: they are set again by what they call, so one that never went off would stop them for good; one that goes
+     * off late only runs late. */
+    int next(GameTimer& timer)
+    {
+        const std::lock_guard<std::mutex> guard(m_lock);
+        const auto first = std::min_element(m_timers.begin(), m_timers.end(),
+                                            [](const GameTimer& a, const GameTimer& b) { return a.due < b.due; });
+        if (first == m_timers.end())
+            return -1;
+        const Uint64 now = SDL_GetTicksNS();
+        if (first->due > now)
+            return int((first->due - now + SDL_NS_PER_MS - 1) / SDL_NS_PER_MS);
+        if (s_suspended.load())
+            return 10;
+        timer = *first;
+        m_timers.erase(first);
+        m_goingOff = true;
+        return 0;
+    }
+
+    std::mutex m_lock;
+    std::vector<GameTimer> m_timers;
+    nfs::u32 m_last = 0;
+    bool m_goingOff = false;  // a callback runs just now
+    SDL_Semaphore* m_wake;
+    std::thread::id m_thread;
+};
+
+}
+
+nfs::u32 startTimer(App* app, nfs::u32 delay, EntryFunction callback, nfs::u32 param)
+{
+    return GameTimers::get().start(app, delay, callback, param);
+}
+
+bool stopTimer(nfs::u32 number)
+{
+    return GameTimers::get().stop(number);
+}
+
+void stopTimers()
+{
+    GameTimers::get().stopAll();
 }
 
 }

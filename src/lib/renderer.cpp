@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 #include <lib/glcompat.h>
 #include <lib/glfuncs.h>
+#include <lib/drawthreads.h>
 #include <lib/glthread.h>
 #include <lib/rendertrace.h>
 #include <lib/timer.h>
@@ -610,8 +611,10 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     if (glthread::offWindow())
     {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        const Uint64 from = SDL_GetTicksNS();
         glFinish();
         SDL_Delay(timeSuspended() ? 50 : 15);
+        glthread::waited(SDL_GetTicksNS() - from);
         glthread::retakeWindow();
         glthread::presentDone();
         return;
@@ -752,6 +755,7 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
         glthread::retakeWindow();
 #endif
     const Uint64 swapEnd = SDL_GetTicksNS();
+    glthread::waited(swapEnd - swapStartForPacing);
     if (presentStart)
         rendertrace::addCpu(rendertrace::Cpu::SwapWait, swapEnd - swapStart);
     rendertrace::frameDone();
@@ -1032,14 +1036,16 @@ namespace
  * API: Android 13, libandroid.so) against how long a frame may take.  The phone
  * runs the game thread on a big core it holds at half its clock; told a frame
  * went over, it raises that core's clock for the thread, and told they come in
- * early, lowers it -- instead of guessing from load.  Looked up at run time:
- * the app starts on Android 8, where none of it exists and nothing happens. */
+ * early, lowers it -- instead of guessing from load.  Every thread a frame is made
+ * on is in it (drawthreads): the session is made again when another joins them.
+ * Looked up at run time: the app starts on Android 8, where none of it exists and
+ * nothing happens. */
 class PerformanceHint
 {
 public:
     void report(Uint64 targetNs, Uint64 workNs)
     {
-        if (!m_tried)
+        if (!m_tried || (m_session && m_threads != drawthreads::count()))
             start(targetNs);
         if (!m_session)
             return;
@@ -1057,19 +1063,25 @@ private:
     typedef void* (*CreateSession)(void*, const int32_t*, size_t, int64_t);
     typedef int (*ReportWork)(void*, int64_t);
     typedef int (*UpdateTarget)(void*, int64_t);
+    typedef void (*CloseSession)(void*);
 
     void start(Uint64 targetNs)
     {
         m_tried = true;
+        if (m_session && m_close)
+            m_close(m_session);
+        m_session = nullptr;
         void* library = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
         GetManager getManager = library ? GetManager(dlsym(library, "APerformanceHint_getManager")) : nullptr;
         CreateSession create = library ? CreateSession(dlsym(library, "APerformanceHint_createSession")) : nullptr;
         m_report = library ? ReportWork(dlsym(library, "APerformanceHint_reportActualWorkDuration")) : nullptr;
         m_update = library ? UpdateTarget(dlsym(library, "APerformanceHint_updateTargetWorkDuration")) : nullptr;
+        m_close = library ? CloseSession(dlsym(library, "APerformanceHint_closeSession")) : nullptr;
         void* manager = getManager ? getManager() : nullptr;
-        const int32_t thread = int32_t(gettid());
+        const std::vector<int32_t> threads = drawthreads::ids();
+        m_threads = unsigned(threads.size());
         if (manager && create && m_report)
-            m_session = create(manager, &thread, 1, int64_t(targetNs));
+            m_session = create(manager, threads.data(), threads.size(), int64_t(targetNs));
         m_target = targetNs;
         /* Which step it stopped at: no API before Android 13, no manager, or a
          * device whose power HAL takes no hint sessions (an S20+ on Android 13). */
@@ -1077,15 +1089,17 @@ private:
                           : !create ? "not in this Android"
                           : !manager ? "no manager"
                           : "not supported by this device";
-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[PERF] performance hint %s (frame %.1f ms, thread %d)",
-                    state, double(targetNs) / 1e6, int(thread));
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[PERF] performance hint %s (frame %.1f ms, %u threads)",
+                    state, double(targetNs) / 1e6, m_threads);
     }
 
     bool m_tried = false;
     void* m_session = nullptr;
     ReportWork m_report = nullptr;
     UpdateTarget m_update = nullptr;
+    CloseSession m_close = nullptr;
     Uint64 m_target = 0;
+    unsigned m_threads = 0;  // how many the session was made for
 };
 
 PerformanceHint s_performanceHint;
@@ -1095,6 +1109,12 @@ PerformanceHint s_performanceHint;
 
 void Renderer::paceFrame()
 {
+    static thread_local bool s_joined = false;
+    if (!s_joined)
+    {
+        s_joined = true;
+        drawthreads::join();
+    }
     const Uint64 now = SDL_GetTicksNS();
     // The [FRAMES] line's sums: the frames' work, and how long they waited for their time.
     static Uint64 s_workNs = 0;
@@ -1106,11 +1126,7 @@ void Renderer::paceFrame()
         const Uint64 work = spent > m_presentNs ? spent - m_presentNs : 0;
         s_workNs += work;
 #ifdef __ANDROID__
-        // How long a frame may take: the mode's own period, or with no cap the display's.
-        const float hz = s_displayHz.load(std::memory_order_relaxed);
-        s_performanceHint.report(m_frameNs ? m_frameNs
-                                           : Uint64(double(SDL_NS_PER_SECOND) / double(hz > 1.f ? hz : 60.f)),
-                                 work);
+        s_performanceHint.report(framePeriod(), std::max(work, Uint64(glthread::frameWork())));
 #endif
     }
     m_presentNs = 0;
@@ -1161,6 +1177,12 @@ void Renderer::paceFrame()
         s_waitedNs = 0;
         s_frames = 0;
     }
+}
+
+Uint64 Renderer::framePeriod() const
+{
+    const float hz = s_displayHz.load(std::memory_order_relaxed);
+    return m_frameNs ? m_frameNs : Uint64(double(SDL_NS_PER_SECOND) / double(hz > 1.f ? hz : 60.f));
 }
 
 void Renderer::swap()

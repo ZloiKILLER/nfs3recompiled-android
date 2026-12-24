@@ -26,6 +26,7 @@
 #include "arena_map.h"
 #include "audio_probe.h"
 #include "menu_records.h"
+#include "port_lists.h"
 #include "port_loop.h"
 #include "port_buttons.h"
 #include "port_rumble.h"
@@ -1513,11 +1514,14 @@ void phoneTick(nfs::App* app)
  * In a race they are taken up as leaving the pause menu's Controllers takes them
  * up.  With a Controllers screen open, what it keeps for Cancel changes alike, or
  * Cancel would bring back controls nobody sends any more.  It waits while the
- * screen waits for a key, while a race loads or a replay is shown, whose
- * settings are not the player's, and for the end of a race against another
- * machine: each machine there knows the others' kind of steering from the start
- * (steeringTick).  Till then the pads and the screen press what is bound
- * (gamepad.cpp).
+ * screen waits for a key, and while a race loads or a replay is shown, whose
+ * settings are not the player's.  Till then the pads and the screen press what
+ * is bound (gamepad.cpp).
+ *
+ * A race against another machine is no exception: a binding only says what this
+ * machine makes its player's bytes from, and those go to every machine alike.
+ * How the car takes them there, eased or at once, stays as the race began
+ * (steeringTick).
  *
  * Whether each player's steering and pedals are on keys, which the next race
  * begins with, is noted once no race runs: a replay of this one begins with what
@@ -1531,7 +1535,7 @@ void controlsTick(nfs::App* app)
         return;
     const bool racing = nfs3hp::raceIsRunning();
     if (nfs3hp::s_controlsChanged && settings.replayMode == 0 && !nfs3hp::frontend::menulists::bindingWaits()
-        && !(racing && (nfs3hp::loadingScreenUp() || settings.playMode >= 2)))
+        && !(racing && nfs3hp::loadingScreenUp()))
     {
         nfs3hp::s_controlsChanged = false;
         const nfs::u32 kept = nfs3hp::frontend::menulists::controlsKept();
@@ -1626,7 +1630,9 @@ void steeringTick(nfs::App* app)
      * network): every machine drives every car from the players' inputs alone,
      * and each learned this flag from the others as the race began (message 9,
      * 0x43da60), so a flag changed here and nowhere else drives this car
-     * differently on this machine than on the rest. */
+     * differently on this machine than on the rest.  A race begun on keys and
+     * gone on with on a stick keeps the easing: the wheels turn towards where the
+     * stick is, no further. */
     if (gameSettings(app).playMode >= 2)
         return;
     /* A replay is the race driven again from what the game recorded of it, so
@@ -1883,6 +1889,10 @@ void traceTicks(nfs::App* app)
             drawn.fogTables, frames ? drawn.drawCalls / unsigned(frames) : 0u,
             frames ? drawn.emptyCalls / unsigned(frames) : 0u, frames ? drawn.merged / unsigned(frames) : 0u,
             frames ? drawn.cut / unsigned(frames) : 0u);
+    const nfs3hp::port::lists::Times lists = nfs3hp::port::lists::takeTimes();
+    if (frames)
+        SDL_Log("[LISTS] a frame: their thread drew %.2f ms, the game waited or drew them itself %.2f ms",
+                double(lists.drawn) / 1e6 / double(frames), double(lists.waited) / 1e6 / double(frames));
     /* The GPU's side of the same second: its work is the busy share of its
      * clock, so M cycles a frame compares seconds the governor ran at
      * different clocks; the cap is the highest clock it may take just now. */

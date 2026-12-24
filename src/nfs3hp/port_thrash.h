@@ -6,6 +6,11 @@
 #include <optional>
 #include <vector>
 
+namespace nfs
+{
+class ThrashRenderer;
+}
+
 /* The THRASH driver, the Voodoo2's (voodoo2a.dll), as the port's own C++
  * (port_thrash.cpp): the game's 34 THRASH_* calls, drawing straight through ThrashRenderer
  * (lib/thrashrenderer.h) -- no Glide under it, no DirectDraw, no Win32.  What
@@ -21,6 +26,8 @@ namespace port
 {
 namespace driver
 {
+
+struct Fit;  // port_vertex.h
 
 /* A vertex as Glide had it: what the game hands the driver (native_vertices.cpp) -- the fields
  * voodoo2a set, the others 0. */
@@ -142,7 +149,11 @@ u32 lodOf(App* app, int32_t log);
  * left as it is. */
 void resizeTexture(App* app, u32 record, u32 side);
 
-/* The 34 exports as C++ (port_thrash.cpp): each one's words as its
+/* Each of what follows, and of what is above, waits first for the polygon lists still to be drawn, but for the
+ * clip, the fog's projection, the 4:3 fit, a texture's choice and single triangles, quads and lines, which take
+ * their place among them (port_lists.h).
+ *
+ * The 34 exports as C++ (port_thrash.cpp): each one's words as its
  * parameters, in their order (thrash.h), and its result -- what voodoo2a
  * leaves in eax.  Native code calls them directly; the game looks the exports up by name only.
  *
@@ -165,6 +176,9 @@ void drawPointStrip(App* app, u32 count, u32 vertices);
 void drawQuad(App* app, u32 a, u32 b, u32 c, u32 d);
 void drawQuadMesh(App* app, u32 count, u32 vertices, u32 quads);
 void drawTri(App* app, u32 a, u32 b, u32 c);
+/* The renderer, when a triangle handed to drawTri goes into its batch as it is, each corner read (port_vertex.h) and
+ * put where `fitted` says; none when more is done to it, and drawTri is to do that. */
+nfs::ThrashRenderer* plainBatch(App* app, Fit& fitted);
 void drawTriFan(App* app, u32 count, u32 vertices);
 void drawTriMesh(App* app, u32 count, u32 vertices, u32 triangles);
 void drawTriStrip(App* app, u32 count, u32 vertices);
@@ -194,24 +208,23 @@ u32 tUpdate(App* app, u32 texture, u32 texels, u32 palette);
 u32 pictureTexture(App* app, u32 shape, bool blackClear = false);
 /* What a small texture (a square of one level, 64 or less a side) shows, worked out from its texels
  * as they are downloaded (updateTexture), for the particles' squares (vertices::particlesOf): its
- * largest alpha, and for each of kFootprintLevels thresholds an octagon in texels -- x, y and x + y,
- * x - y between their least and most -- outside which the GPU's bilinear filter reads only texels of
- * that alpha or less (`shows` false when none is above it).  A square drawn with it reads it from half
- * a texel in to half a texel short of its far edges, where clamping and wrapping read the same.  Null
- * for a texture not worked out. */
-constexpr int kFootprintLevels = 5;
-constexpr u32 kFootprintAlpha[kFootprintLevels] = { 0, 7, 15, 31, 63 };
+ * largest alpha.  Null for a texture not worked out. */
 struct SpriteFootprint
 {
     u32 side;
     u32 mostAlpha;
-    struct Level
-    {
-        bool shows;
-        float least[4], most[4];  // x, y, x + y, x - y
-    } levels[kFootprintLevels];
 };
 const SpriteFootprint* spriteFootprint(u32 texture);
+/* Where such a texture shows more than `alpha`: an octagon in texels -- x, y and x + y, x - y between
+ * their least and most -- outside which the GPU's bilinear filter gives that alpha or less.  Worked out
+ * when first asked for and kept.  A square drawn with the texture reads it from half a texel in to half
+ * a texel short of its far edges, where clamping and wrapping read the same.  Null where nothing is above
+ * it, or the texture is opaque all over.  For the game's thread. */
+struct SpriteOutline
+{
+    float least[4], most[4];  // x, y, x + y, x - y
+};
+const SpriteOutline* spriteOutline(u32 texture, u32 alpha);
 bool pictureTaken(App* app, u32 shape);
 bool pictureUpdate(App* app, u32 record, u32 shape, bool blackClear);
 u32 unlockWindow(App* app, u32 lock);

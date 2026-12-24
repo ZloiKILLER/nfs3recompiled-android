@@ -19,6 +19,7 @@
 #include "native_trackdata.h"
 #include "native_vertices.h"
 #include "port_frames.h"
+#include "port_lists.h"
 #include "port_thrash.h"
 #include "native_render.h"
 #include <nfs3hp.h>
@@ -1235,6 +1236,7 @@ void frontend::rendercars::replayPose(App* app, u32 view, u32 car)
     if (isAbove(fp::compare(double(away), floatOf(arena, kDetailDistances + distances + 8))))
         detail = 3;
 
+    const vertices::ListedByParts byParts(app);
     frontend::renderobjects::objectsBegin(app);
     decompiled::sunLightingReset(app);
     frontend::renderobjects::modelSetShading(app, gameSettings(arena).carChromeAndShading() ? 1u : 0u);
@@ -1572,6 +1574,7 @@ nfs::u32 frontend::rendercars::drawCar(App* app, u32 car, u32 view, u32 detail)
     Arena arena(app);
     u32 list[2] = {};
     const u32 model = arena.dword(car + kCarModel);
+    const vertices::ListedByParts byParts(app);
     frontend::renderobjects::objectsBegin(app);
     decompiled::sunLightingReset(app);
     const auto hasParts = [&](s32 parts) { return model != 0 && s32(arena.dword(model + kModelParts)) > parts; };
@@ -1744,9 +1747,10 @@ nfs::u32 frontend::rendercars::cars(App* app, u32 view)
 // The frame's arena and its lists
 // ---------------------------------------------------------------------------
 
-/* 0x4bbd70: the arena back to its start, as a pass begins. */
+/* 0x4bbd70: the arena back to its start, as a pass begins -- the lists that lie in it drawn first. */
 nfs::u32 frontend::rendercars::arenaRewind(App* app)
 {
+    port::lists::finish();
     arenaReset(app);
     Arena arena(app);
     const u32 start = arena.dword(kArena);
@@ -2003,28 +2007,48 @@ void frontend::rendercars::host::drawListMirrored(App* app, u32 view, u32* list,
 // The projection
 // ---------------------------------------------------------------------------
 
+namespace
+{
+
+constexpr u32 kVertexCacheCount = 0xc8;
+
+/* The clip's edges as the clippers read them, and their vertices marked unused: `edges` the left, top, right,
+ * bottom, near and far. */
+void clipEdgesSet(nfs::App* app, const u32* edges)
+{
+    Arena arena(app);
+    constexpr u32 kVertexCacheUsed = 0x7cf4c4;
+    arena.setDword(0x7d34f4, edges[0]);
+    arena.setDword(0x7d34ec, edges[2]);
+    arena.setDword(0x7d34e0, edges[1]);
+    arena.setDword(0x7d34dc, edges[3]);
+    arena.setDword(0x7d34e8, edges[5]);
+    arena.setDword(0x7d34f0, edges[4]);
+    arena.setDword(0x7d34e4, 0x3f800000);
+    arena.setDword(0x7d34d8, edges[5]);
+    for (u32 i = 0; i < kVertexCacheCount; ++i)
+        arena.setDword(kVertexCacheUsed + (i << 5), 0);
+}
+
+}  // namespace
+
 /* 0x4bf1b0: the numbers of the clip: the view's left, top, right and bottom, then its two
- * on the stack, near and far; and every vertex of the cache marked unused. */
+ * on the stack, near and far; and every vertex of the cache marked unused.  Twice, as the code keeps them: for
+ * what gives a corner its clip code, now, and for the clippers, which draw, in its place among the lists still
+ * to be drawn (port_lists.h). */
 nfs::u32 frontend::rendercars::setClipBounds(App* app, u32 left, u32 top, u32 right, u32 bottom, u32 nearest, u32 farthest)
 {
     Arena arena(app);
-    constexpr u32 kVertexCacheCount = 0xc8;
-    constexpr u32 kVertexCacheUsed = 0x7cf4c4;
-    arena.setDword(0x7d34f4, left);
-    arena.setDword(0x7d34ec, right);
-    arena.setDword(0x7d34e0, top);
-    arena.setDword(0x7d34dc, bottom);
-    arena.setDword(0x7d34e8, farthest);
-    arena.setDword(0x7d34f0, nearest);
+    const u32 edges[6] = { left, top, right, bottom, nearest, farthest };
+    if (port::lists::behind())
+        port::lists::post(app, clipEdgesSet, {left, top, right, bottom, nearest, farthest});
+    else
+        clipEdgesSet(app, edges);
     arena.setDword(0x7d34fc, left);
     arena.setDword(0x7d350c, right);
     arena.setDword(0x7d3504, top);
     arena.setDword(0x7d3500, bottom);
-    arena.setDword(0x7d34e4, 0x3f800000);
-    arena.setDword(0x7d34d8, farthest);
     arena.setDword(0x7d34f8, nearest);
-    for (u32 i = 0; i < kVertexCacheCount; ++i)
-        arena.setDword(kVertexCacheUsed + (i << 5), 0);
     return kVertexCacheCount;
 }
 
