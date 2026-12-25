@@ -6,6 +6,7 @@
 #include <lib/glcompat.h>
 #include <lib/glfuncs.h>
 #include <lib/drawthreads.h>
+#include <lib/fpscounter.h>
 #include <lib/glthread.h>
 #include <lib/rendertrace.h>
 #include <lib/timer.h>
@@ -591,6 +592,54 @@ nfs::u32 Renderer::getBackBuffer() const
     return m_videoMemory->getBlockStart() + (1 - m_currentBuffer) * m_width * m_height * 2;
 }
 
+/* The frame rate on the screen (NFS_SHOW_FPS): null while it is not asked for.  The GL thread's, and one for
+ * all the renderers, which come and go between the menus and a race. */
+static FpsCounter* fpsCounter()
+{
+    static FpsCounter s_counter;
+    static const bool s_shown = [] {
+        const char* value = SDL_getenv("NFS_SHOW_FPS");
+        return value && *value == '1';
+    }();
+    return s_shown ? &s_counter : nullptr;
+}
+
+/* At the window's upper edge, in the middle, over the top of the race's mirror: clear of the road, the touch
+ * controls, the dials and the map, and above the pause's title.  In the blit's own pass and with its program:
+ * one more draw, and the digits' texture written only when the number is another one. */
+void Renderer::drawFps(int windowWidth, int windowHeight)
+{
+    const int fps = fpsCounter()->shown();
+    if (fps < 0)
+        return;
+    const bool made = m_fpsTexture != 0;
+    if (!made)
+        glGenTextures(1, &m_fpsTexture);
+    glBindTexture(GL_TEXTURE_2D, m_fpsTexture);
+    if (!made)
+    {
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kFpsPlateWidth, kFpsPlateHeight);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    if (fps != m_fpsDrawn)
+    {
+        nfs::u8 plate[kFpsPlateBytes];
+        drawFpsPlate(fps, plate);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kFpsPlateWidth, kFpsPlateHeight, GL_RGBA, GL_UNSIGNED_BYTE, plate);
+        m_fpsDrawn = fps;
+    }
+    // The plate's pixels are whole ones of the window, 4 on a 1080 high screen: at most 3.75 % of the height.
+    const int scale = std::max(1, windowHeight / 240);
+    const int width = kFpsPlateWidth * scale, height = kFpsPlateHeight * scale;
+    glViewport((windowWidth - width) / 2, windowHeight - height, width, height);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindTexture(GL_TEXTURE_2D, m_texture);
+}
+
 /* The pads are read on the game's thread, the frame goes to the GL thread, and
  * the game waits only if that is still a frame behind -- that wait now stands
  * for the time present() used to spend in the swap (paceFrame). */
@@ -612,6 +661,8 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         const Uint64 from = SDL_GetTicksNS();
+        if (FpsCounter* const fps = fpsCounter())
+            fps->restart();
         glFinish();
         SDL_Delay(timeSuspended() ? 50 : 15);
         glthread::waited(SDL_GetTicksNS() - from);
@@ -726,6 +777,8 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     glBindTexture(GL_TEXTURE_2D, m_texture);
     glBindVertexArray(m_blitVertexArray);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (fpsCounter())
+        drawFps(w, h);
 
     glBindVertexArray(0);
     glUseProgram(0);
@@ -737,7 +790,8 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     const Uint64 swapStart = presentStart ? swapStartForPacing : 0;
     if (presentStart)
         rendertrace::addCpu(rendertrace::Cpu::Present, swapStart - presentStart);
-    if (!SDL_GL_SwapWindow(m_window->m_window))
+    const bool swapped = SDL_GL_SwapWindow(m_window->m_window);
+    if (!swapped)
     {
         static unsigned s_failures = 0;
         if (++s_failures <= 8u || (s_failures % 600u) == 0u)
@@ -758,6 +812,8 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     glthread::waited(swapEnd - swapStartForPacing);
     if (presentStart)
         rendertrace::addCpu(rendertrace::Cpu::SwapWait, swapEnd - swapStart);
+    if (FpsCounter* const fps = swapped ? fpsCounter() : nullptr)
+        fps->frame(swapEnd);
     rendertrace::frameDone();
     followSwapWait(swapEnd, swapEnd - swapStartForPacing);
     /* The single point where a frame actually reaches the screen, for both the
@@ -773,7 +829,8 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
  * the next refresh as well -- a 20 ms frame shown at 30 a second on a 60 Hz panel instead of 50.  Android
  * shows whole buffers, so 0 does not tear.  Judged over two seconds at a time: 0 when the swap waited more
  * than half a refresh a frame and the frames came slower than the refresh, 1 again when the wait is under a
- * sixth of one.  A phone that holds its rate never leaves 1. */
+ * sixth of one.  A phone that holds its rate never leaves 1.  At 0 nothing in the swap holds a light scene to
+ * the display's rate, so Unlimited's frames are held to it by the clock (paceFrame). */
 void Renderer::followSwapWait(Uint64 now, Uint64 waited)
 {
     if (m_glSwapInterval < 0)
@@ -814,6 +871,7 @@ void Renderer::followSwapWait(Uint64 now, Uint64 waited)
                     interval, period / 1e6, wait / 1e6, refresh / 1e6);
         m_glSwapInterval = interval;
     }
+    m_unsyncedRefreshNs.store(m_glSwapInterval == 0 ? Uint64(refresh) : 0, std::memory_order_relaxed);
     m_swapWindowStart = now;
     m_swapWindowFrames = 0;
     m_swapWindowWait = 0;
@@ -998,9 +1056,10 @@ void Renderer::unlock(nfs::u32 index)
 /* The frame rate mode the player chose (NFS_FPS_CAP): Normal, 64 -- a frame
  * for each of the race's 64 ticks a second, as the game drew, kept by the
  * clock (paceFrame) -- or Unlimited, 0: a frame for every refresh of the
- * display, vsync the only pace (the race draws the ones between two ticks in
- * between, port::frames).  On Android 11 and later the activity asks the
- * display for 64 or for its fastest refresh (NFS3Activity).
+ * display, vsync the only pace while the GPU keeps up and the clock while the
+ * swap goes without it (the race draws the ones between two ticks in between,
+ * port::frames).  On Android 11 and later the activity asks the display for 64
+ * or for its fastest refresh (NFS3Activity).
  *
  * vsync stays at one refresh: Android's Surface allows no swap interval above
  * one.  Only once: from then on the interval is followSwapWait's, and every new
@@ -1130,24 +1189,26 @@ void Renderer::paceFrame()
 #endif
     }
     m_presentNs = 0;
-    if (m_frameNs)
+    // Unlimited has a period only while the swap goes without the display: a frame more than it shows is lost work.
+    const Uint64 period = m_frameNs ? m_frameNs : m_unsyncedRefreshNs.load(std::memory_order_relaxed);
+    if (period)
     {
         /* The first frame, or one that came a whole period late or more: count
          * from now, rather than rush the frames after it to catch up. */
-        if (!m_nextFrameNs || now >= m_nextFrameNs + m_frameNs)
+        if (!m_nextFrameNs || now >= m_nextFrameNs + period)
             m_nextFrameNs = now;
         else if (now < m_nextFrameNs)
         {
             s_waitedNs += m_nextFrameNs - now;
             SDL_DelayNS(m_nextFrameNs - now);
         }
-        m_nextFrameNs += m_frameNs;
+        m_nextFrameNs += period;
     }
     m_frameStartNs = SDL_GetTicksNS();
 
     // Now and then, for the logcat: the frames a second (every frame, the menus' and the THRASH driver's) and how
-    // long each stood ready before its time came, 0 without the cap; with trace_render also a frame's work on this
-    // thread, waits for the race's next tick and all, and its CPU time.
+    // long each stood ready before its time came, 0 while the display paces them; with trace_render also a frame's
+    // work on this thread, waits for the race's next tick and all, and its CPU time.
     static Uint64 s_countedFrom = 0;
     static Uint64 s_cpuFrom = 0;
     static unsigned s_frames = 0;

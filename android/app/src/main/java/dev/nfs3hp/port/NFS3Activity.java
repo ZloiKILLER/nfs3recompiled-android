@@ -133,6 +133,9 @@ public class NFS3Activity extends SDLActivity
         fpsCap = GamePreferences.frameRate(preferences);
         setEnv("NFS_ORIENTATION", orientation);
         setEnv("NFS_FPS_CAP", Integer.toString(fpsCap));
+        // --ez show_fps true|false from adb wins for that one start, as the Advanced screen's switches do.
+        setEnv("NFS_SHOW_FPS", getIntent().getBooleanExtra("show_fps",
+            preferences.getBoolean(GamePreferences.SHOW_FPS, false)) ? "1" : "0");
         /* A finger on the menus, as the phone's own lists take one (nfs3hp_main.cpp, pointerTick): how far
          * it may wander and still tap, in pixels, and the screen's pixels to a millimetre (by the panel's own
          * dots per inch, or the density's where a phone reports nonsense). */
@@ -729,7 +732,7 @@ public class NFS3Activity extends SDLActivity
     /* A keyboard with letters on it, plugged in or paired -- not the phone's own
      * volume keys, and not the on-screen keyboard's keys either. */
     private static boolean isRealKeyboard(android.view.InputDevice device) {
-        return device!=null&&!device.isVirtual()&&!GamepadSlots.isGamepad(device)
+        return device!=null&&!device.isVirtual()&&!GamepadSlots.claimsGamepad(device)
             &&!GamepadSlots.isFingerprintSensor(device.getName())
             &&device.getKeyboardType()==android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC;
     }

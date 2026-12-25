@@ -2,11 +2,15 @@ package dev.nfs3hp.port;
 
 import android.content.SharedPreferences;
 import android.view.InputDevice;
+import android.view.MotionEvent;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * Which physical pad is Gamepad 1 and which is Gamepad 2.
@@ -83,16 +87,29 @@ final class GamepadSlots
 
     static boolean isGamepad(InputDevice device)
     {
+        return claimsGamepad(device) && !isFingerprintSensor(device.getName()) && !isSystemsOwn(device);
+    }
+
+    /** Whether Android calls it a gamepad, as it does some things that are none:
+     *  those are no keyboard to type on either. */
+    static boolean claimsGamepad(InputDevice device)
+    {
         if (device == null || device.isVirtual())
             return false;
         String descriptor = device.getDescriptor();
         return descriptor != null && !descriptor.isEmpty()
             && (device.supportsSource(InputDevice.SOURCE_GAMEPAD)
-                || device.supportsSource(InputDevice.SOURCE_JOYSTICK))
-            && !isFingerprintSensor(device.getName());
+                || device.supportsSource(InputDevice.SOURCE_JOYSTICK));
     }
 
-    private static boolean sensorLogged;
+    // The names logged already: isGamepad is asked at every press.
+    private static final Set<String> refused = Collections.synchronizedSet(new HashSet<>());
+
+    private static void refuse(String name, String why)
+    {
+        if (refused.add(name))
+            AppLog.i("GamepadSlots", "not a gamepad: " + name + why);
+    }
 
     /* On some phones the fingerprint sensor reports itself as a joystick.  SDL
      * leaves such a device out by the same name (SDL_gamepad.c): counted here,
@@ -101,11 +118,30 @@ final class GamepadSlots
     {
         if (name == null || !name.startsWith("uinput-"))
             return false;
-        if (!sensorLogged)
+        refuse(name, "");
+        return true;
+    }
+
+    /* A device the system makes for itself with a pad's buttons among its keys:
+     * a TV box's voice search, "virtual-search", held Gamepad 2 on an X3, and
+     * would have been Gamepad 1 with no pad attached.  It has no maker's and no
+     * product's number, which a pad over USB or Bluetooth tells, and no stick;
+     * a virtual pad with a stick stays a pad.  The hat is not counted, as in
+     * SDL's own mask of the axes. */
+    private static boolean isSystemsOwn(InputDevice device)
+    {
+        if (device.getVendorId() != 0 || device.getProductId() != 0)
+            return false;
+        int axes = 0;
+        for (InputDevice.MotionRange range : device.getMotionRanges())
         {
-            sensorLogged = true;
-            AppLog.i("GamepadSlots", "not a gamepad: " + name);
+            if ((range.getSource() & InputDevice.SOURCE_CLASS_JOYSTICK) != 0
+                && range.getAxis() != MotionEvent.AXIS_HAT_X && range.getAxis() != MotionEvent.AXIS_HAT_Y)
+                ++axes;
         }
+        if (axes >= 2)
+            return false;
+        refuse(String.valueOf(device.getName()), String.format(Locale.ROOT, " (0000:0000, axes: %d)", axes));
         return true;
     }
 

@@ -26,9 +26,9 @@ android {
          * the game's Connect Players opens: NFS3Activity.onConnectPlayers), and a
          * tablet keeps to landscape only for a game (appCategory in the manifest). */
         targetSdk = 37
-        // Kept in step with versionName so the two can never disagree: 0.82 -> 82, 0.821 -> 821, 0.83 -> 830, 0.84 -> 840, 0.85 -> 850, 0.86 -> 860, 0.87 -> 870, 0.88 -> 880, 0.89 -> 890, 0.90 -> 900, 0.91 -> 910.
-        versionCode = 910
-        versionName = "0.91"
+        // Kept in step with versionName so the two can never disagree: 0.82 -> 82, 0.821 -> 821, 0.83 -> 830, 0.84 -> 840, 0.85 -> 850, 0.86 -> 860, 0.87 -> 870, 0.88 -> 880, 0.89 -> 890, 0.90 -> 900, 0.91 -> 910, 0.92 -> 920.
+        versionCode = 920
+        versionName = "0.92"
         testInstrumentationRunner "dev.nfs3hp.port.TouchOverlayInstrumentation"
         // Both packed in one APK; the installer takes the device's first ABI it
         // finds here, so a 64-bit Android always gets arm64-v8a and only a 32-bit

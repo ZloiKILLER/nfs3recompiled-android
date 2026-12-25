@@ -45,6 +45,9 @@ final class GamePreferences
      * between two ticks drawn in between (NFS_FPS_CAP, Renderer::ensureFramePacing). */
     static final int FPS_NORMAL = 64;
     static final int FPS_UNLIMITED = 0;
+    /* The frame rate on the game's screen (the Advanced screen, NFS_SHOW_FPS): apart from debug mode, whose
+     * log is work of its own.  Read as the game starts. */
+    static final String SHOW_FPS = "show_fps";
     /* Display gamma as a percentage: 100 leaves the picture exactly as the game
      * drew it, higher lifts the dark end. */
     static final String GAMMA = "display_gamma";

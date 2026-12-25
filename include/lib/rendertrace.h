@@ -10,7 +10,9 @@
  * window), the wait in the swap, the texture uploads, the wait for the
  * finisher's thread, and the passes, clears and draws a frame takes.  The GPU's
  * own times come from timer queries (GL_EXT_disjoint_timer_query) where the
- * driver has them; without them the thread's CPU time beside the scene's tells
+ * driver has them, in one frame of eleven: asked in every one, an Adreno 308
+ * seems to finish each frame first; the line has both kinds of frame, by the
+ * clock.  Without them the thread's CPU time beside the scene's tells
  * its work from its waits for the GPU, which some drivers (Adreno 3xx, 5xx) make
  * inside the scene.  Off, every call is one test of a flag.  Everything here
  * runs on the GL thread, but for on, threadCpuNs and contextGone. */

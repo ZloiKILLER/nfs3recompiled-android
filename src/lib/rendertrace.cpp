@@ -26,14 +26,17 @@ namespace
 typedef void (GL_APIENTRYP GetQueryObjectui64v)(GLuint id, GLenum pname, GLuint64* params);
 
 constexpr int kSpans = 2;
-constexpr int kQueries = 6;  // a span's queries in flight: the GPU answers a frame or two late
+/* The GPU is timed in one frame of so many, and the answer read at the next such frame, when it is long there:
+ * some drivers (an Adreno 308's, by its log) seem to finish the frame before they give anything, and asked every
+ * frame the GPU and the GL thread worked by turns, not side by side.  Odd, so what is drawn every other frame
+ * falls in half the timed ones too. */
+constexpr unsigned kTimedEvery = 11;
+constexpr std::uint64_t kPauseNs = 1000000000ull;  // a frame longer than this is a load or the game away
 
 struct Timer
 {
-    GLuint queries[kQueries] = {};
-    int pending[kQueries] = {};  // query slots waiting for their answer, oldest first
-    int pendingCount = 0;
-    int next = 0;
+    GLuint query = 0;
+    bool waiting = false;        // for its answer
     std::uint64_t ns = 0;        // answered this window
     unsigned answered = 0;
 };
@@ -47,6 +50,10 @@ struct State
     GetQueryObjectui64v resultOf = nullptr;
     Timer timer[kSpans];
     int open = -1;               // the span a query is open on (one at a time)
+    bool answers = false;        // the driver has given an answer once
+    bool timed = false;          // this frame is one the GPU is asked in
+    unsigned sinceTimed = 0;     // frames since the last such one
+    std::uint64_t lastFrame = 0; // when the last frame ended, 0 for none
     bool sceneOpen = false;
     // This window's sums.
     std::uint64_t windowStart = 0;
@@ -57,6 +64,9 @@ struct State
     unsigned passes = 0, clears = 0, wholeClears = 0, draws = 0, uploads = 0;
     std::uint64_t uploadBytes = 0;
     unsigned disjoint = 0, skipped = 0;
+    // The frames by the clock, [1] those the GPU was asked in: what the asking costs shows between the two.
+    std::uint64_t frameNs[2] = {};
+    unsigned frameCount[2] = {};
     std::uint64_t triangles = 0, solidTriangles = 0;
     std::uint64_t cuts[kCutKinds] = {};  // draws cut by each state (cut): one draw may count under several
     unsigned opaqueDraws = 0, samePage = 0;   // opaqueDraw's two counts
@@ -201,33 +211,38 @@ void followContext()
     s.context = current;
     for (Timer& timer : s.timer)
     {
-        glGenQueries(kQueries, timer.queries);
-        timer.pendingCount = 0;
-        timer.next = 0;
+        glGenQueries(1, &timer.query);
+        timer.waiting = false;
     }
     s.open = -1;
 #endif
 }
 
-/* Every answer the GPU has given so far, oldest first; stops at the first still out. */
+/* The answer to the last timed frame's query, by now long there.  Read at once, not asked after first: an NVIDIA
+ * driver says it is there only when asked a second time.  But not before the driver has said so once: one that
+ * never has an answer would be waited for without end. */
 void collect(Timer& timer)
 {
 #if NFS_GLES
     State& s = state();
-    while (timer.pendingCount)
+    if (!timer.waiting)
+        return;
+    if (!s.answers)
     {
-        const GLuint query = timer.queries[timer.pending[0]];
         GLuint available = 0;
-        glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &available);
+        glGetQueryObjectuiv(timer.query, GL_QUERY_RESULT_AVAILABLE, &available);
         if (!available)
-            break;
-        GLuint64 ns = 0;
-        s.resultOf(query, GL_QUERY_RESULT, &ns);
-        timer.ns += ns;
-        ++timer.answered;
-        std::memmove(timer.pending, timer.pending + 1, sizeof(int) * size_t(timer.pendingCount - 1));
-        --timer.pendingCount;
+        {
+            ++s.skipped;
+            return;
+        }
+        s.answers = true;
     }
+    GLuint64 ns = 0;
+    s.resultOf(timer.query, GL_QUERY_RESULT, &ns);
+    timer.ns += ns;
+    ++timer.answered;
+    timer.waiting = false;
 #else
     (void)timer;
 #endif
@@ -270,7 +285,7 @@ void contextGone(SDL_GLContext context)
     s.open = -1;
     s.sceneOpen = false;
     for (Timer& timer : s.timer)
-        timer.pendingCount = timer.next = 0;
+        timer.waiting = false;
 }
 
 void begin(Span span)
@@ -291,18 +306,13 @@ void begin(Span span)
         end(Span::Scene);  // a scene the window's present came to without a THRASH swap: it ends here
     }
 #if NFS_GLES
-    if (!s.timers || !s.context || s.open >= 0)
+    if (!s.timed || !s.context || s.open >= 0)
         return;
     Timer& timer = s.timer[int(span)];
-    if (timer.pendingCount >= kQueries)
-    {
-        ++s.skipped;
+    if (timer.waiting)
         return;
-    }
-    const int slot = timer.next;
-    timer.next = (timer.next + 1) % kQueries;
-    glBeginQuery(GL_TIME_ELAPSED_EXT, timer.queries[slot]);
-    timer.pending[timer.pendingCount++] = slot;
+    glBeginQuery(GL_TIME_ELAPSED_EXT, timer.query);
+    timer.waiting = true;
     s.open = int(span);
 #endif
 }
@@ -405,9 +415,18 @@ void frameDone()
     followContext();
     State& s = state();
     ++s.frames;
-#if NFS_GLES
-    if (s.timers)
+    const std::uint64_t now = SDL_GetTicksNS();
+    if (s.lastFrame && now - s.lastFrame < kPauseNs)
     {
+        s.frameNs[s.timed] += now - s.lastFrame;
+        ++s.frameCount[s.timed];
+    }
+    s.lastFrame = now;
+    s.timed = s.timers && ++s.sinceTimed >= kTimedEvery;
+#if NFS_GLES
+    if (s.timed)
+    {
+        s.sinceTimed = 0;
         GLint disjoint = 0;
         glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
         if (disjoint)
@@ -416,7 +435,6 @@ void frameDone()
             collect(timer);
     }
 #endif
-    const std::uint64_t now = SDL_GetTicksNS();
     gpuSample(now);
     const std::uint64_t span = now - s.windowStart;
     if (span < 3000000000ull)
@@ -425,12 +443,16 @@ void frameDone()
     const unsigned f = s.frames;
     const Timer& scene = s.timer[int(Span::Scene)];
     const Timer& present = s.timer[int(Span::Present)];
-    char gpu[160] = "no GPU times";
+    char gpu[240] = "no GPU times";
     if (s.timers)
         SDL_snprintf(gpu, sizeof gpu, "GPU scene %.2f ms (%u timed), present %.2f ms (%u timed)%s",
                      scene.answered ? double(scene.ns) / 1e6 / double(scene.answered) : 0.0, scene.answered,
                      present.answered ? double(present.ns) / 1e6 / double(present.answered) : 0.0, present.answered,
                      s.disjoint ? ", disjoint: times unreliable" : "");
+    if (s.frameCount[0] && s.frameCount[1])
+        SDL_snprintf(gpu + std::strlen(gpu), sizeof gpu - std::strlen(gpu),
+                     "; a frame with the GPU asked %.1f ms, without %.1f ms", perFrame(s.frameNs[1], s.frameCount[1]),
+                     perFrame(s.frameNs[0], s.frameCount[0]));
     char clock[120] = "";
     if (s.samples)
         SDL_snprintf(clock, sizeof clock, "; GPU clock %.0f MHz (%.0f-%.0f)%s", s.clockSum / s.samples, s.clockMin,
@@ -478,6 +500,8 @@ void frameDone()
     s.frames = s.passes = s.clears = s.wholeClears = s.draws = s.uploads = 0;
     s.uploadBytes = 0;
     s.disjoint = s.skipped = 0;
+    std::memset(s.frameNs, 0, sizeof s.frameNs);
+    std::memset(s.frameCount, 0, sizeof s.frameCount);
     s.triangles = s.solidTriangles = 0;
     std::memset(s.cuts, 0, sizeof s.cuts);
     s.opaqueDraws = s.samePage = 0;

@@ -147,8 +147,11 @@ refresh rate as at 64 frames. On Android 11 and later the game asks the display
 for 64 Hz in Normal and for its fastest refresh in Unlimited. The rate the
 display then really runs at comes from Android (a display listener in
 `NFS3Activity`, `nfs::setDisplayRate`): the swap interval's rule goes by it, and
-in Unlimited the performance hint's time for a frame. A frame rate saved by an
-older version (30, 60) reads as Normal.
+in Unlimited the performance hint's time for a frame. While the swap interval is
+0, on a GPU that cannot keep to the refresh, the clock holds Unlimited to the
+display's rate instead (`m_unsyncedRefreshNs`), so its light scenes draw no frame
+that nobody would see. A frame rate saved by an older version (30, 60) reads as
+Normal.
 
 While the game runs, a foreground service in its process (`GameKeepAlive`,
 notification "Game running") tells Android the process is in use, so a race
@@ -204,6 +207,7 @@ on, the log is open and the screen's switches (`DebugOptions`) set the
 diagnostic variables below when the game next starts. Each switch keeps its
 launch-extra name, and a launch extra wins over the screen for that start:
 `adb shell am start -n dev.nfs3hp.port/.SplashActivity --ez debug true --ez trace_ticks true`.
+**Show FPS** beside it needs no debug mode: the frame rate on the game's screen (`NFS_SHOW_FPS`).
 
 **Live functions log** (`live_counter`, under Traces) records
 which of the game's functions run. With it on (and debug mode) the game starts
@@ -446,7 +450,10 @@ In a race of two players on one screen each pad keeps its player
 (`GamepadSlots.InGame`): the slot of a pad that left waits for it, and only a pad
 attached after that takes its place. At any other time the pads fill the slots from
 the first one up. A device named `uinput-...` is a fingerprint sensor and no pad, as
-for SDL.
+for SDL. Neither is one with no vendor's and no product's number and no stick
+(`GamepadSlots.isSystemsOwn`): a device the system makes for itself, such as the
+`virtual-search` of a TV box, which used to hold a slot. The log names what was left
+out ("not a gamepad: ..."); the keys of such a device reach the game as a keyboard's.
 
 SDL makes a pad's mapping from what Android says of it. Where L2 and R2 are plain
 buttons the port adds them to the mapping as the triggers (`mapTriggerButtons`,
@@ -1244,7 +1251,7 @@ release that changed much:
 ## Environment variables
 
 Read once at startup. On Android the launcher sets `NFS_ORIENTATION`,
-`NFS_FPS_CAP`, `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST`,
+`NFS_FPS_CAP`, `NFS_SHOW_FPS`, `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST`,
 `NFS_NET_PORT`, `NFS_PAD_RUMBLE` and one variable per pad button from the
 player's settings, `NFS_AUDIO_RATE`, `NFS_TOUCH_SLOP` and `NFS_PIXELS_PER_MM` from the
 phone, and `NFS_LOG` and `NFS_VERSION`. In debug mode it also sets those of the switches
@@ -1253,6 +1260,7 @@ that are on. The rest keep their defaults.
 | Variable | Default | Description |
 |---|---|---|
 | `NFS_FPS_CAP` | `64` | The frame rate mode: `64` Normal, a frame for each of the race's 64 ticks a second, kept by the clock; `0` Unlimited, a frame for every refresh of the display, the race drawn between its ticks (`port_frames`). Between ticks a pass of the race loop that ran nothing and drew nothing sleeps a millisecond, where the PC's loop went straight round asking the clock; spinning kept the phone's biggest core busy and warm. |
+| `NFS_SHOW_FPS` | off | `1` (Advanced, **Show FPS**, with debug mode or without; launch extra `show_fps`) the frames that reached the screen in the last second, on a small plate at the window's upper edge, in the middle (`lib/fpscounter.h`, `Renderer::drawFps`). Counted after the swap, menus and movies too, so a single hitch does not show; the time in the background is left out. One small draw in the final blit's pass, its texture written when the number changes; off, a test of a flag. |
 | `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST` | `1.0`, `0`, `1.0` | Applied to the finished frame in the final blit, so menus and movies are covered as well as a race. Where they start; Advanced Graphics moves them from there. At all three neutral the blit is a plain copy, without the per-pixel `pow`. |
 | `NFS_ORIENTATION` | unset | `auto` allows both landscape directions as the rotation lock allows; anything else pins one. Must be set before `SDL_Init`. |
 | `NFS_LOG` | on | `0` (debug mode off, the launcher's Advanced screen) writes nothing to the log: log priority critical, and SDL's direct Android logging held back (`android/app/jni/sdl_quiet.h`); the crash records in `logs/crash.txt` are kept either way. With debug mode off the launcher sets none of the diagnostic variables. |
@@ -1264,7 +1272,7 @@ that are on. The rest keep their defaults.
 | `NFS_TIME_SCALE` | `1` | The game's time runs this many times as fast (debug mode, Traces: `replay_fast`, 8). |
 | `NFS_REPLAY_TRACE` | off | `1` (debug mode, Traces: `replay_trace`) every car at every physics step to `logs/trace-*.bin` (see Comparing builds by a replay). |
 | `NFS_AUTO_REPLAY` | off | `1` (debug mode, launch extra `auto_replay`) no movies, and from the first menu straight into the replay in `replay.rp3`. |
-| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads, the 2D frame and the wait for the finisher's thread, then the thread's CPU time in all and of the scene -- an Adreno 3xx or 5xx waits for the GPU inside the scene, and there the scene's time less its CPU time is the waiting; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`; and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide --, with the number of such draws and how many of them go back to a page already used since the last draw that was not solid: the most that ordering the near buckets by page could save. The `[FRAMES]` line, there in debug mode without this too, has the frames a second and how many milliseconds of each waited for the frame clock; with this on it also has the game thread's milliseconds a frame, less its waits for the GL thread and the frame clock, and its CPU time. The `[RENDER]` line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut; "full page" is the part of "page" that went to another page of the same shape, the first being full. Each texture page made has a line of its own. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
+| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads, the 2D frame and the wait for the finisher's thread, then the thread's CPU time in all and of the scene -- an Adreno 3xx or 5xx waits for the GPU inside the scene, and there the scene's time less its CPU time is the waiting; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`, taken in one frame of eleven so that the asking does not slow the rest, with how long a frame took with the GPU asked and without (far apart, the driver makes the asking dear); and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide --, with the number of such draws and how many of them go back to a page already used since the last draw that was not solid: the most that ordering the near buckets by page could save. The `[FRAMES]` line, there in debug mode without this too, has the frames a second and how many milliseconds of each waited for the frame clock; with this on it also has the game thread's milliseconds a frame, less its waits for the GL thread and the frame clock, and its CPU time. The `[RENDER]` line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut; "full page" is the part of "page" that went to another page of the same shape, the first being full. Each texture page made has a line of its own. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
 | `NFS_QCOM_BINNING` | unset | `gpu` (debug mode, Traces: `binning_gpu`) or `direct` (`binning_direct`) sets `GL_QCOM_binning_control` on an Adreno: GPU-optimised tiling, or none. Only how the GPU goes through the frame, never what it draws; a `[GFX]` line says what was set. |
 | `NFS_EXACT_CHECK` | unset | `1` (debug mode, Traces: `check_exact`) works out what the NEON paths do four at a time -- the Finisher's fog, the vector turn (0x4e03b0) and the object clip codes (0x4bf4c0) -- the plain way too and logs `[EXACT]` lines: a count every 200000 and each power-of-two difference. For a check run only. |
 | `NFS_FUNC_LOG` | off | `1` (debug mode, switch `live_counter`) samples which functions run, to `functions.bin` (see Live functions log). |

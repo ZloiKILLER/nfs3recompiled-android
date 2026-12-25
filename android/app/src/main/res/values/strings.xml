@@ -92,6 +92,8 @@
     <!-- The Advanced screen: the button says Advanced in every language, and the
          screen is in English everywhere (it is for the people testing). -->
     <string name="advanced_title" translatable="false">Advanced</string>
+    <string name="show_fps" translatable="false">Show FPS</string>
+    <string name="show_fps_note" translatable="false">How many frames reached the screen in the last second, at the top of the game\'s screen. Takes effect when the game next starts.</string>
     <string name="debug_mode" translatable="false">Debug mode</string>
     <string name="debug_mode_note" translatable="false">Off: nothing is written to the log, only a record if the game crashes, and the game starts as a player has it. On: the log is open and the switches below reach the game when it next starts. Launch extras (adb, the names under each switch) still win for that one start.</string>
     <string name="debug_traces" translatable="false">Traces</string>

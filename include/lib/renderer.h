@@ -3,6 +3,7 @@
 
 #include <lib/app.h>
 #include <lib/memmap.h>
+#include <atomic>
 #include <cmath>
 #include <vector>
 
@@ -106,6 +107,8 @@ private: // friend class ThrashRenderer
     void present(bool movie = false);
     /* present()'s GL work: the letterboxed blit of the frame and the swap. */
     void presentFrame(nfs::u32 width, nfs::u32 height);
+    // The frame rate's plate over the frame just blitted, the blit's program and quad still bound (NFS_SHOW_FPS).
+    void drawFps(int windowWidth, int windowHeight);
     void followSwapWait(Uint64 now, Uint64 waited);
     /* Sets vsync and works out the frame period from NFS_FPS_CAP, once.  Every
      * path that presents goes through here rather than calling
@@ -139,6 +142,9 @@ private:
     DisplayAdjustment m_curveOf{NAN, NAN, NAN};
     unsigned int    m_blitVertexArray;
     unsigned int    m_blitVertexBuffer;
+    // The frame rate's plate (drawFps), made when first shown, and the number on it.
+    unsigned int    m_fpsTexture = 0;
+    int             m_fpsDrawn = -1;
     MemMap*         m_videoMemory;
     nfs::u32      m_currentBuffer;
     nfs::u32      m_width;
@@ -152,6 +158,8 @@ private:
     Uint64          m_swapWindowStart = 0;
     unsigned        m_swapWindowFrames = 0;
     Uint64          m_swapWindowWait = 0;
+    // The display's refresh in nanoseconds while the interval is 0, else 0: set there, read by paceFrame.
+    std::atomic<Uint64> m_unsyncedRefreshNs{0};
     /* The frame period NFS_FPS_CAP asks for, in nanoseconds, 0 for none; and
      * when the next frame is due. */
     Uint64          m_frameNs;

@@ -1285,6 +1285,10 @@ private fun AdvancedScreen(a: LauncherActivity) {
     ScreenFrame(stringResource(R.string.advanced_title), onBack = { a.go(LauncherActivity.Screen.Main) }) {
         UpdatesPanel(a, width)
         Panel(width) {
+            BooleanSetting(preferences, GamePreferences.SHOW_FPS, false, stringResource(R.string.show_fps),
+                stringResource(R.string.show_fps_note)) {}
+        }
+        Panel(width) {
             SwitchRow(stringResource(R.string.debug_mode), a.debugMode, { on ->
                 preferences.edit().putBoolean(DebugOptions.ENABLED, on).apply()
                 AppLog.setEnabled(on)
