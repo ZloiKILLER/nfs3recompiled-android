@@ -770,6 +770,11 @@ int32_t readerThread(App* app)
                 continue;
             }
             r.lock();
+            /* port: a break-off asked for since the loop's head (0xf, set with the block queued: replaceCommands)
+             * has nothing left to break off, and is answered by the block taken here.  Left standing it stopped
+             * the command just taken before it was done, and its giver waited for good.  8, the end, stays. */
+            if (r.s().command == 0xf)
+                r.s().command = 0;
             const u32 c = r.s().queued;
             r.s().queued = block(app, c).next;
             r.s().doing = c;

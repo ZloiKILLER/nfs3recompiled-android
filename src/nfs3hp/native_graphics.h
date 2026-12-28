@@ -51,8 +51,11 @@ void screenFunctionsSet(nfs::App* app);
 nfs::u32 videoModeSet(nfs::App* app, nfs::u32 width, nfs::u32 height,
                                       nfs::u32 bits);
 
-// The game's 0x434a00: a frame ended, the picture flipped if `flip`, flushed if `flush`.
-void frameEnd(nfs::App* app, bool flip, bool flush);
+// The game's 0x434a00: a frame ended, the picture flipped if `flip`, flushed if `flush`, and the window cleared for
+// the next.  port: `toWindow` the next may be drawn straight to the window (ThrashRenderer::clear).
+void frameEnd(nfs::App* app, bool flip, bool flush, bool toWindow = false);
+// port: the frame flipped as frameEnd flips it, the window not cleared: the next frame does that.
+void frameFlipped(nfs::App* app);
 // The game's 0x434b20: the driver waited for and the window taken.
 void windowSynced(nfs::App* app);
 // The game's 0x434b40: the picture flushed and flipped.

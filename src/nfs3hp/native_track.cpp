@@ -785,12 +785,13 @@ u32 viewOnCameraBlock(App* app, u32 camera, u32 index)
 // lights' colour bytes; a vertex: +8 its depth, +0x10.. its colour bytes, +0x14 its screen's outcode.
 constexpr u32 kGroupPolygons = 0x2c, kLitCornerSize = 0x1c, kViewWorldEnd = 0x30;
 
-/* A lit corner's vertex's colour byte `to` raised to the corner's byte
- * `from` where that is larger. */
-void raiseColour(App* app, u32 corner, u32 from, u32 to)
+/* The three colour bytes of a lit corner's vertex, blue, green and red, each raised to the corner's at `from`
+ * where that is larger. */
+void raiseColour(App* app, u32 corner, u32 from)
 {
-    const u8 own = byte(app, corner + from), before = byte(app, at(app, corner + 8) + to);
-    putByte(app, at(app, corner + 8) + to, larger(own, before));
+    const u32 to = at(app, corner + 8) + 0x10;
+    for (u32 k = 0; k < 3; ++k)
+        putByte(app, to + k, larger(byte(app, corner + from + k), byte(app, to + k)));
 }
 
 /* 0x41ab40's: the headlights' light on the polygons of group `list` of
@@ -821,15 +822,10 @@ u32 lightPolygons(App* app, u32 block, u32 list, u32 corners)
             continue;
         for (const u32 c : {first, second, third, fourth})
             if (half(app, c + 4) == 0)
-                for (const u32 k : {2u, 1u, 0u})
-                    raiseColour(app, c, 0x14 + k, 0x10 + k);
-        if (half(app, first + 6) == 0)
-            for (const u32 k : {2u, 1u, 0u})
-                raiseColour(app, first, 0x18 + k, 0x10 + k);
-        for (const u32 c : {second, third, fourth})
+                raiseColour(app, c, 0x14);
+        for (const u32 c : {first, second, third, fourth})
             if (half(app, c + 6) == 0)
-                for (const u32 k : {2u, 1u, 0u})
-                    raiseColour(app, c, 0x18 + k, 0x10 + k);
+                raiseColour(app, c, 0x18);
     }
     return done;
 }
@@ -1162,27 +1158,51 @@ struct LitPoints
     u32 count, matrix, point, points, vertices;
 };
 
-/* 0x41c310's for one light: each point taken into view (transformPoints) into
- * `inView`, lit (trackVertices) into the record at `lit`, and its screen
- * record's colour bytes raised to the record's where the light reaches it
- * (its +4, +6 words 0): the first light's both colours, the second's first. */
-void lightPoints(App* app, const LitPoints& points, u32 light, u32 lit, u32 inView, bool first)
+/* 0x41c310's for one light: each point taken into view (transformPoints),
+ * lit (trackVertices) into a record, and its screen record's colour bytes
+ * raised to the record's where the light reaches it (its +4, +6 words 0):
+ * the first light's both colours, the second's first.  port: the code took the
+ * points one by one; sixteen together are what trackVertices is quick with. */
+void lightPoints(App* app, const LitPoints& points, u32 light, bool first)
 {
-    for (u32 n = 0;; ++n)
+    constexpr u32 kTogether = 16;
+    const arena::Locals frame(app, kTogether * (kVertexSize + kLitCornerSize));
+    const u32 inView = frame.address(), lit = inView + kTogether * kVertexSize;
+    for (u32 done = 0;; done += kTogether)
     {
         safepoint(app);
-        if (s32(n) >= s32(points.count))
+        if (s32(done) >= s32(points.count))
             return;
-        vertices::transformPointList(app, 1, points.points + n * kVertexSize,
-                                                              points.matrix, points.point, inView);
-        lightVertices(app, light, 1, inView, lit, points.vertices + (n << 5));
-        if ((at(app, lit + 4) & 0xffff) == 0)
-            for (const u32 k : {2u, 1u, 0u})
-                raiseColour(app, lit, 0x14 + k, 0x10 + k);
-        if (first && half(app, lit + 6) == 0)
-            for (const u32 k : {2u, 1u, 0u})
-                raiseColour(app, lit, 0x18 + k, 0x10 + k);
+        const u32 count = std::min(points.count - done, kTogether);
+        vertices::transformPointList(app, s32(count), points.points + done * kVertexSize, points.matrix, points.point,
+                                     inView);
+        lightVertices(app, light, count, inView, lit, points.vertices + (done << 5));
+        for (u32 n = 0; n < count; ++n)
+        {
+            const u32 record = lit + n * kLitCornerSize;
+            if (half(app, record + 4) == 0)
+                raiseColour(app, record, 0x14);
+            if (first && half(app, record + 6) == 0)
+                raiseColour(app, record, 0x18);
+        }
     }
+}
+
+/* Whether a car's place `car` is further along the ground than the square root of `within` from `point`: the code's
+ * squares of x and z, an x87 compare, a NaN near.  Floats say it where they are well off `within`, their sum of
+ * squares within a millionth of the x87's; the code's own way for the rest. */
+bool furtherThan(App* app, u32 car, u32 point, double within)
+{
+    const float acrossX = app->getMemory<float>(car) - app->getMemory<float>(point);
+    const float acrossZ = app->getMemory<float>(car + 8) - app->getMemory<float>(point + 8);
+    const float about = acrossZ * acrossZ + acrossX * acrossX;
+    if (about > float(within) * 1.001f)
+        return true;
+    if (about < float(within) * 0.999f)
+        return false;
+    const Float dz = fp::sub(f32(app, car + 8), f32(app, point + 8));
+    const Float dx = fp::sub(f32(app, car), f32(app, point));
+    return fp::add(fp::mul(dz, dz), fp::mul(dx, dx)) > Float(within);
 }
 
 /* 0x41c310's: the headlights' light on an object's points in the camera's
@@ -1195,21 +1215,18 @@ void lightPoints(App* app, const LitPoints& points, u32 light, u32 lit, u32 inVi
  * and kHeadlightsPoint, copied into the frame).  None in the mirror's
  * pass, nor outside a split-screen race -- the port's change
  * (the port's mirror detail change): the mirror's asked through
- * nfs3hp::mirrorAsMain, as the main view would have it.  The frame as deep as
- * the code's: vertices' trackVerticesCore, with no host version, is handed
- * its points in view and its lit records.  The cars gone through, or the
+ * nfs3hp::mirrorAsMain, as the main view would have it.  The cars gone through, or the
  * camera where no headlights shine, as the code leaves it in eax. */
 u32 headlightsOnPoints(App* app, LitPoints points, u32 camera, u32 block)
 {
-    const arena::Locals frame(app, 0xa0, 0xc);
-    const u32 ownMatrix = frame - 0xa0, firstLit = frame - 0x7c, secondLit = frame - 0x60;
-    const u32 firstInView = frame - 0x38, secondInView = frame - 0x2c, ownPoint = frame - 0x20;
+    if (mirrorAsMain(at(app, camera + kCameraKind)) == kMirrorPass || gameSettings(app).night == 0)
+        return camera;
+    const arena::Locals frame(app, 0x30);
+    const u32 ownMatrix = frame - 0x30, ownPoint = frame - 0xc;
     for (u32 word = 0; word < 9; ++word)
         put(app, ownMatrix + 4 * word, kHeadlightsBox[word]);
     for (u32 word = 0; word < 3; ++word)
         put(app, ownPoint + 4 * word, kHeadlightsPoint[word]);
-    if (mirrorAsMain(at(app, camera + kCameraKind)) == kMirrorPass || gameSettings(app).night == 0)
-        return camera;
     if (points.matrix == 0)
         points.matrix = ownMatrix;
     if (points.point == 0)
@@ -1224,11 +1241,7 @@ u32 headlightsOnPoints(App* app, LitPoints points, u32 camera, u32 block)
         if ((byte(app, carAt + kCarFlags) & kCarHidden) != 0 || byte(app, carAt + kCarWrecked) != 0
             || byte(app, carAt + kCarLightsOn) == 0)
             continue;
-        const Float dz = fp::sub(f32(app, carAt + kCarPlace + 8), f32(app, points.point + 8));
-        const Float dx = fp::sub(f32(app, carAt + kCarPlace), f32(app, points.point));
-        const Float squared = fp::add(fp::mul(dz, dz), fp::mul(dx, dx));
-        // An x87 compare: a NaN is near.
-        if (squared > Float(kObjectsLitWithin))
+        if (furtherThan(app, carAt + kCarPlace, points.point, kObjectsLitWithin))
             continue;
         const u32 firstLight = carAt + kFirstLight;
         if ((byte(app, carAt + kCarFlags) & kCarFirstLightOn) != 0 && at(app, firstLight) != 0)
@@ -1240,7 +1253,7 @@ u32 headlightsOnPoints(App* app, LitPoints points, u32 camera, u32 block)
                 if (!unlit)
                 {
                     shadeDistances(app, firstLight, 1.0f);
-                    lightPoints(app, points, firstLight, firstLit, firstInView, true);
+                    lightPoints(app, points, firstLight, true);
                 }
             }
         }
@@ -1254,7 +1267,7 @@ u32 headlightsOnPoints(App* app, LitPoints points, u32 camera, u32 block)
         if (outside)
             continue;
         shadeDistances(app, secondLight, 1.0f);
-        lightPoints(app, points, secondLight, secondLit, secondInView, false);
+        lightPoints(app, points, secondLight, false);
     }
     return car;
 }
@@ -1303,11 +1316,7 @@ u32 headlightsOnRoad(App* app, u32 camera, u32 count, u32 index, u32 screen,
         const u8 flags = byte(app, carAt + kCarFlags);
         if ((flags & kCarHidden) != 0 || byte(app, carAt + kCarWrecked) != 0 || byte(app, carAt + kCarLightsOn) == 0)
             continue;
-        const Float dz = fp::sub(f32(app, carAt + kCarPlace + 8), f32(app, centre + 8));
-        const Float dx = fp::sub(f32(app, carAt + kCarPlace), f32(app, centre));
-        const Float squared = fp::add(fp::mul(dz, dz), fp::mul(dx, dx));
-        // An x87 compare: a NaN is near.
-        if (squared > Float(kBlocksLitWithin))
+        if (furtherThan(app, carAt + kCarPlace, centre, kBlocksLitWithin))
             continue;
         const u32 firstLight = carAt + kFirstLight;
         if ((byte(app, carAt + kCarFlags) & kCarFirstLightOn) != 0 && at(app, firstLight) != 0)

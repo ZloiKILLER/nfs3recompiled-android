@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <utility>
 #include <vector>
 #ifdef __ANDROID__
 #include <EGL/egl.h>
@@ -224,6 +225,11 @@ void setDisplayRate(float hz)
 {
     if (s_displayHz.exchange(hz, std::memory_order_relaxed) != hz)
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] display %.1f Hz", double(hz));
+}
+
+float displayRate()
+{
+    return s_displayHz.load(std::memory_order_relaxed);
 }
 
 namespace
@@ -476,6 +482,7 @@ bool Renderer::setCurrent()
             SDL_Log("[GFX] the window has no surface to draw to (%u)", s_failures);
         return false;
     }
+    m_windowNew = true;
     /* The swap interval belongs to the surface, and a new one -- the app back from the background -- starts
      * at 1: the one in force is given to it, and judged anew (followSwapWait). */
     if (m_glSwapInterval >= 0)
@@ -652,8 +659,19 @@ void Renderer::present(bool movie)
     m_presentNs += glthread::presentPosted(1, movie);
 }
 
+bool Renderer::windowTakesPicture() const
+{
+    if (!drawsInWindow() || glthread::offWindow() || m_windowDepthBits < 24
+        || SDL_GetAtomicInt(&s_screenKeyboardVisible) || !neutral(displayAdjustment()))
+        return false;
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(m_window->m_window, &w, &h);
+    return w == int(m_width) && h == int(m_height);
+}
+
 void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
 {
+    const FrameIn frameIn = std::exchange(m_frameIn, FrameIn::Texture);
     /* No window to show the frame on.  The swap that would have waited for the GPU and for the display is
      * not there either, so the wait is made here: the GPU's work done, then a few frames a second while the
      * game's time stands still, or about the display's rate in a network race, which goes on. */
@@ -667,6 +685,14 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
         SDL_Delay(timeSuspended() ? 50 : 15);
         glthread::waited(SDL_GetTicksNS() - from);
         glthread::retakeWindow();
+        glthread::presentDone();
+        return;
+    }
+    /* Nothing drawn since the frame before, or a frame begun in a window that is not the one there now (the app back
+     * from the background): there is no picture to show, and the display keeps the last one. */
+    const bool inWindow = frameIn == FrameIn::Window;
+    if (frameIn == FrameIn::Shown || (inWindow && m_windowNew))
+    {
         glthread::presentDone();
         return;
     }
@@ -736,9 +762,12 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     const int vpX = m_vpX, vpY = m_vpY + m_keyboardShift, vpW = m_vpW, vpH = m_vpH;
     SDL_UnlockSpinlock(&m_viewportLock);
 
-    glViewport(0, 0, w, h);
-    glClearColor(0.f, 0.f, 0.f, 1.f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    if (!inWindow)
+    {
+        glViewport(0, 0, w, h);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
 
     /* Render the game texture into the aspect-ratio-correct viewport.  The quad
      * is in NDC, so the letterbox rectangle is expressed purely by the viewport
@@ -776,9 +805,16 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, m_texture);
     glBindVertexArray(m_blitVertexArray);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (!inWindow)
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     if (fpsCounter())
         drawFps(w, h);
+    // After the last that is drawn, as the picture's depth is given up (ThrashRenderer::swap).
+    if (inWindow && m_windowDepthDone)
+    {
+        const GLenum gone[] = { GL_DEPTH, GL_STENCIL };
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, gone);
+    }
 
     glBindVertexArray(0);
     glUseProgram(0);
@@ -815,7 +851,8 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
     if (FpsCounter* const fps = swapped ? fpsCounter() : nullptr)
         fps->frame(swapEnd);
     rendertrace::frameDone();
-    followSwapWait(swapEnd, swapEnd - swapStartForPacing);
+    // A driver that waits for the window's next buffer waits as a frame begins in it, not in the swap after it.
+    followSwapWait(swapEnd, swapEnd - swapStartForPacing + (inWindow ? m_windowWaitNs : 0));
     /* The single point where a frame actually reaches the screen, for both the
      * DirectDraw/2D menu path and the THRASH driver's (ThrashRenderer::swap()
      * ends up here too).  Every message-trace line carries this count, which is how
@@ -835,6 +872,14 @@ void Renderer::followSwapWait(Uint64 now, Uint64 waited)
 {
     if (m_glSwapInterval < 0)
         return;
+#ifdef __ANDROID__
+    /* Before Android 12 a frame queued with interval 0 takes the place of the one that waits, and the display takes a
+     * frame whose drawing is not done and stands still for it: with the GPU behind, half the frames drawn were never
+     * shown.  From 12 on the newest finished one is taken, and interval 0 only frees a queue that is short. */
+    static const bool s_newest = SDL_GetAndroidSDKVersion() >= 31;
+    if (!s_newest)
+        return;
+#endif
     if (!m_swapWindowStart)
     {
         m_swapWindowStart = now;
@@ -1210,7 +1255,7 @@ void Renderer::paceFrame()
     // long each stood ready before its time came, 0 while the display paces them; with trace_render also a frame's
     // work on this thread, waits for the race's next tick and all, and its CPU time.
     static Uint64 s_countedFrom = 0;
-    static Uint64 s_cpuFrom = 0;
+    static Uint64 s_cpuFrom = 0, s_queuedFrom = 0;
     static unsigned s_frames = 0;
     const Uint64 ticks = SDL_GetTicks();
     ++s_frames;
@@ -1218,17 +1263,20 @@ void Renderer::paceFrame()
     {
         s_countedFrom = ticks;
         s_cpuFrom = rendertrace::threadCpuNs();
+        s_queuedFrom = rendertrace::threadQueuedNs();
     }
     else if (ticks - s_countedFrom >= 3000)
     {
-        char own[80] = "";
+        char own[120] = "";
         if (rendertrace::on())
         {
-            const Uint64 cpu = rendertrace::threadCpuNs();
-            SDL_snprintf(own, sizeof own, "; a frame: game thread %.2f ms (CPU %.2f)",
+            const Uint64 cpu = rendertrace::threadCpuNs(), queued = rendertrace::threadQueuedNs();
+            SDL_snprintf(own, sizeof own, "; a frame: game thread %.2f ms (CPU %.2f, no core free %.2f)",
                          double(s_workNs) / 1e6 / double(s_frames),
-                         double(cpu - s_cpuFrom) / 1e6 / double(s_frames));
+                         double(cpu - s_cpuFrom) / 1e6 / double(s_frames),
+                         double(queued - s_queuedFrom) / 1e6 / double(s_frames));
             s_cpuFrom = cpu;
+            s_queuedFrom = queued;
         }
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[FRAMES] %.1f a second, %.1f ms of each waited for the clock%s",
                     double(s_frames) * 1000.0 / double(ticks - s_countedFrom),

@@ -59,9 +59,10 @@ std::atomic<bool> s_waiting{false}; // a thread sleeps till the drawing stops
 
 std::atomic<std::uint64_t> s_drawnNs{0}, s_waitedNs{0};
 
-/* Whether the lists are left with their thread (frameDone), the game thread's to change and to read; and the
- * processor's time that thread has taken since the frame before. */
+/* Whether the lists are left with their thread, and whether the game's has no time to wait for it (frameDone): the
+ * game thread's to change and to read; and the processor's time the lists' thread has taken since the frame before. */
 bool s_apart = false;
+bool s_pressed = false;
 std::atomic<std::uint64_t> s_apartNs{0};
 
 /* All that is left done on this thread, unless another is at it -- or until one wants it, if `giveWay`. */
@@ -213,14 +214,20 @@ void finishPending()
     s_waitedNs.fetch_add(SDL_GetTicksNS() - from, std::memory_order_relaxed);
 }
 
-void frameDone(std::uint64_t periodNs)
+void frameDone(std::uint64_t periodNs, std::uint64_t waitedNs)
 {
     /* The processor's time the frame took, not the clock's: the game's thread sleeps out the rest of a frame in
      * more places than one.  On the average of the last sixteen or so, a frame counted twice its time at most --
      * a load's says nothing about the race's.  A phone lets a thread that does little take its time at a low
-     * clock, up to about three quarters of a frame; more than that is a clock that rises no further. */
+     * clock, up to about three quarters of a frame; more than that is a clock that rises no further.
+     *
+     * But not while the game's thread waits for the GL thread: then the GPU or the display holds the frames up, and
+     * lists drawn sooner would only be waited with for longer.  It counts as waiting from an eighth of a frame on,
+     * until it is under half of that; and it takes the lists back once the wait has room for what their thread draws
+     * and a quarter of a frame more. */
     static std::uint64_t s_before = 0;
-    static double s_average = 0;
+    static double s_average = 0, s_apartAverage = 0, s_waitAverage = 0;
+    static bool s_waits = false;
     const std::uint64_t now = nfs::rendertrace::threadCpuNs();
     const std::uint64_t apartTook = s_apartNs.exchange(0, std::memory_order_relaxed);
     const bool first = s_before == 0 || now < s_before;
@@ -229,14 +236,29 @@ void frameDone(std::uint64_t periodNs)
     if (first || periodNs == 0)
         return;
     const double period = double(periodNs);
-    s_average += (std::min(double(took), 2.0 * period) - s_average) / 16.0;
-    const bool apart = s_apart ? s_average > 0.5 * period : s_average > 0.75 * period;
+    const auto count = [period](double& average, std::uint64_t ns) {
+        average += (std::min(double(ns), 2.0 * period) - average) / 16.0;
+    };
+    count(s_average, took);
+    count(s_apartAverage, apartTook);
+    count(s_waitAverage, waitedNs);
+    s_waits = s_waitAverage > (s_waits ? 0.0625 : 0.125) * period;
+    const bool apart = s_apart ? s_average > 0.5 * period && s_waitAverage < s_apartAverage + 0.25 * period
+                               : s_average > 0.75 * period && !s_waits;
+    s_pressed = apart && !s_waits;
     if (apart == s_apart)
         return;
     finish();
     s_apart = apart;
-    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[LISTS] drawn by %s: a frame's work is %.1f ms of %.1f",
-                apart ? "a thread of their own" : "the game's thread", s_average / 1e6, period / 1e6);
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                "[LISTS] drawn by %s: a frame's work is %.1f ms of %.1f, the wait for the GL thread %.1f",
+                apart ? "a thread of their own" : "the game's thread", s_average / 1e6, period / 1e6,
+                s_waitAverage / 1e6);
+}
+
+bool pressed()
+{
+    return s_pressed;
 }
 
 Times takeTimes()

@@ -153,9 +153,12 @@ struct StateSet
  * what comes back as the last answer when no state is sent.
  * The texture, the blending, the fog, the texture's addressing and the depth test are sent only when
  * they change; a new fog density or colour sends the fog's own state again after it, unless that is
- * negative.  Every other state is sent as it comes. */
+ * negative.  Every other state is sent as it comes.
+ * port: what is kept is the drawing's own, and changes only once the lists before it are drawn: a car's
+ * list still to be drawn would take the blending for off already, and be laid on the picture as light. */
 StateSet stateSet(App* app, u32 state, u32 value, u32 answerIfUnsent)
 {
+    port::lists::finish();
     u32 lastAnswer = answerIfUnsent;
     // THRASH_setstate, its answer the last one.
     auto send = [&](u32 which, u32 to) { lastAnswer = port::driver::setState(app, which, to); };
@@ -239,7 +242,6 @@ u32 stateAnswer(App* app, u32 state, u32 value)
             sendState(app, state, value);
             return *answer;
         }
-        port::lists::finish();
     }
     return stateSet(app, state, value, 0).answer;
 }
@@ -258,7 +260,7 @@ void sendState(App* app, u32 state, u32 value)
 
 /* 0x434a00's core: a frame ended: the window taken (THRASH_window 2) but on PowerVR, the picture
  * flushed if `flush`, flipped if `flip`, the window again, and but on PowerVR the window cleared. */
-void frameEnd(App* app, bool flip, bool flush)
+void frameEnd(App* app, bool flip, bool flush, bool toWindow)
 {
     const bool powerVr = half(app, kDriverFlags) & kDriverPowerVr;
     if (!powerVr)
@@ -270,7 +272,15 @@ void frameEnd(App* app, bool flip, bool flush)
     if (!powerVr)
         port::driver::window(app, 2);
     if (!powerVr)
-        port::driver::clearWindow(app);
+        port::driver::clearWindow(app, toWindow);
+}
+
+void frameFlipped(App* app)
+{
+    if ((half(app, kDriverFlags) & kDriverPowerVr) == 0)
+        port::driver::window(app, 2);
+    port::driver::flushWindow(app);
+    port::driver::pageFlip(app);
 }
 
 /* 0x434b20's core: the driver waited for (THRASH_sync 0) and the window taken (THRASH_window 2). */

@@ -25,6 +25,9 @@ bool on();
 
 // The CPU time the calling thread has had, in nanoseconds; 0 where the system does not say.
 std::uint64_t threadCpuNs();
+/* The time it stood ready to run with no core free for it, in nanoseconds; 0 where the kernel does not say.  Reads a
+ * file: now and then only. */
+std::uint64_t threadQueuedNs();
 
 /* `context` is about to be destroyed, the GL thread done with it: its queries go with it.  Its address alone
  * does not tell the next one from it, which often gets the same. */
@@ -99,10 +102,6 @@ enum Cut : std::uint32_t
 };
 constexpr int kCutKinds = 12;
 void cut(std::uint32_t reasons);
-/* A draw, in the order drawn: `opaque` one drawn as solid, which the game's near buckets hold nearly all of,
- * `page` its page of textures.  Counts the opaque ones, and those whose page an earlier one had with nothing
- * but opaque draws between: at most so many would go if the near buckets went by page. */
-void opaqueDraw(bool opaque, std::uint32_t page);
 void frameDone();                  // after the swap: the frame counted, the line written now and then
 
 }  // namespace rendertrace

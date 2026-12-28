@@ -666,7 +666,7 @@ uint8_t byteBefore(App* app, Bytes text)
     const uintptr_t block = uintptr_t(&gameSettings(app));
     if (at >= block && at - block < sizeof(GameSettings))
         return at > block ? text[-1] : 0;
-    return at > base && at - base <= 0xffffffffu ? text[-1] : 0;
+    return at > base && nfs::MemMap::holds(text) ? text[-1] : 0;
 }
 
 Width measured(App* app, Bytes text);

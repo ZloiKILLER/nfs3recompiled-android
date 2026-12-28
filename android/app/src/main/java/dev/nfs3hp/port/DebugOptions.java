@@ -60,6 +60,11 @@ final class DebugOptions
             "NFS_QCOM_BINNING", "gpu"),
         new Option("binning_direct", false, "Adreno: no tiles, drawn straight to memory [GFX]",
             "NFS_QCOM_BINNING", "direct"),
+        /* A race's frames drawn in the window itself, not into a picture that is then copied there
+         * (thrashrenderer.cpp clearFrame): the same picture for less of the GPU's time, but with a buffer less
+         * between the GPU and the display.  To be compared on phones by [FRAMES] and [RENDER]. */
+        new Option("window_direct", false, "Race drawn straight to the screen, without the copy, at Render Scale 1.00 [GFX]",
+            "NFS_WINDOW_DIRECT", "1"),
         /* The NEON fog, vertex turn and clip codes (thrashrenderer.cpp finishDraw, native_vertices.cpp)
          * worked out the plain way as well and compared; a difference is logged. */
         new Option("check_exact", false, "Check the fast vertex and fog paths against the plain ones [EXACT]",

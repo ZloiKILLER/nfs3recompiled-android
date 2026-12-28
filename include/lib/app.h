@@ -171,7 +171,15 @@ public:
      * waited longer than a slice, yieldContext hands the context over. */
     inline bool contextWanted() const
     {
+#if defined(__arm__) && defined(__GNUC__)
+        // The NDK takes nothing on 32-bit ARM for aligned (-fmax-type-align=1), and load() would be a library
+        // call.  One word read by one instruction, each time anew: the same relaxed load.
+        unsigned waiters;
+        __asm__ __volatile__("ldr %0, %1" : "=r"(waiters) : "m"(m_contextWaiters));
+        return waiters != 0;
+#else
         return m_contextWaiters.load(std::memory_order_relaxed) != 0;
+#endif
     }
     void yieldContext();
     /* A loop's safepoint: the context handed over when a thread waits for it, and the thread's stop

@@ -113,6 +113,16 @@ void setDynamicResolution(u32 width, u32 height);
  * are. */
 constexpr u32 kTexFmtArgb8888 = 0x12;
 
+/* What a pixel's alpha, of 255, must be above to be drawn (voodoo2a's alpha test, set once for all drawing), and
+ * whether nothing of a polygon can be: its corners' colours, 0xAARRGGBB, all under that, as is then every pixel
+ * between them, and no texture has more than 255 to multiply it by.  Asked with the colour of a polygon that has
+ * one, or with each corner's. */
+constexpr u32 kAlphaReference = 0x10;
+constexpr bool underAlphaTest(u32 colour)
+{
+    return colour < kAlphaReference << 24;
+}
+
 /* A texture side the Voodoo2 never had: 512, past Glide 2's GR_LOD_256 (0).
  * THRASH_about offers it, its LOD is one less than 256's (-1), and the
  * renderer takes a negative LOD as a side of 256 doubled.  A track's
@@ -161,7 +171,8 @@ void resizeTexture(App* app, u32 record, u32 side);
  * caller had it. */
 
 u32 about(App* app);
-u32 clearWindow(App* app);
+// port: `toWindow`, the frame this begins may be drawn straight to the window (ThrashRenderer::clear).
+u32 clearWindow(App* app, bool toWindow = false);
 u32 clip(App* app, u32 minX, u32 minY, u32 maxX, u32 maxY);
 void drawLine(App* app, u32 a, u32 b);
 // Drawn from vertices (eight words each) the caller holds, not the game's in the arena.
@@ -225,6 +236,11 @@ struct SpriteOutline
     float least[4], most[4];  // x, y, x + y, x - y
 };
 const SpriteOutline* spriteOutline(u32 texture, u32 alpha);
+/* The cabin's tiles, textures of 256 a side most of which is see-through or opaque all over: which parts of the
+ * texture, just updated, are what (noteTile); and the upright quad a b c d drawn with it, by its parts that show
+ * (drawTile), the opaque ones as covers (ThrashRenderer::setCabin). */
+void noteTile(App* app, u32 texture);
+void drawTile(App* app, u32 texture, u32 a, u32 b, u32 c, u32 d);
 bool pictureTaken(App* app, u32 shape);
 bool pictureUpdate(App* app, u32 record, u32 shape, bool blackClear);
 u32 unlockWindow(App* app, u32 lock);

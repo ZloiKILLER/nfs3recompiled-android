@@ -22,6 +22,7 @@
 #include "port_menus.h"
 #include "port_shapes.h"
 #include "port_snd.h"
+#include "port_thrash.h"
 #include "native_graphics.h"
 #include <nfs3hp.h>
 #include <game_float.h>
@@ -1126,6 +1127,7 @@ constexpr u32 kModelBrightBlue = 0x55e6cc;
 constexpr u32 kModelRangeRed = 0x55e6d0;
 constexpr u32 kModelRangeGreen = 0x55e6d4;
 constexpr u32 kModelRangeBlue = 0x55e6d8;
+constexpr u32 kModelGlare = 0x55e6dc;        // what the environment is laid on in: two colours (glareColoursSet)
 constexpr u32 kModelAlphaHigh = 0x55e6e4;
 constexpr u32 kModelAlphaLow = 0x55e6e8;
 constexpr u32 kEnvironmentMatrix = 0x55e6ec;
@@ -1204,6 +1206,10 @@ frontend::renderobjects::Nearest frontend::renderobjects::modelTransformPart(App
     const float nearest = vertices::colouredNearestZ(app, s32(count), positions, vertices,
                                                                             allThree, placed, colour);
 
+    // port: a glare the alpha test would cut whole, a dull car's, is not worked out.
+    if (port::driver::underAlphaTest(arena.dword(kModelGlare))
+        && port::driver::underAlphaTest(arena.dword(kModelGlare + 4)))
+        environment = 0;
     const u32 shading = arena.dword(kModelShading);
     vertices::PartFaces faces;
     const bool lit = shading == 1 || environment != 0;

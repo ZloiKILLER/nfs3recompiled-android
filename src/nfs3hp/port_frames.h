@@ -7,7 +7,9 @@
  *
  * Normal (64): the game as it was -- the race runs in ticks of 1/64 s (the cars' physics on every second
  * one) and draws a frame after the ticks a pass of its loop runs (frontend::racemain::runRaceLoop), none on a
- * pass that runs none; the renderer holds the frames to 64 a second (Renderer::paceFrame).
+ * pass that runs none; the renderer holds the frames to 64 a second (Renderer::paceFrame).  A display of 60 Hz
+ * cannot show that many: four times a second a pass ran two ticks, and the picture jumped twice as far there.  So on
+ * a display slower than the ticks the frames are drawn between them as in Unlimited.
  *
  * Unlimited (0): a frame for every refresh of the display.  The race's ticks stay exactly as they are; a
  * frame drawn between two of them shows the cars and the cameras between the last two ticks' places and
@@ -28,9 +30,6 @@ namespace port
 namespace frames
 {
 
-// Whether the player chose Unlimited.
-bool unlimited();
-
 // A pass of the race's loop begins: the time its frame is drawn for.
 void passBegins();
 
@@ -41,7 +40,8 @@ void ticked(nfs::App* app, int ticks = 1);
 // The race started, restarted, paused or left: nothing to draw between until two ticks are kept again.
 void forget();
 
-// Whether the race draws on a pass of its loop that runs no tick: in Unlimited, once two ticks are kept.
+// Whether the race draws on a pass of its loop that runs no tick: in Unlimited, and in Normal on a display slower than
+// the ticks, once two ticks are kept.
 bool drawsBetweenTicks();
 
 // Whether the frame being drawn stands between two steps: a Between lives and is in use.
@@ -54,7 +54,7 @@ float ticksBehind();
 double stepsDrawn();
 
 /* For one frame of the race: the cars and the cameras between the last two ticks put into their records
- * while it lives (Unlimited, two ticks kept, the race not paused), the last tick's put back when it ends. */
+ * while it lives (drawsBetweenTicks, the race not paused), the last tick's put back when it ends. */
 class Between
 {
 public:

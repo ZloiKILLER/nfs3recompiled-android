@@ -1,6 +1,7 @@
 #include "port_frames.h"
 
 #include <SDL3/SDL.h>
+#include <lib/renderer.h>
 
 #include <algorithm>
 #include <cmath>
@@ -167,21 +168,28 @@ const Kept* findIn(const Tick& tick, const Kept& k)
     return nullptr;
 }
 
-}  // namespace
-
-bool unlimited()
+// Whether the frames are drawn between the ticks: in Unlimited, and in Normal on a display slower than the ticks.
+bool betweenTicks()
 {
-    static const bool chosen = [] {
+    static const bool s_unlimited = [] {
         const char* cap = SDL_getenv("NFS_FPS_CAP");
         return cap != nullptr && SDL_atoi(cap) == 0;
     }();
-    return chosen;
+    if (s_unlimited)
+        return true;
+    const float hz = nfs::displayRate();  // 0: not told
+    return hz > 1.0f && hz < 64.0f;
 }
+
+}  // namespace
 
 void passBegins()
 {
-    if (!unlimited())
+    if (!betweenTicks())
+    {
+        forget();  // the display's rate can change in a race
         return;
+    }
     const Uint64 now = SDL_GetTicksNS();
     s_gapNs = now - s_passNs;
     s_passNs = now;
@@ -189,7 +197,7 @@ void passBegins()
 
 void ticked(nfs::App* app, int ticks)
 {
-    if (!unlimited())
+    if (!betweenTicks())
         return;
     s_previous = std::move(s_last);
     s_last = take(app);
@@ -208,7 +216,7 @@ void forget()
 
 bool drawsBetweenTicks()
 {
-    return unlimited() && s_ticks >= 2;
+    return betweenTicks() && s_ticks >= 2;
 }
 
 bool drawing()

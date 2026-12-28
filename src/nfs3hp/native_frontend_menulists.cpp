@@ -11,6 +11,7 @@
 #include "native_frontend_showcase.h"
 #include "native_frontend_tracks.h"
 #include "native_load_carmodels.h"
+#include "native_load_saves.h"
 #include "native_raceload.h"
 #include "native_collide.h"
 #include "crt.h"
@@ -2749,6 +2750,30 @@ u32 racePauseFollowButton(Arena& arena)
 
 }  // namespace
 
+namespace
+{
+
+/* port: what the player changed in the pause menu saved soon after, as port_loop.cpp's menus do it: an app swiped
+ * away out of a paused race never comes to the race's end, where it was saved.  Not while a dialog is up, an item has
+ * the keys or a control waits for its new key (half done), nor in a network race, nor while F9 has the effects and
+ * the engine silenced (decompiled::swapRaceVolumes: the settings hold 0 then, the race's end puts them back).  On the
+ * first screen at once: Done or Cancel is behind the player there, and Continue may come before the moment is over. */
+void savePausedSettings(Arena& arena)
+{
+    constexpr u32 kRaceVolumesToSettings = 0x552909;  // byte: 0 while F9 has them silenced
+    nfs::App* const app = arena.app();
+    if (s32(gameSettings(arena).playMode) > 1 || dialogShown(arena) || frontend::menulists::bindingWaits()
+        || arena.byte(kRaceVolumesToSettings) == 0)
+        return;
+    const u32 menu = arena.dword(kCurrentMenu);
+    if (screenAt(arena, menu).selected != menu::kNoItem
+        && (itemAt(arena, selectedItemOf(arena, menu)).flags & menu::kHasKeys) != 0)
+        return;
+    load::configSavedIfChanged(app, menu == kFirstMenu);
+}
+
+}  // namespace
+
 /* 0x44bac0: a pass of the pause menu: what the pointer is on, the key, the
  * answer it gives (6, 10, 11, 12 close the screen, 9 reopens it, 5 follows the
  * selected button to its next screen, 3 and 1 go back, the first screen
@@ -2806,6 +2831,7 @@ nfs::u32 frontend::menulists::racePauseMenuFrame(App* app)
         const u32 handler = screenAt(arena, menu).onFrame;
         if (handler != 0)
             screenFrame(arena, handler, menu);
+        savePausedSettings(arena);
         return 0;
     }
     if (answer == 12)

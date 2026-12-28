@@ -38,6 +38,7 @@
 #include "os_files.h"
 #include "os_system.h"
 #include "native_render.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -171,15 +172,19 @@ constexpr u32 kFieldDefaultOddOne = 1;      // from elsewhere, not the default r
 constexpr u32 kFieldDefaultWrongPlace = 16; // its default goes to the field before it
 constexpr u32 kFieldFirstTableRow = 72;
 
+// The room carDataRead has for a line, its 0 too.
+constexpr u32 kCarLineBytes = 0x7d0;
+
 /* The `wanted`-th number of a line, as 0x4b0700 and 0x4b07d0 pick it: runs of digits and the
  * like, counted by what separates them, the end of the line one of those -- and past it, the line's
- * buffer as it is, when the line has fewer. */
+ * buffer as it is, when the line has fewer (port: to the buffer's end, kCarLineBytes, and no further). */
 template <typename Numeric>
 std::string gatheredNumber(const char* line, u32 wanted, Numeric isNumeric)
 {
     std::string number;
     std::int16_t separators = 0;
-    for (const char* at = line; std::int32_t(separators) <= s32(wanted); ++at)
+    const char* const end = line + kCarLineBytes;
+    for (const char* at = line; at != end && std::int32_t(separators) <= s32(wanted); ++at)
     {
         const std::uint8_t c = std::uint8_t(*at);
         if (isNumeric(c))
@@ -426,8 +431,9 @@ u32 frontend::appfiles::carDataFindKey(App* app, const char* line, u32* indexOut
 }
 
 /* 0x4b09d0: the next line of the file, lowered and without its spaces, into `out`; where the
- * file stands is kept at 0x55ed88 and handed back. */
-u32 frontend::appfiles::carDataNextLine(App* app, u32 text, char* out, u32 length)
+ * file stands is kept at 0x55ed88 and handed back.  port: `out` has room for `size` bytes, and a longer
+ * line is cut to them, the file read on to its end (the code wrote past its buffer: a damaged file's). */
+u32 frontend::appfiles::carDataNextLine(App* app, u32 text, char* out, u32 size, u32 length)
 {
     Arena arena(app);
     const s32 last = s32(length - 1);
@@ -444,7 +450,7 @@ u32 frontend::appfiles::carDataNextLine(App* app, u32 text, char* out, u32 lengt
         while (c != '\r' && c != '\n' && s32(position) < last)
         {
             arena.setDword(kCarFileOffset, position);
-            if (c != ' ')
+            if (c != ' ' && written + 1 < size)
             {
                 const u32 lowered = crt::tolower(arena.app(), c);
                 ++written;
@@ -511,10 +517,9 @@ u32 frontend::appfiles::carDataFillDefaults(App* app, u32 record, u32 whole)
 u32 frontend::appfiles::carDataRead(App* app, u32 record, u32 text, u32 length, u32 firstOut)
 {
     Arena arena(app);
-    constexpr u32 kLineBytes = 0x7d0;
     // The line's buffer, kept from line to line: a number asked for past a line's end is read on
     // into what longer lines left there.
-    char line[kLineBytes] = {};
+    char line[kCarLineBytes] = {};
     u32 fieldAt = 0;
     if (text == 0 || length == 0)
         return 0;
@@ -545,7 +550,7 @@ u32 frontend::appfiles::carDataRead(App* app, u32 record, u32 text, u32 length, 
     bool keyFound = false;
     while (position < length - 1)
     {
-        position = carDataNextLine(app, text, line, length);
+        position = carDataNextLine(app, text, line, kCarLineBytes, length);
         if (carDataLineHasValues(app, line) == 0)
         {
             keyFound = carDataFindKey(app, line, &fieldAt) != 0;
@@ -575,6 +580,11 @@ u32 frontend::appfiles::carDataRead(App* app, u32 record, u32 text, u32 length, 
     {
         carDataFillDefaults(app, record, 0);
     }
+    // port: no more gears than the record's tables have places for (tuneHandling writes a number of each to the
+    // car's), whatever a damaged file says: the first set's count and the second's.
+    constexpr s32 kMostGears = 8;
+    for (const u32 count : { record + 8, record + 0xc })
+        arena.setDword(count, u32(std::clamp(s32(arena.dword(count)), 0, kMostGears)));
     return fieldsRead;
 }
 

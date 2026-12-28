@@ -21,6 +21,17 @@ namespace driver
 constexpr float kDepthScale = 65536.0f;      // voodoo2a's, z to Glide's 1/z: [0xa9235c]
 constexpr float kTexelScale = 256.0f;        // and w to the scale of s and t: [0xa92358]
 
+// A colour of the game's, bytes b, g, r, a, as the renderer takes it: r, g, b, a.
+inline u32 coloured(u32 bgra)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    const u32 argb = __builtin_bswap32(bgra);
+    return argb >> 8 | argb << 24;
+#else
+    return (bgra & 0xff00ff00) | (bgra >> 16 & 0xff) | (bgra & 0xff) << 16;
+#endif
+}
+
 /* One of the game's vertices as voodoo2a reads it, into a slot of the renderer's batch: x and y,
  * Glide's 1/z (z times kDepthScale), s/w and t/w (u and v times w times kTexelScale), 1/w as it is,
  * and the colour's bytes b, g, r, a turned to r | g << 8 | b << 16 | a << 24 (its colour table only
@@ -41,10 +52,9 @@ inline void readVertex(const u32* in, nfs::ThrashVertex& out)
     out.x = field[thrash::kVertexX / 4];
     out.y = field[thrash::kVertexY / 4];
     out.z = field[thrash::kVertexZ / 4] * kDepthScale;
-    u32 bgra;
-    std::memcpy(&bgra, &field[thrash::kVertexColour / 4], sizeof bgra);
-    out.color = (bgra & 0xff00ff00) | (bgra >> 16 & 0xff) | (bgra & 0xff) << 16;
-    if (std::isfinite(wk) || !std::isfinite(field[thrash::kVertexRhw / 4]))
+    out.color = coloured(in[thrash::kVertexColour / 4]);
+    // By its bits: 2^120 up to the infinities, either sign.
+    if ((in[thrash::kVertexRhw / 4] & 0x7fffffff) - 0x7b800000u >= 0x7f800000u - 0x7b800000u)
     {
         out.u = field[thrash::kVertexU / 4] * wk;
         out.v = wk * field[thrash::kVertexV / 4];
@@ -62,6 +72,9 @@ inline void readVertex(const u32* in, nfs::ThrashVertex& out)
 struct Fit
 {
     float scale = 1.0f, offset = 0.0f, scaleY = 1.0f, offsetY = 0.0f;
+
+    // Whether it leaves every corner where it is.
+    bool nothing() const { return scale == 1.0f && offset == 0.0f && scaleY == 1.0f && offsetY == 0.0f; }
 
     void operator()(nfs::ThrashVertex& v) const
     {

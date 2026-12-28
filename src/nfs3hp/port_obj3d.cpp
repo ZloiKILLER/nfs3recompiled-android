@@ -977,7 +977,11 @@ int32_t readPartOf(App* app, u32 loader, int part)
     Loader& l = record<Loader>(app, loader);
     if (l.vivHead == 0)
         return 0;
-    swapHead(app, l.vivHead);
+    // port: the header's words turned round once.  The code did it again for each part, so every second look-up
+    // had the count and the size the wrong way round, and with some sizes vivEntry's bound found nothing.
+    constexpr u32 kVivMark = 0x42494746;  // 'BIGF', turned round
+    if (word(app, l.vivHead) != kVivMark)
+        swapHead(app, l.vivHead);
     // The entry's offset and size (0x4679f0: the entry named at the loader's +0x100 + 0x20 * part looked for in the header).
     u32 offset = 0, size = 0;
     ea::host::vivEntryNamed(app, l.vivHead, arena::text(app, loader + 0x100 + 0x20 * u32(part)), &offset, &size);

@@ -2263,6 +2263,11 @@ void startHudTables(App* app)
         hudViewsOf(app, view);
         render::hudPanelPlaced(app, view);
     }
+    // port: which edge each table keeps to, told before the tables are placed.  The code placed them by the last race's,
+    // and in the first race by none, which did no harm while a table's box stayed whole.  hudTablePanel cuts the box
+    // down to the panel: the first race's opponents' times stood far above their place.
+    for (u32 view = 0; view < 2; ++view)
+        frontend::hudlayout::setAlignments(app, view);
     for (u32 view = 0; view < 2; ++view)
         render::hudTablePlaced(app, view);
     for (u32 view = 0; view < 2; ++view)

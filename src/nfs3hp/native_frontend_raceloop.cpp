@@ -32,6 +32,7 @@
 #include "native_frontend_racetick.h"
 #include "native_graphics.h"
 #include "port_snd.h"
+#include "port_lists.h"
 #include "port_thrash.h"
 #include "port_text.h"
 #include <nfs3hp.h>
@@ -154,6 +155,7 @@ void copyBytes(Arena& arena, u32 to, u32 from, u32 count)
 constexpr u32 kTick = 0x7d3684;
 constexpr u32 kPaused = 0x7a3d10;
 constexpr u32 kPrecisionUnset = 0x7a3a70;    // nonzero: the x87 is left alone
+constexpr u32 kRaceEnded = 0x7d369c;         // nonzero: the loop ends
 constexpr u32 kRaceControl = 0x79f3ec;
 constexpr u32 kMenuControl = 0x79f3f4;
 constexpr u32 kNoMenuDraw = 0x5600fc;
@@ -242,6 +244,10 @@ constexpr u32 kPointerShownUntil = 0x55fe3c;
 constexpr u32 kRealTick = 0x79c1a4;
 constexpr u32 kPointerHoldTicks = 0x280;
 
+/* port: the frame drawn last is flipped already.  The game flips a frame as it begins the next: the finished picture
+ * waited for the next tick and the next pass's work, a whole frame, before it even set out for the display. */
+bool s_flipped = false;
+
 }  // namespace
 
 /* 0x4bc560: the pointer stays up 640 ticks past the last move. */
@@ -275,6 +281,17 @@ void frontend::raceloop::pointerIdle(App* app)
     }
 }
 
+/* port: the race's last frame flipped, if it is not yet.  Not once the race is left: the frame drawn as the pause menu
+ * closed would stand there while the race is taken down, and the game leaves the menu up till then. */
+void frontend::raceloop::frameShown(App* app)
+{
+    Arena arena(app);
+    if (s_flipped || arena.dword(kRaceEnded) != 0)
+        return;
+    graphics::frameFlipped(app);
+    s_flipped = true;
+}
+
 /* 0x4bc680: the frame of a paused race: the view passes again, the menu over them if `menu`. */
 nfs::u32 frontend::raceloop::pauseDraw(App* app, u32 menu)
 {
@@ -282,7 +299,11 @@ nfs::u32 frontend::raceloop::pauseDraw(App* app, u32 menu)
     collide::secondLayerNothing(app, 3);
     collide::hudStates(app);
     const bool onePlayer = gameSettings(arena).playMode == 1;
-    endFrame(app, arena.dword(kPaused));
+    /* Told 1 it flips nothing, and clears for this frame.  port: the race's own frames may go straight to the window,
+     * each of them drawn whole and followed by another or by a clear; the paused race's do not, over which a restart's
+     * messages are drawn. */
+    endFrame(app, s_flipped ? 1 : 0, menu == 0);
+    s_flipped = false;
     // ebx and ecx as the game's call loads them (edx as it is): 0x4bc470 below reads them.
     useClip(app, kViewScreen);
     graphics::viewSurround(app);
@@ -311,6 +332,9 @@ nfs::u32 frontend::raceloop::pauseDraw(App* app, u32 menu)
             arena.setDword(kPaused, 1);
             frontend::menustart::pauseMenuAgain(app);
             port::text::host::clicksForgotten(app);  // port: a replay's last tap would press an item of the menu
+            /* port: the race has the arrow's picture only: the menus' hand, still set at a race's first pause, was a
+             * white square for a frame. */
+            arena.setDword(0x563d3c, 0);
         }
         graphics::windowSynced(app);
         collide::picturesStated(arena.app());
@@ -319,6 +343,7 @@ nfs::u32 frontend::raceloop::pauseDraw(App* app, u32 menu)
             frontend::menuawards::menuDrawPass(app);
         }
         graphics::flushFlip(app);
+        s_flipped = true;
         collide::hudStates(app);
     }
     else if (arena.dword(kPaused) != 0)
@@ -329,6 +354,11 @@ nfs::u32 frontend::raceloop::pauseDraw(App* app, u32 menu)
     if (arena.dword(kPaused) == 0)
         pointerIdle(app);
     collide::firstLayerNothing(app, 3);
+    /* port: flipped now, not at the head of the next.  Not while the lists have their own thread and this one no time
+     * to wait for it (a slow processor): it draws the last of them while this one runs the next ticks, and the frame
+     * goes out when the loop has no tick to run (frameShown), or else at the head of the next after all. */
+    if (!port::lists::pressed())
+        frameShown(app);
     if (arena.dword(kPrecisionUnset) != 0)
         return 3;  // the value the call leaves: the layer it was handed
     // The word an fninit leaves kept as the menus', and its precision cleared for the race.
@@ -973,10 +1003,10 @@ nfs::u32 frontend::raceloop::viewForScene(App* app, u32 form)
 }
 
 /* 0x4bc620: the frame ended, told whether it is the first under a pause. */
-void frontend::raceloop::endFrame(App* app, u32 paused)
+void frontend::raceloop::endFrame(App* app, u32 paused, bool toWindow)
 {
     const bool first = paused == 0;
-    graphics::frameEnd(app, first, first);
+    graphics::frameEnd(app, first, first, toWindow);
 }
 
 /* 0x4bc650. */
@@ -996,6 +1026,7 @@ void frontend::raceloop::nothing(App*)
 void frontend::raceloop::drawStart(App* app)
 {
     Arena arena(app);
+    s_flipped = false;
     collide::raceStartPrepared(arena.app());
     frontend::rendercars::arenaCreate(app);
 }
@@ -1149,9 +1180,6 @@ Float underTopSpeed(const Arena& arena, u32 car, u32 random)
  * up times, a bit random, for the laps it did not finish.  The game's own 16-bit random
  * numbers, at 0x554f10. */
 constexpr u32 kPaceSeed = 0x554f10, kPaceProduct = 0x554f14, kPaceFactor = 0x554f18;
-
-/* Each tick the race is checked for its end. */
-constexpr u32 kRaceEnded = 0x7d369c;
 
 }  // namespace
 

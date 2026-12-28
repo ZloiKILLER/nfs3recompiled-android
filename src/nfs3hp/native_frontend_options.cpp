@@ -632,6 +632,13 @@ void applyOutputChange(Arena& arena)
 nfs::u32 frontend::options::onAudioExit(App* app, u32 menu)
 {
     Arena arena(app);
+    if (leftBy(arena, menu, kAudioCancel))
+    {
+        // port: before the music is set to the settings' volume, or started at it; the code did this last.
+        arena.setDword(kRaceEffectsVolume, arena.dword(kRaceEffectsKept));
+        arena.setDword(kRaceEngineVolume, arena.dword(kRaceEngineKept));
+        copyDwords(arena, SETTINGS_ADDRESS(unknown090), kSoundSettingsKept, kSoundSettingsDwords);
+    }
     if (!inRace(arena))
         streamVolume(arena, kMusicStream, gameSettings(arena).menuMusicVolume);
     for (const nfs::u32 cleared : { kRaceMusicSlider, kEffectsSlider, kEngineSlider, kSpeechSlider, kRaceMusicHeld,
@@ -658,21 +665,6 @@ nfs::u32 frontend::options::onAudioExit(App* app, u32 menu)
         }
     }
 
-    if (leftBy(arena, menu, kAudioCancel))
-    {
-        const std::uint8_t toSettings = arena.byte(kRaceVolumesToSettings);
-        arena.setDword(kRaceEffectsVolume, arena.dword(kRaceEffectsKept));
-        copyDwords(arena, SETTINGS_ADDRESS(unknown090), kSoundSettingsKept, kSoundSettingsDwords);
-        arena.setDword(kRaceEngineVolume, arena.dword(kRaceEngineKept));
-        if (toSettings != 0)
-        {
-            gameSettings(arena).effectsVolume = arena.dword(kRaceEffectsVolume);
-            gameSettings(arena).engineVolume = arena.dword(kRaceEngineVolume);
-        }
-        applyOutputChange(arena);
-        stopSample(arena);
-        return 0;
-    }
     stopSample(arena);
     applyOutputChange(arena);
     return 0;

@@ -470,7 +470,7 @@ nfs::u32 fillRun(nfs::u8* memory, nfs::u32 at, nfs::s32 left, nfs::u32 pattern, 
         {
             // one fill for the whole run of 32-byte blocks
             const nfs::u32 blocks = nfs::u32(left) / 0x20 + 1;
-            nfs::u8* to = memory + at;
+            nfs::u8* to = write ? memory + at : nullptr;
             for (nfs::u32 i = 0; write && i < blocks * 4; ++i)
                 std::memcpy(to + i * 8, unit, 8);
             at += blocks * 0x20;

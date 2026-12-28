@@ -84,9 +84,9 @@ nfs::u32 replaysListed(nfs::App* app, nfs::u32 list,
                                         nfs::u32 extension);
 // The game's 0x472820: config.dat saved.
 void configSaved(nfs::App* app);
-// config.dat saved if the settings are not what it holds and have stood still for a moment: for the menus'
-// loop, on every pass.
-void configSavedIfChanged(nfs::App* app);
+// config.dat saved if the settings are not what it holds and have stood still for a moment -- or `atOnce`:
+// for the menus' loop, on every pass.
+void configSavedIfChanged(nfs::App* app, bool atOnce = false);
 // The game's 0x472980: config.dat loaded.
 void configLoaded(nfs::App* app);
 // The game's 0x4bd1e0: the race's replay saved.

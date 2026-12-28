@@ -368,7 +368,8 @@ public:
         for (int column = 1; column <= lines; ++column)
         {
             shaded(lineX, y(), 1, height, kBlue, kBlue, kGold, kGold);
-            lineX += width(column);
+            if (column < lines)  // past the last line there may be no column
+                lineX += width(column);
         }
     }
 

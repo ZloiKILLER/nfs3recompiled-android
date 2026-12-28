@@ -36,6 +36,8 @@ public:
     static nfs::u8* init(nfs::u32 baseAddress, const std::vector<Section>& sections);
     static void fini();
     static MemMap* findBlock(nfs::u32 memIndex);
+    /* Whether a pointer of the host's points into the game's memory. */
+    static bool holds(const nfs::u8* at);
 
     /* Every range of arena addresses the game can write, as (start, size):
      * the image's sections, then each run of allocated blocks. */

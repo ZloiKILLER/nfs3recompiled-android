@@ -24,9 +24,11 @@ u32 viewForScene(App* app, u32 form);
 // The game's 0x4bc560: the pointer shown while the mouse moves, hidden 640 ticks after.
 void pointerIdle(App* app);
 // The game's 0x4bc620: the frame ended, told whether it is the first under a pause.
-void endFrame(App* app, u32 paused);
+void endFrame(App* app, u32 paused, bool toWindow);
 // The game's 0x4bc650: the race's text and its count drawn.
 void textAndCount(App* app);
+// port: the race's last frame flipped, if it is not yet.
+void frameShown(App* app);
 // The game's 0x4bc680: the frame of a paused race, the menu over it if `menu`.
 u32 pauseDraw(App* app, u32 menu);
 // The game's 0x4bc820: nothing.

@@ -183,10 +183,13 @@ struct PartFaces
 
     bool known = false;               // false: nothing left out, cullPolygonsOf finds out for itself
     bool shown[kPolygons];            // the part's polygons, in their order
-    nfs::u8 used[kVertices / 4];      // its vertices by fours: whether a polygon shown has one of them
+    alignas(4) nfs::u8 used[kVertices];  // its vertices: whether a polygon shown has them
 
     /* Found for part `part` of `object`, once its `count` vertices at `vertices` are on the screen. */
     void find(nfs::App* app, nfs::u32 object, nfs::u32 part, nfs::u32 vertices, nfs::u32 count);
+
+    // None of `count` vertices used, for now.
+    void clear(nfs::u32 count) { std::memset(used, 0, (count + 3) & ~nfs::u32(3)); }
 
     /* work(first, how many) for each run of the vertices used; two runs with only four between them go as one. */
     template <typename Work>
@@ -197,13 +200,19 @@ struct PartFaces
             work(nfs::u32(0), count);
             return;
         }
+        // Four of them at a time, for the lists do as many.
+        const auto usedFour = [this](nfs::u32 four) {
+            nfs::u32 marks;
+            std::memcpy(&marks, used + four * 4, sizeof marks);
+            return marks != 0;
+        };
         const nfs::u32 fours = (count + 3) / 4;
         for (nfs::u32 i = 0; i < fours; ++i)
         {
-            if (!used[i])
+            if (!usedFour(i))
                 continue;
             nfs::u32 end = i + 1;
-            while (end < fours && (used[end] || (end + 1 < fours && used[end + 1])))
+            while (end < fours && (usedFour(end) || (end + 1 < fours && usedFour(end + 1))))
                 ++end;
             const nfs::u32 last = end * 4 < count ? end * 4 : count;
             work(i * 4, last - i * 4);

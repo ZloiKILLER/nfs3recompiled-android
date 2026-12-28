@@ -1127,9 +1127,12 @@ nfs::u32 frontend::menuscreens::postgameLeaveAnswered(App* app, nfs::u32 answer,
     }
     if (answer != fe::kDialogEnter)
         return 0;
-    if (fe::dialogFocus(arena) == 1)
+    // port: only Yes leaves.  With neither button under the finger (the code took that for Yes, and a tap
+    // beside the box ended the series) the question stays, as the pause menu's do.
+    const nfs::u32 focus = fe::dialogFocus(arena);
+    if (focus != 0)
     {
-        arena.setByte(closes, 1);
+        arena.setByte(closes, focus == 1 ? 1 : 0);
         return 0;
     }
     arena.setByte(closes, 1);

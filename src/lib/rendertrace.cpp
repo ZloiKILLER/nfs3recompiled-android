@@ -6,7 +6,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <vector>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace nfs
 {
@@ -58,6 +61,7 @@ struct State
     // This window's sums.
     std::uint64_t windowStart = 0;
     std::uint64_t windowCpu = 0;  // the GL thread's CPU time at its start
+    std::uint64_t windowQueued = 0;  // and its time ready to run with no core free
     unsigned frames = 0;
     std::uint64_t cpu[kCpuKinds] = {};
     std::uint64_t sceneOnCpu = 0;  // of the scene's, the CPU time
@@ -69,8 +73,6 @@ struct State
     unsigned frameCount[2] = {};
     std::uint64_t triangles = 0, solidTriangles = 0;
     std::uint64_t cuts[kCutKinds] = {};  // draws cut by each state (cut): one draw may count under several
-    unsigned opaqueDraws = 0, samePage = 0;   // opaqueDraw's two counts
-    std::vector<std::uint32_t> runPages;      // the pages of the opaque draws since the last other one
     // The GPU's clock and load as the kernel tells them, sampled every 100 ms (gpuSample).
     int clockSource = -1;        // index into kClockFiles, -1 none readable
     std::uint64_t lastSample = 0;
@@ -81,19 +83,21 @@ struct State
 
 /* Where the kernel shows the GPU's clock and load: a Samsung's Mali, a Qualcomm's Adreno (also under
  * /sys/kernel/gpu), kgsl's own files.  The clock's unit differs (gpuSample).  Read where the app may:
- * SELinux may hide them. */
+ * SELinux may hide them.  kgsl's load in per cent came with the 4.4 kernels: the 3.10 and 3.18 ones an old Adreno's
+ * phone has give only `pair`, the microseconds busy and those in all. */
 struct ClockFile
 {
     const char* clock;
     const char* busy;
+    const char* pair;
 };
 constexpr ClockFile kClockFiles[] = {
-    {"/sys/kernel/gpu/gpu_clock", "/sys/kernel/gpu/gpu_busy"},
-    {"/sys/class/kgsl/kgsl-3d0/gpuclk", "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage"},
-    {"/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", nullptr},
+    {"/sys/kernel/gpu/gpu_clock", "/sys/kernel/gpu/gpu_busy", nullptr},
+    {"/sys/class/kgsl/kgsl-3d0/gpuclk", "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", "/sys/class/kgsl/kgsl-3d0/gpubusy"},
+    {"/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq", nullptr, "/sys/class/kgsl/kgsl-3d0/gpubusy"},
 };
 
-bool readNumber(const char* path, double& value)
+bool readNumber(const char* path, double& value, double* second = nullptr)
 {
     if (!path)
         return false;
@@ -107,7 +111,15 @@ bool readNumber(const char* path, double& value)
         return false;
     char* end = nullptr;
     value = std::strtod(text, &end);
-    return end != text;
+    if (end == text)
+        return false;
+    if (second)
+    {
+        const char* const rest = end;
+        *second = std::strtod(rest, &end);
+        return end != rest;
+    }
+    return true;
 }
 
 State& state()
@@ -167,6 +179,7 @@ void check()
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[RENDER] GPU clock: no file this app may read");
     s.windowStart = SDL_GetTicksNS();
     s.windowCpu = threadCpuNs();
+    s.windowQueued = threadQueuedNs();
 }
 
 /* The clock and load now, every 100 ms: a governor moves the clock with the load, and the GPU's
@@ -178,7 +191,7 @@ void gpuSample(std::uint64_t now)
         return;
     s.lastSample = now;
     const ClockFile& file = kClockFiles[s.clockSource];
-    double clock = 0, busy = 0;
+    double clock = 0, busy = 0, all = 0;
     if (readNumber(file.clock, clock))
     {
         /* The unit by the size: a Samsung's Mali gives kHz, a Qualcomm's /sys/kernel/gpu/gpu_clock MHz,
@@ -192,6 +205,11 @@ void gpuSample(std::uint64_t now)
     if (readNumber(file.busy, busy))
     {
         s.busySum += busy;
+        ++s.busySamples;
+    }
+    else if (readNumber(file.pair, busy, &all) && all > 0)
+    {
+        s.busySum += 100.0 * busy / all;
         ++s.busySamples;
     }
 }
@@ -220,8 +238,8 @@ void followContext()
 
 /* The answer to the last timed frame's query, by now long there.  Read at once, not asked after first: an NVIDIA
  * driver says it is there only when asked a second time.  But not before the driver has said so once: one that
- * never has an answer would be waited for without end. */
-void collect(Timer& timer)
+ * never has an answer would be waited for without end.  Read and let go if not `good`. */
+void collect(Timer& timer, bool good)
 {
 #if NFS_GLES
     State& s = state();
@@ -240,11 +258,15 @@ void collect(Timer& timer)
     }
     GLuint64 ns = 0;
     s.resultOf(timer.query, GL_QUERY_RESULT, &ns);
-    timer.ns += ns;
-    ++timer.answered;
+    if (good)
+    {
+        timer.ns += ns;
+        ++timer.answered;
+    }
     timer.waiting = false;
 #else
     (void)timer;
+    (void)good;
 #endif
 }
 
@@ -270,6 +292,18 @@ std::uint64_t threadCpuNs()
     timespec time;
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) == 0)
         return std::uint64_t(time.tv_sec) * 1000000000ull + std::uint64_t(time.tv_nsec);
+#endif
+    return 0;
+}
+
+std::uint64_t threadQueuedNs()
+{
+#if defined(__ANDROID__) || defined(__linux__)
+    char path[64];
+    SDL_snprintf(path, sizeof path, "/proc/self/task/%ld/schedstat", long(syscall(SYS_gettid)));
+    double ran = 0, queued = 0;
+    if (readNumber(path, ran, &queued))
+        return std::uint64_t(queued);
 #endif
     return 0;
 }
@@ -344,9 +378,7 @@ void pass()
 {
     if (!on())
         return;
-    State& s = state();
-    ++s.passes;
-    s.runPages.clear();
+    ++state().passes;
 }
 
 void clear(bool whole)
@@ -390,23 +422,6 @@ void cut(std::uint32_t reasons)
             ++s.cuts[i];
 }
 
-void opaqueDraw(bool opaque, std::uint32_t page)
-{
-    if (!on())
-        return;
-    State& s = state();
-    if (!opaque)
-    {
-        s.runPages.clear();
-        return;
-    }
-    ++s.opaqueDraws;
-    if (std::find(s.runPages.begin(), s.runPages.end(), page) != s.runPages.end())
-        ++s.samePage;
-    else
-        s.runPages.push_back(page);
-}
-
 void frameDone()
 {
     if (!on())
@@ -432,14 +447,14 @@ void frameDone()
         if (disjoint)
             ++s.disjoint;
         for (Timer& timer : s.timer)
-            collect(timer);
+            collect(timer, !disjoint);
     }
 #endif
     gpuSample(now);
     const std::uint64_t span = now - s.windowStart;
     if (span < 3000000000ull)
         return;
-    const std::uint64_t threadCpu = threadCpuNs();
+    const std::uint64_t threadCpu = threadCpuNs(), threadQueued = threadQueuedNs();
     const unsigned f = s.frames;
     const Timer& scene = s.timer[int(Span::Scene)];
     const Timer& present = s.timer[int(Span::Present)];
@@ -448,7 +463,7 @@ void frameDone()
         SDL_snprintf(gpu, sizeof gpu, "GPU scene %.2f ms (%u timed), present %.2f ms (%u timed)%s",
                      scene.answered ? double(scene.ns) / 1e6 / double(scene.answered) : 0.0, scene.answered,
                      present.answered ? double(present.ns) / 1e6 / double(present.answered) : 0.0, present.answered,
-                     s.disjoint ? ", disjoint: times unreliable" : "");
+                     s.disjoint ? ", some left out: disjoint" : "");
     if (s.frameCount[0] && s.frameCount[1])
         SDL_snprintf(gpu + std::strlen(gpu), sizeof gpu - std::strlen(gpu),
                      "; a frame with the GPU asked %.1f ms, without %.1f ms", perFrame(s.frameNs[1], s.frameCount[1]),
@@ -461,10 +476,9 @@ void frameDone()
         SDL_snprintf(clock + std::strlen(clock), sizeof clock - std::strlen(clock), ", busy %.0f%%",
                      s.busySum / s.busySamples);
     char solid[160];
-    SDL_snprintf(solid, sizeof solid, "; solid %.0f%% of %.0f triangles, %.1f draws, %.1f of them a page again",
+    SDL_snprintf(solid, sizeof solid, "; solid %.0f%% of %.0f triangles",
                  s.triangles ? 100.0 * double(s.solidTriangles) / double(s.triangles) : 0.0,
-                 f ? double(s.triangles) / f : 0.0, f ? double(s.opaqueDraws) / f : 0.0,
-                 f ? double(s.samePage) / f : 0.0);
+                 f ? double(s.triangles) / f : 0.0);
     // The draws' cuts, the commonest first.
     static const char* const kCutNames[kCutKinds] = { "pass",  "page", "format", "wrap",    "depth", "blend",
                                                       "solid", "cull", "chroma", "scissor", "gamma", "full page" };
@@ -480,12 +494,14 @@ void frameDone()
     }
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
                 "[RENDER] %.1f frames a second; a frame: GL thread scene %.2f ms (CPU %.2f), present %.2f ms, "
-                "swap wait %.2f ms, uploads %.2f ms, 2D frame %.2f ms, finisher wait %.2f ms, GL thread CPU %.2f ms; "
+                "swap wait %.2f ms, uploads %.2f ms, 2D frame %.2f ms, finisher wait %.2f ms, "
+                "GL thread CPU %.2f ms, no core free %.2f ms; "
                 "%s; %.2f passes, %.2f clears (%.2f whole), %.1f draws, %.2f textures (%.1f KB)%s%s%s%s",
                 double(f) * 1e9 / double(span), perFrame(s.cpu[int(Cpu::Scene)], f), perFrame(s.sceneOnCpu, f),
                 perFrame(s.cpu[int(Cpu::Present)], f), perFrame(s.cpu[int(Cpu::SwapWait)], f),
                 perFrame(s.cpu[int(Cpu::Upload)], f), perFrame(s.cpu[int(Cpu::Frame2D)], f),
-                perFrame(s.cpu[int(Cpu::FinishWait)], f), perFrame(threadCpu - s.windowCpu, f), gpu,
+                perFrame(s.cpu[int(Cpu::FinishWait)], f), perFrame(threadCpu - s.windowCpu, f),
+                perFrame(threadQueued - s.windowQueued, f), gpu,
                 f ? double(s.passes) / f : 0.0, f ? double(s.clears) / f : 0.0, f ? double(s.wholeClears) / f : 0.0,
                 f ? double(s.draws) / f : 0.0, f ? double(s.uploads) / f : 0.0,
                 f ? double(s.uploadBytes) / 1024.0 / f : 0.0, s.skipped ? ", some frames untimed" : "", clock,
@@ -504,11 +520,11 @@ void frameDone()
     std::memset(s.frameCount, 0, sizeof s.frameCount);
     s.triangles = s.solidTriangles = 0;
     std::memset(s.cuts, 0, sizeof s.cuts);
-    s.opaqueDraws = s.samePage = 0;
     s.clockSum = s.busySum = 0;
     s.samples = s.busySamples = 0;
     s.windowStart = now;
     s.windowCpu = threadCpu;
+    s.windowQueued = threadQueued;
 }
 
 }  // namespace rendertrace

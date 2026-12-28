@@ -40,8 +40,9 @@ u32 carDataReadFixed(App* app, const char* line, u32 wanted);
 u32 carDataLineHasValues(App* app, const char* line);
 // The game's 0x4b0940: which field a line of the file is the key of: 1 and its index to *indexOut, or 0.
 u32 carDataFindKey(App* app, const char* line, u32* indexOut);
-// The game's 0x4b09d0: the next line of the file at `text`, lowered and without its spaces, into `out`.
-u32 carDataNextLine(App* app, u32 text, char* out, u32 length);
+// The game's 0x4b09d0: the next line of the file at `text`, lowered and without its spaces, into `out`,
+// of `size` bytes.
+u32 carDataNextLine(App* app, u32 text, char* out, u32 size, u32 length);
 // The game's 0x4b0bb0: the fields the file did not give, from the default record at 0x55f874; or, with edx not 0.
 u32 carDataFillDefaults(App* app, u32 record, u32 whole);
 // The game's 0x4b1380: carp.txt into a car's performance record: lines of keys, each followed by a line of values.

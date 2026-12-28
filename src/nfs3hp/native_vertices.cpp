@@ -232,10 +232,40 @@ inline bool chainBand(float value)
     return chainBand(asBits(value));
 }
 
+/* Whether `count` floats are all inBand, without a branch for each.  The magnitude less one takes a zero to the
+ * top, which is let through apart. */
+inline bool allInBand(const float* values, int count)
+{
+    u32 outside = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const u32 magnitude = asBits(values[i]) << 1;  // the sign gone
+        outside |= u32(magnitude - 0x43000000u >= 0xbc000000u - 0x43000000u) & u32(magnitude != 0);
+    }
+    return outside == 0;
+}
+
 /* chainBand, and not a zero: what a sum may be added to and swallow anything under a float's range. */
 inline bool chainBandNonzero(float value)
 {
     return (asBits(value) & 0x7fffffff) != 0 && chainBand(value);
+}
+
+/* Whether `count` floats are all in chainBand, without a branch for each. */
+inline bool allChainBand(const float* values, int count)
+{
+    u32 outside = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const u32 magnitude = asBits(values[i]) << 1;  // the sign gone
+        outside |= u32(magnitude - 0x57000000u >= 0xa8000000u - 0x57000000u) & u32(magnitude != 0);
+    }
+    return outside == 0;
+}
+
+inline bool allChainBand(std::initializer_list<float> values)
+{
+    return allChainBand(values.begin(), int(values.size()));
 }
 
 /* Two products of differences as the x87 works them out,
@@ -247,18 +277,33 @@ inline bool chainBandNonzero(float value)
  * that lie further apart than 2^-20 of the larger.  So the exact products are
  * returned, which compare as the rounded ones would, and fp::'s rounding is
  * done only for a near tie or an infinity. */
+#if defined(__arm__)
+/* On 32-bit ARM fmax is a call and doubles are dear: the two as floats, which are compared and nothing else. */
+struct CrossProducts
+{
+    float two;
+    float one;
+};
+#else
 struct CrossProducts
 {
     double two;
     double one;
 };
+#endif
 
 /* crossProducts' rare case, the products near each other or a difference not finite: through fp::. */
 [[gnu::noinline]] CrossProducts crossProductsRounded(float p, float q, float r, float s, float t, float u, float v,
                                                      float w)
 {
     const SingleMath M;
-    return {M.mul(M.sub(t, u), M.sub(v, w)), M.mul(M.sub(p, q), M.sub(r, s))};
+    const double two = M.mul(M.sub(t, u), M.sub(v, w)), one = M.mul(M.sub(p, q), M.sub(r, s));
+#if defined(__arm__)
+    // Which is the larger, or not a number: a float might not hold the two themselves.
+    return {two != two || one != one ? float(two + one) : two > one ? 1.0f : two < one ? -1.0f : 0.0f, 0.0f};
+#else
+    return {two, one};
+#endif
 }
 
 [[gnu::always_inline]] inline CrossProducts crossProducts(float p, float q, float r, float s, float t, float u,
@@ -268,12 +313,24 @@ struct CrossProducts
     const float b = r - s;
     const float c = t - u;
     const float d = v - w;
+#if defined(__arm__)
+    /* The products rounded to floats keep the order of the exact ones where they differ at all, and the x87's
+     * too where they lie further apart than 2^-20 of the larger and than 2^-100, far above what a denormal rounds
+     * by.  An infinity or a NaN, of a difference, a product or the sum, fails the comparison: an infinite
+     * difference is not above an infinite sum. */
+    const float first = a * b;
+    const float second = c * d;
+    if (std::fabs(second - first) > 0x1p-20f * (std::fabs(first) + std::fabs(second)) + 0x1p-100f)
+        [[likely]] return {second, first};
+    return crossProductsRounded(p, q, r, s, t, u, v, w);
+#else
+    // An infinity or a NaN among the differences is one of the products too, and fails the comparison here as well.
     const double one = double(a) * double(b);
     const double two = double(c) * double(d);
-    if (std::isfinite(a) && std::isfinite(b) && std::isfinite(c) && std::isfinite(d)
-        && std::fabs(two - one) > 0x1p-20 * std::fmax(std::fabs(one), std::fabs(two)))
+    if (std::fabs(two - one) > 0x1p-20 * std::fmax(std::fabs(one), std::fabs(two)))
         [[likely]] return {two, one};
     return crossProductsRounded(p, q, r, s, t, u, v, w);
+#endif
 }
 
 /* 0x4bbde0, Render_GetTm's buffer taken on by `bytes`, what it was to `slot`: 1, or 0 when the
@@ -390,48 +447,72 @@ void trackVertex(App* app, const Math& math, const float* m, const float* t, u32
     }
 }
 
-/* Each vertex as floats when it and the view are in chainBand -- the vertex's three, the record's
- * +0xc, the matrix, the position, the far plane and the fog's start and slope -- and the emulated
+/* What trackVertexList reads of its view, once for all its vertices. */
+struct TrackView
+{
+    const float* m;
+    const float* t;
+    u32 frontColour, backColour;
+    float nearest, farthest;
+    bool inBand;  // the matrix, the position, the far plane and the fog's start and slope in chainBand
+
+    TrackView(App* app, u32 view)
+        : m(&app->getMemory<float>(view + 0x28)), t(&app->getMemory<float>(view + 0x58)),
+          frontColour(app->getMemory<nfs::u32>(view + 0x70)), backColour(app->getMemory<nfs::u32>(view + 0x74)),
+          nearest(app->getMemory<float>(nfs::u32(0x552e0c))), farthest(app->getMemory<float>(nfs::u32(0x552e08)))
+    {
+        inBand = chainBand(farthest) && chainBand(app->getMemory<float>(nfs::u32(0x552e04)))
+                 && chainBand(app->getMemory<float>(nfs::u32(0x552e10)));
+        for (int i = 0; i < 9; ++i)
+            inBand = inBand && chainBand(m[i]);
+        for (int i = 0; i < 3; ++i)
+            inBand = inBand && chainBand(t[i]);
+    }
+};
+
+/* One vertex of trackVertexList: as floats when it and the view are in chainBand -- the vertex's three, the
+ * record's +0xc, the matrix, the position, the far plane and the fog's start and slope -- and the emulated
  * FPU's way otherwise.  In the band floats are the x87's: the turn and the move are sums of products
  * of two (inBand's case); z is 1 or more where it is divided by, so 1/z is a normal float; x / z and
  * y / z, under a float's range, are swallowed by the 1 added to them; the record's value over 1/z
  * stays under 2^126; and the shade's 1/z, of a z within (0, the far plane), its products, and the
  * fog are stored as floats, or swallowed by the 1 they are taken from, before anything else meets
  * them, so a product under a float's range makes no difference there either. */
-void trackVertexList(App* app, u32 view, u32 count, u32 in, u32 out, u32 record)
+void trackVertexOne(App* app, const TrackView& view, u32 in, u32 out, u32 record)
 {
-    const float* m = &app->getMemory<float>(view + 0x28);
-    const float* t = &app->getMemory<float>(view + 0x58);
-    const nfs::u32 frontColour = app->getMemory<nfs::u32>(view + 0x70);
-    const nfs::u32 backColour = app->getMemory<nfs::u32>(view + 0x74);
-    const float nearest = app->getMemory<float>(nfs::u32(0x552e0c));
-    const float farthest = app->getMemory<float>(nfs::u32(0x552e08));
-    bool viewInBand = chainBand(farthest) && chainBand(app->getMemory<float>(nfs::u32(0x552e04)))
-                      && chainBand(app->getMemory<float>(nfs::u32(0x552e10)));
-    for (int i = 0; i < 9; ++i)
-        viewInBand = viewInBand && chainBand(m[i]);
-    for (int i = 0; i < 3; ++i)
-        viewInBand = viewInBand && chainBand(t[i]);
+    app->getMemory<nfs::u16>(out + 6) = 0x10;
+    app->getMemory<nfs::u32>(out + 0x18) = 0;
+    app->getMemory<nfs::u32>(out + 8) = record;
+    app->getMemory<nfs::u16>(out + 4) = 0x10;
+    app->getMemory<nfs::u32>(out + 0x14) = 0;
 
-    for (u32 left = count; left != 0; --left, record += 0x20, out += 0x1c, in += 0xc)
+    const float* v = &app->getMemory<float>(in);
+    if (view.inBand && chainBand(v[0]) && chainBand(v[1]) && chainBand(v[2])
+        && chainBand(app->getMemory<float>(record + 0xc)))
     {
-        app->getMemory<nfs::u16>(out + 6) = 0x10;
-        app->getMemory<nfs::u32>(out + 0x18) = 0;
-        app->getMemory<nfs::u32>(out + 8) = record;
-        app->getMemory<nfs::u16>(out + 4) = 0x10;
-        app->getMemory<nfs::u32>(out + 0x14) = 0;
-
-        const float* v = &app->getMemory<float>(in);
-        if (viewInBand && chainBand(v[0]) && chainBand(v[1]) && chainBand(v[2])
-            && chainBand(app->getMemory<float>(record + 0xc)))
-        {
-            trackVertex(app, FloatMath(), m, t, frontColour, backColour, nearest, farthest, v, out, record);
-        }
-        else
-        {
-            trackVertex(app, SingleMath(), m, t, frontColour, backColour, nearest, farthest, v, out, record);
-        }
+        trackVertex(app, FloatMath(), view.m, view.t, view.frontColour, view.backColour, view.nearest, view.farthest,
+                    v, out, record);
     }
+    else
+    {
+        trackVertex(app, SingleMath(), view.m, view.t, view.frontColour, view.backColour, view.nearest, view.farthest,
+                    v, out, record);
+    }
+}
+
+#if defined(__ARM_NEON)
+u32 trackVerticesByFours(App* app, const TrackView& view, u32 count, u32 in, u32 out, u32 record);
+#endif
+
+void trackVertexList(App* app, u32 address, u32 count, u32 in, u32 out, u32 record)
+{
+    const TrackView view(app, address);
+    u32 done = 0;
+#if defined(__ARM_NEON)
+    done = trackVerticesByFours(app, view, count, in, out, record);
+#endif
+    for (; done < count; ++done)
+        trackVertexOne(app, view, in + done * 0xc, out + done * 0x1c, record + done * 0x20);
 }
 
 /* 0x41a550's work: trackVertexList, at the game's single precision to nearest. */
@@ -748,6 +829,19 @@ inline float32x4_t reciprocals(float32x4_t values)
 #endif
 }
 
+// Each lane of `a` over that of `b`.
+inline float32x4_t quotients(float32x4_t a, float32x4_t b)
+{
+#if defined(__aarch64__)
+    return vdivq_f32(a, b);
+#else
+    float32x4_t r = vdupq_n_f32(vgetq_lane_f32(a, 0) / vgetq_lane_f32(b, 0));
+    r = vsetq_lane_f32(vgetq_lane_f32(a, 1) / vgetq_lane_f32(b, 1), r, 1);
+    r = vsetq_lane_f32(vgetq_lane_f32(a, 2) / vgetq_lane_f32(b, 2), r, 2);
+    return vsetq_lane_f32(vgetq_lane_f32(a, 3) / vgetq_lane_f32(b, 3), r, 3);
+#endif
+}
+
 /* chainBand of four floats: all ones in each lane that is in it; `zero` whether a zero is. */
 inline uint32x4_t chainBandLanes(float32x4_t values, bool zero)
 {
@@ -755,6 +849,124 @@ inline uint32x4_t chainBandLanes(float32x4_t values, bool zero)
     const uint32x4_t within =
         vcltq_u32(vsubq_u32(magnitude, vdupq_n_u32(0x2b800000)), vdupq_n_u32(0x54000000 - 0x2b800000));
     return zero ? vorrq_u32(within, zeroLanes(magnitude)) : within;
+}
+
+/* trackVertexList of the first vertices, four at a time, and how many those were: trackVertexOne's floats, the same
+ * operations in the same order.  A vertex behind the view is mirrored, all three of its numbers with their signs
+ * turned, and is then as the others are; its code and colour go to the second view's places.  One division serves
+ * where the code has two of the same: 1/z is 1 for a z under 1, and else what the shade multiplies by.  Four one of
+ * which is out of the band, or whose light a float's sum with 1.5 * 2^23 does not round, go one by one. */
+u32 trackVerticesByFours(App* app, const TrackView& view, u32 count, u32 in, u32 out, u32 record)
+{
+    if (!view.inBand || !chainBand(view.nearest)
+        || overlapping(&app->getMemory<float>(in), std::uintptr_t(count) * 0xc, &app->getMemory<float>(out),
+                       std::uintptr_t(count) * 0x1c)
+        || overlapping(&app->getMemory<float>(record), std::uintptr_t(count) * 0x20, &app->getMemory<float>(out),
+                       std::uintptr_t(count) * 0x1c))
+        return 0;
+    const float* const m = view.m;
+    const float* const t = view.t;
+    const float32x4_t one = vdupq_n_f32(1.0f), half = vdupq_n_f32(0.5f);
+    const float32x4_t nearest = vdupq_n_f32(view.nearest), farthest = vdupq_n_f32(view.farthest);
+    const float32x4_t fogStart = vdupq_n_f32(app->getMemory<float>(nfs::u32(0x552e04)));
+    const float32x4_t fogSlope = vdupq_n_f32(app->getMemory<float>(nfs::u32(0x552e10)));
+    const uint32x4_t mirrored = vdupq_n_u32(view.backColour != 0 ? ~0u : 0);
+    const bool check = exactCheck();
+    u32 done = 0;
+    for (; done + 4 <= count; done += 4, in += 4 * 0xc, out += 4 * 0x1c, record += 4 * 0x20)
+    {
+        const float32x4x3_t v = vld3q_f32(&app->getMemory<float>(in));
+        float32x4_t wide = vld1q_dup_f32(&app->getMemory<float>(record + 0xc));
+        wide = vld1q_lane_f32(&app->getMemory<float>(record + 0x2c), wide, 1);
+        wide = vld1q_lane_f32(&app->getMemory<float>(record + 0x4c), wide, 2);
+        wide = vld1q_lane_f32(&app->getMemory<float>(record + 0x6c), wide, 3);
+        uint32x4_t fits = vandq_u32(vandq_u32(chainBandLanes(v.val[0], true), chainBandLanes(v.val[1], true)),
+                                    vandq_u32(chainBandLanes(v.val[2], true), chainBandLanes(wide, true)));
+
+        const auto turned = [&](int axis) {
+            const float32x4_t sum = vaddq_f32(vmulq_n_f32(v.val[0], m[axis]), vmulq_n_f32(v.val[1], m[3 + axis]));
+            return vaddq_f32(vaddq_f32(sum, vmulq_n_f32(v.val[2], m[6 + axis])), vdupq_n_f32(t[axis]));
+        };
+        float32x4_t x = turned(0), y = turned(1);
+        uint32x4_t zBits = vreinterpretq_u32_f32(turned(2));
+        zBits = vbslq_u32(zeroLanes(vshlq_n_u32(zBits, 1)), vdupq_n_u32(0x37800080), zBits);
+        const uint32x4_t front = vcgtq_s32(vreinterpretq_s32_u32(zBits), vdupq_n_s32(0));
+        const float32x4_t z = vabsq_f32(vreinterpretq_f32_u32(zBits));
+        const float32x4_t shadeInverse = reciprocals(z);
+        const float32x4_t inverse =
+            vbslq_f32(vcgeq_s32(vreinterpretq_s32_u32(zBits), vdupq_n_s32(0x3f800000)), shadeInverse, one);
+        const float32x4_t acrossOver = vmulq_f32(vaddq_f32(vmulq_f32(x, inverse), one), half);
+        const float32x4_t downOver = vmulq_f32(vaddq_f32(vmulq_f32(y, inverse), one), half);
+        const float32x4_t over = quotients(wide, inverse);
+
+        // clipCode, of the vertex or its mirror's; z is above 0 now.
+        const uint32x4_t sign = vbicq_u32(vdupq_n_u32(0x80000000), front);
+        x = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(x), sign));
+        y = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(y), sign));
+        const auto bit = [](uint32x4_t lanes, u32 value) { return vandq_u32(lanes, vdupq_n_u32(value)); };
+        const float32x4_t minusZ = vnegq_f32(z);
+        const uint32x4_t code = vorrq_u32(
+            vorrq_u32(vbicq_u32(vdupq_n_u32(0x10), vcgeq_f32(z, nearest)), bit(vcgtq_f32(z, farthest), 0x20)),
+            vorrq_u32(vorrq_u32(bit(vcgtq_f32(y, z), 8), bit(vcgtq_f32(minusZ, y), 4)),
+                      vorrq_u32(bit(vcgtq_f32(x, z), 2), bit(vcgtq_f32(minusZ, x), 1))));
+
+        // shadeVertex, of those nearer than the far plane.
+        const uint32x4_t shaded = vmvnq_u32(vcgeq_f32(z, farthest));
+        const float32x4_t offX = vminq_f32(vmulq_f32(vabsq_f32(x), shadeInverse), one);
+        const float32x4_t offY = vminq_f32(vmulq_f32(shadeInverse, vabsq_f32(y)), one);
+        const float32x4_t fog = vbslq_f32(vcgtq_f32(z, fogStart),
+                                          vsubq_f32(one, vmulq_f32(vsubq_f32(z, fogStart), fogSlope)), one);
+        const float32x4_t light = vmulq_n_f32(
+            vmulq_f32(vsubq_f32(one, vmulq_f32(vaddq_f32(offX, offY), half)), fog), 65536.0f);
+        fits = vandq_u32(fits, vornq_u32(vcltq_f32(vabsq_f32(light), vdupq_n_f32(0x1p22f)), shaded));
+        if (!allLanes(fits))
+        {
+            for (u32 k = 0; k < 4; ++k)
+                trackVertexOne(app, view, in + k * 0xc, out + k * 0x1c, record + k * 0x20);
+            continue;
+        }
+        // To nearest and even, as fistp does.
+        const int32x4_t rounded = vsubq_s32(vreinterpretq_s32_f32(vaddq_f32(light, vdupq_n_f32(12582912.0f))),
+                                            vdupq_n_s32(0x4b400000));
+        const uint32x4_t level = bit(vshrq_n_u32(vreinterpretq_u32_s32(vminq_s32(rounded, vdupq_n_s32(0xffff))), 8), 0xff);
+        const uint32x4_t colour = vbslq_u32(front, vdupq_n_u32(view.frontColour), vdupq_n_u32(view.backColour));
+        const uint32x4_t redBlue = vmulq_u32(bit(colour, 0xff00ff), level);
+        const uint32x4_t alphaGreen = vmulq_u32(bit(vshrq_n_u32(colour, 8), 0xff00ff), level);
+        const uint32x4_t lit = vandq_u32(vorrq_u32(bit(alphaGreen, 0xff00ff00), bit(vshrq_n_u32(redBlue, 8), 0xff00ff)),
+                                         shaded);
+
+        // The records out: +0, the two codes, the vertex's record, +0xc; +0x10 and the two colours.
+        const uint32x4_t codes = vbslq_u32(
+            front, vorrq_u32(code, vdupq_n_u32(0x100000)),
+            vbslq_u32(mirrored, vorrq_u32(vshlq_n_u32(code, 16), vdupq_n_u32(0x10)), vdupq_n_u32(0x100010)));
+        const uint32x4_t frontLit = vandq_u32(lit, front), backLit = vandq_u32(vbicq_u32(lit, front), mirrored);
+        const u32 steps[4] = { 0, 0x20, 0x40, 0x60 };
+        const uint32x4x2_t head = vzipq_u32(vreinterpretq_u32_f32(over), codes);
+        const uint32x4x2_t middle = vzipq_u32(vaddq_u32(vdupq_n_u32(record), vld1q_u32(steps)),
+                                              vreinterpretq_u32_f32(acrossOver));
+        const uint32x4x2_t tail = vzipq_u32(vreinterpretq_u32_f32(downOver), frontLit);
+        const auto put = [&](u32 k, uint32x2_t first, uint32x2_t second, uint32x2_t third) {
+            u32* const to = &app->getMemory<u32>(out + k * 0x1c);
+            vst1q_u32(to, vcombine_u32(first, second));
+            vst1_u32(to + 4, third);
+        };
+        put(0, vget_low_u32(head.val[0]), vget_low_u32(middle.val[0]), vget_low_u32(tail.val[0]));
+        put(1, vget_high_u32(head.val[0]), vget_high_u32(middle.val[0]), vget_high_u32(tail.val[0]));
+        put(2, vget_low_u32(head.val[1]), vget_low_u32(middle.val[1]), vget_low_u32(tail.val[1]));
+        put(3, vget_high_u32(head.val[1]), vget_high_u32(middle.val[1]), vget_high_u32(tail.val[1]));
+        vst1q_lane_u32(&app->getMemory<u32>(out + 0x18), backLit, 0);
+        vst1q_lane_u32(&app->getMemory<u32>(out + 0x34), backLit, 1);
+        vst1q_lane_u32(&app->getMemory<u32>(out + 0x50), backLit, 2);
+        vst1q_lane_u32(&app->getMemory<u32>(out + 0x6c), backLit, 3);
+        for (u32 k = 0; k < 4 && check; ++k)
+        {
+            u32 quick[7];
+            std::memcpy(quick, &app->getMemory<u32>(out + k * 0x1c), sizeof quick);
+            trackVertexOne(app, view, in + k * 0xc, out + k * 0x1c, record + k * 0x20);
+            exactCount("track", std::memcmp(quick, &app->getMemory<u32>(out + k * 0x1c), sizeof quick) == 0);
+        }
+    }
+    return done;
 }
 
 /* The numbers rotateVectorList turns four at a time: inBand on arm64.  Of those the sum of two products may
@@ -1150,7 +1362,7 @@ void PartFaces::find(App* app, u32 object, u32 part, u32 vertices, u32 count)
     known = polygons <= kPolygons && count <= kVertices;
     if (!known)
         return;
-    std::memset(used, 0, (count + 3) / 4);
+    clear(count);
     nfs::u32 polygon = app->getMemory<nfs::u32>(object + part * 4 + 0x5fc) * 0x84 + app->getMemory<nfs::u32>(object);
     for (nfs::u32 i = 0; i < polygons; ++i, polygon += 0x84)
     {
@@ -1161,7 +1373,7 @@ void PartFaces::find(App* app, u32 object, u32 part, u32 vertices, u32 count)
         {
             const nfs::u32 index = (app->getMemory<nfs::u32>(polygon + corner) - vertices) >> 5;
             if (index < count)
-                used[index / 4] = 1;
+                used[index] = 1;
         }
     }
 }
@@ -1512,9 +1724,13 @@ void partPolygonAlone(App* app, const ModelPart& part, const ModelPart::Facet& f
 
 /* The first layer of the part at `at` in the list, or the second: submitPolygonsOf's work for its polygons.
  * `batch` where a triangle goes into the renderer's batch as it is (port::driver::plainBatch), or none. */
-void partLayer(App* app, u32 at, bool second, const DepthScale& depth, nfs::ThrashRenderer* batch,
-               const port::driver::Fit& fitted)
+void partLayer(App* app, u32 at, bool second, const DepthScale& frameDepth, nfs::ThrashRenderer* batch,
+               const port::driver::Fit& frameFit)
 {
+    // Its own copies, so that no corner written makes them be read again.
+    const DepthScale depth = frameDepth;
+    const port::driver::Fit fitted = frameFit;
+    const bool fits = !fitted.nothing();
     PartRecord record;
     std::memcpy(&record, app->memoryBase() + at, sizeof record);
     if (second && record.environment == 0)
@@ -1530,6 +1746,9 @@ void partLayer(App* app, u32 at, bool second, const DepthScale& depth, nfs::Thra
     u32 own;  // the vertices' own alpha is one for all that are drawn (SunLight, colourObjectNearest)
     std::memcpy(&own, vertices + part.facets[shown[0] & ModelPart::kMostFacets].vertex[0] * 0x20u + 0x10, sizeof own);
     const bool full[2] = { opaque(second ? record.dark : own), opaque(colours[1]) };
+    // Polygons of a colour the alpha test cuts whole are passed over.
+    const bool cut[2] = { port::driver::underAlphaTest(second ? record.dark : own),
+                          port::driver::underAlphaTest(colours[1]) };
     const nfs::u8 flag = second ? ModelPart::kBright : ModelPart::kGlass;
 
     auto blendNow = app->getMemory<u32>(0x554e58);
@@ -1548,7 +1767,8 @@ void partLayer(App* app, u32 at, bool second, const DepthScale& depth, nfs::Thra
     for (u32 i = 0; i < record.shown; ++i)
     {
         const ModelPart::Facet& facet = part.facets[shown[i] & ModelPart::kMostFacets];
-        if (second && (facet.flags & ModelPart::kPlain) != 0)
+        const u32 way = (facet.flags & flag) != 0 ? 1 : 0;
+        if (cut[way] || (second && (facet.flags & ModelPart::kPlain) != 0))
             continue;
         if (!begun)
         {
@@ -1567,7 +1787,6 @@ void partLayer(App* app, u32 at, bool second, const DepthScale& depth, nfs::Thra
             textureNow = wanted;
             port::driver::setState(app, 1, wanted);
         }
-        const u32 way = (facet.flags & flag) != 0 ? 1 : 0;
         const bool ownColour = !second && way == 0;
         if (!batch || (shown[i] & ModelPart::kCut) != 0 || (!second && (facet.flags & ModelPart::kFar) != 0))
         {
@@ -1601,7 +1820,8 @@ void partLayer(App* app, u32 at, bool second, const DepthScale& depth, nfs::Thra
                 }
                 nfs::ThrashVertex& corner = run.corner(number);
                 port::driver::readVertex(words, corner);
-                fitted(corner);
+                if (fits)
+                    fitted(corner);
                 far = far || (second && batch->toBringBack(corner));
             }
             places[k] = run.known[number].vertex;
@@ -2023,14 +2243,195 @@ std::optional<u32> clipPolygonWith(App* app, const Math& M, const u32* const* co
     return 0;
 }
 
+#if defined(__ARM_NEON)
+/* A corner on its way through clipPolygonNeon: the nine floats of clipPolygonWith's record, and its clip code. */
+struct ClipCorner
+{
+    float place[4];   // x, y, s*w, t*w
+    float colour[4];  // b, g, r, a
+    float w;
+    u32 code;
+    u32 unused[2];
+};
+
+/* clipPolygonWith as floats, on corners of its own rather than the arena's work records (which nothing reads but
+ * the clipper), four fields at a time: the same operations in the same order, each a float's to nearest (vsubq and
+ * vmulq, no fused multiply-add).  Every number read or made must be in chainBand, or nothing is drawn and the
+ * emulated FPU has its turn, as there.  So must an edge's t here: then (a - b) * t is zero or 2^-103 and up, for
+ * a - b is a whole multiple of 2^-63, and 32-bit ARM's NEON, which takes a denormal for a zero, meets none.
+ * A colour under 2^22 is rounded by 1.5 * 2^23 added to it, to nearest and even as fistp does.
+ * kMost: five passes make 32 corners at the very most, whatever the clip codes say. */
+std::optional<u32> clipPolygonNeon(App* app, const u32* const* corners, const nfs::u8* cornerCodes, u32 clipCodes)
+{
+    constexpr u32 kMost = 48;
+    ClipCorner work[kMost];
+    const ClipCorner* lists[2][kMost];
+    const ClipCorner** list = lists[0];
+    const ClipCorner** out = lists[1];
+    const auto constant = [app](u32 address) -> float { return app->getMemory<float>(address); };
+    const float nearW = constant(0x7d34f0), top = constant(0x7d34dc), bottom = constant(0x7d34e0),
+                left = constant(0x7d34f4), right = constant(0x7d34ec);
+    const float scale = constant(0x560094), offset = constant(0x560098);
+    bool fits = chainBand(nearW) && chainBand(top) && chainBand(bottom) && chainBand(left) && chainBand(right)
+                && chainBand(scale) && chainBand(offset);
+    uint32x4_t good = vdupq_n_u32(0xffffffffu);  // each lane while all of its numbers were in the band
+    const auto check = [&good](float32x4_t values) { good = vandq_u32(good, chainBandLanes(values, true)); };
+
+    for (int i = 0; i < 3; ++i)
+    {
+        const u32* const from = corners[i];
+        ClipCorner& c = work[i];
+        const float w = asFloat(from[3]);
+        const float32x2_t st = vreinterpret_f32_u32(vld1_u32(from + 6));
+        check(vcombine_f32(st, vdup_n_f32(w)));
+        const float32x4_t place = vcombine_f32(vreinterpret_f32_u32(vld1_u32(from)), vmul_n_f32(st, w));
+        check(place);
+        vst1q_f32(c.place, place);
+        const uint16x4_t colour = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(from[4]))));
+        vst1q_f32(c.colour, vcvtq_f32_u32(vmovl_u16(colour)));
+        c.w = w;
+        c.code = cornerCodes[i];
+        list[i] = &c;
+    }
+    if (!fits || !allLanes(good))
+        return std::nullopt;
+
+    u32 count = 3, made = 3;
+    const auto between = [](const float* a, const float* b, float t) {
+        const float32x4_t from = vld1q_f32(a);
+        return vsubq_f32(from, vmulq_n_f32(vsubq_f32(from, vld1q_f32(b)), t));
+    };
+    const auto codeX = [&](float x) -> u32 { return !(x >= left) ? 1 : x > right ? 2 : 0; };
+    /* One pass, as clipPolygonWith's: false when fewer than three are left. */
+    const auto pass = [&](u32 bit, const auto& make) {
+        u32 kept = 0;
+        const ClipCorner* before = list[count - 1];
+        for (u32 i = 0; i < count; ++i)
+        {
+            const ClipCorner* const now = list[i];
+            if (!(before->code & bit))
+                out[kept++] = before;
+            if ((before->code ^ now->code) & bit)
+            {
+                ClipCorner& vertex = work[made++];
+                make(*before, *now, vertex);
+                out[kept++] = &vertex;
+            }
+            before = now;
+        }
+        std::swap(list, out);
+        count = kept;
+        return kept >= 3;
+    };
+    const auto codesLeft = [&] {
+        u32 codes = 0;
+        for (u32 i = 0; i < count; ++i)
+            codes |= list[i]->code;
+        return codes;
+    };
+    const auto nothingLeft = [&]() -> std::optional<u32> {
+        if (!fits || !allLanes(good))
+            return std::nullopt;
+        return 0xffffffffu;
+    };
+
+    if (clipCodes & 0x10)
+    {
+        if (!pass(0x10, [&](const ClipCorner& a, const ClipCorner& b, ClipCorner& v) {
+                const float inverse = 1.0f / (a.w - b.w);
+                float t = (a.w - nearW) * inverse;
+                fits = fits && chainBand(t);
+                const float32x4_t place = between(a.place, b.place, t);
+                if (nfs::s32(asBits(t)) > 0x3f800000 || 0.0f > t)
+                {
+                    t = a.w * inverse;
+                    fits = fits && chainBand(t);
+                }
+                const float32x4_t colour = between(a.colour, b.colour, t);
+                check(place);
+                check(colour);
+                vst1q_f32(v.place, place);
+                vst1q_f32(v.colour, colour);
+                v.w = nearW;
+                const float y = vgetq_lane_f32(place, 1);
+                v.code = 0x10u | (!(y >= bottom) ? 8u : y > top ? 4u : 0u) | codeX(vgetq_lane_f32(place, 0));
+            }))
+            return nothingLeft();
+        clipCodes = codesLeft();
+    }
+    // The edges of the picture: y's, 4 and 8, then x's, 1 and 2.
+    const auto cut = [&](const ClipCorner& a, const ClipCorner& b, ClipCorner& v, float edge, int axis) {
+        const float t = (a.place[axis] - edge) / (a.place[axis] - b.place[axis]);
+        const float w = a.w - (a.w - b.w) * t;
+        fits = fits && chainBand(t) && chainBand(w);
+        float32x4_t place = between(a.place, b.place, t);
+        place = axis == 0 ? vsetq_lane_f32(edge, place, 0) : vsetq_lane_f32(edge, place, 1);
+        const float32x4_t colour = between(a.colour, b.colour, t);
+        check(place);
+        check(colour);
+        vst1q_f32(v.place, place);
+        vst1q_f32(v.colour, colour);
+        v.w = w;
+        return vgetq_lane_f32(place, 0);
+    };
+    if (clipCodes & 0xc)
+    {
+        for (const u32 bit : { 4u, 8u })
+            if ((clipCodes & bit) && !pass(bit, [&](const ClipCorner& a, const ClipCorner& b, ClipCorner& v) {
+                    const float x = cut(a, b, v, bit == 4 ? top : bottom, 1);
+                    v.code = (a.code & 0xf0) | bit | codeX(x);
+                }))
+                return nothingLeft();
+        clipCodes = codesLeft();
+    }
+    for (const u32 bit : { 1u, 2u })
+        if ((clipCodes & bit) && !pass(bit, [&](const ClipCorner& a, const ClipCorner& b, ClipCorner& v) {
+                cut(a, b, v, bit == 1 ? left : right, 0);
+                v.code = (a.code & 0xfc) | bit;
+            }))
+            return nothingLeft();
+
+    // In the band no number is an indefinite: all of the corners are drawn.
+    u32* fan = &app->getMemory<u32>(0x7cdbb0);
+    const float32x4_t rounder = vdupq_n_f32(12582912.0f);
+    for (u32 i = 0; i < count; ++i, fan += 8)
+    {
+        const ClipCorner& v = *list[i];
+        const float inverse = 1.0f / v.w;
+        const float depth = nfs::s32(asBits(v.w)) >= 0 && nfs::s32(asBits(v.w)) <= 0x3f800000 ? 1.0f - v.w : 0.0f;
+        const float z = offset + scale * depth;
+        const float32x4_t place = vld1q_f32(v.place), colour = vld1q_f32(v.colour);
+        const float32x2_t st = vmul_n_f32(vget_high_f32(place), inverse);
+        good = vandq_u32(good, vcltq_f32(vabsq_f32(colour), vdupq_n_f32(0x1p22f)));
+        check(vcombine_f32(st, vset_lane_f32(z, vdup_n_f32(z), 1)));
+        vst1_u32(fan, vreinterpret_u32_f32(vget_low_f32(place)));
+        fan[2] = asBits(z);
+        fan[3] = asBits(v.w);
+        const uint16x4_t whole = vmovn_u32(vreinterpretq_u32_f32(vaddq_f32(colour, rounder)));
+        fan[4] = vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(whole, whole))), 0);
+        fan[5] = 0;
+        vst1_u32(fan + 6, vreinterpret_u32_f32(st));
+    }
+    if (!fits || !allLanes(good))
+        return std::nullopt;
+    port::driver::drawTriFan(app, count - 2, 0x7cdbb0u);
+    return 0;
+}
+#endif
+
 /* clipPolygonWith as floats, or the emulated FPU's way when the floats would not be the x87's (all it
  * writes is worked out from the corners, which it does not write, so the second run starts afresh).  Its room
  * in the arena and the edges it cuts by belong to the lists still to be drawn, if there are any. */
 u32 clipPolygonOf(App* app, const u32* const* corners, const nfs::u8* cornerCodes, nfs::u8 clipCodes)
 {
     port::lists::finish();
+#if defined(__ARM_NEON)
+    if (const std::optional<u32> result = clipPolygonNeon(app, corners, cornerCodes, clipCodes))
+        return *result;
+#else
     if (const std::optional<u32> result = clipPolygonWith(app, FloatMath(), corners, cornerCodes, clipCodes))
         return *result;
+#endif
     return *clipPolygonWith(app, SingleMath(), corners, cornerCodes, clipCodes);
 }
 
@@ -2286,8 +2687,10 @@ void objectVertexOne(App* app, const ObjectFrame& f, u32 from, u32 to)
  * either: a moved coordinate is a whole multiple of 2^-103, and a projected one is a product of 2^-121 or
  * more, or that and a centre of 2^-40 or more; four that do not fit go one by one.  Where the vertices written
  * could be among those read, or over the matrix or the position (none the game has, but the scalar one's order
- * is then what counts), and for the last one to three, the scalar one. */
-void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, const float* position, u32 out)
+ * is then what counts), and for the last one to three, the scalar one: how many were done here is given back.
+ * `one` does the vertex of a number by itself; `madeTiny` the bits of the z that is made 0x37800080. */
+template <typename One>
+i32 objectVerticesByFours(App* app, const ObjectFrame& f, i32 count, u32 in, u32 out, u32 madeTiny, const One& one)
 {
     const nfs::u64 outEnd = nfs::u64(out) + 0x20ull * nfs::u64(count);
     auto overlaps = [&](u32 from, nfs::u64 size) { return nfs::u64(from) < outEnd && nfs::u64(out) < from + size; };
@@ -2296,12 +2699,9 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
     };
     // The clip bounds (0x7d34f8..0x7d350f) are read once for all here, where objectClip reads them after each
     // vertex: so the vertices written must not reach them either.
-    if (count < 4 || overlaps(in, 0xcull * nfs::u64(count)) || overlapsOut(matrix, 36) || overlapsOut(position, 12)
+    if (count < 4 || !f.inBand || overlaps(in, 0xcull * nfs::u64(count)) || overlapsOut(f.m, 36) || overlapsOut(f.t, 12)
         || overlaps(0x7d34f8, 0x18))
-    {
-        objectVertexList(app, count, in, matrix, position, out);
-        return;
-    }
+        return 0;
     auto bound = [app](u32 address) { return vdupq_n_s32(nfs::s32(app->getMemory<u32>(address))); };
     const int32x4_t far = bound(0x7d34f8), zero = vdupq_n_s32(0);
     // objectClip's "negative or below low" is "below the larger of 0 and low", as signed integers.
@@ -2320,7 +2720,6 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
         const uint32x4_t code = vorrq_u32(axis(yi, yLow, yHigh, 8, 4), axis(xi, xLow, xHigh, 1, 2));
         return vbslq_u32(behind, vdupq_n_u32(0x10), code);
     };
-    const ObjectFrame f(app, matrix, position);
     const float* m = f.m;
     const float* t = f.t;
     const float32x4_t m0 = vdupq_n_f32(m[0]), m1 = vdupq_n_f32(m[1]), m2 = vdupq_n_f32(m[2]),
@@ -2331,7 +2730,7 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
     const float32x4_t scaleY = vdupq_n_f32(f.scaleY);
     const float32x4_t centreX = vdupq_n_f32(f.centreX);
     const float32x4_t centreY = vdupq_n_f32(f.centreY);
-    const uint32x4_t exactlyOne = vdupq_n_u32(0x3f800000), tiny = vdupq_n_u32(0x37800080);
+    const uint32x4_t fromBits = vdupq_n_u32(madeTiny), tiny = vdupq_n_u32(0x37800080);
     const bool check = exactCheck();
     i32 done = 0;
     for (; done + 4 <= count; done += 4)
@@ -2343,17 +2742,16 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
             vaddq_f32(vaddq_f32(vmulq_f32(v.val[0], m1), vmulq_f32(v.val[1], m4)), vmulq_f32(v.val[2], m7)), t1);
         float32x4_t z = vaddq_f32(
             vaddq_f32(vaddq_f32(vmulq_f32(v.val[0], m2), vmulq_f32(v.val[1], m5)), vmulq_f32(v.val[2], m8)), t2);
-        // z of exactly 1 made tiny, as the game's code does.
         const uint32x4_t zBits = vreinterpretq_u32_f32(z);
-        z = vreinterpretq_f32_u32(vbslq_u32(vceqq_u32(zBits, exactlyOne), tiny, zBits));
+        z = vreinterpretq_f32_u32(vbslq_u32(vceqq_u32(zBits, fromBits), tiny, zBits));
         const uint32x4_t fits = vandq_u32(
             vandq_u32(vandq_u32(chainBandLanes(v.val[0], true), chainBandLanes(v.val[1], true)),
                       vandq_u32(chainBandLanes(v.val[2], true), chainBandLanes(x, true))),
             vandq_u32(chainBandLanes(y, true), chainBandLanes(z, false)));
-        if (!f.inBand || !allLanes(fits))
+        if (!allLanes(fits))
         {
             for (u32 k = 0; k < 4; ++k)
-                objectVertexOne(app, f, in + 0xc * (u32(done) + k), out + 0x20 * (u32(done) + k));
+                one(u32(done) + k);
             continue;
         }
         const float32x4_t inverse = reciprocals(z);
@@ -2379,6 +2777,16 @@ void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, cons
             app->getMemory<nfs::u8>(at + 0x20 * k + 0x14) = nfs::u8(codes[k]);
         }
     }
+    return done;
+}
+
+void objectVertexListNeon(App* app, i32 count, u32 in, const float* matrix, const float* position, u32 out)
+{
+    const ObjectFrame f(app, matrix, position);
+    // z of exactly 1 is made tiny, as the game's code does.
+    const i32 done = objectVerticesByFours(app, f, count, in, out, 0x3f800000, [&](u32 k) {
+        objectVertexOne(app, f, in + 0xc * k, out + 0x20 * k);
+    });
     if (done < count)
         objectVertexList(app, count - done, in + 0xc * u32(done), matrix, position, out + 0x20 * u32(done));
 }
@@ -2490,6 +2898,16 @@ void dotProductsOf(App* app, i32 count, u32 in, u32 d, u32 out)
  * nothing runs twice. */
 void vec::multiply(const float* a, const float* b, float* c)
 {
+    // As floats where all eighteen are inBand: the x87's bits.
+    if (!nfs::ExtendedMode::s_on && allInBand(a, 9) && allInBand(b, 9))
+    {
+        float product[9];
+        for (int i = 0; i < 9; i += 3)
+            for (int j = 0; j < 3; ++j)
+                product[i + j] = a[i] * b[j] + a[i + 1] * b[3 + j] + a[i + 2] * b[6 + j];
+        std::memcpy(c, product, sizeof product);
+        return;
+    }
     atRacePrecision([&](const auto& M) {
         float left[9], right[9];
         std::memcpy(left, a, sizeof left);
@@ -2533,6 +2951,25 @@ void vec::transpose(const float* from, float* to)
  * multiplied matrix: out may be in. */
 void vec::transform(i32 count, const float* in, const float* matrix, const float* move, float* out)
 {
+    /* As floats while the matrix, the move and the point are inBand (the x87's bits: a turned coordinate is a float
+     * already, the move a float's sum with it); from the first point that is not, as below. */
+    const std::uintptr_t size = count > 0 ? std::uintptr_t(count) * 0xc : 0;
+    if (!nfs::ExtendedMode::s_on && allInBand(matrix, 9) && allInBand(move, 3) && !overlapping(out, size, matrix, 36)
+        && !overlapping(out, size, move, 12))
+    {
+        const float m0 = matrix[0], m1 = matrix[1], m2 = matrix[2], m3 = matrix[3], m4 = matrix[4], m5 = matrix[5],
+                    m6 = matrix[6], m7 = matrix[7], m8 = matrix[8];
+        const float t0 = move[0], t1 = move[1], t2 = move[2];
+        for (; count > 0 && allInBand(in, 3); --count, in += 3, out += 3)
+        {
+            const float v0 = in[0], v1 = in[1], v2 = in[2];
+            out[0] = v0 * m0 + v1 * m3 + v2 * m6 + t0;
+            out[1] = v0 * m1 + v1 * m4 + v2 * m7 + t1;
+            out[2] = v0 * m2 + v1 * m5 + v2 * m8 + t2;
+        }
+        if (count <= 0)
+            return;
+    }
     atRacePrecision([&](const auto& M) {
         for (i32 k = 0; k < count; ++k)
         {
@@ -2660,7 +3097,6 @@ u32 trackRecordsOf(App* app, u32 records, u32 pieceRow, u32 pieceColumn, u32 tai
 {
     const SingleMath M;
     auto word = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
-    auto half = [app](nfs::u32 address) { return app->getMemory<nfs::u16>(address); };
     auto byte = [app](nfs::u32 address) { return app->getMemory<nfs::u8>(address); };
     auto floatAt = [app](nfs::u32 address) -> float { return app->getMemory<float>(address); };
     const nfs::u32 piece = pieceRow * 0x5c0 + 0x571370;
@@ -2672,41 +3108,56 @@ u32 trackRecordsOf(App* app, u32 records, u32 pieceRow, u32 pieceColumn, u32 tai
     arenaHereTo(app, first);
     nfs::u32 cursor = first;
     nfs::u32 written = 0;
-    const double farthest = floatAt(word(0x5dd830) + 0x30);
     const nfs::u32 textures = word(0x552df4);
+    // What most of the polygons are dropped by, asked once for all of them: nothing here writes it.
+    const nfs::u32 farthest = word(word(0x5dd830) + 0x30), flipped = word(0x554e4c);
+    const bool depthsAsBits = nfs::s32(farthest) > 0 && farthest <= 0x7f800000;
+    const bool nearMarked = (byte(0x7a3a58) & 6) && gameSettings(app).nearPolygons != 0;
+    const nfs::u8* const memory = app->memoryBase();
+    struct Seen  // a corner as it is on the screen
+    {
+        float x, y;
+        nfs::u32 z;
+    };
 
     for (nfs::s32 i = 0; i < nfs::s32(count); ++i, polygon += 0xe)
     {
-        const nfs::u32 v0 = records + (nfs::u32(nfs::s32(nfs::s16(half(polygon)))) << 5);
-        const nfs::u32 v1 = records + (nfs::u32(nfs::s32(word(polygon)) >> 16) << 5);
-        const nfs::u32 v2 = records + (nfs::u32(nfs::s32(word(polygon + 2)) >> 16) << 5);
-        const nfs::u32 v3 = records + (nfs::u32(nfs::s32(word(polygon + 4)) >> 16) << 5);
+        nfs::s16 numbers[4];
+        std::memcpy(numbers, memory + polygon, sizeof numbers);
+        const nfs::u32 v0 = records + (nfs::u32(nfs::s32(numbers[0])) << 5);
+        const nfs::u32 v1 = records + (nfs::u32(nfs::s32(numbers[1])) << 5);
+        const nfs::u32 v2 = records + (nfs::u32(nfs::s32(numbers[2])) << 5);
+        const nfs::u32 v3 = records + (nfs::u32(nfs::s32(numbers[3])) << 5);
+        const nfs::u8 flags = memory[polygon + 0xc];
+        const nfs::u32 c0 = memory[v0 + 0x14], c1 = memory[v1 + 0x14], c2 = memory[v2 + 0x14], c3 = memory[v3 + 0x14];
+        if (c3 & c0 & c1 & c2)
+            continue;
+        const auto seen = [memory](nfs::u32 vertex) {
+            Seen corner;
+            std::memcpy(&corner, memory + vertex, sizeof corner);
+            return corner;
+        };
+        const Seen a = seen(v0);
+        // Whether z is past the far plane; as integers where that is above 0, which an in-order core need not wait for.
+        if (depthsAsBits ? nfs::s32(a.z) > nfs::s32(farthest) && a.z <= 0x7f800000 : asFloat(a.z) > asFloat(farthest))
+            continue;
+        if (!(flags & 0x10) && !((c0 | c1 | c2 | c3) & 0x10))
+        {
+            // Whether a triangle faces away: `two` under `one`, or either no number.
+            const auto back = [flipped](const Seen& first, const Seen& second, const Seen& third) {
+                const CrossProducts p = crossProducts(third.y, second.y, first.x, second.x, first.y, second.y, third.x,
+                                                      second.x);
+                return ((p.two >= p.one ? 0u : 1u) ^ flipped) != 0;
+            };
+            const Seen c = seen(v2);
+            if (back(a, seen(v1), c) && back(a, c, seen(v3)))
+                continue;
+        }
+
         word(cursor + 8) = v0;
         word(cursor + 0xc) = v1;
         word(cursor + 0x10) = v2;
         word(cursor + 0x14) = v3;
-        const nfs::u8 flags = byte(polygon + 0xc);
-        const double z0 = floatAt(v0 + 8);
-        if (z0 > farthest)
-            continue;
-        const nfs::u32 c0 = byte(v0 + 0x14), c1 = byte(v1 + 0x14), c2 = byte(v2 + 0x14), c3 = byte(v3 + 0x14);
-        if (c3 & c0 & c1 & c2)
-            continue;
-        if (!(flags & 0x10) && !((c0 | c1 | c2 | c3) & 0x10))
-        {
-            const CrossProducts p = crossProducts(floatAt(v2 + 4), floatAt(v1 + 4), floatAt(v0), floatAt(v1),
-                                                  floatAt(v0 + 4), floatAt(v1 + 4), floatAt(v2), floatAt(v1));
-            const nfs::u32 back = (p.two < p.one || p.two != p.two || p.one != p.one) ? 1 : 0;
-            if (back ^ word(0x554e4c))
-            {
-                const CrossProducts q = crossProducts(floatAt(v3 + 4), floatAt(v2 + 4), floatAt(v0), floatAt(v2),
-                                                      floatAt(v0 + 4), floatAt(v2 + 4), floatAt(v3), floatAt(v2));
-                const nfs::u32 backToo = (q.two < q.one || q.two != q.two || q.one != q.one) ? 1 : 0;
-                if (backToo ^ word(0x554e4c))
-                    continue;
-            }
-        }
-
         word(cursor) = cursor + 0x20;
         word(cursor + 0x18) = textures + nfs::u32(nfs::s32(word(polygon + 6)) >> 16) * 47;
         app->getMemory<nfs::u16>(cursor + 6) = 0;
@@ -2717,11 +3168,8 @@ u32 trackRecordsOf(App* app, u32 records, u32 pieceRow, u32 pieceColumn, u32 tai
             return M.mul(M.add(M.add(M.add(floatAt(v0 + 8), floatAt(v1 + 8)), floatAt(v2 + 8)), floatAt(v3 + 8)),
                          app->getMemory<double>(nfs::u32(0x536c8c)));
         };
-        if ((byte(0x7a3a58) & 6) && gameSettings(app).nearPolygons != 0)
-        {
-            if (!(depthSum() >= app->getMemory<double>(nfs::u32(0x536c94))))
-                byte(cursor + 6) = nfs::u8(byte(cursor + 6) | 8);
-        }
+        if (nearMarked && !(depthSum() >= app->getMemory<double>(nfs::u32(0x536c94))))
+            byte(cursor + 6) = nfs::u8(byte(cursor + 6) | 8);
         if (flags & 4)
         {
             const nfs::u8 animation = byte(polygon + 0xd);
@@ -2794,6 +3242,75 @@ void polygonState(App* app, nfs::u8 bits, u32 record, std::initializer_list<u32>
 
 }  // namespace
 
+namespace
+{
+
+/* What the quads of a list are drawn with, once for all of them: nothing a quad's record sets changes it. */
+struct QuadsDrawing
+{
+    DepthScale depth;
+    port::driver::Fit fitted;
+    nfs::ThrashRenderer* batch;  // a quad goes into it as it is (port::driver::plainBatch), or none
+    bool fits;
+
+    explicit QuadsDrawing(App* app)
+        : depth(app), batch(depth.asFloats ? port::driver::plainBatch(app, fitted) : nullptr), fits(!fitted.nothing())
+    {
+    }
+};
+
+/* A quad none of whose corners is off the screen into the renderer's batch: what clipQuadWords and the driver
+ * (port::driver::drawQuad) do for it, in one -- most of the track is such quads.  With 1/w within 0..1 the depth
+ * of each corner is depthSteps' and readVertex has nothing out of a float's range.  False, and nothing done, for
+ * any other. */
+[[gnu::always_inline]] inline bool wholeQuad(App* app, const QuadsDrawing& how, const u32 (&places)[4])
+{
+    u32* corners[4];
+    u32 bits[4], codes = 0;
+    bool within = true;
+    for (int i = 0; i < 4; ++i)
+    {
+        corners[i] = vertexWords(app, places[i]);
+        bits[i] = corners[i][3];
+        codes |= corners[i][5];
+        within = within && bits[i] <= 0x3f800000;
+    }
+    if (!how.batch || (codes & 0xff) != 0 || !within)
+        return false;
+    // Each step for the four before the next: an in-order core has the results by then.
+    float w[4], depth[4];
+    for (int i = 0; i < 4; ++i)
+        w[i] = asFloat(bits[i]);
+    for (int i = 0; i < 4; ++i)
+        depth[i] = 1.0f - w[i];
+    for (int i = 0; i < 4; ++i)
+        depth[i] = how.depth.scale * depth[i];
+    for (int i = 0; i < 4; ++i)
+        depth[i] = how.depth.offset + depth[i];
+    nfs::ThrashVertex* const out = how.batch->reserveQuad();
+    for (int i = 0; i < 4; ++i)
+    {
+        u32* const in = corners[i];
+        const float x = asFloat(in[0]), y = asFloat(in[1]), u = asFloat(in[6]), v = asFloat(in[7]);
+        const float wide = w[i] * port::driver::kTexelScale;
+        in[2] = asBits(depth[i]);
+        out[i].x = x;
+        out[i].y = y;
+        out[i].z = depth[i] * port::driver::kDepthScale;
+        out[i].color = port::driver::coloured(in[4]);
+        out[i].u = u * wide;
+        out[i].v = wide * v;
+        out[i].oow = w[i];
+    }
+    if (how.fits)
+        for (int i = 0; i < 4; ++i)
+            how.fitted(out[i]);
+    how.batch->finishQuad(out);
+    return true;
+}
+
+}  // namespace
+
 /* 0x433bb0: a list of quads to the drawing, from `quad` while each next
  * one's kind word at +4 is 0.  For each, its state (polygonState) and its
  * four corners (+8 to +0x14) to 0x4c20e0 with bit 0x10 of its flags, else
@@ -2802,6 +3319,7 @@ u32 quadListOf(App* app, u32 quad)
 {
     auto word = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
     render::RoadLightDepth depth(app);  // the port's: road lights drawn without writing depth
+    const QuadsDrawing how(app);
     while (true)
     {
         const nfs::u32 a = word(quad + 8), b = word(quad + 0xc), c = word(quad + 0x10), d = word(quad + 0x14);
@@ -2811,7 +3329,7 @@ u32 quadListOf(App* app, u32 quad)
         depth.hold(word(quad + 0x18));
         if (bits & 0x10)
             render::quadByZDrawn(app, a, b, c, d);
-        else
+        else if (!wholeQuad(app, how, { a, b, c, d }))
             clipQuadOf(app, a, b, c, d);
         quad = word(quad);
         if (quad == 0 || app->getMemory<nfs::u16>(quad + 4) != 0)
@@ -2938,13 +3456,16 @@ void depthBucketsOf(App* app, u32 list, u32 start)
 {
     const SingleMath M;
     auto word = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
-    auto floatAt = [app](nfs::u32 address) -> double { return app->getMemory<float>(address); };
+    auto depthOfCorner = [app](nfs::u32 vertex) -> float { return app->getMemory<float>(vertex + 8); };
     if (word(0x7a3a60) == 0)
     {
         frontend::rendereffects::depthBucketsAdd(app, list, start);
         return;
     }
     const bool full = gameSettings(app).viewDistance == 0;
+    const float from = asFloat(start), nearer = app->getMemory<float>(nfs::u32(0x7dcfdc));
+    const float perUnit = app->getMemory<float>(nfs::u32(0x54025c));
+    const bool quarters = app->getMemory<double>(nfs::u32(0x540254)) == 0.25;
     nfs::u32 polygon = list;
     while (polygon != 0)
     {
@@ -2976,12 +3497,28 @@ void depthBucketsOf(App* app, u32 list, u32 start)
             polygon = next;
             continue;
         }
-        double sum = M.add(M.add(floatAt(v0 + 8), floatAt(v1 + 8)), floatAt(v2 + 8));
-        if (kind == 0)
-            sum = M.add(sum, floatAt(v3 + 8));
-        const double mean = M.mul(sum, app->getMemory<double>(nfs::u32(kind == 0 ? 0x540254 : 0x540264)));
-        const double shifted = M.add(M.sub(mean, asFloat(start)), floatAt(0x7dcfdc));
-        nfs::s32 index = fp::toInteger<nfs::s32>(nfs::Float(M.mul(shifted, floatAt(0x54025c))));
+        nfs::s32 index;
+        /* A quad's as floats: only a product under a float's range or a sum past it could differ from the x87's, and
+         * the one is nothing beside a bucket's depth, the other no number under 2^22.  Rounded as fistp does. */
+        float quick = 0x1p23f;
+        if (kind == 0 && quarters)
+        {
+            const float sum = depthOfCorner(v0) + depthOfCorner(v1) + depthOfCorner(v2) + depthOfCorner(v3);
+            quick = (sum * 0.25f - from + nearer) * perUnit;
+        }
+        if (std::fabs(quick) < 0x1p22f)
+        {
+            index = nfs::s32(asBits(quick + 12582912.0f) - 0x4b400000);
+        }
+        else
+        {
+            double sum = M.add(M.add(depthOfCorner(v0), depthOfCorner(v1)), depthOfCorner(v2));
+            if (kind == 0)
+                sum = M.add(sum, depthOfCorner(v3));
+            const double mean = M.mul(sum, app->getMemory<double>(nfs::u32(kind == 0 ? 0x540254 : 0x540264)));
+            const double shifted = M.add(M.sub(mean, from), nearer);
+            index = fp::toInteger<nfs::s32>(nfs::Float(M.mul(shifted, perUnit)));
+        }
         if (full && index > 1799)
             index = 1799 + ((index - 1799) >> 3);
         if (index < 0)
@@ -3005,6 +3542,8 @@ float colouredNearestZ(App* app, i32 count, u32 in, u32 out, u32 matrix, u32 pos
  * it. */
 nfs::ExtendedResult vec::dot(const float* u, const float* v)
 {
+    if (!nfs::ExtendedMode::s_on && allInBand(u, 3) && allInBand(v, 3))
+        return nfs::ExtendedResult(double(u[0] * v[0] + u[1] * v[1] + u[2] * v[2]));
     return atRacePrecision([&](const auto& M) {
         return M.add(M.add(M.mul(u[0], v[0]), M.mul(u[1], v[1])), M.mul(u[2], v[2]));
     });
@@ -3713,6 +4252,31 @@ void dropsOf(App* app, u32 view)
     }
 }
 
+namespace
+{
+
+// moveParticlesOf's: a velocity `v` damped, after `gravity` is added to its y; and a place moved by a velocity's `step`.
+template <typename Math, typename Value>
+inline void slowDown(const Math& math, float* v, float gravity, Value damping)
+{
+    const auto fallen = math.add(gravity, v[1]);
+    const float x = float(math.mul(v[0], damping)), y = float(math.mul(damping, fallen));
+    const float z = float(math.mul(v[2], damping));
+    v[0] = x;
+    v[1] = y;
+    v[2] = z;
+}
+
+template <typename Math, typename Value>
+inline void moveBy(const Math& math, float* place, const float* velocity, Value step)
+{
+    const auto x = math.mul(velocity[0], step), y = math.mul(velocity[1], step), z = math.mul(velocity[2], step);
+    const float sums[3] = { float(math.add(x, place[0])), float(math.add(y, place[1])), float(math.add(z, place[2])) };
+    std::memcpy(place, sums, sizeof sums);
+}
+
+}  // namespace
+
 /* 0x4cb2c0: the 600 particles moved on a frame.  Every live one moves by its
  * velocity times [0x540420]; on odd frames (and after 0x4cb220 for each
  * player first) it also ages: its spin turns it, bounced back off the
@@ -3741,6 +4305,9 @@ u32 moveParticlesOf(App* app)
         }
     }
     const double step = app->getMemory<double>(nfs::u32(0x540420));
+    // Floats are the x87's below where all they are worked out of is in chainBand, as in turnAndMove.
+    const float quickStep = float(step);
+    const bool stepFits = double(quickStep) == step && chainBand(quickStep);
     auto trig = [&](bool sine, nfs::u32 at) {
         const nfs::Float angle = fp::mul(nfs::Float(floatAt(at)),
                                              nfs::Float(app->getMemory<double>(nfs::u32(sine ? 0x54b6b0 : 0x54b6b8))));
@@ -3798,23 +4365,30 @@ u32 moveParticlesOf(App* app)
                 app->getMemory<float>(p + 0x3c) = float(s);
                 app->getMemory<float>(p + 0x34) = damped;
             }
-            putFloat(p + 0x24, M.add(M.mul(floatAt(p + 0x2c), age), floatAt(p + 0x28)));
+            const bool ageFits = chainBand(age) && 0.0f <= age && age <= 1.0f;
+            const float growth = floatAt(p + 0x2c), size = floatAt(p + 0x28);
+            if (ageFits && allChainBand({ growth, size }))
+                app->getMemory<float>(p + 0x24) = growth * age + size;
+            else
+                putFloat(p + 0x24, M.add(M.mul(growth, age), size));
             if ((byte(0x7d3684) & 2) && word(kind + 0x50) != 0)
             {
                 for (int c = 3; c >= 0; --c)
                 {
-                    const nfs::s32 fade = fp::toInteger<nfs::s32>(
-                        nfs::Float(M.mul(double(byte(kind + 0x50 + nfs::u32(c))), age)));
+                    // To nearest and even, as fistp does.
+                    const u32 most = byte(kind + 0x50 + nfs::u32(c));
+                    const nfs::s32 fade = ageFits
+                        ? nfs::s32(asBits(float(nfs::s32(most)) * age + 12582912.0f) - 0x4b400000)
+                        : fp::toInteger<nfs::s32>(nfs::Float(M.mul(double(most), age)));
                     byte(p + 0x54 + nfs::u32(c)) = nfs::u8(byte(kind + 0x4c + nfs::u32(c)) - nfs::u8(fade));
                 }
             }
-            const double vx = M.mul(floatAt(velocity), damping);
-            const double fallen = M.add(floatAt(kind + 0x2c), floatAt(velocity + 4));
-            const double vz = M.mul(floatAt(velocity + 8), damping);
-            const double vy = M.mul(damping, fallen);
-            putFloat(velocity, vx);
-            putFloat(velocity + 8, vz);
-            putFloat(velocity + 4, vy);
+            const float gravity = floatAt(kind + 0x2c);
+            float* const v = &app->getMemory<float>(velocity);
+            if (allChainBand({ float(damping), gravity, v[0], v[1], v[2] }))
+                slowDown(FloatMath(), v, gravity, float(damping));
+            else
+                slowDown(M, v, gravity, damping);
             word(p) = word(p) - 1;
             if (byte(p + 0x57) == 0)
                 word(p) = 0;
@@ -3826,9 +4400,11 @@ u32 moveParticlesOf(App* app)
                 frontend::simeffects::particleChildren(app, copy);
             }
         }
-        putFloat(position, M.add(M.mul(floatAt(velocity), step), floatAt(position)));
-        putFloat(position + 4, M.add(M.mul(floatAt(velocity + 4), step), floatAt(position + 4)));
-        putFloat(position + 8, M.add(M.mul(step, floatAt(velocity + 8)), floatAt(position + 8)));
+        float* const place = &app->getMemory<float>(position);  // and the velocity after it
+        if (stepFits && allChainBand(place, 6))
+            moveBy(FloatMath(), place, place + 3, quickStep);
+        else
+            moveBy(M, place, place + 3, step);
         moved = position;
     }
     return moved;
@@ -4243,17 +4819,27 @@ void objectVerticesListOf(App* app, const float* m, const float* t, u32 count, u
             app->getMemory<u32>(out + 0x10) = word(colours);
         return;
     }
+    if (count == 0)
+        return;
     const PointTurn toView(m, t);
     const ScreenScales screen(app);
-    nfs::u32 in = vertices;
-    for (nfs::u32 left = count; left != 0; --left, colours += 4, out += 0x20, in += 0xc)
-    {
+    const auto one = [&](u32 k) {
+        const u32 to = out + k * 0x20;
         float p[3];
-        toView(&app->getMemory<float>(in), p);
-        projectToScreen(app, M, screen, out, p[0], p[1], p[2]);
-        app->getMemory<nfs::u8>(out + 0x14) = screenCode(app, out);
-        app->getMemory<u32>(out + 0x10) = word(colours);
-    }
+        toView(&app->getMemory<float>(vertices + k * 0xc), p);
+        projectToScreen(app, M, screen, to, p[0], p[1], p[2]);
+        app->getMemory<nfs::u8>(to + 0x14) = screenCode(app, to);
+    };
+    u32 done = 0;
+#if defined(__ARM_NEON)
+    // The same but for the z made tiny, which here is 0 and not 1.
+    if (count >= 4)
+        done = u32(objectVerticesByFours(app, ObjectFrame(app, m, t), i32(count), vertices, out, 0, one));
+#endif
+    for (; done < count; ++done)
+        one(done);
+    for (u32 k = 0; k < count; ++k)
+        app->getMemory<u32>(out + k * 0x20 + 0x10) = word(colours + k * 4);
 }
 
 /* 0x41b640: the polygons of a piece of an object, four corners each, as
@@ -4447,6 +5033,41 @@ float viewZoom(nfs::App* app, nfs::u32 view)
     return (zoom & 0x7fffffff) ? asFloat(zoom) : 1.0f;
 }
 
+/* What boxOutsideOf reads for a box: its view's zoom, held to 1, the screen's projection -- [0x56009c] to
+ * [0x5600a8] -- and bounds, the matrix and the move. */
+struct BoxView
+{
+    float scale;
+    float k1, k2, c1, c2;
+    nfs::s32 nearest, top, bottom, left, right;
+    const float* m;
+    const float* t;
+
+    BoxView(App* app, u32 view, u32 matrix, u32 move)
+        : k1(app->getMemory<float>(nfs::u32(0x56009c))), k2(app->getMemory<float>(nfs::u32(0x5600a0))),
+          c1(app->getMemory<float>(nfs::u32(0x5600a4))), c2(app->getMemory<float>(nfs::u32(0x5600a8))),
+          nearest(bound(app, 0x7d34f8)), top(bound(app, 0x7d3504)), bottom(bound(app, 0x7d3500)),
+          left(bound(app, 0x7d34fc)), right(bound(app, 0x7d350c)), m(&app->getMemory<float>(matrix)),
+          t(&app->getMemory<float>(move))
+    {
+        const float zoom = viewZoom(app, view);
+        scale = 1.0f >= zoom ? zoom : 1.0f;
+    }
+
+    static nfs::s32 bound(App* app, u32 at) { return nfs::s32(nfs::u32(app->getMemory<nfs::u32>(at))); }
+
+    /* Whether floats give the box of `corners` the x87's answer: every number of it in chainBand, the screen's middle
+     * no zero, and 1/z looked at further only under 2^41.  A turned and moved corner is a float's then, zero or 2^-103
+     * and more, and its 1/z a normal float; what 1/z and it are multiplied to is a float's too, or is swallowed by the
+     * middle added to it, or is past all floats both ways; and |x| times the zoom, where that is under a float's
+     * range, is compared with a z that is far from it. */
+    bool asFloats(const float* corners) const
+    {
+        return nearest < 0x54000000 && chainBandNonzero(c1) && chainBandNonzero(c2)
+               && allChainBand({ scale, k1, k2 }) && allChainBand(m, 9) && allChainBand(t, 3) && allChainBand(corners, 12);
+    }
+};
+
 /* 0x41bf30: whether a box -- four corners -- lies wholly outside the view.
  *   the view; the four corners, 12 bytes each; a 3x3 matrix;
  *   a move
@@ -4455,25 +5076,15 @@ float viewZoom(nfs::App* app, nfs::u32 view)
  * bounds at [0x7d34f8..0x7d350c], compared as integers; then x becomes |x|
  * times the zoom, held to 1.  Returns 1 when every corner has |x| beyond its z
  * and the four share a clip bit, else 0.  Only its stack is written. */
-u32 boxOutsideOf(App* app, u32 view, u32 corners, u32 matrix, u32 move)
+template <typename Math>
+u32 boxOutsideWith(const Math& M, const BoxView& view, const float* corners)
 {
-    const SingleMath M;
-    auto word = [app](nfs::u32 address) { return app->getMemory<nfs::u32>(address); };
-    const double zoom = viewZoom(app, view);
-    const double scale = 1.0 >= zoom ? zoom : 1.0;
-
-    const double k1 = app->getMemory<float>(nfs::u32(0x56009c));
-    const double k2 = app->getMemory<float>(nfs::u32(0x5600a0));
-    const double c1 = app->getMemory<float>(nfs::u32(0x5600a4));
-    const double c2 = app->getMemory<float>(nfs::u32(0x5600a8));
-    const nfs::s32 nearest = nfs::s32(word(0x7d34f8));
-    const nfs::s32 top = nfs::s32(word(0x7d3504)), bottom = nfs::s32(word(0x7d3500));
-    const nfs::s32 left = nfs::s32(word(0x7d34fc)), right = nfs::s32(word(0x7d350c));
-    const float* m = &app->getMemory<float>(matrix);
-    const float* t = &app->getMemory<float>(move);
+    const float scale = view.scale, k1 = view.k1, k2 = view.k2, c1 = view.c1, c2 = view.c2;
+    const float* const m = view.m;
+    const float* const t = view.t;
     // Corner `i`'s place along the view's axis `j`: turned, then moved.
     auto along = [&](int i, int j) {
-        const float* v = &app->getMemory<float>(corners + nfs::u32(i) * 12);
+        const float* v = corners + i * 3;
         return float(M.add(t[j], float(M.add(M.add(M.mul(v[0], m[j]), M.mul(v[1], m[3 + j])), M.mul(v[2], m[6 + j])))));
     };
     /* A box is outside only when all four corners pass both tests, and nothing but the answer is kept: so the
@@ -4485,7 +5096,7 @@ u32 boxOutsideOf(App* app, u32 view, u32 corners, u32 matrix, u32 move)
         float z = along(i, 2);
         if (!(asBits(z) & 0x7fffffff))
             z = asFloat(0x37800080);
-        const float size = (0.0 <= x || x != x) ? x : -x;
+        const float size = (0.0f <= x || x != x) ? x : -x;
         if (!(float(M.mul(size, scale)) > z))
             return 0;
         xs[i] = x;
@@ -4495,24 +5106,24 @@ u32 boxOutsideOf(App* app, u32 view, u32 corners, u32 matrix, u32 move)
     for (int i = 0; i < 4; ++i)
     {
         const float x = xs[i], z = zs[i];
-        const float inverse = float(M.div(1.0, z));
+        const float inverse = float(M.div(1.0f, z));
         const nfs::u32 inverseBits = asBits(inverse);
         nfs::u8 code = 0x10;
-        if (!(inverseBits & 0x80000000) && nfs::s32(inverseBits) < nearest)
+        if (!(inverseBits & 0x80000000) && nfs::s32(inverseBits) < view.nearest)
         {
             const float y = along(i, 1);
             const float sx = float(M.add(M.mul(M.mul(k1, inverse), x), c1));
             const float sy = float(M.add(M.mul(M.mul(k2, inverse), y), c2));
             code = 0;
             const nfs::u32 yb = asBits(sy);
-            if ((yb & 0x80000000) || nfs::s32(yb) < top)
+            if ((yb & 0x80000000) || nfs::s32(yb) < view.top)
                 code |= 8;
-            else if (nfs::s32(yb) > bottom)
+            else if (nfs::s32(yb) > view.bottom)
                 code |= 4;
             const nfs::u32 xb = asBits(sx);
-            if ((xb & 0x80000000) || nfs::s32(xb) < left)
+            if ((xb & 0x80000000) || nfs::s32(xb) < view.left)
                 code |= 1;
-            else if (nfs::s32(xb) > right)
+            else if (nfs::s32(xb) > view.right)
                 code |= 2;
         }
         shared &= code;
@@ -4520,6 +5131,13 @@ u32 boxOutsideOf(App* app, u32 view, u32 corners, u32 matrix, u32 move)
             return 0;
     }
     return 1;
+}
+
+u32 boxOutsideOf(App* app, u32 view, u32 corners, u32 matrix, u32 move)
+{
+    const BoxView seen(app, view, matrix, move);
+    const float* const box = &app->getMemory<float>(corners);
+    return seen.asFloats(box) ? boxOutsideWith(FloatMath(), seen, box) : boxOutsideWith(SingleMath(), seen, box);
 }
 
 /* The brightness the projected light is scaled by (0x41a120), applied to a
@@ -4786,43 +5404,96 @@ bool partListed(nfs::App* app, PartFaces& faces, nfs::u32 object, nfs::u32 part,
         || at + sizeof(PartRecord) + polygons * 2 - word(0x55fe34) > word(0x7a3d04))
         return false;
 
-    faces.known = lit && count <= PartFaces::kVertices;
-    if (faces.known)
-        std::memset(faces.used, 0, (count + 3) / 4);
     nfs::u16* const numbers = &app->getMemory<nfs::u16>(at + nfs::u32(sizeof(PartRecord)));
     nfs::u32 shown = 0;
     const nfs::u8* const from = app->memoryBase() + vertices;
+    const ModelPart::Facet* const facets = made.facets.data();
     const nfs::u32 flipped = word(0x554e4c);
-    struct Seen
-    {
-        float x, y;
-        nfs::u32 code;
-        explicit Seen(const nfs::u8* vertex)
+    // polygonShows, from the tables: the polygon's number down, and kept if it faces the view, one of its sides is
+    // turned to it, and its corners' clip codes, `all` and `any` of them together, are not all off one side.
+    const auto list = [&](nfs::u32 number, nfs::u32 facing, nfs::u32 all, nfs::u32 any) {
+        numbers[shown] = nfs::u16(number | (any != 0 ? ModelPart::kCut : 0));
+        shown += facing & nfs::u32((all & 0xff) == 0);
+    };
+    nfs::u32 i = 0;
+    const auto listTo = [&](nfs::u32 end) {
+        for (; i < end; ++i)
         {
-            std::memcpy(&x, vertex, 4);
-            std::memcpy(&y, vertex + 4, 4);
-            std::memcpy(&code, vertex + 0x14, 4);
+            const ModelPart::Facet& facet = facets[i];
+            float place[3][2];
+            nfs::u32 codes[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                std::memcpy(place[k], from + facet.vertex[k] * 0x20u, 8);
+                std::memcpy(&codes[k], from + facet.vertex[k] * 0x20u + 0x14, 4);
+            }
+            const float (&a)[2] = place[0], (&b)[2] = place[1], (&c)[2] = place[2];
+            const CrossProducts cross = crossProducts(c[1], b[1], a[0], b[0], a[1], b[1], c[0], b[0]);
+            list(i, nfs::u32((flipped ^ (cross.two > cross.one ? 1u : 0u)) == 0) | (facet.flags & ModelPart::kTwoSided),
+                 codes[0] & codes[1] & codes[2], codes[0] | codes[1] | codes[2]);
         }
     };
-    for (nfs::u32 i = 0; i < polygons; ++i)
+    static_assert(ModelPart::kTwoSided == 1, "a bit of `facing`");
+#if defined(__ARM_NEON)
+    /* Four at a time where the four are decided by floats, as crossProducts decides them: which of the products is
+     * the larger where they lie further apart than 2^-20 of the two together and than 2^-100.  Of differences under
+     * 2^24, for 32 bits' NEON takes a denormal for a zero: that moves a product by less than 2^-102. */
+    const uint32x4_t turned = vdupq_n_u32(flipped != 0 ? 1 : 0);
+    while (flipped <= 1 && i + 4 <= polygons)
     {
-        // polygonShows, from the tables.
-        const ModelPart::Facet& facet = made.facets[i];
-        const Seen a(from + facet.vertex[0] * 0x20u), b(from + facet.vertex[1] * 0x20u);
-        const Seen c(from + facet.vertex[2] * 0x20u);
-        const CrossProducts cross = crossProducts(c.y, b.y, a.x, b.x, a.y, b.y, c.x, b.x);
-        const bool facing = (flipped ^ (cross.two > cross.one ? 1u : 0u)) == 0
-                            || (facet.flags & ModelPart::kTwoSided) != 0;
-        const bool shows = facing && (a.code & b.code & c.code & 0xff) == 0;
-        numbers[shown] = nfs::u16(i | ((a.code | b.code | c.code) != 0 ? ModelPart::kCut : 0));
-        shown += shows ? 1 : 0;
-        if (faces.known)
+        nfs::u32 all[4], any[4];
+        float32x2_t ab[4], cb[4];
+        for (int k = 0; k < 4; ++k)
         {
-            const nfs::u8 mark = shows ? 1 : 0;
-            faces.used[facet.vertex[0] / 4] |= mark;
-            faces.used[facet.vertex[1] / 4] |= mark;
-            faces.used[facet.vertex[2] / 4] |= mark;
+            const ModelPart::Facet& facet = facets[i + nfs::u32(k)];
+            const nfs::u8 *const a = from + facet.vertex[0] * 0x20u, *const b = from + facet.vertex[1] * 0x20u,
+                          *const c = from + facet.vertex[2] * 0x20u;
+            const float32x2_t middle = vreinterpret_f32_u8(vld1_u8(b));
+            ab[k] = vsub_f32(vreinterpret_f32_u8(vld1_u8(a)), middle);
+            cb[k] = vsub_f32(vreinterpret_f32_u8(vld1_u8(c)), middle);
+            nfs::u32 codes[3];
+            std::memcpy(&codes[0], a + 0x14, 4);
+            std::memcpy(&codes[1], b + 0x14, 4);
+            std::memcpy(&codes[2], c + 0x14, 4);
+            all[k] = codes[0] & codes[1] & codes[2];
+            any[k] = codes[0] | codes[1] | codes[2];
         }
+        const float32x4_t ab0 = vcombine_f32(ab[0], ab[1]), ab1 = vcombine_f32(ab[2], ab[3]);
+        const float32x4_t cb0 = vcombine_f32(cb[0], cb[1]), cb1 = vcombine_f32(cb[2], cb[3]);
+        const float32x4x2_t products = vuzpq_f32(vmulq_f32(ab0, vrev64q_f32(cb0)), vmulq_f32(ab1, vrev64q_f32(cb1)));
+        const float32x4_t one = products.val[0], two = products.val[1];
+        const float32x4_t near = vaddq_f32(vmulq_f32(vaddq_f32(vabsq_f32(one), vabsq_f32(two)), vdupq_n_f32(0x1p-20f)),
+                                           vdupq_n_f32(0x1p-100f));
+        const float32x4_t widest = vmaxq_f32(vmaxq_f32(vabsq_f32(ab0), vabsq_f32(ab1)),
+                                             vmaxq_f32(vabsq_f32(cb0), vabsq_f32(cb1)));
+        const uint32x4_t decided = vandq_u32(vcgtq_f32(vabsq_f32(vsubq_f32(two, one)), near),
+                                             vcltq_f32(widest, vdupq_n_f32(0x1p24f)));
+        const uint32x4_t facing = vceqq_u32(vshrq_n_u32(vcgtq_f32(two, one), 31), turned);
+        const nfs::u64 answers =
+            vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(vbslq_u32(vdupq_n_u32(1), facing, decided))), 0);
+        // By a polygon's sixteen bits: the lowest whether it faces the view, the others whether that is so.
+        const nfs::u32 low = nfs::u32(answers), high = nfs::u32(answers >> 32);
+        if ((low & high & 0x80008000u) != 0x80008000u)
+        {
+            listTo(i + 4);
+            continue;
+        }
+        list(i, (low | facets[i].flags) & 1, all[0], any[0]);
+        list(i + 1, (low >> 16 | facets[i + 1].flags) & 1, all[1], any[1]);
+        list(i + 2, (high | facets[i + 2].flags) & 1, all[2], any[2]);
+        list(i + 3, (high >> 16 | facets[i + 3].flags) & 1, all[3], any[3]);
+        i += 4;
+    }
+#endif
+    listTo(polygons);
+
+    faces.known = lit && count <= PartFaces::kVertices;
+    if (faces.known)
+    {
+        faces.clear(count);
+        for (nfs::u32 k = 0; k < shown; ++k)
+            for (const nfs::u16 vertex : facets[numbers[k] & ModelPart::kMostFacets].vertex)
+                faces.used[vertex] = 1;
     }
     if (shown == 0)
         return true;

@@ -129,18 +129,19 @@ else()
     set(NFS_LTO_COMPILE "")
     set(NFS_LTO_LINK "")
 endif()
-# The arm64 game is optimised by a profile (tools/profile/arm64-v8a.profdata): how often each branch and call was
-# taken in recorded races on a phone, so that the compiler inlines and lays out what a race runs.  It decides
+# The game is optimised by a profile of its ABI (tools/profile/<abi>.profdata): how often each branch and call was
+# taken in recorded races, so that the compiler inlines and lays out what a race runs.  The one ABI's does not fit
+# the other: the NEON code and the pointers differ, and with them the functions' control flow.  It decides
 # speed alone, never a result, and what has changed since it was made is compiled as without it.  A build with
 # NFS_PROFILE_RECORD counts them instead and writes the counts at a replay's end (replay_trace.cpp); TECHNICAL.md
 # has the steps.  -pgso=false: what the recorded races never ran is not made small and slow for that.
 # -static-func-full-module-prefix=false: a file's own functions are known by the file's name without its folder, so
 # that the profile is right in any clone.
-option(NFS_PROFILE_RECORD "Make the arm64 Android game record its profile" OFF)
-set(NFS_PROFILE "${NFS_ROOT_DIR}/tools/profile/arm64-v8a.profdata")
+option(NFS_PROFILE_RECORD "Make the Android game record its profile" OFF)
+set(NFS_PROFILE "${NFS_ROOT_DIR}/tools/profile/${ANDROID_ABI}.profdata")
 set(NFS_PROFILE_COMPILE "")
 set(NFS_PROFILE_LINK "")
-if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+if(ANDROID)
     set(NFS_PROFILE_NAMES "SHELL:-mllvm -static-func-full-module-prefix=false")
     if(NFS_PROFILE_RECORD)
         set(NFS_PROFILE_COMPILE "-fprofile-generate" "-DNFS_PROFILE_RECORD" "${NFS_PROFILE_NAMES}")

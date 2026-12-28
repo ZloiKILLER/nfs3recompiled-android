@@ -1226,6 +1226,9 @@ void openLines(App* app)
     lockLines(app, false);
 }
 
+// port: the race controls' wakes their thread has not answered yet: two before it gets the context are one event.
+static u32 s_controlsOwed = 0;
+
 /* 0x42dc20: the race controls' thread: an event made ([0x5efdf0]), then
  * for ever the event waited for and the race's controls read (0x48f550).
  * A safepoint at its loop's head. */
@@ -1233,11 +1236,16 @@ void raceControlsRun(App* app)
 {
     const u32 event = ea::newAutoEvent(app);
     put(app, kControlsEvent, event);
+    s_controlsOwed = 0;
     for (;;)
     {
         app->safepoint();
         ea::eventWaited(app, at(app, kControlsEvent));
-        controls::readControls(app);
+        // A frame of the controls for each wake not answered yet, four at most: no more are queued ahead of the race.
+        u32 owed = s_controlsOwed > 4 ? 4 : s_controlsOwed;
+        s_controlsOwed = 0;
+        for (; owed > 0; --owed)
+            controls::readControls(app);
     }
 }
 
@@ -1250,6 +1258,7 @@ void raceControlsThread(App* app)
 /* 0x42dc40: the race controls' event set (0x4dfb20). */
 void wakeControls(App* app)
 {
+    ++s_controlsOwed;
     ea::eventPosted(app, at(app, kControlsEvent));
 }
 

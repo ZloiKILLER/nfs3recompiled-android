@@ -1017,7 +1017,8 @@ u32 flatSkyOf(App* app)
  * is below 1 (the port lets it through on this driver too); then a list of
  * quad records (allocated by 0x4bbe40, 0x20 each) for the cells whose four
  * corners share no clip bit, flags 2 or 3 (4 more without [0x55d204]), the
- * texture record 0x55d21c, closed by 0x4bbde0 and drawn by 0x4bbf40. */
+ * texture record 0x55d21c, closed by 0x4bbde0 and drawn by 0x4bbf40.  (The
+ * port leaves out the cells the alpha test would cut whole.) */
 namespace
 {
 
@@ -1054,6 +1055,10 @@ void skyDomeOf(App* app, u32 view)
             const nfs::u32 v10 = v00 + 0x1a0, v11 = v10 + 0x20;
             shared = nfs::u32(m.byte(v00 + 0x14)) & m.byte(v10 + 0x14) & m.byte(v11 + 0x14);
             if (shared & m.byte(v01 + 0x14))
+                continue;
+            // port: nor is a cell so thin that the alpha test cuts all of it -- under a clear sky, every one.
+            const auto unseen = [&](nfs::u32 vertex) { return port::driver::underAlphaTest(m.word(vertex + 0x10)); };
+            if (unseen(v00) && unseen(v10) && unseen(v11) && unseen(v01))
                 continue;
             m.word(record + 0x18, 0x55d21c);
             m.word(record + 4, m.word(record + 4) & 0xffff0000);
@@ -3385,7 +3390,7 @@ void streaksOf(App* app, u32 view, u32 count, u32* liveCount, u32* list)
     u32 colour = effectGrey(app);
     u32 first = 0, last = 0, quads = 0;
     *liveCount = 0;
-    /* port: in a frame between ticks (Unlimited) the last place kept is not half way to the new one: it keeps
+    /* port: in a frame between ticks (port::frames) the last place kept is not half way to the new one: it keeps
      * 1 / (1 + d) of itself, d the ticks since this view's streaks were last drawn.  A steady motion's streak is then
      * one tick long at any frame rate; a d of 1 is the game's half. */
     const bool between = port::frames::drawing();
@@ -4585,7 +4590,10 @@ void cockpitOf(App* app)
             const double toY = fcomBelow(nextY, bottomEdge) ? nextY : bottomEdge;
             edges(asBits(float(x)), asBits(float(toX)), asBits(float(y)), asBits(float(toY)));
             texture(tile * 44 + 0x791d78);
-            drawQuad(m.word(tile * 44 + 0x791d74));
+            // port: by its parts that show, the opaque ones for the GPU to draw before what they hide
+            const u32 state = m.word(tile * 44 + 0x791d74);
+            wordCall<graphics::sendState>(app, 1, state);
+            port::driver::drawTile(app, state, corner[1], corner[0], corner[2], corner[3]);
             y = single(M::add(y, height));
             ++tile;
         }
@@ -6381,6 +6389,15 @@ u32 pieceTextureOf(App* app, u32 picture, u32 record, u32 format, u32 x, u32 y,
         to += eighth(bits << 8);
         from += eighth((u32(i32(m.word(picture + 2)) >> 16)) * bits);
     }
+    /* port: its last column and row once more past it.  Its corners go half a texel past it (below), and there the
+     * filter found what the block had held before, where no bar lies: a line of dots along the last tile's bottom. */
+    const u32 pixel = bits >> 3, rowStride = 0x100 * pixel;
+    nfs::u8* const laid = &app->getMemory<nfs::u8>(buffer);
+    if (pieceWidth < 0x100)
+        for (u32 row = 0; row < pieceHeight; ++row)
+            std::memcpy(laid + row * rowStride + rowSize, laid + row * rowStride + rowSize - pixel, pixel);
+    if (pieceHeight < 0x100)
+        std::memcpy(laid + pieceHeight * rowStride, laid + (pieceHeight - 1) * rowStride, rowStride);
     // a piece short of 256 either way: bars in the cabin's strip (the bar record [0x792310]: its
     // texture, s, t, its size)
     const double K = m.load(0x54944c);
@@ -6483,6 +6500,7 @@ u32 pieceTextureOf(App* app, u32 picture, u32 record, u32 format, u32 x, u32 y,
         return 1;
     }
     port::driver::tUpdate(app, handle, buffer, paletted ? m.word(0x563a84) : 0);
+    port::driver::noteTile(app, handle);  // port
     // its corners: half a texel in, out to the piece's size over 256
     const double scale = m.load(0x549450);
     const double s1 = M::mul(across, scale);
@@ -6991,11 +7009,8 @@ RoadLightDepth::~RoadLightDepth()
     hold(0);
 }
 
-void RoadLightDepth::hold(nfs::u32 texture)
+void RoadLightDepth::turn(bool roadLight)
 {
-    const bool roadLight = texture == kRoadLightTexture || texture == kHeadlightPoolTexture;
-    if (roadLight == m_held || !m_before)
-        return;
     port::driver::setState(m_app, thrash::kStateDepthWrite, roadLight ? 0 : 1);
     m_held = roadLight;
 }

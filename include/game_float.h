@@ -172,6 +172,14 @@ namespace nfs
             std::memcpy(&bits, &value, sizeof bits);
             if (value == 0 || ((bits >> 52) & 0x7ff) == 0x7ff)
                 return value;
+            /* A tie of two floats' sum, product, quotient or root, to nearest: the host's own rounding of the double is
+             * the x87's (53 bits are at least 2 * 24 + 2, so rounding twice is rounding once).  All but a few of the
+             * ties of a race are these, and 32-bit ARM has no fma but a long call. */
+            std::uint64_t aBits, bBits;
+            std::memcpy(&aBits, &a, sizeof aBits);
+            std::memcpy(&bBits, &b, sizeof bBits);
+            if (rc == 0 && ((aBits | bBits) & kSingleDropped) == 0 && ((bits >> 52) & 0x7ff) - 0x381 < 0x47e - 0x381)
+                return double(float(value));
             int beyond;  // the sign of the exact result minus `value`
             switch (op)
             {

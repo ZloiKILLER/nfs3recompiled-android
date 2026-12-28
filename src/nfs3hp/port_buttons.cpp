@@ -3116,6 +3116,8 @@ void selectLaidOut(App* app, u32 at)
     int32_t shown = wide(s.lines);
     if (shown > int32_t(s.count))
         shown = int32_t(s.count);
+    // port: a list made shorter while scrolled down (another kind of file, one deleted) shows its last lines.
+    s.first = int16_t(std::clamp(int32_t(s.first), 0, std::max(0, int32_t(s.count) - shown)));
     s.last = int16_t(s.first + int16_t(shown) - 1);
     s.boxLeft = s.x;
     s.boxTop = s.y;

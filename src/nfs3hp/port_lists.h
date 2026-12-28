@@ -12,7 +12,8 @@
  * than one, in wakes and in a second core kept awake, and gain nothing while a frame is ready in time: so the
  * lists are drawn at once, by the game's thread, as they always were, until its work takes most of the time a
  * frame has (frameDone).  From then on a list is left with the lists' thread, which draws them in the order they
- * were left, while the game works out the next -- until both threads' work together is well within that time.
+ * were left, while the game works out the next -- until both threads' work together is well within that time.  Nor
+ * does the second gain anything while the game's waits for the GPU or the display anyway: then that draws them itself.
  *
  * What a list reads stays where it is till it is drawn: its polygons and their corners lie in the frame's own
  * memory, taken from the front on and started over only by rendercars::arenaRewind, which waits here first.
@@ -69,9 +70,14 @@ inline void finish()
         finishPending();
 }
 
-/* A frame has gone out, of the `periodNs` nanoseconds each may take: whether the lists are to be drawn on their
- * own thread from now on.  The game's thread asks, once a frame. */
-void frameDone(std::uint64_t periodNs);
+/* A frame has gone out, of the `periodNs` nanoseconds each may take, and the game's thread waited `waitedNs` for the
+ * GL thread to take it: whether the lists are to be drawn on their own thread from now on.  The game's thread asks,
+ * once a frame. */
+void frameDone(std::uint64_t periodNs, std::uint64_t waitedNs);
+
+/* Whether the lists have their own thread and the game's no time to spare, by the last frames (frameDone): the ones
+ * left at a frame's end are better drawn while it goes on than waited for. */
+bool pressed();
 
 /* How long the lists' thread drew and the others waited in finish or drew there themselves since this was
  * last asked, in nanoseconds. */

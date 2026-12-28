@@ -28,8 +28,10 @@ DisplayAdjustment displayAdjustment();
 void setDisplayAdjustment(const DisplayAdjustment& adjustment);
 
 /* The rate the display runs at now, in Hz, whenever Android has a new one (NFS3Activity's display listener, on
- * the UI thread): what the swap interval and the performance hint go by. */
+ * the UI thread): what the swap interval, the performance hint and the frames between ticks (port::frames) go by.
+ * 0 until it is told. */
 void setDisplayRate(float hz);
+float displayRate();
 
 class Renderer
 {
@@ -45,6 +47,8 @@ public:
     void swap();
     /* How long a frame may take, in nanoseconds: the pace's own period, or with no cap the display's. */
     Uint64 framePeriod() const;
+    // How long the last frame's present kept the game thread waiting for the GL thread, in nanoseconds.
+    Uint64 presentWait() const { return m_presentNs; }
     void setVideoMode(nfs::u32 w, nfs::u32 h, nfs::u32 bpp);
     void updatePalette(nfs::u32 colorCount, const nfs::u32* colors);
     nfs::u32 getVideoMemorySize() const { return m_videoMemory->getBlockSize(); }
@@ -105,8 +109,11 @@ public:
 
 private: // friend class ThrashRenderer
     void present(bool movie = false);
-    /* present()'s GL work: the letterboxed blit of the frame and the swap. */
+    /* present()'s GL work: the letterboxed blit of the frame, unless it was drawn in the window, and the swap. */
     void presentFrame(nfs::u32 width, nfs::u32 height);
+    /* Whether a frame drawn straight to the window would look as the blit would have it: the window there to draw to,
+     * the picture as large as it, pixel for pixel, and shown as it was drawn. */
+    bool windowTakesPicture() const;
     // The frame rate's plate over the frame just blitted, the blit's program and quad still bound (NFS_SHOW_FPS).
     void drawFps(int windowWidth, int windowHeight);
     void followSwapWait(Uint64 now, Uint64 waited);
@@ -133,6 +140,17 @@ private:
     Window*         m_window;
     void*           m_renderer;
     unsigned int    m_texture;
+    /* The GL thread's: where the frame about to be shown is, as the THRASH renderer tells it (its swap).  In m_texture,
+     * to be blitted, as all others are; in the window already; or shown before, with nothing drawn since: m_texture
+     * has only an older one. */
+    enum class FrameIn { Texture, Window, Shown };
+    FrameIn         m_frameIn = FrameIn::Texture;
+    /* The window's depth buffer's bits; whether the window was taken anew since a frame last began in it; whether that
+     * frame's depth is to be given up; and how long its first commands took, the driver's wait for a buffer. */
+    int             m_windowDepthBits = 0;
+    bool            m_windowNew = true;
+    bool            m_windowDepthDone = false;
+    Uint64          m_windowWaitNs = 0;
     unsigned int    m_blitProgram;
     // u_adjust, whether the blit looks the sliders' curve up; and the curve's texture (texture unit 1).
     int             m_blitAdjustUniform;

@@ -833,11 +833,13 @@ GameSettings s_savedSettings, s_seenSettings;
 nfs::u64 s_seenSince = 0;
 constexpr nfs::u64 kSettledMs = 500;
 
-/* The settings to compare: without the race's seed, a new one each time the menus open. */
+/* The settings to compare: without the race's seed, a new one each time the menus open, and how far the race
+ * has come, another at every pause. */
 GameSettings comparedSettings(App* app)
 {
     GameSettings settings = gameSettings(app);
     settings.raceSeed = 0;
+    settings.lastTickRaced = 0;
     return settings;
 }
 
@@ -1415,7 +1417,7 @@ void configSaved(App* app)
     saveSettings(app);
 }
 
-void configSavedIfChanged(App* app)
+void configSavedIfChanged(App* app, bool atOnce)
 {
     // Not a replay's settings, nor a block that config.dat would be refused with.
     if (gameSettings(app).fileSize != kConfigBytes || gameSettings(app).replayMode != 0
@@ -1424,6 +1426,11 @@ void configSavedIfChanged(App* app)
     const GameSettings now = comparedSettings(app);
     if (std::memcmp(&now, &s_savedSettings, sizeof now) == 0)
         return;
+    if (atOnce)
+    {
+        saveSettings(app);
+        return;
+    }
     const nfs::u64 time = SDL_GetTicks();
     if (std::memcmp(&now, &s_seenSettings, sizeof now) != 0)
     {

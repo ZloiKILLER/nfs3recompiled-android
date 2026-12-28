@@ -174,6 +174,11 @@ MemMap* MemMap::findBlock(nfs::u32 memIndex)
     return result;
 }
 
+bool MemMap::holds(const nfs::u8* at)
+{
+    return uintptr_t(at) - uintptr_t(s_memory) < uintptr_t(s_simulatedMemory) + s_blockSize + s_sectionSize;
+}
+
 void MemMap::usedRanges(std::vector<std::pair<nfs::u32, nfs::u32>>& ranges)
 {
     ranges = s_sections;

@@ -544,6 +544,19 @@ void frontend::racemain::runRaceLoop(App* app)
 {
     Arena arena(app);
     port::frames::forget();
+    /* port: the clock's first tick waited for, up to a second of it running.  Before the first the code left the
+     * game for good, and with the app in the background as the race loads the clock stands still; back again, it
+     * takes up to a tick more. */
+    for (int waited = 0; s32(arena.dword(kTicks)) <= 0 && waited < 1000;)
+    {
+        const bool suspended = nfs::timeSuspended();
+        app->unlockContext();
+        SDL_Delay(suspended ? 50 : 1);
+        app->lockContext();
+        safepoint(app);
+        if (!suspended)
+            ++waited;
+    }
     u32 lastTicks = arena.dword(kTicks) + 10000;
     runSystemTasks(arena);
     u32 lastDue = 0;
@@ -611,6 +624,8 @@ void frontend::racemain::runRaceLoop(App* app)
             const port::frames::Between between(app, arena.dword(kPaused) != 0);
             frontend::raceloop::pauseDraw(app, arena.dword(kPaused));
         }
+        else if (idle)
+            frontend::raceloop::frameShown(app);  // port: nothing else to do before the next tick
         if (gameSettings(arena).playMode == 4 && s32(gameSettings(arena).replayMode) <= 1 && gameSettings(arena).localPlayer == 0)
         {
             frontend::netsession::dropGone(app);

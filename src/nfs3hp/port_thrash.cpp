@@ -489,13 +489,93 @@ void quad(const Drawing& d, const u32* a, const u32* b, const u32* c, const u32*
         readVertex(b, out[1]);
         readVertex(c, out[2]);
         readVertex(e, out[3]);
-        for (int i = 0; i < 4; ++i)
-            s_fit(out[i]);
+        const Fit fitted = s_fit;  // asked once for the four, not again after each number written
+        if (!fitted.nothing())
+            for (int i = 0; i < 4; ++i)
+                fitted(out[i]);
         s_renderer->finishQuad(out);
         return;
     }
     triangle(d, a, b, c);
     triangle(d, c, e, a);
+}
+
+/* What shows of the cabin's tiles (noteTile), by their records: rectangles of texels from (x0, y0) up to (x1, y1),
+ * opaque all over or not. */
+constexpr u32 kTileSide = 256;
+struct TilePart
+{
+    u32 x0, y0, x1, y1;
+    bool opaque;
+};
+std::unordered_map<u32, std::vector<TilePart>>& tileParts()
+{
+    static std::unordered_map<u32, std::vector<TilePart>> s_parts;
+    return s_parts;
+}
+
+// std::ceil, which 32-bit ARM has no instruction for: a call.
+double roundedUp(double value)
+{
+#if defined(__arm__)
+    if (std::fabs(value) < 0x1p31)
+    {
+        const double whole = double(int32_t(value));
+        return std::copysign(whole < value ? whole + 1.0 : whole, value);
+    }
+#endif
+    return std::ceil(value);
+}
+
+/* The quad a b c e of a cabin's tile, by its texture's parts (drawTile).  A part's sides go to the first pixels
+ * whose middles are in it, and its texture coordinates to where the whole quad has them there: every pixel is one
+ * part's and gets the colour the whole quad gave it. */
+void tile(const Drawing& d, u32 texture, const u32* a, const u32* b, const u32* c, const u32* e)
+{
+    const auto noted = tileParts().find(texture);
+    if (noted == tileParts().end() || d.twoPass || d.smooth || !s_renderer || s_trace || s_squeezeScale != 1.0f
+        || s_squeezeScaleY != 1.0f)
+        return quad(d, a, b, c, e);
+    nfs::ThrashVertex from, to;  // two corners across from each other
+    readVertex(a, from);
+    readVertex(c, to);
+    s_fit(from);
+    s_fit(to);
+    // Pixels to a step of the texture coordinates, which are 256 to the texture, a texel each, times 1/w.
+    const double across = (double(to.x) - from.x) / (double(to.u) - from.u);
+    const double down = (double(to.y) - from.y) / (double(to.v) - from.v);
+    // The quad goes on half a texel past the texture's far sides, and the parts there with it.
+    const auto pixel = [&](u32 texel, double start, double end, double first, double scale) {
+        const double at = texel == kTileSide ? end : start + (double(texel) * from.oow - first) * scale;
+        return roundedUp(std::clamp(at, start, end) - 0.5);
+    };
+    const auto xOf = [&](u32 texel) { return pixel(texel, from.x, to.x, from.u, across); };
+    const auto yOf = [&](u32 texel) { return pixel(texel, from.y, to.y, from.v, down); };
+    using nfs::ThrashRenderer;
+    for (const auto kind : { ThrashRenderer::kCover, ThrashRenderer::kRoundCovers })
+    {
+        s_renderer->setCabin(kind);
+        for (const TilePart& part : noted->second)
+        {
+            if (part.opaque != (kind == ThrashRenderer::kCover))
+                continue;
+            const double x[2] = { xOf(part.x0), xOf(part.x1) }, y[2] = { yOf(part.y0), yOf(part.y1) };
+            if (!(x[0] < x[1]) || !(y[0] < y[1]))
+                continue;
+            nfs::ThrashVertex* const out = s_renderer->reserveQuad();
+            for (int i = 0; i < 4; ++i)
+            {
+                const double cornerX = x[i == 1 || i == 2], cornerY = y[i >= 2];
+                out[i] = from;
+                out[i].x = float(cornerX);
+                out[i].y = float(cornerY);
+                out[i].u = float(from.u + (cornerX - from.x) / across);
+                out[i].v = float(from.v + (cornerY - from.y) / down);
+            }
+            s_renderer->finishQuad(out);
+        }
+    }
+    s_renderer->setCabin(ThrashRenderer::kNoCabin);
 }
 
 /* A line, drawn only as Glide's own: none in two passes (0xa83a30, a bare
@@ -580,6 +660,12 @@ int32_t allocateTexture(App* app, u32 width, u32 height, u32 format, u32 levelCo
     return int32_t(record);
 }
 
+/* The formats the renderer takes, which alphaOf reads. */
+bool formatTaken(u32 format)
+{
+    return format == 0xa || format == 0xb || format == 0xc || format == kTexFmtArgb8888;
+}
+
 /* The small textures' footprints (spriteFootprint), by their records: each with its texels' alphas, none
  * for a texture opaque all over, and the outlines asked for so far (spriteOutline). */
 struct Footprint
@@ -594,6 +680,18 @@ std::unordered_map<u32, Footprint>& footprints()
     return s_footprints;
 }
 
+// The alpha of the texel `i` of `format`'s at `data`.
+u32 alphaOf(u32 format, const nfs::u8* data, u32 i)
+{
+    if (format == 0xa)  // RGB 565
+        return 0xff;
+    if (format == 0xb)  // ARGB 1555
+        return (data[i * 2 + 1] & 0x80) != 0 ? 0xff : 0;
+    if (format == 0xc)  // ARGB 4444
+        return u32(data[i * 2 + 1] >> 4) * 0x11;
+    return data[i * 4 + 3];  // ARGB 8888, the bytes B, G, R, A
+}
+
 /* The footprint of a texture of `side` texels a side, its `format`'s texels at `data`, to the record's
  * place, or the place cleared for one it cannot be (spriteFootprint). */
 void noteFootprint(u32 record, u32 side, u32 format, const nfs::u8* data)
@@ -601,20 +699,11 @@ void noteFootprint(u32 record, u32 side, u32 format, const nfs::u8* data)
     footprints().erase(record);
     if (side == 0 || side > 64)
         return;
-    const auto alphaOf = [&](u32 i) -> u32 {
-        if (format == 0xa)  // RGB 565
-            return 0xff;
-        if (format == 0xb)  // ARGB 1555
-            return (data[i * 2 + 1] & 0x80) != 0 ? 0xff : 0;
-        if (format == 0xc)  // ARGB 4444
-            return u32(data[i * 2 + 1] >> 4) * 0x11;
-        return data[i * 4 + 3];  // ARGB 8888, the bytes B, G, R, A
-    };
     Footprint f = { { side, 0 }, {}, {} };
     u32 leastAlpha = 0xff;
     for (u32 i = 0; i < side * side; ++i)
     {
-        const u32 alpha = alphaOf(i);
+        const u32 alpha = alphaOf(format, data, i);
         f.footprint.mostAlpha = std::max(f.footprint.mostAlpha, alpha);
         leastAlpha = std::min(leastAlpha, alpha);
     }
@@ -622,7 +711,7 @@ void noteFootprint(u32 record, u32 side, u32 format, const nfs::u8* data)
     {
         f.alphas.resize(std::size_t(side) * side);
         for (u32 i = 0; i < side * side; ++i)
-            f.alphas[i] = nfs::u8(alphaOf(i));
+            f.alphas[i] = nfs::u8(alphaOf(format, data, i));
     }
     footprints()[record] = std::move(f);
 }
@@ -705,6 +794,7 @@ bool outlineOf(const nfs::u8* alphas, u32 side, u32 alpha, SpriteOutline& out)
 void resetTextures(App* app)
 {
     footprints().clear();
+    tileParts().clear();
     if (s_renderer)
         s_renderer->resetTextures();
     kTextureNext.set(app, kTextureMemoryLow);
@@ -726,13 +816,14 @@ u32 updateTexture(App* app, u32 record, u32 texels)
     if (texels == 0)
         return record;
     put(app, record + kRecordTexels, texels);
+    tileParts().erase(record);
     const u32 format = at(app, record + kRecordFormat);
     const void* data = &app->getMemory<const nfs::u8>(texels);
     const u32 largeLod = at(app, record + kRecordLargeLod), smallLod = at(app, record + kRecordSmallLod);
     {
         // One level, square (Glide's aspect 1x1, 3), in a format the renderer takes: its footprint.
         constexpr u32 kAspectSquare = 3;
-        const bool taken = format == 0xa || format == 0xb || format == 0xc || format == kTexFmtArgb8888;
+        const bool taken = formatTaken(format);
         const bool one = largeLod == smallLod && at(app, record + kRecordAspect) == kAspectSquare;
         const u32 side = int32_t(largeLod) < 0 ? u32(256) << (0 - largeLod) : u32(256) >> largeLod;
         noteFootprint(record, taken && one ? side : 0, format, static_cast<const nfs::u8*>(data));
@@ -1202,7 +1293,7 @@ int32_t openMode(App* app, u32 mode, u32 buffers, u32 auxiliary)
         kHeight.set(app, at(app, entry + thrash::kModeHeight));
     }
     resetTextures(app);
-    s_renderer->setAlphaTestRef(0x10);
+    s_renderer->setAlphaTestRef(kAlphaReference);
     static const u32 kDefaults[][2] = {
         {thrash::kStateTexture, 0}, {thrash::kStateCull, thrash::kCullCounterClockwise},
         {thrash::kStateTextureFilter, thrash::kFilterLinear}, {thrash::kStateShade, 1},
@@ -1304,8 +1395,9 @@ namespace
 constexpr u32 kCornerWords = thrash::kVertexBytes / 4;
 
 /* A draw of the game's own left in its place among the lists still to be drawn: `work` with `corners` copied, for
- * the game may write the next one over them.  False when there are none, and it is to be drawn here and now. */
-bool leftToDraw(App* app, lists::Work work, std::initializer_list<const u32*> corners)
+ * the game may write the next one over them, and `more` after their place.  False when there are none, and it is
+ * to be drawn here and now. */
+bool leftToDraw(App* app, lists::Work work, std::initializer_list<const u32*> corners, u32 more = 0)
 {
     if (!lists::behind())
         return false;
@@ -1316,7 +1408,7 @@ bool leftToDraw(App* app, lists::Work work, std::initializer_list<const u32*> co
         std::memcpy(to, corner, thrash::kVertexBytes);
         to += kCornerWords;
     }
-    lists::post(app, work, {at});
+    lists::post(app, work, {at, more});
     return true;
 }
 
@@ -1363,6 +1455,18 @@ void drawQuad(App* app, const u32* a, const u32* b, const u32* c, const u32* d)
     };
     if (!leftToDraw(app, left, {a, b, c, d}))
         quad(Drawing(app), a, b, c, d);
+}
+
+void drawTile(App* app, u32 texture, u32 a, u32 b, u32 c, u32 d)
+{
+    const u32 *const v0 = vertexAt(app, a), *const v1 = vertexAt(app, b), *const v2 = vertexAt(app, c),
+              *const v3 = vertexAt(app, d);
+    const auto left = [](App* its, const u32* words) {
+        const u32* const v = lists::copied(words[0]);
+        tile(Drawing(its), words[1], v, v + kCornerWords, v + 2 * kCornerWords, v + 3 * kCornerWords);
+    };
+    if (!leftToDraw(app, left, {v0, v1, v2, v3}, texture))
+        tile(Drawing(app), texture, v0, v1, v2, v3);
 }
 
 /* THRASH_drawquadmesh(count, vertices, quads): four vertex indices each. */
@@ -1675,6 +1779,49 @@ u32 tUpdate(App* app, u32 texture, u32 texels, u32 palette)
     return updateTexture(app, texture, texels);
 }
 
+/* By blocks of 4 by 4 texels, each looked at with the texels right round it, which the GPU's filter mixes in at
+ * its sides -- past the texture's far sides the last ones again or, wrapped, the first: a row's blocks of a kind
+ * side by side are a part, and it goes on down while they are the same. */
+void noteTile(App* app, u32 texture)
+{
+    lists::finish();
+    constexpr u32 kBlock = 4, kBlocks = kTileSide / kBlock;
+    enum : nfs::u8 { kEmpty = 1, kOpaque = 2 };  // both: mixed
+    const u32 format = at(app, texture + kRecordFormat);
+    if (!formatTaken(format))
+        return;
+    const nfs::u8* const texels = &app->getMemory<const nfs::u8>(at(app, texture + kRecordTexels));
+    nfs::u8 kinds[kBlocks][kBlocks] = {};
+    for (u32 y = 0; y < kTileSide; ++y)
+        for (u32 x = 0; x < kTileSide; ++x)
+        {
+            const u32 alpha = alphaOf(format, texels, y * kTileSide + x);
+            const nfs::u8 kind = alpha == 0 ? kEmpty : alpha == 0xff ? kOpaque : kEmpty | kOpaque;
+            for (const u32 j : { (y + kTileSide - 1) % kTileSide, std::min(y + 1, kTileSide - 1) })
+                for (const u32 i : { (x + kTileSide - 1) % kTileSide, std::min(x + 1, kTileSide - 1) })
+                    kinds[j / kBlock][i / kBlock] |= kind;
+        }
+    std::vector<TilePart>& parts = tileParts()[texture];
+    parts.clear();
+    for (u32 j = 0; j < kBlocks; ++j)
+        for (u32 i = 0, end; i < kBlocks; i = end)
+        {
+            const nfs::u8 kind = kinds[j][i];
+            for (end = i + 1; end < kBlocks && kinds[j][end] == kind;)
+                ++end;
+            if (kind == kEmpty)
+                continue;
+            const TilePart run = { i * kBlock, j * kBlock, end * kBlock, (j + 1) * kBlock, kind == kOpaque };
+            const auto above = std::find_if(parts.begin(), parts.end(), [&](const TilePart& part) {
+                return part.x0 == run.x0 && part.x1 == run.x1 && part.y1 == run.y0 && part.opaque == run.opaque;
+            });
+            if (above != parts.end())
+                above->y1 = run.y1;
+            else
+                parts.push_back(run);
+        }
+}
+
 /* THRASH_settexture(record): 1. */
 u32 setTexture(App* app, u32 texture)
 {
@@ -1701,14 +1848,14 @@ u32 window(App* app, u32 buffer)
 
 /* THRASH_clearwindow: colour and depth cleared to what THRASH_setstate set,
  * the arena context let go meanwhile; the depth back. */
-u32 clearWindow(App* app)
+u32 clearWindow(App* app, bool toWindow)
 {
     lists::finish();
     const u32 depth = kClearDepth(app);
     if (s_renderer)
     {
         app->unlockContext();
-        s_renderer->clear(kClearColour(app));
+        s_renderer->clear(kClearColour(app), toWindow);
         app->lockContext();
     }
     return depth;
@@ -1735,7 +1882,7 @@ void pageFlip(App* app)
         app->unlockContext();
         s_renderer->swap();
         app->lockContext();
-        lists::frameDone(s_screen->framePeriod());
+        lists::frameDone(s_screen->framePeriod(), s_screen->presentWait());
         nfs::stopIfAsked();  // the frame's end: a thread asked to stop goes no further
         if (s_swapObserver)
             s_swapObserver(app);

@@ -20,7 +20,9 @@ SOURCE = os.path.join(HERE, "..", "src", "lib", "thrashrenderer.cpp")
 PREAMBLE = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
 VERTEX = {"g_vertexShader", "g_blitVertexShader"}
 # Shaders compiled in variants (ThrashRenderer::program): every set of these defines is checked.
-VARIANTS = {"g_fragmentShader": ["NFS_KILL", "NFS_FOG", "NFS_GAMMA", "NFS_CHROMA", "NFS_CUT", "NFS_LIFT"]}
+VARIANTS = {"g_vertexShader": ["NFS_FLAT"],
+            "g_fragmentShader": ["NFS_KILL", "NFS_FOG", "NFS_GAMMA", "NFS_CHROMA", "NFS_CUT", "NFS_LIFT", "NFS_FLAT",
+                                 "NFS_FADE"]}
 
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|/\*.*?\*/|//[^\n]*|\bNFS_[A-Z0-9_]+\b|;', re.S)

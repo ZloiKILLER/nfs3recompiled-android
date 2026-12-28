@@ -6,6 +6,7 @@
 #include <lib/drawthreads.h>
 #include <lib/glthread.h>
 #include <lib/rendertrace.h>
+#include <lib/window.h>
 #include <algorithm>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -31,20 +32,25 @@ namespace nfs
 static const char g_preamble[] = NFS_GLSL_PREAMBLE;
 
 /* The vertex shader: the fog factor is the corner's own, worked out as the triangle was put down
- * (fogByte below).  u_depthBias pulls a batch's depth toward the view by Voodoo steps (one is 1.0
+ * (fogByte below).  u_depthFrom pulls a batch's depth toward the view by Voodoo steps (one is 1.0
  * of g_position.z, 65536 to the whole range): an added pass -- the projected headlights' pool, a
  * light's glow -- lies on what it lights, cut into other triangles than the road, and in a
  * 24-bit buffer the two differ in the last bits; the Voodoo's 16 bits held them equal.  One step
  * is that same allowance, given in the vertex shader so the GPU keeps its early depth test. */
 /* The corner's w is the game's own, 1/oow, so that the GPU interpolates the texture's coordinates in
- * perspective itself and the fragment shader samples them as they come: a coordinate worked out in the
- * fragment shader is a dependent fetch, which an Adreno 3xx cannot start before the shader runs.  The
- * picture is what it was: the coordinate the GPU interpolates is s/w over 1/w, the division the
- * fragment shader did; the depth is interpolated across the screen whatever w is, as GL has it; the
- * colour, which the Voodoo stepped across the screen, goes out times w and comes back times
- * gl_FragCoord.w, 1/w as the screen steps it, which gives it across the screen again.  The fog goes
- * out as it is, and so along the depth: the Voodoo2 looked it up at each pixel by its w.  A corner
- * with no sensible 1/w (not positive, or past 1e30 either way) keeps w 1.
+ * perspective itself and the fragment shader samples them as they come, the texture's layer their third
+ * -- smooth, though it is one all over the triangle, for the fetch rounds it: Mesa's compiler for an
+ * Adreno 3xx spends five or six instructions a pixel on having a flat input at all.  The picture is what
+ * it was: the coordinate the GPU interpolates is s/w over 1/w, the division the fragment shader did; the
+ * depth is interpolated across the screen whatever w is, as GL has it; the colour, which the Voodoo
+ * stepped across the screen, goes out times w and comes back times gl_FragCoord.w, 1/w as the screen
+ * steps it, which gives it across the screen again.  The fog goes out as it is, and so along the depth:
+ * the Voodoo2 looked it up at each pixel by its w.  A corner with no sensible 1/w (not positive, or past
+ * 1e30 either way) keeps w 1.
+ *
+ * What the GPU has to run is kept short, for it runs it twice a corner and more (a tiled GPU bins the
+ * triangles first): the place on the screen is a scale and an offset, not a matrix, and the offset has
+ * the bias in it.  -1 is the nearest depth.  v_clear is what the fog leaves, 1 without any.
  *
  * Where each triangle has one colour (NFS_FLAT: the smoke, the spray) nothing is interpolated: the corner's own
  * goes out as it is. */
@@ -53,31 +59,35 @@ static const char g_vertexShader[] = ""
 "in vec3 g_position;"
 "in vec4 g_color;"
 "in vec3 g_texCoord;"
-"in vec4 g_combine;"
-"in float g_layer;"
-"out vec2 v_texCoord;"
+"in vec4 g_layerFog;"
+"out vec3 v_texCoord;"
 "\n#ifdef NFS_FLAT\n"
-"flat out vec4 v_color;"
+"flat out vec3 v_color;"
+"flat out float v_alpha;"
 "\n#else\n"
-"out vec4 v_color;"
+"out vec3 v_color;"
+"out float v_alpha;"
 "\n#endif\n"
-"out float v_fog;"
-"flat out float v_layer;"
-"uniform mat4 u_transform;"
-"uniform float u_depthBias;"
+"out float v_clear;"
+"uniform vec4 u_scale;"
+"uniform float u_depthFrom;"
 "void main()"
 "{"
-"    float q = g_texCoord.p > 1e-30 && g_texCoord.p < 1e30 ? g_texCoord.p : 1.0;"
-"    float w = 1.0 / q;"
-"    v_texCoord = g_texCoord.st / 256.0 / q;"
-"    v_layer = g_layer;"
+"    float oow = g_texCoord.p > 1e-30 && g_texCoord.p < 1e30 ? g_texCoord.p : 1.0;"
+"    float w = 1.0 / oow;"
+/* Divided, not times w: the same on a GPU that divides by a reciprocal, as every Adreno does, and a rounding less on
+ * one that divides -- enough there to move a cut-out's edge by a pixel. */
+"    v_texCoord = vec3(g_texCoord.st / 256.0 / oow, g_layerFog.x);"
 "\n#ifdef NFS_FLAT\n"
-"    v_color = g_color;"
+"    v_color = g_color.rgb;"
+"    v_alpha = g_color.a;"
 "\n#else\n"
-"    v_color = g_color * w;"
+"    v_color = g_color.rgb * w;"
+"    v_alpha = g_color.a * w;"
 "\n#endif\n"
-"    v_fog = g_combine.q > 0.5 ? g_combine.p / 255.0 : 0.0;"
-"    gl_Position = u_transform * vec4(g_position.xy, max(g_position.z - u_depthBias, 0.0), 1.0) * w;"
+"    v_clear = 1.0 - g_layerFog.z / 255.0;"
+"    vec3 at = g_position * u_scale.xyz + vec3(-1.0, u_scale.w, u_depthFrom);"
+"    gl_Position = vec4(at.xy, max(at.z, -1.0), 1.0) * w;"
 "}";
 
 /* The texture through the GPU's own sampler: bilinear, the nearest mipmap
@@ -107,16 +117,25 @@ static const char g_vertexShader[] = ""
  * it fogged mixes in a fog of 0, and a batch of opaque triangles under an
  * alpha reference below 1 never discards.  A program that cannot discard keeps
  * the GPU's early depth test, which on an Adreno 3xx goes for the whole
- * program as soon as it has a discard in it. */
+ * program as soon as it has a discard in it.  So a blended batch that writes no
+ * depth -- the sky, the lights on the road -- gives alpha 0 to what the alpha
+ * test cuts (NFS_FADE), which blends to what is there already, and the pixels
+ * hidden by the depth are never shaded.  The smoke and the spray keep the
+ * discard: they write their depth, and a puff drawn later is compared with it.
+ * So do the cut-outs, but for the hidden ones, drawn last (DrawPlan): NFS_CUT
+ * with NFS_FADE.
+ *
+ * Without the alpha test the alpha is 1: such a batch is opaque all over. */
 static const char g_fragmentShader[] =
-"in vec2 v_texCoord;"
+"in vec3 v_texCoord;"
 "\n#ifdef NFS_FLAT\n"
-"flat in vec4 v_color;"
+"flat in vec3 v_color;"
+"flat in float v_alpha;"
 "\n#else\n"
-"in vec4 v_color;"
+"in vec3 v_color;"
+"in float v_alpha;"
 "\n#endif\n"
-"in float v_fog;"
-"flat in float v_layer;"
+"in float v_clear;"
 "layout (location=0) out vec4 o_color;"
 "uniform highp sampler2DArray u_texture;"
 "\n#ifdef NFS_FOG\n"
@@ -150,22 +169,21 @@ static const char g_fragmentShader[] =
 "vec4 texel(vec2 at, float size, int level)"
 "{"
 "    vec2 t = mix(clamp(at, 0.0, size - 1.0), mod(at, size), u_wrap);"
-"    return texelFetch(u_texture, ivec3(ivec2(t), int(v_layer)), level);"
+"    return texelFetch(u_texture, ivec3(ivec2(t), int(v_texCoord.z + 0.5)), level);"
 "}"
 "\n#endif\n"
 "void main()"
 "{"
-"    vec2 uv = v_texCoord;"
 "\n#ifdef NFS_FLAT\n"
-"    vec4 shade = v_color;"
+"    float across = 1.0;"
 "\n#else\n"
-"    vec4 shade = v_color * gl_FragCoord.w;"
+"    float across = gl_FragCoord.w;"
 "\n#endif\n"
 "    vec4 textureColor;"
 "\n#ifdef NFS_CHROMA\n"
 "    {"
 "        float size = float(textureSize(u_texture, 0).x);"
-"        vec2 texelPos = uv * size;"
+"        vec2 texelPos = v_texCoord.xy * size;"
 "        float scale = 1.0;"
 "        int level = 0;"
 "        if (u_levels > 1.0)"
@@ -194,27 +212,37 @@ static const char g_fragmentShader[] =
 "        textureColor = (t00 * wgt.x + t10 * wgt.y + t01 * wgt.z + t11 * wgt.w) / wsum;"
 "    }"
 "\n#else\n"
-"    textureColor = texture(u_texture, vec3(uv, v_layer));"
+"    textureColor = texture(u_texture, v_texCoord);"
 "\n#endif\n"
+"    float alpha = 1.0;"
 "\n#ifdef NFS_CUT\n"
+"\n#ifdef NFS_FADE\n"
+"    if (textureColor.a < 0.5) alpha = 0.0;"
+/* For the division below: a black texel's 0 / 0 is no number, and blended by 0 may still not be 0. */
+"    textureColor.a = max(textureColor.a, 0.5);"
+"\n#else\n"
 "    if (textureColor.a < 0.5) discard;"
+"\n#endif\n"
 "\n#ifdef NFS_LIFT\n"
 "    textureColor.rgb /= textureColor.a;"
 "\n#endif\n"
-"    textureColor.a = 1.0;"
 "\n#endif\n"
-"    vec4 color = shade * textureColor;"
 "\n#ifdef NFS_KILL\n"
-"    if (color.a <= u_alphaRef) discard;"
+"    alpha = v_alpha * across * textureColor.a;"
+"\n#ifdef NFS_FADE\n"
+"    if (alpha <= u_alphaRef) alpha = 0.0;"
+"\n#else\n"
+"    if (alpha <= u_alphaRef) discard;"
 "\n#endif\n"
+"\n#endif\n"
+"    vec3 color = v_color * across * textureColor.rgb;"
 "\n#ifdef NFS_FOG\n"
-"    color.rgb = mix(color.rgb, u_fogColor, clamp(v_fog, 0.0, 1.0));"
+"    color = (color - u_fogColor) * v_clear + u_fogColor;"
 "\n#endif\n"
 "\n#ifdef NFS_GAMMA\n"
-"    if (u_gamma != 1.0)"
-"        color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(1.0 / max(u_gamma, 0.001)));"
+"    color = pow(max(color, vec3(0.0)), vec3(1.0 / max(u_gamma, 0.001)));"
 "\n#endif\n"
-"    o_color = color;"
+"    o_color = vec4(color, alpha);"
 "}";
 
 static const nfs::u32 s_maxVertices = ThrashRenderer::s_maxVertices;
@@ -234,11 +262,26 @@ static constexpr float kOpaqueRef = 0.99f;
 /* The attributes' places, the same in every program, so that one vertex array serves them all. */
 enum Attribute : GLuint
 {
-    kPosition, kColor, kTexCoord, kCombine, kLayer
+    kPosition, kColor, kTexCoord, kLayerFog
 };
 
-// One Voodoo depth step, in g_position.z (u_depthBias).
+/* The vertex array's attributes from `ring` bytes on in the vertex ring, both bound: a draw's vertices count from 0,
+ * and its indices take 16 bits (placeIndices). */
+static void pointAt(std::size_t ring)
+{
+    const auto at = [ring](std::size_t field) { return reinterpret_cast<const void*>(ring + field); };
+    constexpr GLsizei kSize = sizeof(ThrashVertex);
+    glVertexAttribPointer(kPosition, 3, GL_FLOAT, GL_FALSE, kSize, at(offsetof(ThrashVertex, x)));
+    glVertexAttribPointer(kColor, 4, GL_UNSIGNED_BYTE, GL_TRUE, kSize, at(offsetof(ThrashVertex, color)));
+    glVertexAttribPointer(kTexCoord, 3, GL_FLOAT, GL_FALSE, kSize, at(offsetof(ThrashVertex, u)));
+    glVertexAttribPointer(kLayerFog, 4, GL_UNSIGNED_BYTE, GL_FALSE, kSize, at(offsetof(ThrashVertex, layerFog)));
+}
+
+// One Voodoo depth step, in g_position.z (u_depthFrom).
 static constexpr float kAddedPassBias = 1.0f;
+// How far the GPU may move a corner to a place it tells apart, in pixels: a 16th where it has only the 4 bits
+// OpenGL ES asks for (GL_SUBPIXEL_BITS); 0 with 8, too little to matter.
+static std::atomic<float> s_cornerMoves{ 0.f };
 
 DrawCounters ThrashRenderer::s_counters;
 ThrashRenderer::Watcher* ThrashRenderer::s_watcher = nullptr;
@@ -454,7 +497,7 @@ static void logGlErrors(const char* when)
 }
 
 // The GPU and its driver, a line a process.
-static void logDriver(int depthBits)
+static void logDriver(int depthBits, int windowDepthBits)
 {
     static bool s_logged = false;
     if (s_logged)
@@ -468,13 +511,17 @@ static void logDriver(int depthBits)
     glGetIntegerv(GL_SUBPIXEL_BITS, &subpixelBits);
     glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &layers);
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                "[GFX] %s, %s, %s; depth %d bits, subpixel %d bits, %d layers to a texture at most", text(GL_VENDOR),
-                text(GL_RENDERER), text(GL_VERSION), depthBits, int(subpixelBits), int(layers));
+                "[GFX] %s, %s, %s; depth %d bits, the window's %d, subpixel %d bits, %d layers to a texture at most",
+                text(GL_VENDOR), text(GL_RENDERER), text(GL_VERSION), depthBits, windowDepthBits, int(subpixelBits),
+                int(layers));
 }
 
 void ThrashRenderer::initGl()
 {
     loadGlFunctions();
+    GLint subpixelBits = 0;
+    glGetIntegerv(GL_SUBPIXEL_BITS, &subpixelBits);
+    s_cornerMoves = subpixelBits < 8 ? 1.f / 16.f : 0.f;
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glEnable(GL_BLEND);
@@ -496,7 +543,7 @@ void ThrashRenderer::initGl()
 
     /* 24 bits of depth, which a Mali gives even for 16 asked.  The Voodoo's coarser 16 bits held
      * the added passes equal to the road under them; here the vertex shader gives them that
-     * allowance (u_depthBias).  No depth written by the fragment shader: that costs a tiled GPU
+     * allowance (u_depthFrom).  No depth written by the fragment shader: that costs a tiled GPU
      * its early depth test, every hidden pixel shaded, and broke the test on an Adreno 5xx. */
     glGenRenderbuffers(1, &m_depthBuffer);
     glBindRenderbuffer(GL_RENDERBUFFER, m_depthBuffer);
@@ -516,31 +563,25 @@ void ThrashRenderer::initGl()
         SDL_LogError(SDL_LOG_CATEGORY_RENDER, "[GFX] the picture's framebuffer is not complete: 0x%x, %ux%u",
                      unsigned(status), unsigned(m_renderer->m_width), unsigned(m_renderer->m_height));
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    logDriver(int(depthBits));
+    glGetIntegerv(GL_DEPTH_BITS, &m_renderer->m_windowDepthBits);
+    logDriver(int(depthBits), m_renderer->m_windowDepthBits);
     // The Adreno 4xx's driver drops draws after a framebuffer's invalidation.
     const char* const gpu = (const char*)glGetString(GL_RENDERER);
     m_invalidateDepth = !gpu || std::strstr(gpu, "Adreno (TM) 4") == nullptr;
     qcomBinningHint();
     compileShaders();
 
-    /* The vertex array, once: the ring's buffer keeps its name when its storage is renewed, so the
-     * pointers stay; a draw starts at its own place in the ring by its first vertex. */
+    // The vertex array: a draw points it at its own place in the ring (pointAt).
     m_ringBytes = std::size_t(kRingVertices) * sizeof(ThrashVertex);
     glBindVertexArray(m_vertexArray);
     glBindBuffer(GL_ARRAY_BUFFER, m_vertexBuffer);
     glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(m_ringBytes), nullptr, GL_STREAM_DRAW);
-    glVertexAttribPointer(kPosition, 3, GL_FLOAT, GL_FALSE, sizeof(ThrashVertex), (const void*)offsetof(ThrashVertex, x));
-    glVertexAttribPointer(kColor, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(ThrashVertex),
-                          (const void*)offsetof(ThrashVertex, color));
-    glVertexAttribPointer(kTexCoord, 3, GL_FLOAT, GL_FALSE, sizeof(ThrashVertex), (const void*)offsetof(ThrashVertex, u));
-    glVertexAttribPointer(kCombine, 4, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(ThrashVertex),
-                          (const void*)offsetof(ThrashVertex, combine));
-    glVertexAttribPointer(kLayer, 1, GL_FLOAT, GL_FALSE, sizeof(ThrashVertex), (const void*)offsetof(ThrashVertex, layer));
-    for (const GLuint attribute : {kPosition, kColor, kTexCoord, kCombine, kLayer})
+    pointAt(0);
+    for (const GLuint attribute : {kPosition, kColor, kTexCoord, kLayerFog})
         glEnableVertexAttribArray(attribute);
     glGenBuffers(1, &m_indexBuffer);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_indexBuffer);  // kept by the vertex array
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(kRingIndices * sizeof(GLuint)), nullptr, GL_STREAM_DRAW);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(kRingIndices * sizeof(GLushort)), nullptr, GL_STREAM_DRAW);
     glBindVertexArray(0);
 }
 
@@ -567,8 +608,10 @@ void ThrashRenderer::compileShaders()
 {
     m_vertexShader = compileShader(GL_VERTEX_SHADER, "", g_vertexShader);
     m_flatVertexShader = compileShader(GL_VERTEX_SHADER, "#define NFS_FLAT\n", g_vertexShader);
-    for (const int variant : {0, kKill, kFog, kKill | kFog, kCut | kFog, kCut | kLift | kFog, kFlat | kKill,
-                              kFlat | kKill | kFog})
+    for (const int variant : {0, kKill, kFog, kKill | kFog, kCut | kFog, kCut | kLift | kFog, kCut | kFog | kFade,
+                              kCut | kLift | kFog | kFade, kFlat | kKill, kFlat | kKill | kFog, kKill | kFade,
+                              kKill | kFog | kFade, kFlat | kKill | kFade, kFlat | kKill | kFog | kFade, kFlat,
+                              kFlat | kFog})
         program(variant);
 }
 
@@ -582,6 +625,8 @@ ThrashRenderer::Program& ThrashRenderer::program(int variant)
     std::string defines;
     if (variant & kKill)
         defines += "#define NFS_KILL\n";
+    if (variant & kFade)
+        defines += "#define NFS_FADE\n";
     if (variant & kFog)
         defines += "#define NFS_FOG\n";
     if (variant & kGamma)
@@ -602,8 +647,7 @@ ThrashRenderer::Program& ThrashRenderer::program(int variant)
     glBindAttribLocation(p.id, kPosition, "g_position");
     glBindAttribLocation(p.id, kColor, "g_color");
     glBindAttribLocation(p.id, kTexCoord, "g_texCoord");
-    glBindAttribLocation(p.id, kCombine, "g_combine");
-    glBindAttribLocation(p.id, kLayer, "g_layer");
+    glBindAttribLocation(p.id, kLayerFog, "g_layerFog");
     glLinkProgram(p.id);
     GLint status = 0;
     glGetProgramiv(p.id, GL_LINK_STATUS, &status);
@@ -617,8 +661,8 @@ ThrashRenderer::Program& ThrashRenderer::program(int variant)
     glDetachShader(p.id, vertex);
     glDetachShader(p.id, fragment);
     glDeleteShader(fragment);
-    p.transform = glGetUniformLocation(p.id, "u_transform");
-    p.depthBias = glGetUniformLocation(p.id, "u_depthBias");
+    p.scale = glGetUniformLocation(p.id, "u_scale");
+    p.depthFrom = glGetUniformLocation(p.id, "u_depthFrom");
     p.fogColor = glGetUniformLocation(p.id, "u_fogColor");
     p.alphaRef = glGetUniformLocation(p.id, "u_alphaRef");
     p.chromaKeyColor = glGetUniformLocation(p.id, "u_chromaKeyBytes");
@@ -634,7 +678,7 @@ ThrashRenderer::Program& ThrashRenderer::program(int variant)
     return p;
 }
 
-void ThrashRenderer::clear(nfs::u32 color)
+void ThrashRenderer::clear(nfs::u32 color, bool toWindow)
 {
     const nfs::u32 clipMinX = m_clipMinX, clipMinY = m_clipMinY, clipMaxX = m_clipMaxX, clipMaxY = m_clipMaxY;
     if (s_watcher)
@@ -642,20 +686,19 @@ void ThrashRenderer::clear(nfs::u32 color)
     m_cleared = { clipMinX, clipMinY, clipMaxX, clipMaxY };
     if (m_cleared.empty())  // no window: all of the target
         m_cleared = { 0, 0, ~0u, ~0u };
-    glthread::post(m_renderer, [this, color, clipMinX, clipMinY, clipMaxX, clipMaxY]() {
-        clearFrame(color, clipMinX, clipMinY, clipMaxX, clipMaxY);
+    glthread::post(m_renderer, [this, color, clipMinX, clipMinY, clipMaxX, clipMaxY, toWindow]() {
+        clearFrame(color, clipMinX, clipMinY, clipMaxX, clipMaxY, toWindow);
     });
 }
 
-/* Only the clip window is cleared, as on the Voodoo: the rear-view mirror is
- * drawn by clearing its rectangle and drawing the view behind into it.  A clip
- * window over the whole target is a clear of the whole of it, without the
- * scissor, which a tiled GPU may take for a partial one and load the old frame
- * for.  The target stays bound after it: the clear and the frame's draws are
- * one pass, not a clear-only pass and another that loads its result back.
- * The window's present binds its own (Renderer::presentFrame). */
+/* The frame's target: the picture's texture, blitted to the window in the end, or the window itself (clearFrame). */
 void ThrashRenderer::bindTarget()
 {
+    if (m_inWindow)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
     // The picture's texture attached again only when it is another, or was made another size.
     if (m_attachedTexture != m_renderer->m_texture || m_attachedWidth != m_renderer->m_width
@@ -666,22 +709,65 @@ void ThrashRenderer::bindTarget()
         m_attachedWidth = m_renderer->m_width;
         m_attachedHeight = m_renderer->m_height;
     }
+    /* A frame with no whole clear of its own after one drawn in the window: what the game means it to be drawn over is
+     * not in the texture.  None does so (raceloop's pauseDraw tells which frames may go to the window); over black,
+     * then, and not over an older picture. */
+    if (m_pictureOld)
+    {
+        m_pictureOld = false;
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glClearColor(0.f, 0.f, 0.f, 0.f);
+        glClearDepth(1.0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
 }
 
+// A rectangle of the game's, its rows counted from the top, in the target's own rows (m_inWindow).
+void ThrashRenderer::setScissor(nfs::u32 minX, nfs::u32 minY, nfs::u32 maxX, nfs::u32 maxY) const
+{
+    glScissor(GLint(minX), m_inWindow ? GLint(m_renderer->m_height) - GLint(maxY) : GLint(minY), GLsizei(maxX - minX),
+              GLsizei(maxY - minY));
+}
+
+/* Only the clip window is cleared, as on the Voodoo: the rear-view mirror is
+ * drawn by clearing its rectangle and drawing the view behind into it.  A clip
+ * window over the whole target is a clear of the whole of it, without the
+ * scissor, which a tiled GPU may take for a partial one and load the old frame
+ * for.  The target stays bound after it: the clear and the frame's draws are
+ * one pass, not a clear-only pass and another that loads its result back.
+ *
+ * A clear of the whole begins a frame, and says where it goes.  Into the picture's
+ * texture, which the present blits to the window: a pass more over all of the
+ * screen, and all of it written to memory and read back.  Or, if the clear says it
+ * may and the window shows the picture as it is (windowTakesPicture), straight into
+ * the window, turned over by the vertex shader as the blit turns it: the same
+ * picture in the same rows of memory. */
 void ThrashRenderer::clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clipMinY,
-                                nfs::u32 clipMaxX, nfs::u32 clipMaxY)
+                                nfs::u32 clipMaxX, nfs::u32 clipMaxY, bool toWindow)
 {
     const rendertrace::CpuScope timed(rendertrace::Cpu::Scene);
     rendertrace::begin(rendertrace::Span::Scene);
     glDepthMask(true);
-    bindTarget();
     const bool whole = !(clipMaxX > clipMinX && clipMaxY > clipMinY)
         || (clipMinX == 0 && clipMinY == 0 && clipMaxX >= m_renderer->m_width && clipMaxY >= m_renderer->m_height);
+    if (whole)
+    {
+        m_inWindow = toWindow && m_renderer->windowTakesPicture();
+        m_pictureOld = m_pictureOld && m_inWindow;
+        if (toWindow && drawsInWindow() && m_toldInWindow != int(m_inWindow))
+        {
+            m_toldInWindow = m_inWindow;
+            SDL_Log("[GFX] the race is drawn %s", m_inWindow ? "straight to the window" : "in a texture, then copied");
+        }
+    }
+    const Uint64 from = m_inWindow && whole ? SDL_GetTicksNS() : 0;
+    bindTarget();
     rendertrace::clear(whole);
     if (!whole)
     {
         glEnable(GL_SCISSOR_TEST);
-        glScissor(clipMinX, clipMinY, clipMaxX - clipMinX, clipMaxY - clipMinY);
+        setScissor(clipMinX, clipMinY, clipMaxX, clipMaxY);
     }
     else
     {
@@ -690,10 +776,18 @@ void ThrashRenderer::clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clip
     glClearColor(float(color >> 16 & 0xff) / 255.0f, float(color >> 8 & 0xff) / 255.0f,
                  float(color & 0xff) / 255.0f, 0.0f);
     glClearDepth(1.0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // The window's depth may share its memory with a stencil: left out of the clear, the GPU might load both.
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (m_inWindow && whole ? GL_STENCIL_BUFFER_BIT : 0));
     glDisable(GL_SCISSOR_TEST);
     if (whole)
         m_depthClearedWhole = true;
+    if (from)
+    {
+        // The frame's first commands to the window: the driver may wait here for its next buffer, not in the swap.
+        m_renderer->m_windowWaitNs = SDL_GetTicksNS() - from;
+        glthread::waited(m_renderer->m_windowWaitNs);
+        m_renderer->m_windowNew = false;
+    }
 }
 
 void ThrashRenderer::render(nfs::u32 buffer)
@@ -703,16 +797,11 @@ void ThrashRenderer::render(nfs::u32 buffer)
     m_renderer->m_currentBuffer = buffer;
 }
 
-// A texture coordinate more than four repeats from the origin (rebase).
-static inline bool isFar(float coord, float oow)
-{
-    return std::fabs(coord) > 1024.f * oow;
-}
-
 /* Far wrapped texture coordinates brought back by whole repeats: the GPU
  * interpolates them in floats, which lose the fraction far from the origin. */
 static void rebase(float coord[3], const float oow[3])
 {
+    const auto isFar = ThrashRenderer::isFar;
     if (!(isFar(coord[0], oow[0]) || isFar(coord[1], oow[1]) || isFar(coord[2], oow[2])))
         return;
     if (!(oow[0] > 0.f && oow[1] > 0.f && oow[2] > 0.f))
@@ -724,9 +813,9 @@ static void rebase(float coord[3], const float oow[3])
         coord[i] = float(double(coord[i]) - shift * double(oow[i]));
 }
 
-/* NFS_EXACT_CHECK (the Advanced screen's check_exact): every fog worked out the quick way (fogBytes,
- * the one-value tables) worked out the plain way too, and a difference logged -- [EXACT] lines; for a
- * check run, nothing a player needs. */
+/* NFS_EXACT_CHECK (the Advanced screen's check_exact): every fog worked out the quick way (fogBytes)
+ * worked out the plain way too, and a difference logged -- [EXACT] lines; for a check run, nothing a
+ * player needs. */
 static bool exactCheck()
 {
     static const bool s_on = [] {
@@ -789,6 +878,39 @@ struct FogView
     }
 };
 
+/* A fog table made ready for its corners: whether it is no fog at all, and the straight lines it is made of, for
+ * fogBytes -- between the table's w's `i` and `i + 1` (fogW) the fog is start + slope * w, in 255ths and a half more,
+ * and past the last w what it is there. */
+struct FogLines
+{
+    const std::array<float, 64>* table = nullptr;
+    bool none = true;
+    float line[64][2];  // start, slope
+
+    void set(const std::array<float, 64>& of)
+    {
+        table = &of;
+        none = std::all_of(of.begin(), of.end(), [](float fog) { return fog == 0.0f; });
+        if (none)
+            return;
+        // One over the way between two of the w's, and how many times that way the first of them is: 7, 6, 5 or 4.
+        static const std::array<std::array<float, 2>, 63> s_ways = []() {
+            std::array<std::array<float, 2>, 63> ways{};
+            for (std::size_t i = 0; i < 63; ++i)
+                ways[i] = { 255.0f / (s_fogW[i + 1] - s_fogW[i]), 255.0f * float(7 - (i & 3)) };
+            return ways;
+        }();
+        for (std::size_t i = 0; i < 63; ++i)
+        {
+            const float rise = of[i + 1] - of[i];
+            line[i][0] = 255.0f * of[i] - rise * s_ways[i][1] + 0.5f;
+            line[i][1] = rise * s_ways[i][0];
+        }
+        line[63][0] = 255.0f * of[63] + 0.5f;
+        line[63][1] = 0.0f;
+    }
+};
+
 #if defined(__ARM_NEON)
 /* Whether every lane is all ones. */
 static inline bool allLanes(uint32x4_t lanes)
@@ -801,220 +923,205 @@ static inline bool allLanes(uint32x4_t lanes)
 #endif
 }
 
-/* The root of `squared` over `oow`, both positive and well within a float's range, to 2^-20 of it or better:
- * on arm64 its own root and division, on 32 bits, which has neither four at a time, the estimates and two of
- * Newton's steps each. */
-static inline float32x4_t rootOver(float32x4_t squared, float32x4_t oow)
+/* The fogs of 4 * kFours corners at once, from `out` on, into their layerFog: the byte plainFog gives each, without
+ * its divisions one by one.
+ *
+ * 1/w over the length plainFog divides it by is one over the w the table is asked for.  Its bits tell the line
+ * (FogLines): the table's w's, 1, 8/7, 8/6 and 8/5 of a power of two, are 8, 7, 6 and 5 eighths of one the other way
+ * up, so that each step takes the same 2^21 off the bits, all the way.  The roots and the reciprocals are the
+ * estimates and two of Newton's steps each: 32 bits have neither four at a time, and a Cortex-A53 stands still for
+ * arm64's.
+ *
+ * The roundings are others than plainFog's.  Both lie next to the exact fog: w within 2^-20 of itself, and as a line
+ * rises by 255 at most over an eighth of w, the fog within 2^-9 of a 255th by it; the line's own two numbers and the
+ * sum add less than 2^-11.  So where it is further than 2^-7, kClose, from where the byte changes, the byte is
+ * plainFog's; a corner closer than that is given to plainFog itself, one in sixty or so.  The line through the table
+ * has no steps, so a w taken to the line beside its own changes none of this.  False, and nothing kept, when a corner
+ * has a 1/w not positive, or out of the range this holds in.
+ *
+ * Eight at a time take little longer than four, for an in-order core has something to do while a result is on its
+ * way. */
+template <int kFours>
+static inline bool fogBytes(ThrashVertex* out, const FogView& view, const FogLines& lines)
 {
-#if defined(__aarch64__)
-    return vdivq_f32(vsqrtq_f32(squared), oow);
-#else
-    float32x4_t root = vrsqrteq_f32(squared);
-    root = vmulq_f32(root, vrsqrtsq_f32(vmulq_f32(squared, root), root));
-    root = vmulq_f32(root, vrsqrtsq_f32(vmulq_f32(squared, root), root));
-    float32x4_t inverse = vrecpeq_f32(oow);
-    inverse = vmulq_f32(inverse, vrecpsq_f32(oow, inverse));
-    inverse = vmulq_f32(inverse, vrecpsq_f32(oow, inverse));
-    return vmulq_f32(vmulq_f32(squared, root), inverse);
-#endif
-}
-
-/* The fogs of a triangle's three corners or a quad's four at once: the byte plainFog gives each corner,
- * without its divisions one by one. The fog, 255 times what the table's two entries mix to, is worked out here
- * with other roundings than plainFog's.  Both lie next to the exact one: w within 2^-19 of itself, its place
- * between two of the table's w's (never nearer each other than an eighth of w) within 2^-16, and so the fog
- * within 255 times that, 2^-8, of plainFog's.  So where it is further than twice that, kClose, from a half,
- * where the byte changes, the byte is plainFog's; a corner closer than that is given to plainFog itself, one
- * in sixty or so.  The line through the table has no steps, so a w taken to the segment beside its own changes
- * none of this. `constant` the byte of a table of one value (finishDraw), or -1.  False, and nothing worked
- * out, for corners one of which has a 1/w not positive, or anything out of the range this holds in. */
-template <int kCorners>
-static inline bool fogBytes(const ThrashVertex* out, const FogView& view, const std::array<float, 64>& table,
-                            int constant, nfs::u8 (&fog)[4])
-{
-    static_assert(kCorners == 3 || kCorners == 4, "a triangle or a quad");
-    constexpr int kLast = kCorners == 4 ? 3 : 0;  // the fourth lane: a triangle repeats its first corner
     constexpr float kClose = 0x1p-7f;
-    if (!view.fits)
-        return false;
-    float32x4_t oow = vld1q_dup_f32(&out[kLast].oow);
-    oow = vld1q_lane_f32(&out[0].oow, oow, 0);
-    oow = vld1q_lane_f32(&out[1].oow, oow, 1);
-    oow = vld1q_lane_f32(&out[2].oow, oow, 2);
-    const float32x4_t one = vdupq_n_f32(1.0f);
-    // The length of (x/z, y/z, 1), squared.
-    float32x4_t squared = one;
+    const auto each = [](const auto& step) {
+        for (int g = 0; g < kFours; ++g)
+            step(g);
+    };
+    float32x4_t oow[kFours], over[kFours], root[kFours], inverse[kFours], w[kFours], raised[kFours];
+    float32x4_t a[kFours], b[kFours];
+    uint32x4_t whole[kFours], place[kFours];
+    // Volatile keeps the reads in this order, one line of the cache after another: that is what a core fetches ahead by.
+    const auto oowOf = [](const ThrashVertex& corner) { return *static_cast<const volatile float*>(&corner.oow); };
+    each([&](int g) {
+        const ThrashVertex* const v = out + 4 * g;
+        oow[g] = vdupq_n_f32(oowOf(v[0]));
+        oow[g] = vsetq_lane_f32(oowOf(v[1]), oow[g], 1);
+        oow[g] = vsetq_lane_f32(oowOf(v[2]), oow[g], 2);
+        oow[g] = vsetq_lane_f32(oowOf(v[3]), oow[g], 3);
+    });
     if (view.view)
     {
-        const float32x4_t centre = vld1q_f32(view.centre), inverse = vld1q_f32(view.inverse);
-        const float32x4_t xy01 = vcombine_f32(vld1_f32(&out[0].x), vld1_f32(&out[1].x));
-        const float32x4_t xy23 = vcombine_f32(vld1_f32(&out[2].x), vld1_f32(&out[kLast].x));
-        const float32x4_t a = vmulq_f32(vsubq_f32(xy01, centre), inverse);
-        const float32x4_t b = vmulq_f32(vsubq_f32(xy23, centre), inverse);
-        const float32x4_t aa = vmulq_f32(a, a), bb = vmulq_f32(b, b);
-        squared = vaddq_f32(one, vcombine_f32(vpadd_f32(vget_low_f32(aa), vget_high_f32(aa)),
-                                              vpadd_f32(vget_low_f32(bb), vget_high_f32(bb))));
+        // The length of (x/z, y/z, 1), squared, and one over its root.
+        const float32x4_t centre = vld1q_f32(view.centre), scale = vld1q_f32(view.inverse);
+        each([&](int g) {
+            const ThrashVertex* const v = out + 4 * g;
+            a[g] = vcombine_f32(vld1_f32(&v[0].x), vld1_f32(&v[1].x));
+            b[g] = vcombine_f32(vld1_f32(&v[2].x), vld1_f32(&v[3].x));
+        });
+        each([&](int g) { a[g] = vsubq_f32(a[g], centre); b[g] = vsubq_f32(b[g], centre); });
+        each([&](int g) { a[g] = vmulq_f32(a[g], scale); b[g] = vmulq_f32(b[g], scale); });
+        each([&](int g) { a[g] = vmulq_f32(a[g], a[g]); b[g] = vmulq_f32(b[g], b[g]); });
+        each([&](int g) {
+            a[g] = vcombine_f32(vpadd_f32(vget_low_f32(a[g]), vget_high_f32(a[g])),
+                                vpadd_f32(vget_low_f32(b[g]), vget_high_f32(b[g])));
+        });
+        each([&](int g) { a[g] = vaddq_f32(a[g], vdupq_n_f32(1.0f)); });
+        each([&](int g) { root[g] = vrsqrteq_f32(a[g]); });
+        for (int step = 0; step < 2; ++step)
+        {
+            each([&](int g) { b[g] = vmulq_f32(a[g], root[g]); });
+            each([&](int g) { b[g] = vrsqrtsq_f32(b[g], root[g]); });
+            each([&](int g) { root[g] = vmulq_f32(root[g], b[g]); });
+        }
+        each([&](int g) { oow[g] = vmulq_f32(oow[g], root[g]); });
     }
-    // 2^-40 <= 1/w < 2^40 and 1 <= squared < 2^40, by their bits: no zero, no negative, no infinity, no NaN.
-    const uint32x4_t oowFits = vcltq_u32(vsubq_u32(vreinterpretq_u32_f32(oow), vdupq_n_u32(0x2b800000)),
-                                         vdupq_n_u32(0x53800000 - 0x2b800000));
-    const uint32x4_t squaredFits = vcltq_u32(vsubq_u32(vreinterpretq_u32_f32(squared), vdupq_n_u32(0x3f800000)),
-                                             vdupq_n_u32(0x53800000 - 0x3f800000));
-    if (!allLanes(vandq_u32(oowFits, squaredFits)))
+    /* 2^-40 <= 1/w < 2^40 by its bits: no zero, no negative, no infinity, no NaN; nor was the length one of those,
+     * whose root's estimate is 0 or a NaN. */
+    uint32x4_t fits = vdupq_n_u32(~0u);
+    each([&](int g) {
+        fits = vandq_u32(fits, vcltq_u32(vsubq_u32(vreinterpretq_u32_f32(oow[g]), vdupq_n_u32(0x2b800000)),
+                                         vdupq_n_u32(0x53800000 - 0x2b800000)));
+    });
+    // The line, the first for a w under 1, the last past the table; and the w, no less than 1.
+    each([&](int g) { place[g] = vqsubq_u32(vdupq_n_u32(0x3f800000), vreinterpretq_u32_f32(oow[g])); });
+    each([&](int g) { inverse[g] = vrecpeq_f32(oow[g]); });
+    each([&](int g) { place[g] = vminq_u32(vshrq_n_u32(place[g], 21), vdupq_n_u32(63)); });
+    for (int step = 0; step < 2; ++step)
+    {
+        each([&](int g) { b[g] = vrecpsq_f32(oow[g], inverse[g]); });
+        each([&](int g) { inverse[g] = vmulq_f32(inverse[g], b[g]); });
+    }
+    if (!allLanes(fits))
         return false;
-    if (constant >= 0)
-    {
-        fog[0] = fog[1] = fog[2] = fog[3] = nfs::u8(constant);
-        return true;
-    }
-    /* w held between the table's first w, 1, and the float before its last.  Its place among them (fogW):
-     * four to an octave, at 1, 8/7, 8/6 and 8/5 of it, each a float of the same digits in every octave. */
-    const float32x4_t w = vminq_f32(vmaxq_f32(rootOver(squared, oow), one), vdupq_n_f32(0x1.999998p15f));
-    const uint32x4_t bits = vreinterpretq_u32_f32(w);
-    const float32x4_t within = vreinterpretq_f32_u32(
-        vorrq_u32(vandq_u32(bits, vdupq_n_u32(0x7fffff)), vdupq_n_u32(0x3f800000)));
-    constexpr float k1 = float(8.0 / 7.0), k2 = float(8.0 / 6.0), k3 = float(8.0 / 5.0);
-    const uint32x4_t past1 = vcgeq_f32(within, vdupq_n_f32(k1));
-    const uint32x4_t past2 = vcgeq_f32(within, vdupq_n_f32(k2));
-    const uint32x4_t past3 = vcgeq_f32(within, vdupq_n_f32(k3));
-    auto chosen = [&](float first, float second, float third, float fourth) {
-        return vbslq_f32(past3, vdupq_n_f32(fourth),
-                         vbslq_f32(past2, vdupq_n_f32(third),
-                                   vbslq_f32(past1, vdupq_n_f32(second), vdupq_n_f32(first))));
-    };
-    const float32x4_t t = vmulq_f32(vsubq_f32(within, chosen(1.0f, k1, k2, k3)),
-                                    chosen(1.0f / (k1 - 1.0f), 1.0f / (k2 - k1), 1.0f / (k3 - k2), 1.0f / (2.0f - k3)));
-    // The segment: four times the octave, and one for each place passed (a comparison's all ones is -1).
-    const uint32x4_t segment = vsubq_u32(vshlq_n_u32(vsubq_u32(vshrq_n_u32(bits, 23), vdupq_n_u32(127)), 2),
-                                         vaddq_u32(vaddq_u32(past1, past2), past3));
-    const float* const entries = table.data();
-    const float32x4_t pairs01 = vcombine_f32(vld1_f32(entries + vgetq_lane_u32(segment, 0)),
-                                             vld1_f32(entries + vgetq_lane_u32(segment, 1)));
-    const float32x4_t pairs23 = vcombine_f32(vld1_f32(entries + vgetq_lane_u32(segment, 2)),
-                                             vld1_f32(entries + vgetq_lane_u32(segment, 3)));
-    const float32x4x2_t ends = vuzpq_f32(pairs01, pairs23);
-    const float32x4_t mixed = vaddq_f32(ends.val[0], vmulq_f32(vsubq_f32(ends.val[1], ends.val[0]), t));
-    const float32x4_t raised = vaddq_f32(vmulq_f32(mixed, vdupq_n_f32(255.0f)), vdupq_n_f32(0.5f));
-    const uint32x4_t whole = vcvtq_u32_f32(raised);  // the byte, but for a corner too close to a half
-    const float32x4_t over = vsubq_f32(raised, vcvtq_f32_u32(whole));
-    fog[0] = nfs::u8(vgetq_lane_u32(whole, 0));
-    fog[1] = nfs::u8(vgetq_lane_u32(whole, 1));
-    fog[2] = nfs::u8(vgetq_lane_u32(whole, 2));
-    fog[3] = nfs::u8(vgetq_lane_u32(whole, 3));
-    const uint32x4_t clear = vandq_u32(vcgtq_f32(over, vdupq_n_f32(kClose)), vcltq_f32(over, vdupq_n_f32(1.0f - kClose)));
+    each([&](int g) { w[g] = vmaxq_f32(inverse[g], vdupq_n_f32(1.0f)); });
+    each([&](int g) {
+        const nfs::u64 first = vgetq_lane_u64(vreinterpretq_u64_u32(place[g]), 0),
+                       second = vgetq_lane_u64(vreinterpretq_u64_u32(place[g]), 1);
+        const float32x4x2_t ends = vuzpq_f32(vcombine_f32(vld1_f32(lines.line[nfs::u32(first)]),
+                                                          vld1_f32(lines.line[first >> 32])),
+                                             vcombine_f32(vld1_f32(lines.line[nfs::u32(second)]),
+                                                          vld1_f32(lines.line[second >> 32])));
+        raised[g] = ends.val[0];
+        b[g] = ends.val[1];
+    });
+    each([&](int g) { b[g] = vmulq_f32(b[g], w[g]); });
+    each([&](int g) { raised[g] = vaddq_f32(raised[g], b[g]); });
+    each([&](int g) { whole[g] = vcvtq_u32_f32(raised[g]); });  // the byte, but for a corner too close to where it changes
+    each([&](int g) { over[g] = vcvtq_f32_u32(whole[g]); });
+    each([&](int g) { over[g] = vsubq_f32(raised[g], over[g]); });
+    // On its way from one byte to the next, further than kClose from both.
+    each([&](int g) { place[g] = vcaltq_f32(vsubq_f32(over[g], vdupq_n_f32(0.5f)), vdupq_n_f32(0.5f - kClose)); });
+    uint32x4_t clear = place[0];
+    each([&](int g) { clear = vandq_u32(clear, place[g]); });
+    each([&](int g) {
+        const uint8x16_t bytes = vreinterpretq_u8_u32(whole[g]);
+        vst1q_lane_u8(&out[4 * g].layerFog[2], bytes, 0);
+        vst1q_lane_u8(&out[4 * g + 1].layerFog[2], bytes, 4);
+        vst1q_lane_u8(&out[4 * g + 2].layerFog[2], bytes, 8);
+        vst1q_lane_u8(&out[4 * g + 3].layerFog[2], bytes, 12);
+    });
     if (!allLanes(clear))
-    {
-        const nfs::u32 clears[4] = { vgetq_lane_u32(clear, 0), vgetq_lane_u32(clear, 1), vgetq_lane_u32(clear, 2),
-                                     vgetq_lane_u32(clear, 3) };
-        for (int i = 0; i < kCorners; ++i)
-            if (!clears[i])
-                fog[i] = plainFog(out[i], view.view, table);
-    }
+        each([&](int g) {
+            nfs::u32 clears[4];
+            vst1q_u32(clears, place[g]);
+            for (int i = 0; i < 4; ++i)
+                if (!clears[i])
+                    out[4 * g + i].layerFog[2] = plainFog(out[4 * g + i], view.view, *lines.table);
+        });
     return true;
-}
-#else
-template <int kCorners>
-static inline bool fogBytes(const ThrashVertex*, const FogView&, const std::array<float, 64>&, int, nfs::u8 (&)[4])
-{
-    return false;
 }
 #endif
 
-/* A draw's corners finished, off the game's thread and the GL one: each triangle's far wrapped texture
- * coordinates brought back (a quad has none, nor a run: finishQuad, openRun) and its, a quad's or a run's
- * fog from the table it was drawn under (fogBytes, fogByte). */
+/* The fog of the corners from `out` to `end`, put down one after another, whichever polygons they are of. */
+static void fogCorners(ThrashVertex* out, ThrashVertex* const end, const FogView& view, const FogLines& lines)
+{
+    while (out != end)
+    {
+        const std::ptrdiff_t left = end - out;
+#if defined(__ARM_NEON)
+        if (view.fits && left >= 8 && fogBytes<2>(out, view, lines))
+        {
+            out += 8;
+            continue;
+        }
+        if (view.fits && left >= 4 && fogBytes<1>(out, view, lines))
+        {
+            out += 4;
+            continue;
+        }
+        if (view.fits && left < 4)
+        {
+            const ThrashVertex last = end[-1];
+            ThrashVertex four[4] = { out[0], left > 1 ? out[1] : last, last, last };
+            if (fogBytes<1>(four, view, lines))
+            {
+                for (int i = 0; out != end; ++i, ++out)
+                    out->layerFog[2] = four[i].layerFog[2];
+                continue;
+            }
+        }
+#endif
+        for (ThrashVertex* const few = out + std::min<std::ptrdiff_t>(left, 4); out != few; ++out)
+            out->layerFog[2] = plainFog(*out, view.view, *lines.table);
+    }
+}
+
+/* A draw's corners finished, off the game's thread and the GL one: the far wrapped texture coordinates of its
+ * triangles brought back (a quad has none, nor a run: finishQuad, openRun), and the fog of the fogged from the table
+ * they were drawn under. */
 static void finishDraw(ThrashDraw& draw)
 {
-    // Each fog table's one value as its byte when all 64 entries are alike, else -1.
-    int constants[64];
-    const std::size_t tables = std::min<std::size_t>(draw.fogTables.size(), 64);
-    for (std::size_t t = 0; t < tables; ++t)
-    {
-        const std::array<float, 64>& table = draw.fogTables[t];
-        bool alike = true;
-        for (int i = 1; i < 64 && alike; ++i)
-            alike = std::memcmp(&table[size_t(i)], &table[0], sizeof(float)) == 0;
-        constants[t] = alike && std::isfinite(table[0])
-                           ? int(std::lround(std::clamp(table[0], 0.0f, 1.0f) * 255.0f)) : -1;
-    }
-    const bool check = exactCheck();
-    FogView view;  // the last triangle's, `viewIndex` its number
-    nfs::u32 viewIndex = 0;
-    const auto lookThrough = [&](nfs::u32 index) {
-        if (index == viewIndex)
-            return;
-        viewIndex = index;
-        view = viewIndex != 0 && viewIndex < draw.fogViews.size() ? FogView(draw.fogViews[viewIndex]) : FogView();
-    };
     for (const ThrashRenderer::Finish& f : draw.finishes)
     {
-        ThrashVertex* out = draw.vertices + f.first;
-        const bool quad = (f.flags & ThrashRenderer::kQuad) != 0;
-        if (!quad && (f.flags & (ThrashRenderer::kWrapS | ThrashRenderer::kWrapT)))
+        ThrashVertex* const out = draw.vertices + f.first;
+        const float oow[3] = { out[0].oow, out[1].oow, out[2].oow };
+        if (f.wrapS)
         {
-            const float oow[3] = { out[0].oow, out[1].oow, out[2].oow };
-            if (f.flags & ThrashRenderer::kWrapS)
-            {
-                float sow[3] = { out[0].u, out[1].u, out[2].u };
-                rebase(sow, oow);
-                for (int i = 0; i < 3; ++i)
-                    out[i].u = sow[i];
-            }
-            if (f.flags & ThrashRenderer::kWrapT)
-            {
-                float tow[3] = { out[0].v, out[1].v, out[2].v };
-                rebase(tow, oow);
-                for (int i = 0; i < 3; ++i)
-                    out[i].v = tow[i];
-            }
+            float sow[3] = { out[0].u, out[1].u, out[2].u };
+            rebase(sow, oow);
+            for (int i = 0; i < 3; ++i)
+                out[i].u = sow[i];
         }
-        if ((f.flags & ThrashRenderer::kFogged) && f.fogTable < draw.fogTables.size())
+        if (f.wrapT)
         {
-            lookThrough(f.fogView);
-            const std::array<float, 64>& table = draw.fogTables[f.fogTable];
-            // A table of one value gives it at every w (fogByteOf mixes two equal entries), 0 at none.
-            const int constant = f.fogTable < 64 ? constants[f.fogTable] : -1;
-            nfs::u8 fog[4] = {};
-            const int corners = quad ? 4 : 3;
-            if (constant != 0)
-            {
-                const bool quick = quad ? fogBytes<4>(out, view, table, constant, fog)
-                                        : fogBytes<3>(out, view, table, constant, fog);
-                for (int i = 0; i < corners && !quick; ++i)
-                    fog[i] = plainFog(out[i], view.view, table);
-            }
-            for (int i = 0; i < corners; ++i)
-            {
-                if (check)
-                    checkFog(out[i], view.view, table, fog[i]);
-                out[i].combine[2] = fog[i];
-            }
+            float tow[3] = { out[0].v, out[1].v, out[2].v };
+            rebase(tow, oow);
+            for (int i = 0; i < 3; ++i)
+                out[i].v = tow[i];
         }
     }
-    for (const ThrashRenderer::Run& run : draw.runs)
+    const bool check = exactCheck();
+    FogView view;  // the last corners', `viewIndex` its number
+    FogLines lines;
+    nfs::u32 viewIndex = 0;
+    for (const ThrashRenderer::Fog& fog : draw.fogs)
     {
-        if (!run.fogged || run.fogTable >= draw.fogTables.size())
+        if (fog.table >= draw.fogTables.size())
             continue;
-        lookThrough(run.fogView);
-        const std::array<float, 64>& table = draw.fogTables[run.fogTable];
-        const int constant = run.fogTable < 64 ? constants[run.fogTable] : -1;
-        // Four at a time, whichever triangles they are of, and the last ones one by one.
-        for (nfs::u32 at = run.first; at < run.end;)
+        if (lines.table != &draw.fogTables[fog.table])
+            lines.set(draw.fogTables[fog.table]);
+        if (lines.none)
+            continue;  // as they were put down
+        if (fog.view != viewIndex)
         {
-            ThrashVertex* const out = draw.vertices + at;
-            const nfs::u32 count = std::min(run.end - at, 4u);
-            nfs::u8 fog[4] = {};
-            const bool quick = constant == 0 || (count == 4 && fogBytes<4>(out, view, table, constant, fog));
-            for (nfs::u32 i = 0; i < count; ++i)
-            {
-                if (!quick)
-                    fog[i] = plainFog(out[i], view.view, table);
-                if (check)
-                    checkFog(out[i], view.view, table, fog[i]);
-                out[i].combine[2] = fog[i];
-            }
-            at += count;
+            viewIndex = fog.view;
+            view = viewIndex != 0 && viewIndex < draw.fogViews.size() ? FogView(draw.fogViews[viewIndex]) : FogView();
         }
+        fogCorners(draw.vertices + fog.first, draw.vertices + fog.end, view, lines);
+        for (nfs::u32 at = fog.first; at != fog.end && check; ++at)
+            checkFog(draw.vertices[at], view.view, *lines.table, draw.vertices[at].layerFog[2]);
     }
 }
 
@@ -1025,44 +1132,77 @@ static bool sameState(const ThrashRenderer::Batch& a, const ThrashRenderer::Batc
            && a.zBuffer == b.zBuffer && a.alphaBlend == b.alphaBlend && a.cull == b.cull
            && a.chromaKey == b.chromaKey && a.cullMode == b.cullMode && a.clipMinX == b.clipMinX
            && a.clipMinY == b.clipMinY && a.clipMaxX == b.clipMaxX && a.clipMaxY == b.clipMaxY
-           && a.gamma == b.gamma && a.solid == b.solid && a.cutOut == b.cutOut
+           && a.gamma == b.gamma && a.solid == b.solid && a.cutOut == b.cutOut && a.cabin == b.cabin
            && (!a.fogged || !b.fogged || a.fogColor == b.fogColor);
 }
 
-// Whether a batch is drawn with blending: not where each pixel it draws is opaque.
+/* Whether a batch is drawn with blending: not where each pixel it draws is opaque.  Cut-outs that leave no depth are
+ * (DrawPlan's hidden ones): their cut pixels are blended with an alpha of 0. */
 static bool blended(const ThrashRenderer::Batch& batch)
 {
-    return !batch.solid && !batch.cutOut;
+    return !batch.solid && !(batch.cutOut && batch.zBuffer);
 }
 
-/* How a draw goes to the GPU: its batches put together where that changes no pixel, the sky after what hides it, and
- * the indices of all of it in that order.  Made on the finisher's thread, for the GL thread has more to do.
+/* How a draw goes to the GPU: its batches put together, the sky after what hides it, and the indices of all of it in
+ * that order.  Made on the finisher's thread, for the GL thread has more to do.
  *
  * The game changes the state from one piece of the track, one car, one sign to the next, and comes back to the one it
- * had: a race's draw is some two hundred batches of a few dozen states, each a call that costs the driver more than
- * its triangles.  A batch joins the last group of its state (sameState) when it may as well have come right after it:
- * when nothing of what was drawn since then lies on the same place of the picture, or the two are opaque there, both
- * compared by their depth and leaving it, with their depths apart -- then the nearer one is seen, whichever is first.
+ * had: a race's draw with the mirror is some five hundred batches of a few dozen states.  Each is a call that costs
+ * the driver more than its triangles, and a tiled GPU reads all the calls again for every tile.
+ *
+ * Nearly all batches compare their depth, and the opaque of them leave it.  Those go first, in a stretch of such
+ * batches, each with the others of its state wherever they stood: the nearest is seen, whichever is drawn first.  Only
+ * of two at one and the same depth it is the later.  Surfaces that cross have such a pixel here and there, and it does
+ * not matter whose colour it takes; a polygon laid on another, corner on corner, has them all over, so it is drawn
+ * after everything that was before it (findAgain).
+ * What is blended comes next, in the game's order; a batch joins the last of its state when nothing blended drawn
+ * since lies on the same place.  port: it is blended with what is behind it.  The game goes through the road piece by
+ * piece, the lines of each after it, and a line that reaches over the next piece was blended with the sky and then
+ * hid the road: light specks in the lines.
+ * What is added there -- the headlights' light, laid on the road again -- comes a step nearer (kAddedPassBias), and so
+ * over the foot of a post that stands in it.  The posts are cut-outs and come after the light: those that lie on it
+ * keep their place among what is blended (kOnLight).
  *
  * The game draws the sky first, flat -- over whatever is there, leaving no depth -- and the road, the ground and the
  * houses over it: a third of the pixels a race shades are sky nobody sees.  So where a draw begins with such batches,
- * all on a part of the target just cleared, they go behind what follows them, seen only where the depth is still the
- * clear's.  Every pixel gets the colour it got: an opaque batch does not look at what is under it, and nothing it
- * draws is as far as the clear's depth, 1 (the game's depth is 1 less a share of 1 over the distance).
- * What is blended does look: the soft edge of the road, a tree fading into view.  The sky under it is drawn before
- * it, the few rectangles such batches lie in (kParts), each leaving a depth of its own that nothing of the game's is
- * as far as: what comes later is drawn over it, but not another part of the sky, nor the whole, which goes before the
- * first batch that does not compare and leave its depth, or at the end. */
+ * all on a part of the target just cleared, they go behind the opaque ones that follow, seen only where the depth is
+ * still the clear's.  Every pixel gets the colour it got: an opaque batch does not look at what is under it, and
+ * nothing it draws is as far as the clear's depth, 1 (the game's depth is 1 less a share of 1 over the distance).
+ * A split screen's two views are one draw, each with its sky: the batches are planned a view at a time (viewEnd).
+ *
+ * And the game draws the cabin last, over a third of the race it hides.  Its covers (ThrashRenderer::setCabin) go
+ * first instead, leaving a depth nearer than the main view's, so that the rest is not coloured under them.  So does
+ * the rear-view mirror, a view in the main one's sky: all of its depths are nearer (mirrorOf).
+ *
+ * The track's cut-outs go nearest first after the solid, but those hidden by nearer ones last (order, takeHidden). */
 class DrawPlan
 {
 public:
     void make(ThrashDraw& draw)
     {
         draw.steps.clear();
+        draw.order.resize(draw.batches.empty() ? 0 : draw.batches.back().cornerEnd);
+        m_at = 0;
         look(draw);
-        const std::size_t sky = skyOf(draw);
-        group(draw, sky);
-        order(draw, sky);
+        m_front.clear();
+        const Mirror mirror = mirrorOf(draw);
+        if (mirror.first != mirror.end)
+        {
+            group(draw, mirror.scene, mirror.end);
+            order(draw, mirror.first, mirror.scene, kMirrorSkyDepth);
+            for (std::size_t i = mirror.first; i < mirror.end; ++i)
+                m_seen[i].drawn = true;
+        }
+        covers(draw, skyOf(draw, 0));
+        if (mirror.first != mirror.end)
+            m_front.push_back(windowOf(draw, draw.batches[mirror.first]));
+        for (std::size_t from = 0, end; from < draw.batches.size(); from = end)
+        {
+            end = viewEnd(draw, from);
+            const std::size_t scene = from + skyOf(draw, from);
+            group(draw, scene, end);
+            order(draw, from, scene, 1.f);
+        }
     }
 
 private:
@@ -1071,64 +1211,109 @@ private:
     using Area = ThrashRenderer::Area;
 
     static constexpr nfs::u32 kNone = ~0u;
-    static constexpr std::size_t kParts = 3;
-    // The sky's batches, at most, for parts of it to be drawn: a depth for each of a part's (partDepth).
-    static constexpr std::size_t kLayers = 15;
-    // The farthest a batch may be for the sky's parts to be behind it, in the game's depths (partDepth's is 65531.8).
-    static constexpr float kFarthest = 65531.0f;
+    /* A cover's depth, of the buffer's: before the main view, which begins at 0.2 (simviews::viewPass), by more than
+     * the step an added pass comes nearer (kAddedPassBias), and behind all the rear-view mirror's, which end there. */
+    static constexpr float kCoverDepth = 0.19995f;
+    // The mirror's sky's, where the mirror is drawn first: behind all else of the mirror's, before the covers.
+    static constexpr float kMirrorSkyDepth = 0.19994f;
+    /* takeHidden's: the least triangle worth asking about, in pixels; how much of the rectangle round one it hides, half
+     * of that being its own and a leaf's texture two thirds full; and the share seen under which one goes last. */
+    static constexpr float kLeast = 500.f, kFill = 0.35f, kShown = 0.5f;
 
-    /* What a batch or a group covers: a rectangle of the picture, a pixel wider all round, and its depths, some
-     * of the Voodoo's steps wider. */
+    // What a batch or a group covers: a rectangle of the picture, a pixel wider all round.
     struct Box
     {
-        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, z0 = 1e9f, z1 = -1e9f;
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
 
         bool touches(const Box& other) const
         {
             return (x0 <= other.x1) & (other.x0 <= x1) & (y0 <= other.y1) & (other.y0 <= y1);
         }
-        bool apartInDepth(const Box& other) const { return z0 > other.z1 || other.z0 > z1; }
+        // The part of it `other` covers too; false where they have no pixel in common.
+        bool shares(const Box& other, Box& both) const
+        {
+            // One comparison tells it of most.
+            if (other.x1 <= x0 || x1 <= other.x0 || other.y1 <= y0 || y1 <= other.y0)
+                return false;
+            both = { std::max(x0, other.x0), std::max(y0, other.y0), std::min(x1, other.x1), std::min(y1, other.y1) };
+            return (both.x0 < both.x1) & (both.y0 < both.y1);
+        }
+        float size() const { return (x1 - x0) * (y1 - y0); }
         void add(const Box& other)
         {
             x0 = std::min(x0, other.x0);
             y0 = std::min(y0, other.y0);
             x1 = std::max(x1, other.x1);
             y1 = std::max(y1, other.y1);
-            z0 = std::min(z0, other.z0);
-            z1 = std::max(z1, other.z1);
         }
-        bool empty() const { return x1 <= x0 || y1 <= y0; }
-        float area() const { return empty() ? 0.f : (x1 - x0) * (y1 - y0); }
     };
 
-    // A batch: where its vertices, quads and runs begin, how many corners it has, what it covers.
+    /* What a batch is: those of a stretch, in the order they are drawn in -- the cut-outs on added light with the
+     * blended -- and the rest, which end it. */
+    enum Kind : nfs::u32 { kSolid, kCutOuts, kBlended, kOnLight, kOther };
+
+    // A batch: where its vertices, quads and runs begin, how many corners it has.
     struct Seen
     {
         nfs::u32 first, quad, run, corners;
-        Box box;
+        Kind kind;
+        bool again;     // opaque, a polygon of it laid on one before it (findAgain)
+        bool drawn;     // before its turn: a cover, or the mirror's
+        bool under;     // compares none, and is drawn after the mirror instead of before it (mirrorOf)
         nfs::u32 next;  // the next batch of its group
+        // boxOf's, once it was asked: what the batch covers, and its nearest and its farthest, in the game's depths.
+        bool boxed = false;
+        Box box = {};
+        float nearest = 0.f, farthest = 0.f;
     };
     struct Group
     {
         nfs::u32 head, last;
         Step step;
     };
+    struct Cover
+    {
+        nfs::u32 number;  // the batch's
+        Box box;
+    };
+    // What compares its depth and is drawn after a stretch's cut-outs, and its farthest, in the game's.
+    struct Later
+    {
+        Box box;
+        float farthest;
+    };
+    /* A large triangle of the cut-outs (takeHidden): its corners, their place in the draw's order, the step they are
+     * of -- of m_hiddenSteps then --, what it covers and its depth, a plane over the picture. */
+    struct Large
+    {
+        nfs::u32 corners[3];
+        nfs::u32 at, step;
+        Box box;
+        float depth, across, down;
+    };
+    // The mirror's batches: its sky up to `scene`, the rest up to `end`; none where `end` is `first`.
+    struct Mirror
+    {
+        std::size_t first, scene, end;
+    };
     // What is asked of a group by every batch that looks for its own, apart from the rest for the sake of the cache.
     struct Asked
     {
-        Box box;
-        nfs::u32 page;    // sameState's first question
-        nfs::u32 opaque;  // compares its depth, leaves it, and hides what is under it
-    };
-    // A part of the sky, drawn before the group `before`.
-    struct Part
-    {
-        std::size_t before;
-        Box box;
+        nfs::u32 page;     // sameState's first question
+        Kind kind;
+        nfs::u32 stretch;  // the first group of its stretch
+        Box box;           // empty for the opaque: nobody asks for theirs
     };
 
-    // The depth compared as nearer or as near, and left behind.
-    static bool deep(const Batch& batch) { return batch.zTest && !batch.zTestAlways && batch.zBuffer; }
+    // Whether a batch compares its depth, as nearer or as near.
+    static bool compared(const Batch& batch) { return batch.zTest && !batch.zTestAlways; }
+
+    static Kind kindOf(const Batch& batch)
+    {
+        if (compared(batch) && blended(batch))
+            return kBlended;
+        return !compared(batch) || !batch.zBuffer ? kOther : batch.cutOut ? kCutOuts : kSolid;
+    }
 
     void look(const ThrashDraw& draw)
     {
@@ -1137,11 +1322,67 @@ private:
         for (std::size_t i = 0; i < draw.batches.size(); ++i)
         {
             const Batch& batch = draw.batches[i];
-            m_seen[i] = { first, quad, run, batch.cornerEnd - corner, boxOf(draw, batch, first), kNone };
+            m_seen[i] = { first, quad, run, batch.cornerEnd - corner, kindOf(batch), false, false, false,
+                          kNone };
             first = batch.end;
             corner = batch.cornerEnd;
             quad = batch.quadEnd;
             run = batch.runEnd;
+        }
+        findAgain(draw);
+    }
+
+    /* Which opaque batches have a polygon that lies on one before it, corner on corner: at one depth all over, where
+     * the later is seen.  A polygon is known by the bits of its corners' x and y, mixed and added up, the same
+     * whichever corner comes first; two that only seem to lie so cost a few calls, no pixel.  Those of a run, a car's,
+     * are left out: nothing opaque lies on a car. */
+    void findAgain(const ThrashDraw& draw)
+    {
+        unsigned shift = 32 - 10;
+        while ((std::size_t(1) << (32 - shift)) < draw.vertexCount / 2 && shift > 8)
+            --shift;
+        m_places.assign(std::size_t(1) << (32 - shift), 0);
+        nfs::u32* const places = m_places.data();
+        const nfs::u32 last = nfs::u32(m_places.size() - 1);
+        const nfs::u32* const quads = draw.quads.data();
+        const ThrashRenderer::Run* const runs = draw.runs.data();
+        for (std::size_t i = 0; i < draw.batches.size(); ++i)
+        {
+            const Batch& batch = draw.batches[i];
+            Seen& seen = m_seen[i];
+            if (seen.kind == kOther)
+                continue;
+            bool again = false;
+            nfs::u32 quad = seen.quad, run = seen.run;
+            const nfs::u32 quadEnd = batch.quadEnd, runEnd = batch.runEnd;
+            const auto cornerKey = [vertices = draw.vertices](nfs::u32 at) {
+                nfs::u32 place[2];
+                std::memcpy(place, &vertices[at], sizeof place);
+                return place[0] ^ (place[1] << 16 | place[1] >> 16);
+            };
+            for (nfs::u32 at = seen.first, end = batch.end; at != end;)
+            {
+                if (run != runEnd && runs[run].first == at)
+                {
+                    at = runs[run++].end;
+                    continue;
+                }
+                nfs::u32 key = cornerKey(at) + cornerKey(at + 1) + cornerKey(at + 2);
+                if (quad != quadEnd && quads[quad] == at)
+                {
+                    key += cornerKey(at + 3);
+                    ++quad;
+                    ++at;
+                }
+                at += 3;
+                key |= 1;  // 0 is a free place
+                nfs::u32 to = key * 0x9e3779b1u >> shift;
+                while (places[to] != 0 && places[to] != key)
+                    to = (to + 1) & last;
+                again |= places[to] == key;
+                places[to] = key;
+            }
+            seen.again = again && seen.kind != kBlended;
         }
     }
 
@@ -1187,86 +1428,278 @@ private:
 #endif
     }
 
-    static Box boxOf(const ThrashDraw& draw, const Batch& batch, nfs::u32 first)
+    // Batch `number` with what it covers and its depths, worked out the first time.
+    const Seen& boxOf(const ThrashDraw& draw, std::size_t number)
     {
+        Seen& seen = m_seen[number];
+        if (seen.boxed)
+            return seen;
+        const Batch& batch = draw.batches[number];
         constexpr float kSane = 1e8f;
         float low[4], high[4];
-        const bool sane = reach(draw.vertices + first, draw.vertices + batch.end, low, high) && low[0] > -kSane
+        const bool sane = reach(draw.vertices + seen.first, draw.vertices + batch.end, low, high) && low[0] > -kSane
                           && low[1] > -kSane && low[2] > -kSane && high[0] < kSane && high[1] < kSane && high[2] < kSane;
-        Box box{ -1e9f, -1e9f, 1e9f, 1e9f, -1e9f, 1e9f };  // of what the GPU may make anything
+        Box box{ -1e9f, -1e9f, 1e9f, 1e9f };  // of what the GPU may make anything
         if (sane)
-            box = { low[0] - 1.f, low[1] - 1.f, high[0] + 1.f, high[1] + 1.f, low[2] - 4.f, high[2] + 4.f };
-        float x1 = float(draw.width), y1 = float(draw.height), x0 = 0.f, y0 = 0.f;
-        if (batch.clipMaxX > batch.clipMinX && batch.clipMaxY > batch.clipMinY)
-        {
-            x0 = float(batch.clipMinX);
-            y0 = float(batch.clipMinY);
-            x1 = std::min(x1, float(batch.clipMaxX));
-            y1 = std::min(y1, float(batch.clipMaxY));
-        }
-        box.x0 = std::max(box.x0, x0);
-        box.y0 = std::max(box.y0, y0);
-        box.x1 = std::min(box.x1, x1);
-        box.y1 = std::min(box.y1, y1);
-        return box;
+            box = { low[0] - 1.f, low[1] - 1.f, high[0] + 1.f, high[1] + 1.f };
+        seen.nearest = sane ? low[2] : -1e9f;
+        seen.farthest = sane ? high[2] : 1e9f;
+        const Box window = windowOf(draw, batch);
+        seen.box = { std::max(box.x0, window.x0), std::max(box.y0, window.y0), std::min(box.x1, window.x1),
+                     std::min(box.y1, window.y1) };
+        seen.boxed = true;
+        return seen;
     }
 
-    // How many batches the draw begins with are the sky's; 0 when nothing after them could hide it.
-    std::size_t skyOf(const ThrashDraw& draw) const
+    // A batch's window, all of the target where it has none.
+    static Box windowOf(const ThrashDraw& draw, const Batch& batch)
+    {
+        const float x1 = float(draw.width), y1 = float(draw.height);
+        if (batch.clipMaxX <= batch.clipMinX || batch.clipMaxY <= batch.clipMinY)
+            return { 0.f, 0.f, x1, y1 };
+        return { float(batch.clipMinX), float(batch.clipMinY), std::min(x1, float(batch.clipMaxX)),
+                 std::min(y1, float(batch.clipMaxY)) };
+    }
+
+    // Whether the draw begins on the clear's colour and depth all over the target.
+    static bool allCleared(const ThrashDraw& draw)
     {
         const Area& cleared = draw.cleared;
-        const bool all = cleared.minX == 0 && cleared.minY == 0 && cleared.maxX >= draw.width
-                         && cleared.maxY >= draw.height;
+        return cleared.minX == 0 && cleared.minY == 0 && cleared.maxX >= draw.width && cleared.maxY >= draw.height;
+    }
+
+    static bool sameWindow(const Batch& a, const Batch& b)
+    {
+        return a.clipMinX == b.clipMinX && a.clipMinY == b.clipMinY && a.clipMaxX == b.clipMaxX
+               && a.clipMaxY == b.clipMaxY;
+    }
+
+    /* Where the view that begins with batch `from` ends: with the draw, or at another sky, in a window that lies over
+     * or under those of all batches before it. */
+    std::size_t viewEnd(const ThrashDraw& draw, std::size_t from) const
+    {
+        nfs::u32 top = ~0u, bottom = 0;
+        for (std::size_t i = 0; i < draw.batches.size(); ++i)
+        {
+            const Batch& batch = draw.batches[i];
+            if (i > from && batch.clipMaxY > batch.clipMinY && (batch.clipMinY >= bottom || batch.clipMaxY <= top)
+                && skyOf(draw, i) != 0)
+                return i;
+            const bool clipped = batch.clipMaxX > batch.clipMinX && batch.clipMaxY > batch.clipMinY;
+            top = std::min(top, clipped ? batch.clipMinY : 0);
+            bottom = std::max(bottom, clipped ? batch.clipMaxY : draw.height);
+        }
+        return draw.batches.size();
+    }
+
+    // How many batches from `from` on are a view's sky, all in one window; 0 when what follows cannot hide it.
+    std::size_t skyOf(const ThrashDraw& draw, std::size_t from) const
+    {
+        const Area& cleared = draw.cleared;
+        const bool all = allCleared(draw);
         const auto onCleared = [&](const Batch& batch) {
             const bool clipped = batch.clipMaxX > batch.clipMinX && batch.clipMaxY > batch.clipMinY;
             return all || (clipped && batch.clipMinX >= cleared.minX && batch.clipMinY >= cleared.minY
                            && batch.clipMaxX <= cleared.maxX && batch.clipMaxY <= cleared.maxY);
         };
-        std::size_t sky = 0;
-        while (sky < draw.batches.size())
+        std::size_t end = from;
+        while (end < draw.batches.size())
         {
-            const Batch& batch = draw.batches[sky];
-            if ((batch.zTest && !batch.zTestAlways) || batch.zBuffer || !onCleared(batch))
+            const Batch& batch = draw.batches[end];
+            if ((batch.zTest && !batch.zTestAlways) || batch.zBuffer || !onCleared(batch)
+                || !sameWindow(batch, draw.batches[from]))
                 break;
-            ++sky;
+            ++end;
         }
-        const bool hidden = sky < draw.batches.size() && deep(draw.batches[sky]) && !blended(draw.batches[sky]);
-        return hidden ? sky : 0;
+        return end < draw.batches.size() && m_seen[end].kind < kBlended ? end - from : 0;
     }
 
-    void group(const ThrashDraw& draw, std::size_t sky)
+    /* The rear-view mirror, where it can be drawn before the rest: the first other window with a sky of its own that
+     * begins opaque, all it draws nearer than the main view.  Its sky then goes behind its scene and leaves a depth, and
+     * the main view is not coloured under the mirror: in its window the game draws a sky, the mirror's sky over that and
+     * the mirror's road over both.
+     * The draw must be all of its frame.  What the game draws on the mirror's place before it must be behind the
+     * covers' depth, or compare none, like the instruments: those compare the covers' then, over all of the main view,
+     * and are under the mirror as before (Seen::under).  What comes after must compare none, or be nearer than the
+     * mirror's sky. */
+    Mirror mirrorOf(const ThrashDraw& draw)
+    {
+        const Mirror none = { 0, 0, 0 };
+        constexpr float kSky = kMirrorSkyDepth * 65536.f, kMain = kCoverDepth * 65536.f + kAddedPassBias;
+        if (!draw.last || !allCleared(draw))
+            return none;
+        std::size_t first = 1, sky = 0;
+        for (; first < draw.batches.size(); ++first)
+            if (draw.batches[first].solid && !sameWindow(draw.batches[first], draw.batches[first - 1])
+                && (sky = skyOf(draw, first)) != 0)
+                break;
+        if (sky == 0)
+            return none;
+        const Mirror mirror = { first, first + sky, windowEnd(draw, first) };
+        for (std::size_t i = mirror.scene; i < mirror.end; ++i)
+            if (m_seen[i].kind == kOther || !(boxOf(draw, i).farthest < kSky))
+                return none;
+        const Box window = windowOf(draw, draw.batches[first]);
+        Box nearer;  // of what the main view has before the covers' depth
+        m_under.clear();
+        for (std::size_t i = skyOf(draw, 0); i < draw.batches.size(); i = i + 1 == first ? mirror.end : i + 1)
+        {
+            const Seen& seen = boxOf(draw, i);
+            const bool compares = compared(draw.batches[i]);
+            if (i > first)
+            {
+                if (compares && !(seen.farthest < kSky) && seen.box.touches(window))
+                    return none;
+            }
+            else if (compares)
+            {
+                if (!(seen.nearest > kMain))
+                    nearer.add(seen.box);
+            }
+            else if (!draw.batches[i].zBuffer && !nearer.touches(seen.box))
+                m_under.push_back(nfs::u32(i));
+            else if (seen.box.touches(window))
+                return none;
+        }
+        if (nearer.touches(window))
+            return none;
+        for (const nfs::u32 i : m_under)
+            m_seen[i].under = true;
+        return mirror;
+    }
+
+    // The first batch after `from` with another window.
+    static std::size_t windowEnd(const ThrashDraw& draw, std::size_t from)
+    {
+        std::size_t end = from + 1;
+        while (end < draw.batches.size() && sameWindow(draw.batches[end], draw.batches[from]))
+            ++end;
+        return end;
+    }
+
+    /* The covers, drawn first: all of them, or none where the picture could change by it.  The draw must be all of its
+     * frame; what was drawn before a cover on the same place must compare its depth, the cover's being nearer, and
+     * what comes after must not, or be nearer still.  (The countdown's letters turn half into the main view's depths:
+     * while they are over the dashboard, it is drawn where the game draws it.) */
+    void covers(ThrashDraw& draw, std::size_t sky)
+    {
+        m_covers.clear();
+        if (!draw.last || !allCleared(draw))
+            return;
+        for (std::size_t i = sky; i < draw.batches.size(); ++i)
+            if (draw.batches[i].cabin == ThrashRenderer::kCover)
+                m_covers.push_back({ nfs::u32(i), boxOf(draw, i).box });
+        constexpr float kDepth = kCoverDepth * 65536.f;
+        for (std::size_t i = sky; i < draw.batches.size() && !m_covers.empty(); ++i)
+        {
+            const Batch& batch = draw.batches[i];
+            if (batch.cabin)
+                continue;
+            const Seen& seen = boxOf(draw, i);
+            const bool compares = compared(batch);
+            const bool behind = compares && seen.nearest - kAddedPassBias > kDepth;
+            const bool before = !compares || seen.farthest < kDepth;
+            if (std::any_of(m_covers.begin(), m_covers.end(), [&](const Cover& cover) {
+                    return !(i < cover.number ? behind : before) && seen.box.touches(cover.box);
+                }))
+                m_covers.clear();
+        }
+        for (const Cover& cover : m_covers)
+        {
+            addAlone(draw, cover.number, kCoverDepth, true);
+            m_seen[cover.number].drawn = true;
+            addFront(draw, cover.number);
+        }
+    }
+
+    // A cover's quads are rectangles of the picture, each hiding all behind it.
+    void addFront(const ThrashDraw& draw, std::size_t number)
+    {
+        const Batch& batch = draw.batches[number];
+        for (nfs::u32 quad = m_seen[number].quad; quad != batch.quadEnd; ++quad)
+        {
+            const ThrashVertex &a = draw.vertices[draw.quads[quad]], &c = draw.vertices[draw.quads[quad] + 2];
+            Box shown;
+            if (Box{ a.x, a.y, c.x, c.y }.shares(windowOf(draw, batch), shown))
+                m_front.push_back(shown);
+        }
+    }
+
+    // Whether a batch of this kind is light added to what is there.
+    static bool added(const Batch& batch, Kind kind)
+    {
+        return kind == kBlended && !batch.alphaBlend;
+    }
+
+    // Whether light added in the stretch lies where `box` does.
+    bool onLight(std::size_t stretch, const Box& box) const
+    {
+        for (std::size_t k = stretch; k < m_groups.size(); ++k)
+            if (added(m_groups[k].step.state, m_asked[k].kind) && box.touches(m_asked[k].box))
+                return true;
+        return false;
+    }
+
+    void group(const ThrashDraw& draw, std::size_t from, std::size_t end)
     {
         m_groups.clear();
         m_asked.clear();
-        for (std::size_t i = sky; i < draw.batches.size(); ++i)
+        m_later.clear();
+        nfs::u32 stretch = 0;
+        bool light = false;  // whether the stretch has anything added
+        Batch under;
+        for (std::size_t i = from; i < end; ++i)
         {
-            const Batch& batch = draw.batches[i];
-            Seen& seen = m_seen[i];
-            const bool opaque = deep(batch) && !blended(batch);
+            const Seen& seen = m_seen[i];
+            if (seen.drawn)
+                continue;
+            if (seen.under)
+            {
+                under = draw.batches[i];
+                under.zTest = true;
+                under.zTestAlways = false;
+            }
+            const Batch& batch = seen.under ? under : draw.batches[i];
+            const float depth = seen.under ? kCoverDepth : 0.f;
+            if (!m_groups.empty() && (seen.again || (seen.kind == kOther) != (m_asked.back().kind == kOther)))
+            {
+                stretch = nfs::u32(m_groups.size());
+                light = false;
+            }
+            Kind kind = seen.kind;
+            const Box box = kind < kBlended && !(light && kind == kCutOuts) ? Box() : boxOf(draw, i).box;
+            if (light && kind == kCutOuts && onLight(stretch, box))
+                kind = kOnLight;
+            light = light || added(batch, kind);
+            if (compared(draw.batches[i]) && (kind >= kBlended || stretch != 0))
+                m_later.push_back({ boxOf(draw, i).box, boxOf(draw, i).farthest });
             std::size_t to = m_groups.size();
-            for (std::size_t k = m_groups.size(); k-- > 0;)
+            for (std::size_t k = m_groups.size(); k-- > stretch;)
             {
                 const Asked& asked = m_asked[k];
-                if (asked.page == batch.page && sameState(m_groups[k].step.state, batch))
+                if (asked.kind == kind && asked.page == batch.page && m_groups[k].step.depth == depth
+                    && sameState(m_groups[k].step.state, batch))
                 {
                     to = k;
                     break;
                 }
-                if (seen.box.touches(asked.box) && !(opaque && asked.opaque && seen.box.apartInDepth(asked.box)))
+                // The cut-outs hide each other whichever comes first, and wait only for what is blended.
+                if (kind >= kBlended && asked.kind >= kBlended && !(kind == kOnLight && asked.kind == kOnLight)
+                    && box.touches(asked.box))
                     break;
             }
             if (to == m_groups.size())
             {
-                m_asked.push_back({ seen.box, batch.page, opaque ? 1u : 0u });
+                m_asked.push_back({ batch.page, kind, stretch, box });
                 m_groups.push_back({ nfs::u32(i), nfs::u32(i),
-                                     { batch, seen.first, batch.end, 0, seen.corners, 0.f, Area() } });
+                                     { batch, seen.first, batch.end, 0, seen.corners, depth } });
                 continue;
             }
-            Group* const joined = &m_groups[to];
-            m_asked[to].box.add(seen.box);
-            m_seen[joined->last].next = nfs::u32(i);
-            joined->last = nfs::u32(i);
-            Step& step = joined->step;
+            Group& joined = m_groups[to];
+            m_asked[to].box.add(box);
+            m_seen[joined.last].next = nfs::u32(i);
+            joined.last = nfs::u32(i);
+            Step& step = joined.step;
             step.end = batch.end;
             step.corners += seen.corners;
             step.state.mayKill = step.state.mayKill || batch.mayKill;
@@ -1277,74 +1710,222 @@ private:
         }
     }
 
-    /* The steps, and their indices. */
-    void order(ThrashDraw& draw, std::size_t sky)
+    /* The steps of a view, its sky the batches from `sky` to `scene` at the depth `far`, and their indices.  A sky
+     * nearer than the clear's depth, the mirror's, leaves it where it is opaque: the main view comes after it. */
+    void order(ThrashDraw& draw, std::size_t sky, std::size_t scene, float far)
     {
-        // Where all of the sky goes, and its parts before that.
-        std::size_t whole = 0;
-        m_parts.clear();
-        while (sky != 0 && whole < m_groups.size())
+        for (std::size_t from = 0, to = 0; from < m_groups.size(); from = to)
         {
-            const Group& group = m_groups[whole];
-            const Asked& asked = m_asked[whole];
-            if (!deep(group.step.state) || !(asked.box.z1 < kFarthest) || (!asked.opaque && sky > kLayers))
-                break;
-            if (!asked.opaque)
-                for (nfs::u32 i = group.head; i != kNone; i = m_seen[i].next)
-                    addPart(whole, m_seen[i].box);
-            ++whole;
-        }
-        nearFirst(whole);
-        draw.order.resize(draw.batches.empty() ? 0 : draw.batches.back().cornerEnd);
-        nfs::u32 at = 0;
-        m_sky.clear();
-        for (std::size_t i = 0; i < sky; ++i)
-        {
-            const Batch& batch = draw.batches[i];
-            const Seen& seen = m_seen[i];
-            m_sky.push_back({ batch, seen.first, batch.end, at, seen.corners, 1.f, Area() });
-            indices(draw, i, draw.order.data() + at);
-            at += seen.corners;
-        }
-        std::size_t part = 0;
-        for (std::size_t k = 0; k <= m_groups.size(); ++k)
-        {
-            for (; part < m_parts.size() && m_parts[part].before == k; ++part)
-                skyPart(draw, part);
-            if (k == whole)
-                draw.steps.insert(draw.steps.end(), m_sky.begin(), m_sky.end());
-            if (k == m_groups.size())
-                break;
-            Step& step = m_groups[k].step;
-            step.indexAt = at;
-            for (nfs::u32 i = m_groups[k].head; i != kNone; i = m_seen[i].next)
-            {
-                indices(draw, i, draw.order.data() + at);
-                at += m_seen[i].corners;
-            }
-            if (cutOuts(step.state))
-                reverse(draw.order.data() + step.indexAt, step.corners);
-            draw.steps.push_back(step);
+            while (to < m_groups.size() && m_asked[to].stretch == from)
+                ++to;
+            for (std::size_t k = from; k < to; ++k)
+                if (m_asked[k].kind == kSolid)
+                    addGroup(draw, k);
+            /* The track's cut-outs (leaves, fences, lattices) nearest first.  The game gives them farthest first, as
+             * blending needs it, but a pixel of theirs is drawn whole or not at all, so that the depth alone says
+             * which is seen; the nearest first, the GPU can leave out some of what they hide.  Turning the order
+             * round is enough: the groups here, the triangles of each where its indices are written. */
+            const std::size_t cutOuts = draw.steps.size();
+            const bool nothingAfter = draw.last && far == 1.f;
+            for (std::size_t k = to; k-- > from;)
+                if (m_asked[k].kind == kCutOuts)
+                {
+                    addGroup(draw, k);
+                    reverse(draw.order.data() + draw.steps.back().indexAt, draw.steps.back().corners);
+                }
+            if (nothingAfter)
+                takeHidden(draw, cutOuts);
+            for (; sky < scene; ++sky)
+                addAlone(draw, sky, far, far < 1.f && draw.batches[sky].solid);
+            if (nothingAfter)
+                addHidden(draw);
+            for (std::size_t k = from; k < to; ++k)
+                if (m_asked[k].kind >= kBlended)
+                    addGroup(draw, k);
         }
     }
 
-    static bool cutOuts(const Batch& batch) { return batch.cutOut != 0 && deep(batch); }
-
-    /* The track's cut-outs (leaves, fences, lattices) nearest first.  The game gives them farthest first, as blending
-     * needs it, but a pixel of theirs is drawn whole or not at all, so that the depth alone says which is seen; the
-     * nearest first, the GPU can leave out some of what they hide.  Turning the order round is enough: groups of them
-     * in a row here, but not past where the sky goes (`whole`; a part of it goes before a blended group, never between
-     * them), and the triangles of each where its indices are written. */
-    void nearFirst(std::size_t whole)
+    void addGroup(ThrashDraw& draw, std::size_t number)
     {
-        for (std::size_t from = 0; from < m_groups.size();)
+        const Group& group = m_groups[number];
+        draw.steps.push_back(group.step);
+        draw.steps.back().indexAt = m_at;
+        for (nfs::u32 i = group.head; i != kNone; i = m_seen[i].next)
+            addIndices(draw, i);
+    }
+
+    // A batch by itself at a depth of its own, compared with what is there, and left if `leaves`.
+    void addAlone(ThrashDraw& draw, std::size_t number, float depth, bool leaves)
+    {
+        const Batch& batch = draw.batches[number];
+        draw.steps.push_back({ batch, m_seen[number].first, batch.end, m_at, m_seen[number].corners, depth });
+        Batch& state = draw.steps.back().state;
+        state.zTest = true;
+        state.zTestAlways = false;
+        state.zBuffer = leaves;
+        addIndices(draw, number);
+    }
+
+    void addIndices(ThrashDraw& draw, std::size_t number)
+    {
+        indices(draw, number, draw.order.data() + m_at);
+        m_at += m_seen[number].corners;
+    }
+
+    /* A program that cuts pixels away has no early depth test on an Adreno 3xx: a row of trees behind another is
+     * shaded whole, and half of what the track's cut-outs shaded was such.  So a large triangle of theirs mostly hidden
+     * by nearer ones is drawn after them and the sky, blended: alpha 0 where it is cut, 1 where not.  That is the same
+     * picture, and the pixels hidden are never shaded.
+     * It leaves no depth, so nothing that is behind it and compares its depth may come later: they are drawn farthest
+     * first, and one before which that cannot be told stays with the rest (stepOfHidden).  Not where more is drawn
+     * after this draw, or after the view, the mirror's.  How much of it is hidden is a guess, from the rectangles round
+     * the triangles and in front of the view (m_front): a wrong one costs time, no pixel.
+     * Takes them out of the steps from `from` on, the cut-outs' just added, nearest first; addHidden draws them. */
+    void takeHidden(ThrashDraw& draw, std::size_t from)
+    {
+        m_kept.clear();
+        m_large.clear();
+        m_hidden.clear();
+        m_hiddenSteps.clear();
+        for (std::size_t s = from; s < draw.steps.size(); ++s)
         {
-            std::size_t to = from;
-            while (to < m_groups.size() && cutOuts(m_groups[to].step.state) && (to == from || to != whole))
-                ++to;
-            std::reverse(m_groups.begin() + std::ptrdiff_t(from), m_groups.begin() + std::ptrdiff_t(to));
-            from = std::max(to, from + 1);
+            const Step& step = draw.steps[s];
+            for (nfs::u32 at = step.indexAt; at != step.indexAt + step.corners; at += 3)
+            {
+                Large large;
+                if (!largeAt(draw, step.state, at, large))
+                    continue;
+                large.step = nfs::u32(s);
+                const float part = 1.f / large.box.size();
+                float shown = 1.f;
+                Box both;
+                for (const Box& front : m_front)
+                    if (front.shares(large.box, both))
+                        shown -= both.size() * part;
+                for (std::size_t k = 0; k < m_kept.size() && shown >= kShown; ++k)
+                    if (m_kept[k].shares(large.box, both))
+                        shown *= 1.f - kFill * both.size() * part;
+                if (shown < kShown)
+                    m_large.push_back(large);
+                else
+                    m_kept.push_back(large.box);
+            }
         }
+        while (!m_large.empty())
+        {
+            if (stepOfHidden(draw, m_large.back()))
+                m_hidden.push_back(m_large.back());
+            m_large.pop_back();
+        }
+        if (m_hidden.empty())
+            return;
+        // The rest move up in the order.
+        std::size_t next = m_hidden.size();
+        m_at = draw.steps[from].indexAt;
+        for (std::size_t s = from; s < draw.steps.size(); ++s)
+        {
+            Step& step = draw.steps[s];
+            const nfs::u32 first = step.indexAt, end = first + step.corners;
+            step.indexAt = m_at;
+            for (nfs::u32 at = first; at != end; at += 3)
+            {
+                if (next != 0 && m_hidden[next - 1].at == at)
+                {
+                    --next;
+                    continue;
+                }
+                std::copy_n(draw.order.begin() + at, 3, draw.order.begin() + m_at);
+                m_at += 3;
+            }
+            step.corners = m_at - step.indexAt;
+        }
+        draw.steps.erase(std::remove_if(draw.steps.begin() + std::ptrdiff_t(from), draw.steps.end(),
+                                        [](const Step& step) { return step.corners == 0; }),
+                         draw.steps.end());
+    }
+
+    /* Finds `large` a step of the hidden, after those of m_hidden, all that go so far, that are behind it on its
+     * place; false where it stays, for one of those is not behind it all over, or something that is drawn after the
+     * cut-outs is not in front of it. */
+    bool stepOfHidden(const ThrashDraw& draw, Large& large)
+    {
+        Box both;
+        for (const Later& later : m_later)
+            if (later.box.shares(large.box, both)
+                && !(least(large.depth, large.across, large.down, both) - kAddedPassBias > later.farthest))
+                return false;
+        std::size_t to = 0;
+        for (const Large& far : m_hidden)
+        {
+            if (!far.box.shares(large.box, both))
+                continue;
+            const bool oneQuad = far.corners[0] == large.corners[2] && far.corners[2] == large.corners[0];
+            if (!oneQuad
+                && !(least(far.depth - large.depth, far.across - large.across, far.down - large.down, both) > 0.f))
+                return false;
+            to = std::max(to, std::size_t(far.step));
+        }
+        const Step& own = draw.steps[large.step];
+        while (to < m_hiddenSteps.size() && !sameState(m_hiddenSteps[to].state, own.state))
+            ++to;
+        if (to == m_hiddenSteps.size())
+        {
+            m_hiddenSteps.push_back(own);
+            m_hiddenSteps.back().corners = 0;
+        }
+        Step& step = m_hiddenSteps[to];
+        step.first = std::min(step.first, own.first);
+        step.end = std::max(step.end, own.end);
+        step.corners += 3;
+        if (!step.state.fogged)
+            step.state.fogColor = own.state.fogColor;
+        step.state.fogged = step.state.fogged || own.state.fogged;
+        large.step = nfs::u32(to);
+        return true;
+    }
+
+    void addHidden(ThrashDraw& draw)
+    {
+        for (std::size_t s = 0; s < m_hiddenSteps.size(); ++s)
+        {
+            draw.steps.push_back(m_hiddenSteps[s]);
+            draw.steps.back().indexAt = m_at;
+            draw.steps.back().state.zBuffer = false;
+            for (const Large& large : m_hidden)
+                if (large.step == s)
+                {
+                    std::copy_n(large.corners, 3, draw.order.begin() + m_at);
+                    m_at += 3;
+                }
+        }
+    }
+
+    // The least a plane over the picture has within a box.
+    static float least(float depth, float across, float down, const Box& box)
+    {
+        return depth + std::min(across * box.x0, across * box.x1) + std::min(down * box.y0, down * box.y1);
+    }
+
+    // The triangle whose indices are at `at` of the draw's order, if it is one of kLeast pixels or more.
+    static bool largeAt(const ThrashDraw& draw, const Batch& batch, nfs::u32 at, Large& out)
+    {
+        std::copy_n(draw.order.begin() + at, 3, out.corners);
+        const ThrashVertex &a = draw.vertices[out.corners[0]], &b = draw.vertices[out.corners[1]],
+                           &c = draw.vertices[out.corners[2]];
+        const float bx = b.x - a.x, by = b.y - a.y, bz = b.z - a.z, cx = c.x - a.x, cy = c.y - a.y, cz = c.z - a.z;
+        const float twice = bx * cy - cx * by;
+        if (!(std::fabs(twice) >= 2.f * kLeast && std::fabs(twice) < 1e8f))
+            return false;
+        const Box window = windowOf(draw, batch);
+        const Box box = { std::min({ a.x, b.x, c.x }), std::min({ a.y, b.y, c.y }), std::max({ a.x, b.x, c.x }),
+                          std::max({ a.y, b.y, c.y }) };
+        if (!box.shares(window, out.box))
+            return false;
+        out.at = at;
+        out.across = (bz * cy - cz * by) / twice;
+        out.down = (cz * bx - bz * cx) / twice;
+        out.depth = a.z - out.across * a.x - out.down * a.y;
+        return true;
     }
 
     // A group's triangles, the last one first, each as it was.
@@ -1357,108 +1938,599 @@ private:
         }
     }
 
-    // A rectangle of the sky needed before the group `before`: kParts at most, those put together that cost least.
-    void addPart(std::size_t before, const Box& box)
-    {
-        if (box.empty())
-            return;
-        m_parts.push_back({ before, box });
-        for (;;)
-        {
-            float least = 0.f;
-            std::size_t one = 0, other = 0;
-            const bool many = m_parts.size() > kParts;
-            for (std::size_t i = 0; i < m_parts.size(); ++i)
-                for (std::size_t k = i + 1; k < m_parts.size(); ++k)
-                {
-                    Box both = m_parts[i].box;
-                    both.add(m_parts[k].box);
-                    const float more = both.area() - m_parts[i].box.area() - m_parts[k].box.area();
-                    if (more <= least || (many && other == 0))
-                    {
-                        least = more;
-                        one = i;
-                        other = k;
-                    }
-                }
-            if (other == 0)
-                return;
-            m_parts[one].box.add(m_parts[other].box);
-            m_parts.erase(m_parts.begin() + std::ptrdiff_t(other));
-        }
-    }
-
-    /* The depth of a part's batch, `layer` of kLayers: each a little nearer than the one under it, and all of a part
-     * nearer than those of the parts after it.  A step is a millionth, sixteen of the 24-bit buffer's. */
-    static float partDepth(std::size_t part, std::size_t layer)
-    {
-        return 1.0f - 0.000001f * float((kParts - part) * (kLayers + 1) + layer + 1);
-    }
-
-    void skyPart(ThrashDraw& draw, std::size_t part)
-    {
-        const Box& box = m_parts[part].box;
-        for (std::size_t i = 0; i < m_sky.size(); ++i)
-        {
-            Box cut = m_seen[i].box;  // within the target and the batch's clip window
-            cut.x0 = std::max(cut.x0, box.x0);
-            cut.y0 = std::max(cut.y0, box.y0);
-            cut.x1 = std::min(cut.x1, box.x1);
-            cut.y1 = std::min(cut.y1, box.y1);
-            if (cut.empty())
-                continue;
-            Step step = m_sky[i];
-            step.skyDepth = partDepth(part, i);
-            step.cut = { nfs::u32(cut.x0), nfs::u32(cut.y0), nfs::u32(std::ceil(cut.x1)),
-                         nfs::u32(std::ceil(cut.y1)) };
-            draw.steps.push_back(step);
-        }
-    }
-
     /* A batch's indices into `out`: a triangle's three vertices as they lie, a quad's a b c and c d a, the order
      * both were drawn in as two triangles, a run's its own. */
     void indices(const ThrashDraw& draw, std::size_t number, nfs::u32* out) const
     {
         const Batch& batch = draw.batches[number];
-        nfs::u32 at = m_seen[number].first, quad = m_seen[number].quad, run = m_seen[number].run;
+        const nfs::u32 end = batch.end;
+        nfs::u32 at = m_seen[number].first;
+        const nfs::u32* quad = draw.quads.data() + m_seen[number].quad;
+        const nfs::u32* const quadEnd = draw.quads.data() + batch.quadEnd;
+        const ThrashRenderer::Run* run = draw.runs.data() + m_seen[number].run;
+        const ThrashRenderer::Run* const runEnd = draw.runs.data() + batch.runEnd;
         // A run whose corners were all there already has none of its own: it may stand at the batch's end.
-        while (at != batch.end || run != batch.runEnd)
+        while (at != end || run != runEnd)
         {
-            if (run != batch.runEnd && draw.runs[run].first == at)
+            if (run != runEnd && run->first == at)
             {
-                const ThrashRenderer::Run& shared = draw.runs[run++];
-                out = std::copy(draw.indices.begin() + shared.indexFirst, draw.indices.begin() + shared.indexEnd, out);
-                at = shared.end;
+                out = std::copy(draw.indices.data() + run->indexFirst, draw.indices.data() + run->indexEnd, out);
+                at = run->end;
+                ++run;
                 continue;
             }
             out[0] = at;
             out[1] = at + 1;
             out[2] = at + 2;
+            if (quad != quadEnd && *quad == at)
+            {
+                out[3] = at + 2;
+                out[4] = at + 3;
+                out[5] = at;
+                out += 6;
+                at += 4;
+                ++quad;
+                continue;
+            }
             out += 3;
             at += 3;
-            if (quad != batch.quadEnd && draw.quads[quad] + 3 == at)
-            {
-                out[0] = at - 1;
-                out[1] = at;
-                out[2] = at - 3;
-                out += 3;
-                ++at;
-                ++quad;
-            }
         }
     }
 
     // Kept from one draw to the next for the room they have.
     std::vector<Seen> m_seen;
+    std::vector<Cover> m_covers;  // drawn before all others but the mirror
+    std::vector<nfs::u32> m_under;  // mirrorOf's
+    std::vector<nfs::u32> m_places;  // findAgain's: the polygons' keys, each where its bits say or in the next free
     std::vector<Group> m_groups;
     std::vector<Asked> m_asked;  // by the groups' numbers
-    std::vector<Part> m_parts;
-    std::vector<Step> m_sky;
+    std::vector<Box> m_front;    // the covers' rectangles and the mirror's window: nothing is seen behind them
+    std::vector<Later> m_later;
+    // takeHidden's: the large triangles that stay, those that look hidden, and those drawn last, farthest first
+    std::vector<Box> m_kept;
+    std::vector<Large> m_large, m_hidden;
+    std::vector<Step> m_hiddenSteps;
+    nfs::u32 m_at = 0;           // where the next indices go
 };
 
-/* The finisher's thread: draws handed over by renderPending, finished in turn (finishDraw) and planned
- * (DrawPlan), each marked ready for the GL thread, which waits for it before drawing it -- by then, nearly always,
- * it is. */
+/* What is blended and mostly not seen, cut down to where it is.  The stars are a texture with some fifty lit texels,
+ * laid over all of the sky; the headlights' light is a spot, laid on whole pieces of the road, the nearest of them half
+ * the picture.  A fifth of what a race at night shaded was such: alpha under the alpha test's, added to what was there
+ * as nothing at all.
+ *
+ * So the finisher looks through each texture with holes as it comes (learn) for the parts of it that can pass the
+ * test, and its triangles are drawn as their pieces over those, where that is the lesser work (cut).  What is left out
+ * has no pixel that passes, by the texture's alpha alone, whatever its colour and its fog.  All a corner has goes in
+ * straight lines over the picture, so that a piece's corners are found on the triangle's sides, and its pixels are the
+ * triangle's, but for the last bit of a colour.
+ *
+ * A side that one triangle has a new corner on and the next one has not is no longer one line to the GPU: a pixel of it
+ * would now and then be drawn twice or not at all.  So all of a texture's triangles in a view are cut, or none, two
+ * that meet at the same places, and only a texture with nothing to see at its edges, where another's triangle may go
+ * on.  The clouds and the hills, which do go on so, are drawn whole.
+ *
+ * Only what is drawn without leaving a depth, and where its own does not matter to the last bit: at a depth all its own
+ * like the sky, comparing none, or added, a step nearer than the road it lies on (kAddedPassBias).  A shadow, a polygon
+ * laid on another corner on corner, stays whole. */
+class Trimmer
+{
+public:
+    // The texture that is now on `layer` of `page`, one level of it, as the GPU is given it.
+    void learn(nfs::u32 page, nfs::u32 layer, nfs::u32 size, TextureFormat format, const std::vector<nfs::u8>& texels)
+    {
+        if (m_pages.size() <= page)
+            m_pages.resize(page + 1);
+        if (m_pages[page].size() <= layer)
+            m_pages[page].resize(layer + 1);
+        std::unique_ptr<Seen>& seen = m_pages[page][layer];
+        seen = std::make_unique<Seen>();
+        if (!look(size, format, texels, *seen))
+            seen.reset();
+    }
+
+    // Every texture forgotten.
+    void forget() { m_pages.clear(); }
+
+    void cut(ThrashDraw& draw)
+    {
+        if (draw.alphaTestRef * 255.f < float(kLit) - 0.5f || !worthALook(draw))
+            return;
+        // Every triangle's pieces first, their new corners behind the draw's, and what each texture's would save.
+        m_vertices = draw.vertices;
+        m_next = draw.vertexCount;
+        m_pieces.clear();
+        m_cuts.clear();
+        each(draw, [&](const Step& step, const nfs::u32* corners, const Seen* seen) {
+            const std::size_t before = m_pieces.size();
+            if (seen)
+            {
+                Tally& tally = tallyOf(step, seen);
+                if (tally.cut && !pieces(draw, step.state, *seen, corners, tally.saved))
+                    tally.cut = false;
+            }
+            m_cuts.push_back(nfs::u32(m_pieces.size() - before));
+        }, [](Step&) {});
+        bool any = false;
+        for (const Tally& tally : m_tallies)
+            any = any || tally.cut;
+        if (!any || 2 * draw.order.size() + m_pieces.size() > ThrashRenderer::s_maxCorners)
+            return;
+        draw.vertexCount = m_next;
+        const nfs::u32 *piece = m_pieces.data(), *cuts = m_cuts.data();
+        bool changed = false, emptied = false;
+        m_out.clear();
+        each(draw, [&](const Step& step, const nfs::u32* corners, const Seen* seen) {
+            const bool cut = seen && tallyOf(step, seen).cut;
+            changed = changed || cut;
+            m_out.insert(m_out.end(), cut ? piece : corners, cut ? piece + *cuts : corners + 3);
+            piece += *cuts++;
+        }, [&](Step& step) {
+            if (changed)
+            {
+                step.indexAt = nfs::u32(draw.order.size());
+                step.corners = nfs::u32(m_out.size());
+                for (const nfs::u32 vertex : m_out)
+                    step.end = std::max(step.end, vertex + 1);
+                draw.order.insert(draw.order.end(), m_out.begin(), m_out.end());
+                emptied = emptied || m_out.empty();
+            }
+            changed = false;
+            m_out.clear();
+        });
+        if (emptied)
+            draw.steps.erase(std::remove_if(draw.steps.begin(), draw.steps.end(),
+                                            [](const Step& step) { return step.corners == 0; }),
+                             draw.steps.end());
+    }
+
+private:
+    using Batch = ThrashRenderer::Batch;
+    using Step = ThrashRenderer::Step;
+
+    // The least alpha a texel can be seen with, of 255: the game's alpha test takes what is above 16 (setAlphaTestRef).
+    static constexpr nfs::u32 kLit = 16;
+    // What a piece costs besides its pixels, in pixels: its corners, twice over on a GPU that draws in tiles.
+    static constexpr float kPiece = 150.f;
+    // Two parts of a texture this few texels apart are one.
+    static constexpr float kApart = 64.f;
+    static constexpr std::size_t kMostParts = 32;
+    // How many repeats of a texture from its own a triangle may lie, and over how many.
+    static constexpr float kRepeats = 1024.f, kAcross = 8.f;
+
+    // A part of a texture, in the game's coordinates, 256 to a repeat, and its highest alpha.
+    struct Part
+    {
+        float s0, t0, s1, t1;
+        nfs::u32 alpha;
+
+        bool meets(const Part& other, float across = 0.f, float down = 0.f) const
+        {
+            return s0 < other.s1 + across && other.s0 + across < s1 && t0 < other.t1 + down && other.t0 + down < t1;
+        }
+        float size() const { return (s1 - s0) * (t1 - t0); }
+        Part with(const Part& other) const
+        {
+            return { std::min(s0, other.s0), std::min(t0, other.t0), std::max(s1, other.s1), std::max(t1, other.t1),
+                     std::max(alpha, other.alpha) };
+        }
+    };
+    struct Seen
+    {
+        std::vector<Part> parts;  // none: nothing of it is
+        bool toEdge = false;      // some of it at the texture's edge: only for a texture that repeats
+    };
+
+    /* For the draw at hand, a texture in one view, which its window tells: what cutting its triangles saves, in pixels,
+     * all of theirs to begin with, and whether they are cut. */
+    struct Tally
+    {
+        const Seen* seen;
+        nfs::u32 window[4];
+        nfs::u32 triangles;
+        float saved;
+        bool cut;
+    };
+
+    /* A corner of a piece: all that goes in a straight line over the picture, the fog too once it is times oow (it goes
+     * along the depth, g_vertexShader); `vertex` the draw's, or kNew. */
+    static constexpr nfs::u32 kNew = ~0u;
+    struct Corner
+    {
+        float place[4];  // x, y, z, oow
+        float colour[4];
+        float u, v, fog;
+        nfs::u32 vertex;
+    };
+    // Four numbers worked on at once, in NEON or SSE.
+    typedef float Four __attribute__((vector_size(16)));
+    static Four four(const float (&of)[4])
+    {
+        Four out;
+        std::memcpy(&out, of, sizeof(out));
+        return out;
+    }
+    static void store(float (&to)[4], Four from) { std::memcpy(to, &from, sizeof(from)); }
+
+    // What of a texture is seen; false where it is to be drawn whole.
+    static bool look(nfs::u32 size, TextureFormat format, const std::vector<nfs::u8>& texels, Seen& seen)
+    {
+        const std::size_t bytes = format == TF_ARGB_8888 ? 4 : 2;
+        if (format == TF_RGB_565 || texels.size() != std::size_t(size) * size * bytes)
+            return false;
+        // One texel in the game's coordinates; the filter takes a texel's colour to the middles of those round it.
+        const float texel = 256.f / float(size), reach = 0.5f + 1.f / 16.f;
+        nfs::u32 lit = 0, x0 = size, y0 = size, x1 = 0, y1 = 0, most = 0;
+        const auto partOf = [&](nfs::u32 left, nfs::u32 top, nfs::u32 right, nfs::u32 bottom, nfs::u32 alpha) {
+            return Part{ (float(left) - reach) * texel, (float(top) - reach) * texel,
+                         (float(right + 1) + reach) * texel, (float(bottom + 1) + reach) * texel, alpha };
+        };
+        bool few = true;
+        for (nfs::u32 y = 0; y < size; ++y)
+            for (nfs::u32 x = 0; x < size; ++x)
+            {
+                const nfs::u8* const at = texels.data() + (std::size_t(y) * size + x) * bytes;
+                const nfs::u32 alpha = format == TF_ARGB_8888   ? at[3]
+                                       : format == TF_ARGB_4444 ? (at[1] >> 4) * 17u
+                                                                : (at[0] & 1) * 255u;
+                if (alpha < kLit)
+                    continue;
+                ++lit;
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+                y0 = std::min(y0, y);
+                y1 = y;
+                most = std::max(most, alpha);
+                few = few && lit * 8 <= size * size
+                      && add(seen.parts, partOf(x, y, x, y, alpha), kApart * texel * texel);
+                if (!few && (x0 == 0 || y0 == 0 || x1 == size - 1 || y1 == size - 1))
+                    return false;
+            }
+        seen.toEdge = lit != 0 && (x0 == 0 || y0 == 0 || x1 == size - 1 || y1 == size - 1);
+        if (few && apart(seen.parts))
+            return true;
+        seen.parts.assign(1, partOf(x0, y0, x1, y1, most));
+        return !seen.toEdge;
+    }
+
+    // A texel put to the parts it meets or nearly does, which it may join; false where there are too many of them.
+    static bool add(std::vector<Part>& parts, Part own, float apart)
+    {
+        for (std::size_t i = 0; i < parts.size();)
+        {
+            const Part both = parts[i].with(own);
+            if (!parts[i].meets(own) && both.size() > parts[i].size() + own.size() + apart)
+            {
+                ++i;
+                continue;
+            }
+            own = both;
+            parts[i] = parts.back();
+            parts.pop_back();
+            i = 0;
+        }
+        parts.push_back(own);
+        return parts.size() <= kMostParts;
+    }
+
+    // Whether no part lies on another, or on one of the next repeat's: what lies on two would be drawn twice.
+    static bool apart(const std::vector<Part>& parts)
+    {
+        for (const Part& a : parts)
+            for (const Part& b : parts)
+                for (const float across : { -256.f, 0.f, 256.f })
+                    for (const float down : { -256.f, 0.f, 256.f })
+                        if ((&a != &b || across != 0.f || down != 0.f) && a.meets(b, across, down))
+                            return false;
+        return true;
+    }
+
+    /* The triangles of a draw's steps that may be cut, one after another, each with what is seen of its texture, or
+     * null where that is drawn whole; and after each step's `after`. */
+    template <typename Triangle, typename After>
+    void each(ThrashDraw& draw, const Triangle& triangle, const After& after)
+    {
+        for (Step& step : draw.steps)
+        {
+            const Batch& state = step.state;
+            const bool compares = state.zTest && !state.zTestAlways && step.depth == 0.f;
+            if (!blended(state) || !state.mayKill || state.chromaKey || state.cutOut || state.levels != 1
+                || (state.zTest && state.zBuffer) || (compares && state.alphaBlend) || state.page >= m_pages.size())
+                continue;
+            const auto& page = m_pages[state.page];
+            for (nfs::u32 at = step.indexAt; at != step.indexAt + step.corners; at += 3)
+            {
+                const nfs::u32* const corners = draw.order.data() + at;
+                const std::size_t layer = draw.vertices[corners[0]].layerFog[0];
+                const Seen* const seen = layer < page.size() ? page[layer].get() : nullptr;
+                triangle(step, corners, seen && seen->toEdge && !(state.wrapS && state.wrapT) ? nullptr : seen);
+            }
+            after(step);
+        }
+    }
+
+    // A texture's tally in a step's view; the last one asked for is nearly always the one.
+    Tally& tallyOf(const Step& step, const Seen* seen)
+    {
+        const Batch& state = step.state;
+        const nfs::u32 window[4] = { state.clipMinX, state.clipMinY, state.clipMaxX, state.clipMaxY };
+        const auto same = [&](const Tally& tally) {
+            return tally.seen == seen && std::equal(window, window + 4, tally.window);
+        };
+        if (m_last < m_tallies.size() && same(m_tallies[m_last]))
+            return m_tallies[m_last];
+        m_last = std::size_t(std::find_if(m_tallies.begin(), m_tallies.end(), same) - m_tallies.begin());
+        if (m_last == m_tallies.size())
+            m_tallies.push_back({ seen, { window[0], window[1], window[2], window[3] }, 0, 0.f, false });
+        return m_tallies[m_last];
+    }
+
+    // Whether any texture's triangles are so large that cutting them may pay: those are marked `cut`.
+    bool worthALook(ThrashDraw& draw)
+    {
+        m_tallies.clear();
+        each(draw, [&](const Step& step, const nfs::u32* corners, const Seen* seen) {
+            if (!seen)
+                return;
+            const ThrashVertex &a = draw.vertices[corners[0]], &b = draw.vertices[corners[1]],
+                               &c = draw.vertices[corners[2]];
+            Tally& tally = tallyOf(step, seen);
+            ++tally.triangles;
+            tally.saved += std::fabs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)) * 0.5f;
+        }, [](Step&) {});
+        bool any = false;
+        for (Tally& tally : m_tallies)
+        {
+            tally.cut = tally.saved > float(tally.triangles) * kPiece;
+            any = any || tally.cut;
+        }
+        return any;
+    }
+
+    /* The triangle's pieces over what is seen of its texture, as triangles put to m_pieces, their cost taken from
+     * `saved`; false where it is nothing to cut, or nothing is left to save. */
+    bool pieces(const ThrashDraw& draw, const Batch& state, const Seen& seen, const nfs::u32* corners, float& saved)
+    {
+        Corner whole[3];
+        nfs::u32 alpha = 0;
+        float s[3], t[3], far = 0.f;
+        for (int i = 0; i < 3; ++i)
+        {
+            const ThrashVertex& v = draw.vertices[corners[i]];
+            if (!(v.oow > 1e-9f && v.oow < 1e9f))
+                return false;
+            whole[i] = { { v.x, v.y, v.z, v.oow },
+                         { float(v.color & 0xff), float(v.color >> 8 & 0xff), float(v.color >> 16 & 0xff),
+                           float(v.color >> 24) }, v.u, v.v, float(v.layerFog[2]) * v.oow, corners[i] };
+            alpha = std::max(alpha, v.color >> 24);
+            const float w = 1.f / v.oow;
+            s[i] = v.u * w;
+            t[i] = v.v * w;
+            far += std::fabs(s[i]) + std::fabs(t[i]);
+        }
+        const Part box = { std::min({ s[0], s[1], s[2] }), std::min({ t[0], t[1], t[2] }),
+                           std::max({ s[0], s[1], s[2] }), std::max({ t[0], t[1], t[2] }), 0 };
+        if (!(far < 256.f * kRepeats) || (state.wrapS && box.s1 - box.s0 > 256.f * kAcross)
+            || (state.wrapT && box.t1 - box.t0 > 256.f * kAcross))
+            return false;
+        if (const float move = s_cornerMoves; move != 0.f && state.zTest && !state.zTestAlways)
+            comeNearer(whole, move);
+        // The highest alpha there can be is its texel's by its corner's: both of 255.
+        const float least = draw.alphaTestRef * (255.f * 255.f * 0.999f);
+        const Shares shares(whole, far);
+        const nfs::u8 layer = draw.vertices[corners[0]].layerFog[0];
+        for (const Part& part : seen.parts)
+        {
+            if (float(part.alpha * alpha) < least)
+                continue;
+            // The repeats it may lie on the triangle in; one, the texture's own, where there are no others.
+            int fromS = 0, toS = 0, fromT = 0, toT = 0;
+            if (state.wrapS)
+                fromS = repeat(box.s0 - part.s1) + 1, toS = repeat(box.s1 - part.s0 + 1.f);
+            if (state.wrapT)
+                fromT = repeat(box.t0 - part.t1) + 1, toT = repeat(box.t1 - part.t0 + 1.f);
+            for (int down = fromT; down <= toT; ++down)
+                for (int across = fromS; across <= toS; ++across)
+                {
+                    const Part one = { part.s0 + 256.f * float(across), part.t0 + 256.f * float(down),
+                                       part.s1 + 256.f * float(across), part.t1 + 256.f * float(down), 0 };
+                    if (!one.meets(box))
+                        continue;
+                    Corner a[8];
+                    const int count = piece(whole, shares, box, one, a);
+                    if (count < 3)
+                        continue;
+                    saved -= size(a, count) + kPiece;
+                    if (!(saved > 0.f) || m_next + nfs::u32(count) > ThrashRenderer::s_maxVertices)
+                        return false;
+                    for (int i = 0; i < count; ++i)
+                        if (a[i].vertex == kNew)
+                            a[i].vertex = put(a[i], layer);
+                    for (int i = 2; i < count; ++i)
+                        m_pieces.insert(m_pieces.end(), { a[0].vertex, a[i - 1].vertex, a[i].vertex });
+                }
+        }
+        return true;
+    }
+
+    /* For the new corners of a triangle that lies on another, the light on the road, on a GPU that moves each corner by
+     * so much (s_cornerMoves).  Its depth goes along, and near the car, where the road's changes by fifty steps from
+     * one row to the next, that is more than the step an added pass is nearer (kAddedPassBias).  The draw's corners are
+     * the road's too, moved as they are; a new one is not, and the light would dip under the road.  So it comes nearer
+     * by what the depth changes over such a move, at most by all the triangle's, where it is seen from the side. */
+    static void comeNearer(Corner (&c)[3], float move)
+    {
+        const auto from = [&c](int i, int k) { return c[i].place[k] - c[0].place[k]; };
+        const float bx = from(1, 0), by = from(1, 1), bz = from(1, 2);
+        const float dx = from(2, 0), dy = from(2, 1), dz = from(2, 2);
+        const float change = (std::fabs(bz * dy - dz * by) + std::fabs(dz * bx - bz * dx)) * move;
+        const float twice = std::fabs(bx * dy - dx * by), most = std::max({ 0.f, bz, dz }) - std::min({ 0.f, bz, dz });
+        const float nearer = change < twice * most ? change / twice : most;
+        for (Corner& corner : c)
+            corner.place[2] -= nearer;
+    }
+
+    // Which repeat of a texture a coordinate is in, or the one before where it is as good as at its start.
+    static int repeat(float at)
+    {
+        return int(at * (1.f / 256.f) + (kRepeats + 2.f - 1.f / 1024.f)) - int(kRepeats + 2.f);
+    }
+
+    /* How much of each of a triangle's corners there is in the point of it that has a texture coordinate: their
+     * shares of 1, but for a factor the three have in common, of a sign that makes them positive within the triangle.
+     * They go in straight lines over the texture, as the coordinates over oow and oow itself do over the picture. */
+    struct Shares
+    {
+        float none[3], across[3], down[3];
+        bool known;   // not where the corners are as good as on one line of the texture, or one point
+        bool turned;  // whether the texture lies on the triangle turned over
+
+        // `far` the sum of the corners' coordinates: what a float leaves out goes with its square.
+        Shares(const Corner (&c)[3], float far)
+        {
+            float all = 0.f;
+            for (int i = 0; i < 3; ++i)
+            {
+                const Corner &p = c[(i + 1) % 3], &q = c[(i + 2) % 3];
+                none[i] = p.u * q.v - p.v * q.u;
+                across[i] = p.v * q.place[3] - p.place[3] * q.v;
+                down[i] = p.place[3] * q.u - p.u * q.place[3];
+                all += none[i] * c[i].place[3];
+            }
+            known = std::fabs(all) > far * far * 1e-6f * c[0].place[3] * c[1].place[3] * c[2].place[3];
+            turned = all < 0.f;
+            for (int i = 0; i < 3 && turned; ++i)
+            {
+                none[i] = -none[i];
+                across[i] = -across[i];
+                down[i] = -down[i];
+            }
+        }
+        // The corner of a piece that has these texture coordinates.
+        Corner corner(const Corner (&c)[3], float s, float t) const
+        {
+            const float a = none[0] + across[0] * s + down[0] * t, b = none[1] + across[1] * s + down[1] * t,
+                        d = none[2] + across[2] * s + down[2] * t;
+            const float one = 1.f / (a + b + d);
+            const float p = a * one, q = b * one, r = d * one;
+            Corner out;
+            store(out.place, four(c[0].place) * p + four(c[1].place) * q + four(c[2].place) * r);
+            store(out.colour, four(c[0].colour) * p + four(c[1].colour) * q + four(c[2].colour) * r);
+            out.u = s * out.place[3];
+            out.v = t * out.place[3];
+            out.fog = c[0].fog * p + c[1].fog * q + c[2].fog * r;
+            out.vertex = kNew;
+            return out;
+        }
+    };
+
+    /* What of a triangle has the texture coordinates of `part`; how many corners it has, none where nothing.  A star
+     * lies within one as a rule: its corners are then the part's. */
+    static int piece(const Corner (&whole)[3], const Shares& shares, const Part& box, const Part& part, Corner* out)
+    {
+        // The least and the most of each share over the part, which it takes at two of its corners.
+        const float wide = part.s1 - part.s0, high = part.t1 - part.t0;
+        bool within = shares.known;
+        for (int i = 0; i < 3 && shares.known; ++i)
+        {
+            const float first = shares.none[i] + shares.across[i] * part.s0 + shares.down[i] * part.t0;
+            const float right = shares.across[i] * wide, below = shares.down[i] * high;
+            if (!(first + std::max(right, 0.f) + std::max(below, 0.f) > 0.f))
+                return 0;  // all of it past one side
+            within = within && first + std::min(right, 0.f) + std::min(below, 0.f) > 0.f;
+        }
+        if (within)
+        {
+            const float s[4] = { part.s0, part.s1, part.s1, part.s0 };
+            const float t[4] = { part.t0, part.t0, part.t1, part.t1 };
+            for (int k = 0; k < 4; ++k)
+                out[shares.turned ? 3 - k : k] = shares.corner(whole, s[k], t[k]);
+            return 4;
+        }
+        Corner other[8];
+        std::copy(whole, whole + 3, out);
+        int count = 3;
+        const auto cutAt = [&](float Corner::*coordinate, float at, float sign) {
+            count = side(out, count, coordinate, at, sign, other);
+            std::copy(other, other + count, out);
+        };
+        if (part.s0 > box.s0)
+            cutAt(&Corner::u, part.s0, 1.f);
+        if (part.s1 < box.s1)
+            cutAt(&Corner::u, part.s1, -1.f);
+        if (part.t0 > box.t0)
+            cutAt(&Corner::v, part.t0, 1.f);
+        if (part.t1 < box.t1)
+            cutAt(&Corner::v, part.t1, -1.f);
+        return count;
+    }
+
+    // A new corner put down behind the draw's.
+    nfs::u32 put(const Corner& corner, nfs::u8 layer)
+    {
+        const auto byte = [](float of) { return nfs::u32(of + 0.5f); };
+        const float* const colour = corner.colour;
+        m_vertices[m_next] = { corner.place[0], corner.place[1], corner.place[2],
+                               byte(colour[0]) | byte(colour[1]) << 8 | byte(colour[2]) << 16 | byte(colour[3]) << 24,
+                               corner.u, corner.v, corner.place[3],
+                               { layer, 0, nfs::u8(byte(corner.fog / corner.place[3])), 0 } };
+        return m_next++;
+    }
+
+    // The area of a polygon, in pixels.
+    static float size(const Corner* corners, int count)
+    {
+        const auto across = [&](int i) { return corners[i].place[0] - corners[0].place[0]; };
+        const auto down = [&](int i) { return corners[i].place[1] - corners[0].place[1]; };
+        float twice = 0.f;
+        for (int i = 2; i < count; ++i)
+            twice += across(i - 1) * down(i) - across(i) * down(i - 1);
+        return std::fabs(twice) * 0.5f;
+    }
+
+    /* What of a polygon has a coordinate past `at` (`sign` 1) or before it (-1): a coordinate over oow, so that it is
+     * told, and found on a side, without the division.  A side's new corner is worked out from the same end whichever
+     * way round it is asked: two triangles with a side in common keep it so. */
+    static int side(const Corner* in, int count, float Corner::*coordinate, float at, float sign, Corner* out)
+    {
+        const auto past = [&](const Corner& c) { return sign * (c.*coordinate - at * c.place[3]); };
+        int put = 0;
+        for (int i = 0; i < count; ++i)
+        {
+            const Corner &from = in[i], &to = in[i + 1 == count ? 0 : i + 1];
+            const float one = past(from), other = past(to);
+            if (one >= 0.f)
+                out[put++] = from;
+            if ((one >= 0.f) == (other >= 0.f))
+                continue;
+            const bool turned = to.place[0] < from.place[0]
+                                || (to.place[0] == from.place[0] && to.place[1] < from.place[1]);
+            const Corner &a = turned ? to : from, &b = turned ? from : to;
+            const float way = turned ? other / (other - one) : one / (one - other);
+            const auto mixed = [way](const auto& p, const auto& q) { return p + (q - p) * way; };
+            Corner& c = out[put++];
+            store(c.place, mixed(four(a.place), four(b.place)));
+            store(c.colour, mixed(four(a.colour), four(b.colour)));
+            c.u = mixed(a.u, b.u);
+            c.v = mixed(a.v, b.v);
+            c.fog = mixed(a.fog, b.fog);
+            c.vertex = kNew;
+        }
+        return put;
+    }
+
+    std::vector<std::vector<std::unique_ptr<Seen>>> m_pages;  // by page and layer; none where a texture is drawn whole
+    ThrashVertex* m_vertices = nullptr;  // the draw's
+    nfs::u32 m_next = 0;                 // where the next new corner goes
+    // Kept from one draw to the next for the room they have: its textures; its triangles' pieces, how much of them each
+    // one has; a step's new indices.
+    std::vector<Tally> m_tallies;
+    std::size_t m_last = 0;
+    std::vector<nfs::u32> m_pieces, m_cuts, m_out;
+};
+
+/* The finisher's thread: draws handed over by renderPending, finished in turn (finishDraw), planned (DrawPlan) and
+ * trimmed (Trimmer), each marked ready for the GL thread, which waits for it before drawing it -- by then, nearly
+ * always, it is.  Between them the textures come, each before the draws that were made with it. */
 class Finisher
 {
 public:
@@ -1468,16 +2540,33 @@ public:
         return *s_finisher;
     }
 
-    void post(std::shared_ptr<ThrashDraw> draw)
+    void post(std::shared_ptr<ThrashDraw> draw) { put({ std::move(draw), {} }); }
+
+    // A texture of one level that has holes, or stands where one stood; without texels, that no texture is left.
+    struct Texture
+    {
+        nfs::u32 page = 0, layer = 0, size = 0;
+        TextureFormat format = TF_RGB_565;
+        std::shared_ptr<const std::vector<nfs::u8>> texels;
+    };
+    void post(Texture texture) { put({ nullptr, std::move(texture) }); }
+
+private:
+    struct Job
+    {
+        std::shared_ptr<ThrashDraw> draw;  // or
+        Texture texture;
+    };
+
+    void put(Job job)
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_queue.push_back(std::move(draw));
+            m_queue.push_back(std::move(job));
         }
         m_wake.notify_one();
     }
 
-private:
     Finisher()
     {
         std::thread([this]() {
@@ -1493,15 +2582,26 @@ private:
     {
         while (true)
         {
-            std::shared_ptr<ThrashDraw> draw;
+            Job job;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_wake.wait(lock, [this]() { return !m_queue.empty(); });
-                draw = std::move(m_queue.front());
+                job = std::move(m_queue.front());
                 m_queue.pop_front();
             }
+            if (!job.draw)
+            {
+                const Texture& texture = job.texture;
+                if (texture.texels)
+                    m_trimmer.learn(texture.page, texture.layer, texture.size, texture.format, *texture.texels);
+                else
+                    m_trimmer.forget();
+                continue;
+            }
+            const std::shared_ptr<ThrashDraw> draw = std::move(job.draw);
             finishDraw(*draw);
             m_plan.make(*draw);
+            m_trimmer.cut(*draw);
             {
                 std::lock_guard<std::mutex> lock(draw->finishing);
                 draw->ready = true;
@@ -1512,8 +2612,9 @@ private:
 
     std::mutex m_mutex;
     std::condition_variable m_wake;
-    std::deque<std::shared_ptr<ThrashDraw>> m_queue;
+    std::deque<Job> m_queue;
     DrawPlan m_plan;
+    Trimmer m_trimmer;
 };
 
 // For trace_render: the states in which batch b differs from a, the one before it (rendertrace::Cut); a draw cut
@@ -1531,7 +2632,7 @@ static std::uint32_t cutReasons(const ThrashRenderer::Batch& a, const ThrashRend
         r |= rendertrace::kCutDepth;
     if (a.alphaBlend != b.alphaBlend)
         r |= rendertrace::kCutBlend;
-    if (a.solid != b.solid || a.cutOut != b.cutOut)
+    if (a.solid != b.solid || a.cutOut != b.cutOut || a.cabin != b.cabin)
         r |= rendertrace::kCutSolid;
     if (a.cull != b.cull || a.cullMode != b.cullMode)
         r |= rendertrace::kCutCull;
@@ -1583,6 +2684,7 @@ void ThrashRenderer::flush()
     batch.fogColor = m_fogColor;
     batch.solid = m_solid;
     batch.cutOut = m_cutOut;
+    batch.cabin = m_cabin == kCover && !m_solid ? kRoundCovers : m_cabin;
     m_pendingKill = m_pendingFog = false;
     m_pendingOneColour = true;
     // The same state as the batch before, nothing between them: one draw, not two.
@@ -1605,7 +2707,7 @@ void ThrashRenderer::flush()
     m_batches.push_back(batch);
 }
 
-void ThrashRenderer::renderPending()
+void ThrashRenderer::renderPending(bool last)
 {
     if (!m_vertexCount)
         return;
@@ -1623,6 +2725,8 @@ void ThrashRenderer::renderPending()
     draw->height = m_renderer->m_height;
     draw->finishes.swap(m_finishes);
     m_finishes.clear();
+    draw->fogs.swap(m_fogs);
+    m_fogs.clear();
     draw->quads.swap(m_quads);
     m_quads.clear();
     draw->runs.swap(m_runs);
@@ -1630,6 +2734,7 @@ void ThrashRenderer::renderPending()
     draw->indices.swap(m_indices);
     draw->indexCount = m_indexCount;
     m_indexCount = 0;
+    draw->last = last;
     draw->cleared = m_cleared;
     m_cleared = Area();
     // A watcher reads the draw finished: finished here, on the game's thread.
@@ -1663,9 +2768,10 @@ void ThrashRenderer::renderPending()
     m_fogTables.front() = m_fogTables[m_fogTableIndex];
     m_fogTables.resize(1);
     m_fogTableIndex = 0;
-    m_fogViews.front() = m_fogViews[size_t(m_fogViewIndex)];
-    m_fogViews.resize(1);
-    m_fogViewIndex = 0;
+    // The first is none: the one in force goes on as the second, for a view that sets the same again (setFogProjection).
+    m_fogViews = { std::array<float, 4>(), m_fogViews[size_t(m_fogViewIndex)] };
+    m_fogViewIndex = 1;
+    m_fogViewNow = m_fogViews[1][2] != 0.f ? 1 : 0;
     ++m_renderStamp;
     // What the handed-over triangles may still use is the GL thread's to draw before any upload: free now.
     for (const Slot& slot : m_heldSlots)
@@ -1674,34 +2780,36 @@ void ThrashRenderer::renderPending()
 }
 
 /* The plan's indices after the last draw's in the index ring, written as the vertices are (drawPending); its
- * vertex array is bound, and the buffer with it.  `base` is the draw's first vertex in the ring.  Returns the place
- * of the first. */
-std::size_t ThrashRenderer::placeIndices(const ThrashDraw& draw, nfs::u32 base)
+ * vertex array is bound, and the buffer with it.  They count from the draw's first vertex, which 16 bits do for
+ * (s_maxVertices): half the bytes to write, and for the GPU to read, once for the tiles' lists and again to draw.
+ * Returns the place of the first. */
+std::size_t ThrashRenderer::placeIndices(const ThrashDraw& draw)
 {
     const std::size_t count = draw.order.size();
     if (m_indexRingAt + count > kRingIndices)
     {
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(kRingIndices * sizeof(GLuint)), nullptr, GL_STREAM_DRAW);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(kRingIndices * sizeof(GLushort)), nullptr, GL_STREAM_DRAW);
         m_indexRingAt = 0;
     }
     const std::size_t at = m_indexRingAt;
-    const GLintptr offset = GLintptr(at * sizeof(GLuint));
-    const GLsizeiptr bytes = GLsizeiptr(count * sizeof(GLuint));
-    const auto place = [&](GLuint* out) {
+    const GLintptr offset = GLintptr(at * sizeof(GLushort));
+    const GLsizeiptr bytes = GLsizeiptr(count * sizeof(GLushort));
+    const auto place = [&](GLushort* out) {
+        const nfs::u32* const order = draw.order.data();  // asked once, or each number written has it asked again
         for (std::size_t i = 0; i < count; ++i)
-            out[i] = base + draw.order[i];
+            out[i] = GLushort(order[i]);
     };
     void* mapped = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, offset, bytes,
                                     GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
     bool written = false;
     if (mapped)
     {
-        place(static_cast<GLuint*>(mapped));
+        place(static_cast<GLushort*>(mapped));
         written = glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER) == GL_TRUE;
     }
     if (!written)
     {
-        std::vector<GLuint> indices(count);
+        std::vector<GLushort> indices(count);
         place(indices.data());
         glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, offset, bytes, indices.data());
     }
@@ -1719,14 +2827,11 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
     glBindVertexArray(m_vertexArray);
     glViewport(0, 0, draw.width, draw.height);
     ++m_drawSerial;
-    // glOrtho(0, w, 0, h, 0, -65536).
-    const float w = float(draw.width), h = float(draw.height);
-    const float matrix[16] = {
-        2.0f / w, 0.0f,     0.0f,            0.0f,
-        0.0f,     2.0f / h, 0.0f,            0.0f,
-        0.0f,     0.0f,     2.0f / 65536.0f, 0.0f,
-        -1.0f,    -1.0f,    -1.0f,           1.0f,
-    };
+    // glOrtho(0, w, 0, h, 0, -65536): a scale here, and -1 added in the vertex shader.
+    constexpr float kDepthScale = 2.0f / 65536.0f;
+    // The last where y begins: at the first row of the picture's texture, or at the window's last (m_inWindow).
+    const float up = m_inWindow ? -1.0f : 1.0f;
+    const float scale[4] = { 2.0f / float(draw.width), up * 2.0f / float(draw.height), kDepthScale, -up };
     glActiveTexture(GL_TEXTURE0);
 
     /* The vertices after the last draw's in the ring, written without waiting for the GPU, which reads
@@ -1749,28 +2854,21 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
     }
     if (!written)
         glBufferSubData(GL_ARRAY_BUFFER, GLintptr(m_ringAt), GLsizeiptr(bytes), draw.vertices);
-    const GLint base = GLint(m_ringAt / sizeof(ThrashVertex));
+    pointAt(m_ringAt);
     m_ringAt += bytes;
-    const std::size_t indexAt = placeIndices(draw, nfs::u32(base));
+    const std::size_t indexAt = placeIndices(draw);
 
     nfs::u32 solidCorners = 0;
     const Batch* previous = nullptr;
     Program* current = nullptr;
-    bool scissor = false, sky = false;
+    bool scissor = false;
+    float depth = 0.f;  // Step::depth, of the one before
     for (const Step& step : draw.steps)
     {
         const Batch& batch = step.state;
         const nfs::u32 corners = step.corners;
-        if (sky)  // the one before: every state set anew
-        {
-            glDepthRangef(0.0f, 1.0f);
-            previous = nullptr;
-        }
         if (rendertrace::on())
-        {
             rendertrace::cut(previous ? cutReasons(*previous, batch) : rendertrace::kCutPass);
-            rendertrace::opaqueDraw(batch.solid && batch.cutOut == 0, batch.page);
-        }
         // The program the batch needs: only the blocks of the fragment shader its triangles use.
         int variant = batch.cutOut;
         if (batch.chromaKey)
@@ -1781,8 +2879,12 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
             variant |= kFog;
         if (batch.gamma != 1.f)
             variant |= kGamma;
-        if (batch.oneColour && blended(batch))
+        if (batch.oneColour && blended(batch) && !batch.cutOut)
             variant |= kFlat;
+        /* Blended and writing no depth, a pixel the alpha test cuts is one of alpha 0: the same picture, and the
+         * GPU keeps its early depth test, which a discard takes from the whole draw. */
+        if ((variant & (kKill | kCut)) && !(variant & kChroma) && blended(batch) && !(batch.zTest && batch.zBuffer))
+            variant |= kFade;
         Program& p = program(variant);
         if (&p != current)
         {
@@ -1792,7 +2894,7 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
         if (p.serial != m_drawSerial)
         {
             p.serial = m_drawSerial;
-            glUniformMatrix4fv(p.transform, 1, GL_FALSE, matrix);
+            glUniform4fv(p.scale, 1, scale);
             if (p.alphaRef >= 0)
                 glUniform1f(p.alphaRef, draw.alphaTestRef);
             if (p.chromaKeyColor >= 0)
@@ -1855,13 +2957,13 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
             else
                 glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ZERO);
         }
-        // An added pass compared against the depth: one Voodoo step nearer (u_depthBias).
+        // An added pass compared against the depth: one Voodoo step nearer.
         const bool biased = !batch.alphaBlend && batch.zTest && !batch.zTestAlways;
-        const float bias = biased ? kAddedPassBias : 0.0f;
-        if (p.depthBiasSet != bias)
+        const float depthFrom = biased ? -1.0f - kAddedPassBias * kDepthScale : -1.0f;
+        if (p.depthFromSet != depthFrom)
         {
-            p.depthBiasSet = bias;
-            glUniform1f(p.depthBias, bias);
+            p.depthFromSet = depthFrom;
+            glUniform1f(p.depthFrom, depthFrom);
         }
         if (p.gamma >= 0 && p.gammaSet != batch.gamma)
         {
@@ -1881,8 +2983,8 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
             }
         }
         if (batch.cull && (!previous || !previous->cull || batch.cullMode != previous->cullMode))
-            glFrontFace(batch.cullMode == 2 ? GL_CW : GL_CCW);
-        // No Y flip: the game's y is GL's here; the blit turns the picture over.
+            glFrontFace((batch.cullMode == 2) != m_inWindow ? GL_CW : GL_CCW);
+        // Into the picture's texture without a Y flip: the game's y is GL's there; the blit turns the picture over.
         const bool clipped = batch.clipMaxX > batch.clipMinX && batch.clipMaxY > batch.clipMinY;
         if (!previous || clipped != scissor)
         {
@@ -1894,30 +2996,19 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
         if (clipped && (!previous || !scissor || batch.clipMinX != previous->clipMinX
                         || batch.clipMinY != previous->clipMinY || batch.clipMaxX != previous->clipMaxX
                         || batch.clipMaxY != previous->clipMaxY))
-            glScissor(batch.clipMinX, batch.clipMinY, batch.clipMaxX - batch.clipMinX,
-                      batch.clipMaxY - batch.clipMinY);
+            setScissor(batch.clipMinX, batch.clipMinY, batch.clipMaxX, batch.clipMaxY);
         scissor = clipped;
         previous = &batch;
-        sky = step.skyDepth != 0.f;
-        if (sky)
+        if (step.depth != depth)
         {
-            // Behind everything else, at the depth its step has: all of it, or a part that leaves that depth.
-            glEnable(GL_DEPTH_TEST);
-            glDepthFunc(GL_LEQUAL);
-            glDepthMask(step.cut.empty() ? GL_FALSE : GL_TRUE);
-            glDepthRangef(step.skyDepth, step.skyDepth);
-            if (!step.cut.empty())
-            {
-                glEnable(GL_SCISSOR_TEST);
-                glScissor(GLint(step.cut.minX), GLint(step.cut.minY), GLsizei(step.cut.maxX - step.cut.minX),
-                          GLsizei(step.cut.maxY - step.cut.minY));
-            }
+            depth = step.depth;
+            glDepthRangef(depth, depth != 0.f ? depth : 1.0f);
         }
         // Told which vertices the indices name: a driver that has to know looks for them otherwise.
-        glDrawRangeElements(GL_TRIANGLES, GLuint(base) + step.first, GLuint(base) + step.end - 1, GLsizei(corners),
-                            GL_UNSIGNED_INT, reinterpret_cast<const void*>((indexAt + step.indexAt) * sizeof(GLuint)));
+        glDrawRangeElements(GL_TRIANGLES, step.first, step.end - 1, GLsizei(corners), GL_UNSIGNED_SHORT,
+                            reinterpret_cast<const void*>((indexAt + step.indexAt) * sizeof(GLushort)));
     }
-    if (sky)
+    if (depth != 0.f)
         glDepthRangef(0.0f, 1.0f);
     glBindSampler(0, 0);
     glBindVertexArray(0);
@@ -1928,7 +3019,7 @@ void ThrashRenderer::drawPending(const ThrashDraw& draw)
 void ThrashRenderer::swap()
 {
     m_renderer->ensureFramePacing();
-    renderPending();
+    renderPending(true);
     if (s_watcher)
         s_watcher->swapped();
     DrawCounters& counters = s_counters;
@@ -1936,15 +3027,21 @@ void ThrashRenderer::swap()
     m_renderer->paceFrame();
     glthread::post(m_renderer, [this]() {
         glDisable(GL_SCISSOR_TEST);
+        m_renderer->m_frameIn = m_inWindow ? Renderer::FrameIn::Window
+            : m_pictureOld ? Renderer::FrameIn::Shown : Renderer::FrameIn::Texture;
         /* The frame's depth is done with, and the next frame clears it, as this one did: told so, a tiled GPU
-         * (Mali, Adreno) does not write it back to memory. */
-        if (m_depthClearedWhole && m_invalidateDepth)
+         * (Mali, Adreno) does not write it back to memory.  The window's after the last that is drawn there
+         * (Renderer::presentFrame). */
+        m_renderer->m_windowDepthDone = m_inWindow && m_invalidateDepth;
+        if (m_depthClearedWhole && m_invalidateDepth && !m_inWindow)
         {
             glBindFramebuffer(GL_FRAMEBUFFER, m_framebuffer);
             const GLenum depth = GL_DEPTH_ATTACHMENT;
             glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &depth);
         }
         m_depthClearedWhole = false;
+        m_pictureOld = m_pictureOld || m_inWindow;
+        m_inWindow = false;
         // Once a process, after the first frame with something drawn.
         static bool s_firstFrame = true;
         if (s_firstFrame && m_drawSerial != 0)
@@ -2061,6 +3158,15 @@ void ThrashRenderer::setDither(bool)
 {
 }
 
+void ThrashRenderer::setCabin(Cabin part)
+{
+    if (part != m_cabin)
+    {
+        flush();
+        m_cabin = part;
+    }
+}
+
 void ThrashRenderer::setCullMode(nfs::u32 mode)
 {
     const bool enable = mode != 0;
@@ -2172,6 +3278,7 @@ void ThrashRenderer::setFogProjection(float centreX, float centreY, float scaleX
     // No flush either: read as each triangle is put down, as the table is.
     m_fogViews.push_back(view);
     m_fogViewIndex = int(m_fogViews.size()) - 1;
+    m_fogViewNow = on ? nfs::u16(m_fogViewIndex) : 0;
 }
 
 void ThrashRenderer::setAlphaTestRef(nfs::u32 value)
@@ -2181,6 +3288,7 @@ void ThrashRenderer::setAlphaTestRef(nfs::u32 value)
     {
         flush();
         m_alphaTestRef = ref;
+        m_leastShown = (value & 0xff) << 24;
     }
 }
 
@@ -2246,6 +3354,9 @@ ThrashRenderer::Slot ThrashRenderer::takeSlot(nfs::u32 width, nfs::u32 height, n
                     unsigned(page.capacity), double(layerBytes) * page.capacity / 1048576.0, unsigned(alike + 1));
     for (nfs::u32 layer = page.capacity; layer-- > 1;)
         page.free.push_back(layer);
+    // The finisher outlives the renderers, whose pages have the same numbers: with the first, the last one's go.
+    if (m_pages.empty())
+        Finisher::get().post(Finisher::Texture());
     m_pages.push_back(std::move(page));
     return {nfs::u32(m_pages.size() - 1), 0};
 }
@@ -2397,8 +3508,11 @@ void ThrashRenderer::setTextureData(nfs::u32, nfs::u32 address, const void* data
         s_watcher->uploaded(index, size, levels, format, fresh, copied);
     const Slot slot = {texture.page, texture.layer};
     const nfs::u32 capacity = m_pages[slot.page].capacity;
-    glthread::post(m_renderer, [this, slot, capacity, size, levels, format, copied = std::move(copied)]() mutable {
-        upload(slot, capacity, size, size, levels, format, copied);
+    const auto shared = std::make_shared<const std::vector<nfs::u8>>(std::move(copied));
+    if (format != TF_RGB_565 && levels == 1 && !s_watcher)
+        Finisher::get().post({ slot.page, slot.layer, size, format, shared });
+    glthread::post(m_renderer, [this, slot, capacity, size, levels, format, shared]() {
+        upload(slot, capacity, size, size, levels, format, *shared);
     });
 }
 
@@ -2441,13 +3555,13 @@ void ThrashRenderer::setPictureData(nfs::u32 address, const void* data, nfs::u32
     }
     const Slot slot = {texture.page, texture.layer};
     const nfs::u32 capacity = m_pages[slot.page].capacity;
-    glthread::post(m_renderer, [this, slot, capacity, width, height, format, copied = std::move(copied)]() mutable {
+    glthread::post(m_renderer, [this, slot, capacity, width, height, format, copied = std::move(copied)]() {
         upload(slot, capacity, width, height, 1, format, copied);
     });
 }
 
 void ThrashRenderer::upload(Slot slot, nfs::u32 capacity, nfs::u32 width, nfs::u32 height, nfs::u32 levels,
-                            TextureFormat format, std::vector<nfs::u8>& texels)
+                            TextureFormat format, const std::vector<nfs::u8>& texels)
 {
     const rendertrace::CpuScope timed(rendertrace::Cpu::Upload);
     rendertrace::upload(std::uint32_t(texels.size()));
@@ -2550,8 +3664,19 @@ static inline bool opaqueCorner(const ThrashVertex& corner)
     return (corner.color >> 24) == 0xff;
 }
 
+/* Whether the alpha test cuts every pixel of a triangle or a quad: its corners' alpha is under the reference, so that
+ * between them is too, and the texture's, 1 at most, multiplies it.  The GPU would shade all of it, behind the hills
+ * as well, to throw it away: a program that discards has no early depth test on an Adreno 3xx.  A corner of the
+ * reference's own alpha is left to the test, for what is interpolated from it may be off by a float's last bit. */
+inline bool ThrashRenderer::cutWhole(const ThrashVertex* corners, nfs::u32 count) const
+{
+    return std::all_of(corners, corners + count, [this](const ThrashVertex& c) { return c.color < m_leastShown; });
+}
+
 void ThrashRenderer::finishTriangle(ThrashVertex* out)
 {
+    if (cutWhole(out, 3))
+        return;
     finishCorners(out, 3, opaqueCorner(out[0]) && opaqueCorner(out[1]) && opaqueCorner(out[2]));
 }
 
@@ -2561,18 +3686,36 @@ void ThrashRenderer::finishTriangle(ThrashVertex* out)
  * own nearest repeat. */
 void ThrashRenderer::finishQuad(ThrashVertex* out)
 {
+    if (cutWhole(out, 4))
+        return;
     const bool shared = opaqueCorner(out[0]) && opaqueCorner(out[2])
-                        && (m_alphaFactor == 0.f || m_textureOpaque || m_textureCutOut);
+                        && (m_textureOpaque || m_textureCutOut || m_cabin == kCover || m_alphaFactor == 0.f);
     bool apart = shared && opaqueCorner(out[1]) != opaqueCorner(out[3]);
+#if defined(__ARM_NEON)
+    if (m_wrapS || m_wrapT)
+    {
+        // isFar of the eight coordinates at once: each comparison of its own is a stop for an in-order core.
+        const auto far = [out](int i) {
+            const float32x4_t uv = vabsq_f32(vcombine_f32(vld1_f32(&out[i].u), vld1_f32(&out[i + 1].u)));
+            const float32x4_t oow = vcombine_f32(vld1_dup_f32(&out[i].oow), vld1_dup_f32(&out[i + 1].oow));
+            return vcgtq_f32(uv, vmulq_f32(oow, vdupq_n_f32(1024.f)));
+        };
+        const uint32x4_t farPairs = vorrq_u32(far(0), far(2));
+        const nfs::u64 farUV =
+            vget_lane_u64(vreinterpret_u64_u32(vorr_u32(vget_low_u32(farPairs), vget_high_u32(farPairs))), 0);
+        apart = apart || (farUV & ((m_wrapS ? 0xffffffffull : 0) | (m_wrapT ? 0xffffffffull << 32 : 0))) != 0;
+    }
+#else
     for (int i = 0; i < 4; ++i)
         apart = apart || (m_wrapS && isFar(out[i].u, out[i].oow)) || (m_wrapT && isFar(out[i].v, out[i].oow));
+#endif
     if (apart)
     {
-        out[5] = out[0];
-        out[4] = out[3];
-        out[3] = out[2];
+        const ThrashVertex second[3] = { out[2], out[3], out[0] };
         finishTriangle(out);
-        finishTriangle(out + 3);
+        out = m_vertices + m_vertexCount;  // after the first, or in its place where that was not taken
+        std::copy(second, second + 3, out);
+        finishTriangle(out);
         return;
     }
     finishCorners(out, 4, shared && opaqueCorner(out[1]));
@@ -2583,7 +3726,7 @@ void ThrashRenderer::finishQuad(ThrashVertex* out)
 bool ThrashRenderer::settle(bool full)
 {
     // Whether the alpha test cannot cut it (program): the texture is opaque too, or its alpha is not used.
-    const bool opaque = full && (m_alphaFactor == 0.f || m_textureOpaque);
+    const bool opaque = full && (m_textureOpaque || m_cabin == kCover || m_alphaFactor == 0.f);
     const bool fogged = (m_fogMode & 0x3) == 0x2;
     /* Solid: opaque under the normal blend, drawn with blending off.  Its alpha is exactly 1 -- three
      * corners of 1 interpolate to 1, a texture's 1 times 1 is 1 -- so blending gave source x 1 + destination
@@ -2619,22 +3762,16 @@ void ThrashRenderer::finishCorners(ThrashVertex* out, nfs::u32 count, bool full)
     if (m_pendingOneColour && !m_solid && !m_cutOut)
         for (nfs::u32 i = 1; i < count; ++i)
             m_pendingOneColour = m_pendingOneColour && out[i].color == out[0].color;
-    const nfs::u8 combine[4] = { nfs::u8(m_colorFactor != 0.f), nfs::u8(m_alphaFactor != 0.f), 0,
-                                   nfs::u8(fogged) };
-    const float layer = float(m_textureLayer);
+    const nfs::u8 layerFog[4] = { nfs::u8(m_textureLayer), 0, 0, 0 };
     for (nfs::u32 i = 0; i < count; ++i)
-    {
-        std::memcpy(out[i].combine, combine, sizeof combine);
-        out[i].layer = layer;
-    }
+        std::memcpy(out[i].layerFog, layerFog, sizeof layerFog);
     const bool quad = count == 4;
-    // A quad has nothing to bring back (finishQuad): the fog alone.
-    const nfs::u8 flags = quad ? nfs::u8(fogged ? kFogged | kQuad : 0)
-                               : nfs::u8((m_wrapS ? kWrapS : 0) | (m_wrapT ? kWrapT : 0) | (fogged ? kFogged : 0));
-    if (flags)
-        m_finishes.push_back({m_vertexCount, nfs::u16(m_fogTableIndex), fogViewNow(), flags});
     if (quad)
         m_quads.push_back(m_vertexCount);
+    else if (m_wrapS || m_wrapT)
+        m_finishes.push_back({m_vertexCount, m_wrapS, m_wrapT});  // a quad has nothing to bring back (finishQuad)
+    if (fogged)
+        fogTo(m_vertexCount + count);
     m_vertexCount += count;
     DrawCounters& counters = s_counters;
     const unsigned triangles = quad ? 2 : 1;
@@ -2642,6 +3779,18 @@ void ThrashRenderer::finishCorners(ThrashVertex* out, nfs::u32 count, bool full)
     counters.triangles += triangles;
     if (fogged)
         counters.fogged += triangles;
+}
+
+/* The corners from the last put down so far up to `end` are fogged, from the table and through the projection in
+ * force: with those before them, where those are fogged alike. */
+void ThrashRenderer::fogTo(nfs::u32 end)
+{
+    const nfs::u16 table = nfs::u16(m_fogTableIndex), view = m_fogViewNow;
+    if (!m_fogs.empty() && m_fogs.back().end == m_vertexCount && m_fogs.back().table == table
+        && m_fogs.back().view == view)
+        m_fogs.back().end = end;
+    else
+        m_fogs.push_back({m_vertexCount, end, table, view});
 }
 
 void ThrashRenderer::forgetCorners(nfs::u32 corners)
@@ -2665,8 +3814,7 @@ ThrashRenderer::OpenRun ThrashRenderer::openRun(bool full, nfs::u32 triangles)
         m_indices.resize(std::max<std::size_t>(m_indexCount + triangles * 3, m_indices.size() * 2));
     nfs::u32* const index = m_indices.data() + m_indexCount;
     return { m_vertices, m_vertexCount, index, index, m_known.data(), m_cornerStamp,
-             { nfs::u8(m_colorFactor != 0.f), nfs::u8(m_alphaFactor != 0.f), 0, nfs::u8(m_runFogged) },
-             float(m_textureLayer) };
+             { nfs::u8(m_textureLayer), 0, 0, 0 } };
 }
 
 void ThrashRenderer::closeRun(const OpenRun& run)
@@ -2675,18 +3823,18 @@ void ThrashRenderer::closeRun(const OpenRun& run)
     if (corners == 0 && run.vertex == m_vertexCount)
         return;
     const nfs::u32 end = m_indexCount + corners;
-    // Right after the run before it and fogged as that is, it is more of the same.
-    const nfs::u16 fogTable = nfs::u16(m_fogTableIndex), fogView = fogViewNow();
+    if (m_runFogged && run.vertex != m_vertexCount)
+        fogTo(run.vertex);
+    // Right after the run before it, it is more of the same.
     const nfs::u32 batchRuns = m_batches.empty() ? 0 : m_batches.back().runEnd;
-    if (m_runs.size() > batchRuns && m_runs.back().end == m_vertexCount && m_runs.back().fogged == m_runFogged
-        && m_runs.back().fogTable == fogTable && m_runs.back().fogView == fogView)
+    if (m_runs.size() > batchRuns && m_runs.back().end == m_vertexCount)
     {
         m_runs.back().end = run.vertex;
         m_runs.back().indexEnd = end;
     }
     else
     {
-        m_runs.push_back({ m_vertexCount, run.vertex, m_indexCount, end, fogTable, fogView, m_runFogged });
+        m_runs.push_back({ m_vertexCount, run.vertex, m_indexCount, end });
     }
     m_vertexCount = run.vertex;
     m_indexCount = end;
@@ -2694,11 +3842,6 @@ void ThrashRenderer::closeRun(const OpenRun& run)
     s_counters.triangles += corners / 3;
     if (m_runFogged)
         s_counters.fogged += corners / 3;
-}
-
-bool ThrashRenderer::toBringBack(const ThrashVertex& corner) const
-{
-    return (m_wrapS && isFar(corner.u, corner.oow)) || (m_wrapT && isFar(corner.v, corner.oow));
 }
 
 }

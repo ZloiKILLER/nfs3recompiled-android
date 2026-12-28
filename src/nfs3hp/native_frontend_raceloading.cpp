@@ -1150,7 +1150,10 @@ nfs::u32 frontend::raceloading::carJoinLists(App* app, u32 car)
     arena.setDword(car + kCarRacerNumber, 0xffffffffu);
     arena.setDword(kRaceCarCount, number + 1);
     const u32 folder = load::folderOf(app, getd(arena, arena.dword(car + kCarOfRoster) + kEntryCar));
-    arena.copyString(car + kCarName, folder);
+    // port: as much of it as there is room for before the car's numbers.
+    constexpr u32 kNameBytes = kCarNumber - kCarName;
+    crt::strncpy(app, car + kCarName, folder, kNameBytes - 1);
+    arena.setByte(car + kCarName + kNameBytes - 1, 0);
 
     if (kinds & 1)
     {

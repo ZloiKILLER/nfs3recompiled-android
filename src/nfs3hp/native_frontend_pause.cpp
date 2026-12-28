@@ -1276,9 +1276,10 @@ nfs::u32 onHudExit(Arena& arena, nfs::u32 menu, nfs::u32 screen, nfs::u32 player
     choices.tachometerForm = choiceOf(arena.dword(kHudList3Places + places), kHudList3Last);
     choices.mapStyle = choiceOf(arena.dword(kHudList4Places + places), kHudList4Last);
     choices.splitTimeForm = choiceOf(arena.dword(kHudList1Places + places), kHudList1Last);
-    port::hud::hudPaneSetOf(arena.app(), player);
+    // port: Cancel's settings back before the panes are made from them; the code made them from the ones cancelled.
     if (closedBy(arena, menu, kHudCancel))
         copySettings(arena, SETTINGS_ADDRESS(language), kSettingsKept);
+    port::hud::hudPaneSetOf(arena.app(), player);
     return 0;
 }
 

@@ -132,7 +132,10 @@ to portrait and back.
 The frame rate is one of two modes (`NFS_FPS_CAP`, `src/nfs3hp/port_frames.h`).
 **Normal** is the game as it was: the race runs in ticks of 1/64 s, the cars'
 physics on every second one, and draws a frame after the ticks each pass of its
-loop runs, held to 64 a second by the clock. **Unlimited** draws a frame for
+loop runs, held to 64 a second by the clock. A display of 60 Hz cannot show that
+many: four times a second a pass ran two ticks, and the picture jumped twice as
+far there. So on a display slower than the ticks Normal draws between them as
+Unlimited does, its picture half a tick older. **Unlimited** draws a frame for
 every refresh of the display: the race's ticks stay exactly as they are, and a
 frame drawn between two of them shows the cars and the cameras between the last
 two ticks' places, put into the game's records for the drawing only and taken
@@ -146,12 +149,12 @@ newest tick as the cars, and the streaks of sparks and rain are as long at any
 refresh rate as at 64 frames. On Android 11 and later the game asks the display
 for 64 Hz in Normal and for its fastest refresh in Unlimited. The rate the
 display then really runs at comes from Android (a display listener in
-`NFS3Activity`, `nfs::setDisplayRate`): the swap interval's rule goes by it, and
-in Unlimited the performance hint's time for a frame. While the swap interval is
-0, on a GPU that cannot keep to the refresh, the clock holds Unlimited to the
-display's rate instead (`m_unsyncedRefreshNs`), so its light scenes draw no frame
-that nobody would see. A frame rate saved by an older version (30, 60) reads as
-Normal.
+`NFS3Activity`, `nfs::setDisplayRate`): the swap interval's rule and Normal's
+drawing between ticks go by it, and in Unlimited the performance hint's time
+for a frame. While the swap interval is 0, on a GPU that cannot keep to the
+refresh, the clock holds Unlimited to the display's rate instead
+(`m_unsyncedRefreshNs`), so its light scenes draw no frame that nobody would
+see. A frame rate saved by an older version (30, 60) reads as Normal.
 
 While the game runs, a foreground service in its process (`GameKeepAlive`,
 notification "Game running") tells Android the process is in use, so a race
@@ -996,7 +999,8 @@ pictures are checked by eye on a phone.
   shader is compiled in variants with only the blocks a batch needs (chroma key,
   alpha test, fog, the game's gamma, the hard edges of the track's cut-outs, and,
   for the smoke and the spray, a colour that is the triangle's own and not worked
-  out at each pixel);
+  out at each pixel; what is blended and writes no depth gives alpha 0 where the
+  alpha test cuts it, not a discard, which would cost the early depth test);
   opaque triangles under the normal blend are drawn with blending off, which
   gives the same colour and lets a tiled GPU drop what they hide; the track's
   cut-outs (leaves, fences, lattices: its 1555 textures with hidden texels, told
@@ -1010,7 +1014,17 @@ pictures are checked by eye on a phone.
   split screen has its own; an untextured triangle is drawn with a white texture
   of one texel; the vertices go through a ring buffer written unsynchronised. A
   frame is one pass: the clear and the draws, then the blit to the window, which
-  applies the picture sliders through a 256-point curve. A picture made for the
+  applies the picture sliders through a 256-point curve. With `NFS_WINDOW_DIRECT`
+  a race's frame that the blit would only copy (Render Scale 1.00, the picture as
+  large as the window, the sliders neutral) is drawn straight to the window,
+  turned over by the vertex shader (`ThrashRenderer::clearFrame`,
+  `Renderer::windowTakesPicture`): a pass less over all of the screen, and all of
+  it once less written to memory and read back. The menus, the loading screens
+  and a paused race, whose picture may be drawn over, are blitted all the same.
+  Not the default until measured on phones: the picture's texture is also one
+  buffer more between the GPU and the display, and without it a GPU that takes
+  longer than a refresh for a frame may wait for the window's next buffer instead
+  of drawing ahead. A picture made for the
   window is shown pixel for pixel: its width is a multiple of 8, so on a
   2340x1080 screen two columns are cut at each side. Each corner's w is the
   game's own 1/oow, so the GPU interpolates the texture coordinates in
@@ -1020,45 +1034,94 @@ pictures are checked by eye on a phone.
   taken back times `gl_FragCoord.w`; the fog is interpolated in perspective,
   along the depth, as the Voodoo2 looked it up at each pixel by its w. The
   chroma key's four-texel filter takes level 0 straight away when a texture has
-  no other level, which is every texture the game makes. The swap interval drops
-  to 0 while the GPU cannot keep to the display's refresh and returns to 1 when
-  it can (`Renderer::followSwapWait`); the surface the window gets after a
-  return from the background is given the one in force. The Android game is
-  linked with ThinLTO, `-ffp-contract=off` kept through the link. On arm64 the
-  Finisher works out a triangle's three fog distances side by side in NEON, and
-  a fog table of one value skips the lookup; the object clip codes (0x4bf4c0)
-  and the vector turn (0x4e03b0) go four at a time; each is the same IEEE
-  operations in the same order, checked against the plain way with
-  `NFS_EXACT_CHECK`. Leaving one of the game's locks hands the context over only
-  when a thread waits for it. The Finisher also plans each draw (`DrawPlan`):
-  a batch joins an earlier one of its state when nothing drawn between them lies
-  on the same place, or both are opaque there with their depths apart -- some
-  40 % fewer calls to the GPU --, and the sky, which the game draws first, goes
-  after all that hides it, only where the depth is still the clear's, but for up
-  to three rectangles of it that lie under something blended: the same picture
-  with over a third fewer pixels coloured. The track's cut-outs go nearest first,
-  the game's order turned round: a pixel of theirs is whole or nothing, so the
-  depth alone decides which is seen (where two lie at one depth, a pixel here and
-  there takes the other's colour). A car goes to the renderer by its
-  parts (`ModelPart`, `submitPartsOf` in `native_vertices.cpp`): their
-  polygons' corners, numbered when the model is loaded, are each put down once
-  and drawn through their indices (`ThrashRenderer::openRun`). A block of the
-  track whose road is all off the screen is left out before its vertices are
-  turned (`blockOffScreen`, `native_track.cpp`). What the game sees of the driver stays in
-  voodoo2a's data, where the game patches its mode table; its records come from
-  voodoo2a's own heap. It draws as voodoo2a did: Glide's triangles, its lines as
-  four triangles, trilinear mipmapping's two passes. The port's own features are
-  in it: the 4:3 fit of the loading screen, the dialog emblem's narrowing, the
-  Screen Size shapes and Render Scale resolution, full-colour textures.
-  softtria, the software renderer, is not part of the port.
+  no other level, which is every texture the game makes. From Android 12 on the
+  swap interval drops to 0 while the GPU cannot keep to the display's refresh and
+  returns to 1 when it can (`Renderer::followSwapWait`); the surface the window
+  gets after a return from the background is given the one in force. The Android
+  game is linked with ThinLTO, `-ffp-contract=off` kept through the link. The
+  Finisher works out a draw's fog in one go, four corners at a time in NEON, and
+  a fog table of no fog is skipped; the track's vertices, an object's corners
+  with their clip codes (0x4bf4c0), the test which facets of a car's part face
+  the eye and the vector turn (0x4e03b0) go four at a time too. Each is the same
+  IEEE operations in the same order, or gives the same numbers by another way;
+  `NFS_EXACT_CHECK` works most of them out the plain way as well and compares. A
+  polygon over the screen's edge is cut four numbers at a time
+  (`clipPolygonNeon`). Leaving one of the game's locks hands the context over
+  only when a thread waits for it. The Finisher also plans each draw
+  (`DrawPlan`): of what compares its depth, nearly all of a race, the opaque
+  batches go first, all of one state together, for the nearest is seen whichever
+  is drawn first (a polygon laid on another, corner on corner, still comes after
+  it); then the sky, which the game draws first, only where the depth is still
+  the clear's (a split screen is planned a view at a time, for each has its
+  sky); then what is blended, in the game's order, a batch with the last of its
+  state when nothing blended drawn since lies on the same place. A race's frame
+  with the mirror and the instruments is some 40 calls to the GPU for the game's
+  500 batches, with over a third fewer pixels coloured. The lines on the road
+  are so blended with the road; where one reached over a piece the game draws
+  later, it was blended with the sky, a light speck. A triangle or a quad whose
+  corners are all under the alpha test's 16 of 255 is not drawn (`cutWhole`),
+  for no pixel of it could pass; the two there are most of -- the haze of a
+  clear sky's dome, a dull car's glare -- are left out where they are made. What
+  is blended and leaves no depth is drawn only where its texture shows: the
+  stars are some fifty lit texels of 4096, laid over all of the sky, the
+  headlights' light is a spot, laid on whole pieces of the road, and seven
+  eighths of the pixels they coloured at night were under the test. The Finisher
+  finds the lit parts of a texture as it comes, and its triangles are drawn as
+  their pieces over them (`Trimmer`), all of a texture's in a view or none, or
+  the sides they share would no longer meet; the new corners' colours are bytes
+  again, so that a pixel may be 1 to 3 of 255 off, or, at the very edge of what
+  the test takes, up to its 16. A GPU that places corners by only 4 bits of a
+  pixel gets the light's new ones a little nearer, or it would dip under the
+  road (`comeNearer`). The track's cut-outs go nearest
+  first, the game's order turned round: a pixel of theirs is whole or nothing,
+  so the depth alone decides which is seen (where two lie at one depth, a pixel
+  here and there takes the other's colour). One drawn after the headlights'
+  light on the road, on the same place, keeps its turn: that light is added a
+  step nearer than it lies, and would light the foot of a post that stands in
+  it. An Adreno 3xx tests no depth before a program that cuts pixels away, and
+  half of what the cut-outs coloured lay behind nearer ones: large triangles
+  that are mostly so are drawn after the sky instead, blended by an alpha of 1
+  or 0 and leaving no depth (`takeHidden`), where nothing drawn later can lie
+  behind them. The cabin, which the game draws last over the whole view, is
+  drawn by the parts of its tiles that show (`port::driver::drawTile`), found in
+  blocks of 4 x 4 texels once, when a tile's texture is made. The parts opaque
+  all over go to the GPU before everything else, at a depth in front of the main
+  view's: the road under the dashboard is never coloured. While something not
+  wholly behind them or in front of them lies over them, the countdown's letters
+  say, they go where the game has them. The rear-view mirror goes before even
+  those, its sky behind its scene (`mirrorOf`): all it draws is nearer than the
+  main view, whose sky and road are so never coloured under it, and what the
+  game draws between the two and without a depth, the instruments, compares the
+  dashboard's to stay under it. A car goes to the renderer by its parts
+  (`ModelPart`, `submitPartsOf` in `native_vertices.cpp`): their polygons'
+  corners, numbered when the model is loaded, are each put down once and drawn
+  through their indices (`ThrashRenderer::openRun`). A block of the track whose
+  road is all off the screen is left out before its vertices are turned
+  (`blockOffScreen`, `native_track.cpp`). What the game sees of the driver stays
+  in voodoo2a's data, where the game patches its mode table; its records come
+  from voodoo2a's own heap. It draws as voodoo2a did: Glide's triangles, its
+  lines as four triangles, trilinear mipmapping's two passes. The port's own
+  features are in it: the 4:3 fit of the loading screen, the dialog emblem's
+  narrowing, the Screen Size shapes and Render Scale resolution, full-colour
+  textures. softtria, the software renderer, is not part of the port.
 - The polygon lists are drawn by the game's thread as it makes them, or, once a
   frame's work takes three quarters of a frame's time, on a thread of their own,
   NFSLists (`port_lists.h`, `port_lists.cpp`), until it is back under half: the
-  game then leaves each list there and goes on with the next, and what it changes or draws itself in between -- render
-  states, the clip, single triangles, quads and lines -- waits its turn among
-  them. A call the game needs the answer to, a frame's end and a view pass's
-  start wait until all is drawn; the thread that waits draws what is left
-  itself. The threads a frame is made on -- the game's own, the GL thread, the
+  game then leaves each list there and goes on with the next, and what it
+  changes or draws itself in between -- render states, the clip, single
+  triangles, quads and lines -- waits its turn among them. A call the game needs
+  the answer to, a frame's end and a view pass's start wait until all is drawn;
+  the thread that waits draws what is left itself. While the game's thread waits
+  for the GL thread anyway, because the GPU or the display holds the frames up,
+  it draws the lists itself however long its work takes; from NFSLists it takes
+  them back once the wait has room for that thread's work (`lists::frameDone`).
+- A frame of the race goes to the GL thread as soon as it is drawn, not as the
+  next one begins, as in 1998: that is up to a frame's time less between the
+  player's hand and the picture. Only where the lists have their own thread and
+  the game's no time to spare are the last of them drawn while it runs the next
+  ticks; the frame then goes out when no tick is due, or as the next one begins
+  (`raceloop::frameShown`).
+- The threads a frame is made on -- the game's own, the GL thread, the
   Finisher, NFSLists -- and the sound's run one step above the others, and
   Android's performance hint has those of the frame (`lib/drawthreads.h`).
 - The drawing: vertices turned and projected, clipping, the track's and
@@ -1149,7 +1212,8 @@ pictures are checked by eye on a phone.
   (`native_load_carmodels.cpp`), replays, records and `config.dat`
   (`native_load_saves.cpp`). `config.dat` is saved in the menus too, half a second
   after the last change, since an app swiped away never leaves them -- but not while
-  connected to a network game, nor while a dialog is up or an item is being edited;
+  connected to a network game, nor while a dialog is up or an item is being edited --
+  and in the pause menu the same way, at once on its first screen;
   a `records.dat` that is cut short counts as none.
 - The movies (`native_movie.cpp`): EA's MAD player, decoder and display,
   decompiled to C in `decomp/mad`, the file read and the sound played by the
@@ -1229,24 +1293,32 @@ another commit than the port's, and Gradle's own download is checked by its sum
 | `NFS2_ASSERT_TRAP` | `OFF` | Unsupported-path asserts break into the debugger instead of logging. |
 | `NFS_MEMORY_CHECK` | `OFF` | Logs what still reaches the settings block and the constants by address (see The data map). For a check build only. |
 | `NFS_THINLTO` | `ON` | Links the Android game with ThinLTO. |
-| `NFS_PROFILE_RECORD` | `OFF` | Makes the arm64 Android game record the profile it is optimised by (see below). `build.bat -PrecordProfile` sets it. |
+| `NFS_PROFILE_RECORD` | `OFF` | Makes the Android game record the profile its ABI is optimised by (see below). `build.bat -PrecordProfile` sets it. |
 
 ### The profile
 
-The arm64 game is compiled with a profile, `tools/profile/arm64-v8a.profdata`: how
-often its branches and calls were taken in two recorded races on a phone, test2 by
-day and the same by night, both in the rain. The compiler inlines and lays out the
-code by it, which takes some of the game thread's time off; the arithmetic is the
-same, and test2 matches to the bit. Code changed since is compiled as without a
-profile, so it need not be made anew for each change, but is worth it before a
-release that changed much:
+The Android game is compiled with a profile of its ABI, `tools/profile/arm64-v8a.profdata`
+or `tools/profile/armeabi-v7a.profdata`: how often its branches and calls were
+taken in recorded races, each ABI's in a build of its own, for the one's does not
+fit the other's code. The races were run in an emulator, as it is the counts that
+matter and not the time: the replays of a race by day, of one at night with the
+police and of a split-screen one in the rain, from behind the car and from the
+cabin, with the instruments and the mirror; and three driven as they went, by day,
+at night with the police and in the rain. The compiler inlines and lays out the
+code by it, which takes some 8 % off the processor's work; the arithmetic is the
+same, and the replays match to the bit. Code changed since is compiled as
+without a profile, so it need not be made anew for each change, but is worth it
+after one to what a race runs most, and before a release that changed much:
 
-1. `build.bat -PrecordProfile`, sign and install it. It counts all it runs: not for playing.
+1. `build.bat -PrecordProfile`, sign and install it, on a phone of either ABI. It
+   counts all it runs: not for playing.
 2. `python tools/replay_run.py out.bin --replay <recording>.rp3 --extra replay_fast`
    for each recording, and after each pull `logs/game.profraw` from the game's
    folder, which it writes at the replay's end (`replay_trace.cpp`).
-3. The NDK's `llvm-profdata merge -o tools/profile/arm64-v8a.profdata *.profraw`,
-   then the ordinary build.
+3. The NDK's `llvm-profdata merge -o tools/profile/<abi>.profdata *.profraw`,
+   then the ordinary build. `llvm-profdata show --all-functions` of the old and of a
+   new one lists each function with its code's sum: where the two differ, the old
+   profile no longer fits.
 
 ## Environment variables
 
@@ -1259,7 +1331,7 @@ that are on. The rest keep their defaults.
 
 | Variable | Default | Description |
 |---|---|---|
-| `NFS_FPS_CAP` | `64` | The frame rate mode: `64` Normal, a frame for each of the race's 64 ticks a second, kept by the clock; `0` Unlimited, a frame for every refresh of the display, the race drawn between its ticks (`port_frames`). Between ticks a pass of the race loop that ran nothing and drew nothing sleeps a millisecond, where the PC's loop went straight round asking the clock; spinning kept the phone's biggest core busy and warm. |
+| `NFS_FPS_CAP` | `64` | The frame rate mode: `64` Normal, a frame for each of the race's 64 ticks a second, kept by the clock, and on a slower display drawn between the ticks; `0` Unlimited, a frame for every refresh of the display, the race drawn between its ticks (`port_frames`). Between ticks a pass of the race loop that ran nothing and drew nothing sleeps a millisecond, where the PC's loop went straight round asking the clock; spinning kept the phone's biggest core busy and warm. |
 | `NFS_SHOW_FPS` | off | `1` (Advanced, **Show FPS**, with debug mode or without; launch extra `show_fps`) the frames that reached the screen in the last second, on a small plate at the window's upper edge, in the middle (`lib/fpscounter.h`, `Renderer::drawFps`). Counted after the swap, menus and movies too, so a single hitch does not show; the time in the background is left out. One small draw in the final blit's pass, its texture written when the number changes; off, a test of a flag. |
 | `NFS_GAMMA`, `NFS_BRIGHTNESS`, `NFS_CONTRAST` | `1.0`, `0`, `1.0` | Applied to the finished frame in the final blit, so menus and movies are covered as well as a race. Where they start; Advanced Graphics moves them from there. At all three neutral the blit is a plain copy, without the per-pixel `pow`. |
 | `NFS_ORIENTATION` | unset | `auto` allows both landscape directions as the rotation lock allows; anything else pins one. Must be set before `SDL_Init`. |
@@ -1272,9 +1344,10 @@ that are on. The rest keep their defaults.
 | `NFS_TIME_SCALE` | `1` | The game's time runs this many times as fast (debug mode, Traces: `replay_fast`, 8). |
 | `NFS_REPLAY_TRACE` | off | `1` (debug mode, Traces: `replay_trace`) every car at every physics step to `logs/trace-*.bin` (see Comparing builds by a replay). |
 | `NFS_AUTO_REPLAY` | off | `1` (debug mode, launch extra `auto_replay`) no movies, and from the first menu straight into the replay in `replay.rp3`. |
-| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads, the 2D frame and the wait for the finisher's thread, then the thread's CPU time in all and of the scene -- an Adreno 3xx or 5xx waits for the GPU inside the scene, and there the scene's time less its CPU time is the waiting; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`, taken in one frame of eleven so that the asking does not slow the rest, with how long a frame took with the GPU asked and without (far apart, the driver makes the asking dear); and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide --, with the number of such draws and how many of them go back to a page already used since the last draw that was not solid: the most that ordering the near buckets by page could save. The `[FRAMES]` line, there in debug mode without this too, has the frames a second and how many milliseconds of each waited for the frame clock; with this on it also has the game thread's milliseconds a frame, less its waits for the GL thread and the frame clock, and its CPU time. The `[RENDER]` line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut; "full page" is the part of "page" that went to another page of the same shape, the first being full. Each texture page made has a line of its own. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
+| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads, the 2D frame and the wait for the finisher's thread, then the thread's CPU time in all and of the scene, and how long it stood ready with no core free -- an Adreno 3xx or 5xx waits for the GPU inside the scene, and there the scene's time less its CPU time is the waiting; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`, taken in one frame of eleven so that the asking does not slow the rest, with how long a frame took with the GPU asked and without (far apart, the driver makes the asking dear); and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide. The `[FRAMES]` line, there in debug mode without this too, has the frames a second and how many milliseconds of each waited for the frame clock; with this on it also has the game thread's milliseconds a frame, less its waits for the GL thread and the frame clock, its CPU time and its own wait for a core. The `[RENDER]` line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut; "full page" is the part of "page" that went to another page of the same shape, the first being full. Each texture page made has a line of its own. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
 | `NFS_QCOM_BINNING` | unset | `gpu` (debug mode, Traces: `binning_gpu`) or `direct` (`binning_direct`) sets `GL_QCOM_binning_control` on an Adreno: GPU-optimised tiling, or none. Only how the GPU goes through the frame, never what it draws; a `[GFX]` line says what was set. |
-| `NFS_EXACT_CHECK` | unset | `1` (debug mode, Traces: `check_exact`) works out what the NEON paths do four at a time -- the Finisher's fog, the vector turn (0x4e03b0) and the object clip codes (0x4bf4c0) -- the plain way too and logs `[EXACT]` lines: a count every 200000 and each power-of-two difference. For a check run only. |
+| `NFS_WINDOW_DIRECT` | off | `1` (debug mode, Traces: `window_direct`) draws a race's frames straight to the window where the picture needs no scaling and no sliders, not into a texture that is then copied there: a pass less a frame, the same picture. The window is asked for with a depth buffer of 24 bits for it, not 16. A `[GFX]` line says which way the frames go. |
+| `NFS_EXACT_CHECK` | unset | `1` (debug mode, Traces: `check_exact`) works out what the NEON paths do four at a time -- the Finisher's fog, the track's vertices, the vector turn (0x4e03b0), the object clip codes (0x4bf4c0), the sun's light on a car and the place of its shine -- the plain way too and logs `[EXACT]` lines: a count every 200000 and each power-of-two difference. For a check run only. |
 | `NFS_FUNC_LOG` | off | `1` (debug mode, switch `live_counter`) samples which functions run, to `functions.bin` (see Live functions log). |
 | `NFS_AUDIO_RATE` | unset | The output's own sample rate. The game mixes at 22050 Hz and SDL converts to this; a device opened at any other rate is resampled by Android, off its low-latency path. Unset, the device opens at SDL's default. Some phones' drivers say one rate and play another (48000 said, 44100 played), which puts every sound off pitch: the device's frames taken are measured against the clock as the port starts, where only this mix-up is believed and answered by its exact ratio (`finishProbe`), and in a race, where two 4-second windows in a row agreeing on any rate more than 2% off set the stream to it (`native_sound.cpp`, `rateCheck`). |
 | `NFS_AUDIO_FRAMES` | unset | For measuring only (debug mode, launch extra `--ei audio_frames 480`): the output's buffer in its own frames, 64 to 4096; 480 is 10 ms at 48000 Hz. The sound is then kept two of these buffers ahead, without the usual least of 20 ms. The log's `[SND] ... ran dry` lines show whether the phone keeps up. Unset, SDL takes 20 ms on Android. |

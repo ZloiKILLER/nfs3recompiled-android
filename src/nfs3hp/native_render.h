@@ -158,7 +158,7 @@ nfs::u32 buffersCleared(nfs::App* app);
 /* The road's light a car's tail light throws in the wet (roadLightOf): the only polygons drawn
  * with the texture record 0x8b486c.  Additive, raised 0.125 over the road, one car's in the same
  * plane as the next car's.  Drawn without writing depth (the port's change): its depth written,
- * the next car's light -- biased by the same Voodoo step (thrashrenderer.cpp, u_depthBias) -- was
+ * the next car's light -- biased by the same Voodoo step (thrashrenderer.cpp, u_depthFrom) -- was
  * compared with it on the last bits of the 24-bit depth and trembled where the two overlap, and
  * a car's shadow was cut where a light lay before it; the Voodoo's 16-bit steps held such planes
  * equal and drew both.  Its flare (lightGlowOf, another texture) keeps writing: the car's body,
@@ -180,9 +180,16 @@ class RoadLightDepth
 public:
     explicit RoadLightDepth(nfs::App* app);
     ~RoadLightDepth();
-    void hold(nfs::u32 texture);
+    void hold(nfs::u32 texture)
+    {
+        const bool roadLight = texture == kRoadLightTexture || texture == kHeadlightPoolTexture;
+        if (roadLight != m_held && m_before)
+            turn(roadLight);
+    }
 
 private:
+    void turn(bool roadLight);
+
     nfs::App* m_app;
     bool m_before;
     bool m_held = false;

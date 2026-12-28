@@ -7,6 +7,8 @@
 #include "native_vertices.h"
 #include "crt.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -128,6 +130,7 @@ constexpr u32 kHandlingShareBase = 4, kHandlingGears = 8, kHandlingRatios = 0x94
 constexpr u32 kHandlingRevsIdle = 0x1c0, kHandlingRevsLimit = 0x1c4, kHandlingTopSpeed = 0x1c8, kHandlingDriveCut = 0x1d4;
 constexpr u32 kHandlingSideLimit = 0x23c, kHandlingDriveShare = 0x248;
 constexpr i32 kTorquePoints = 0x29;
+constexpr u32 kHandlingBytes = 0x4ac;
 // An axle's record.
 constexpr u32 kAxleDrive = 0, kAxleGrip = 4, kAxleGripShare = 8, kAxleAngle = 0xc, kAxleAcross = 0x10, kAxleAlong = 0x18;
 constexpr u32 kAxleForceAcross = 0x1c, kAxleForceUp = 0x20, kAxleForceAlong = 0x24, kAxleFront = 0x28, kAxleSlip = 0x2c;
@@ -689,7 +692,10 @@ void tuneHandling(App* app, u32 car)
     // The top gear's drag, from the torque at the revs of the top speed.
     const u32 gears = at(app, handling + kHandlingGears) << 2;
     const i32 revs = fp::toInteger<i32>(fp::mul(f32(app, handling + kHandlingTopSpeed), f32(app, handling + gears + 0x90)));
-    float drag = floatAt(app, handling + kHandlingTorque + (u32(revs / 256) << 2));
+    // port: past the curve's end the record's own numbers are read, as the code does, but none outside the record.
+    constexpr i32 kFirstPoint = -i32(kHandlingTorque / 4), kLastPoint = i32((kHandlingBytes - kHandlingTorque) / 4) - 1;
+    const i32 point = std::clamp(revs / 256, kFirstPoint, kLastPoint);
+    float drag = floatAt(app, handling + kHandlingTorque + (u32(point) << 2));
     drag = float(fp::mul(drag, f32(app, car + gears + 0x568)));
     drag = float(fp::div(drag, f32(app, handling + gears + 0xd0)));
     if (tuned)
@@ -704,6 +710,10 @@ void tuneHandling(App* app, u32 car)
     const nfs::Extended cube = fp::mul(fp::mul(fp::mul(f32(app, handling + kHandlingTopSpeed), f32(app, 0x53dc88)), f32(app, handling + kHandlingTopSpeed)), f32(app, handling + kHandlingTopSpeed));
     floatAt(app, car + kCarDrag) = float(fp::div(f32(app, car + kCarDrag), cube));
     floatAt(app, car + kCarDrag) = float(fp::mul(f32(app, car + kCarDrag), f32(app, 0x53dc8c)));
+    // port: none for a top gear without a ratio or a top speed of 0 (a damaged file's), where the divisions give no
+    // number: the car's place became none at the race's start, and every other car's two steps later.
+    if (!std::isfinite(float(floatAt(app, car + kCarDrag))))
+        floatAt(app, car + kCarDrag) = 0.0f;
 }
 
 /* 0x4a8bb9: the automatic gearbox's choice: 0 in reverse or neutral or for no change, 2 for a

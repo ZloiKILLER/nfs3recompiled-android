@@ -8,6 +8,7 @@
 #include <lib/app.h>
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cstdint>
 
 /* EA's timer (the game's clock, cmn\timer.c), rewritten (port.h says how): a
@@ -121,6 +122,11 @@ struct Calls
     }
 };
 
+/* port: the multimedia timer's calls the thread has not answered yet.  Its event is an automatic one: set twice before
+ * the thread gets the context (a slow phone's game thread holds it for milliseconds) it wakes it once, and the tick
+ * between was lost -- the race and its clock ran that much slower. */
+u32 s_owed = 0;
+
 /* 0x48eb90: the timer's thread: its event made, then each time the
  * multimedia timer sets it -- until the timer is stopped -- the ticks
  * counted, the time since the last turn taken into the milliseconds
@@ -133,6 +139,7 @@ void runTimer(App* app)
     const u32 event = c.createEvent();
     int32_t fraction = 0;
     kTimerEvent.set(app, event);
+    s_owed = 0;
     for (;;)
     {
         safepoint(app);
@@ -144,8 +151,11 @@ void runTimer(App* app)
             kTimerRate.set(app, 0);
             return;
         }
-        kClockTicks.set(app, kClockTicks(app) + 1);
-        kThreadTicks.set(app, kThreadTicks(app) + 1);
+        // Woken by a call already answered, with the one before it: none.  A second's at most, as tickTimer catches up.
+        u32 owed = std::min(s_owed, 128u);
+        s_owed = 0;
+        kClockTicks.set(app, kClockTicks(app) + owed);
+        kThreadTicks.set(app, kThreadTicks(app) + owed);
         const u32 now = c.ticks();
         fraction = int32_t(u32(fraction) + (now - last) * 0x4a9u);
         last = now;
@@ -154,11 +164,12 @@ void runTimer(App* app)
             kTimeWhole.set(app, kTimeWhole(app) + u32(fraction >> 16));
             fraction &= 0xffff;
         }
-        for (int32_t i = 0; i < kCallbackCount && kCallbacks(app, i) != 0; ++i)
-        {
-            safepoint(app);
-            c.registered(TimerCallback(kCallbacks(app, i)));
-        }
+        for (; owed > 0; --owed)
+            for (int32_t i = 0; i < kCallbackCount && kCallbacks(app, i) != 0; ++i)
+            {
+                safepoint(app);
+                c.registered(TimerCallback(kCallbacks(app, i)));
+            }
     }
 }
 
@@ -202,7 +213,10 @@ void tickTimer(App* app)
     }
     const u32 event = kTimerEvent(app);
     if (event != 0 && kBusy(app) == 0)
+    {
+        ++s_owed;
         c.setEvent(event);
+    }
     const u32 server = kServerEvent(app);
     if (server != 0)
         c.setEvent(server);
