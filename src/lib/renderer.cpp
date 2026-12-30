@@ -132,27 +132,28 @@ static const char g_blitVertexShader[] =
  * fetches from 512 bytes that stay in the texture cache, where the formula
  * cost every pixel of the screen three pow.  The lookup is linear between the
  * points, which a stored level falls exactly on.  At the sliders' neutral
- * values u_adjust skips it, and the blit is the texel as it is: the same
- * branch for every pixel, so it costs nothing. */
+ * values the blit is the texel as it is, by a program of its own without
+ * NFS_ADJUST: a branch on a uniform instead, the same way for every pixel, is
+ * half of such a pixel's work on an Adreno 3xx, by Mesa's compiler. */
 static const char g_blitFragmentShader[] =
 "in vec2 v_texCoord;"
 "layout (location=0) out vec4 o_color;"
 "uniform sampler2D u_texture;"
+"\n#ifdef NFS_ADJUST\n"
 "uniform sampler2D u_curve;"
-"uniform bool u_adjust;"
 "vec2 point(float level)"
 "{"
 "    return vec2(level * (255.0 / 256.0) + 0.5 / 256.0, 0.5);"
 "}"
+"\n#endif\n"
 "void main()"
 "{"
 "    vec4 texel = texture(u_texture, v_texCoord);"
-"    if (u_adjust)"
-"    {"
-"        texel.r = texture(u_curve, point(texel.r)).r;"
-"        texel.g = texture(u_curve, point(texel.g)).r;"
-"        texel.b = texture(u_curve, point(texel.b)).r;"
-"    }"
+"\n#ifdef NFS_ADJUST\n"
+"    texel.r = texture(u_curve, point(texel.r)).r;"
+"    texel.g = texture(u_curve, point(texel.g)).r;"
+"    texel.b = texture(u_curve, point(texel.b)).r;"
+"\n#endif\n"
 "    o_color = texel;"
 "}";
 
@@ -282,7 +283,7 @@ Renderer::Renderer(App* application, Window *window)
     ,   m_window(window)
     ,   m_renderer(createContext(application, m_window->m_window))
     ,   m_blitProgram(0)
-    ,   m_blitAdjustUniform(-1)
+    ,   m_adjustProgram(0)
     ,   m_blitCurveTexture(0)
     ,   m_blitVertexArray(0)
     ,   m_blitVertexBuffer(0)
@@ -373,30 +374,36 @@ void logProgram(GLuint program, const char* what)
 
 }
 
+// The blit's program, plain or with the sliders' curve (NFS_ADJUST), its textures' units set.
+static GLuint blitProgram(bool adjusts)
+{
+    const GLuint program = glCreateProgram();
+    for (const bool vertex : { true, false })
+    {
+        const GLchar* const source[3] = { g_blitPreamble, adjusts ? "#define NFS_ADJUST\n" : "",
+                                          vertex ? g_blitVertexShader : g_blitFragmentShader };
+        const GLuint shader = glCreateShader(vertex ? GL_VERTEX_SHADER : GL_FRAGMENT_SHADER);
+        glShaderSource(shader, 3, source, nullptr);
+        glCompileShader(shader);
+        logShader(shader, vertex ? "blit vertex shader" : "blit fragment shader");
+        glAttachShader(program, shader);
+        glDeleteShader(shader);  // with the program
+    }
+    glBindAttribLocation(program, 0, "a_position");
+    glBindAttribLocation(program, 1, "a_texCoord");
+    glLinkProgram(program);
+    logProgram(program, "blit program");
+    glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "u_texture"), 0);
+    glUniform1i(glGetUniformLocation(program, "u_curve"), 1);
+    glUseProgram(0);
+    return program;
+}
+
 void Renderer::initBlit()
 {
-    const GLchar* vsSrc[2] = { g_blitPreamble, g_blitVertexShader };
-    const GLint vsLen[2] = { GLint(sizeof(g_blitPreamble) - 1), GLint(sizeof(g_blitVertexShader) - 1) };
-    const GLchar* fsSrc[2] = { g_blitPreamble, g_blitFragmentShader };
-    const GLint fsLen[2] = { GLint(sizeof(g_blitPreamble) - 1), GLint(sizeof(g_blitFragmentShader) - 1) };
-
-    GLuint vs = glCreateShader(GL_VERTEX_SHADER);
-    glShaderSource(vs, 2, vsSrc, vsLen);
-    glCompileShader(vs);
-    logShader(vs, "blit vertex shader");
-
-    GLuint fs = glCreateShader(GL_FRAGMENT_SHADER);
-    glShaderSource(fs, 2, fsSrc, fsLen);
-    glCompileShader(fs);
-    logShader(fs, "blit fragment shader");
-
-    m_blitProgram = glCreateProgram();
-    glAttachShader(m_blitProgram, vs);
-    glAttachShader(m_blitProgram, fs);
-    glBindAttribLocation(m_blitProgram, 0, "a_position");
-    glBindAttribLocation(m_blitProgram, 1, "a_texCoord");
-    glLinkProgram(m_blitProgram);
-    logProgram(m_blitProgram, "blit program");
+    m_blitProgram = blitProgram(false);
+    m_adjustProgram = blitProgram(true);
 
     /* The curve: a row of 256 half floats, the precision the lookup between two points keeps; filled when
      * the sliders first leave neutral (presentFrame). */
@@ -423,30 +430,10 @@ void Renderer::initBlit()
     glBindBuffer(GL_ARRAY_BUFFER, m_blitVertexBuffer);
     glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
 
-    const GLint posLoc = glGetAttribLocation(m_blitProgram, "a_position");
-    const GLint uvLoc  = glGetAttribLocation(m_blitProgram, "a_texCoord");
-    if (posLoc >= 0)
-    {
-        glVertexAttribPointer(GLuint(posLoc), 2, GL_FLOAT, GL_FALSE, 4*sizeof(float), 0);
-        glEnableVertexAttribArray(GLuint(posLoc));
-    }
-    if (uvLoc >= 0)
-    {
-        glVertexAttribPointer(GLuint(uvLoc), 2, GL_FLOAT, GL_FALSE, 4*sizeof(float), (const void*)(2*sizeof(float)));
-        glEnableVertexAttribArray(GLuint(uvLoc));
-    }
-
-    glUseProgram(m_blitProgram);
-    const GLint texLoc = glGetUniformLocation(m_blitProgram, "u_texture");
-    if (texLoc >= 0)
-        glUniform1i(texLoc, 0);
-    const GLint curveLoc = glGetUniformLocation(m_blitProgram, "u_curve");
-    if (curveLoc >= 0)
-        glUniform1i(curveLoc, 1);
-    m_blitAdjustUniform = glGetUniformLocation(m_blitProgram, "u_adjust");
-    if (m_blitAdjustUniform >= 0)
-        glUniform1i(m_blitAdjustUniform, 0);
-    glUseProgram(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4*sizeof(float), 0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4*sizeof(float), (const void*)(2*sizeof(float)));
+    glEnableVertexAttribArray(1);
     glBindVertexArray(0);
 }
 
@@ -560,26 +547,20 @@ void Renderer::setVideoMode(nfs::u32 w, nfs::u32 h, nfs::u32 bpp)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-        /* Scratch for the pixel conversion, sized once per mode change.
-         * Needed for both arena depths now: the target is RGBA8, and neither
-         * the 16-bit nor the palettised arena buffer can be handed to GL
-         * directly. */
+        /* Scratch for the palettised frame's colours, sized once per mode change: the target is RGBA8, and GL takes no
+         * palette.  A 16-bit frame goes to the GPU as it is (update). */
         free(m_convertBuffer);
         m_convertBuffer = reinterpret_cast<nfs::u8*>(malloc(size_t(width) * height * 4));
 
-        /* The 16-bit arena frame goes to the GPU as it is, into a texture of
-         * its own format, and the GPU copies it into the target, widening it
-         * to eight bits a channel on the way (update()). */
-        if (!m_frame565)
+        if (!m_frameRead)
         {
-            glGenTextures(1, &m_frame565);
             glGenFramebuffers(1, &m_frameRead);
             glGenFramebuffers(1, &m_frameDraw);
         }
-        glBindTexture(GL_TEXTURE_2D, m_frame565);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, width, height, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        // Of the last mode's size: made again by the first frame that needs it.
+        if (m_frame565)
+            glDeleteTextures(1, &m_frame565);
+        m_frame565 = 0;
     });
 }
 
@@ -659,14 +640,18 @@ void Renderer::present(bool movie)
     m_presentNs += glthread::presentPosted(1, movie);
 }
 
-bool Renderer::windowTakesPicture() const
+bool Renderer::windowTakesPicture(int& x, int& y) const
 {
-    if (!drawsInWindow() || glthread::offWindow() || m_windowDepthBits < 24
+    if ((!m_windowAlways && m_way != Way::Window) || glthread::offWindow() || m_windowDepthBits < 24
         || SDL_GetAtomicInt(&s_screenKeyboardVisible) || !neutral(displayAdjustment()))
         return false;
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(m_window->m_window, &w, &h);
-    return w == int(m_width) && h == int(m_height);
+    /* Or a little larger, its width a multiple of 8 (shapeSize), on a screen of 2340 x 1080 say: placed as the blit
+     * places it, and cut at the sides.  A smaller one leaves columns the blit has black. */
+    x = (w - int(m_width)) / 2;
+    y = (h - int(m_height)) / 2;
+    return w <= int(m_width) && h <= int(m_height) && int(m_width) - w < 8 && int(m_height) - h < 8;
 }
 
 void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
@@ -774,19 +759,16 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
      * and no projection matrix is needed. */
     glViewport(vpX, vpY, vpW, vpH);
 
-    /* The Glide renderer leaves depth test and blending enabled; neither makes
-     * sense for the blit, and it re-sets both per draw call. */
+    /* The Glide renderer leaves depth test, culling and blending enabled; none makes
+     * sense for the blit or the frame counter, and it re-sets all per draw call.  In a frame
+     * drawn in the window the front faces are the other way round: the counter would be culled. */
     glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
 
-    glUseProgram(m_blitProgram);
     const DisplayAdjustment adjustment = displayAdjustment();
     const bool adjust = !neutral(adjustment);
-    if (adjust != m_blitAdjusting && m_blitAdjustUniform >= 0)
-    {
-        glUniform1i(m_blitAdjustUniform, adjust ? 1 : 0);
-        m_blitAdjusting = adjust;
-    }
+    glUseProgram(adjust ? m_adjustProgram : m_blitProgram);
     if (adjust)
     {
         glActiveTexture(GL_TEXTURE1);
@@ -852,7 +834,7 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
         fps->frame(swapEnd);
     rendertrace::frameDone();
     // A driver that waits for the window's next buffer waits as a frame begins in it, not in the swap after it.
-    followSwapWait(swapEnd, swapEnd - swapStartForPacing + (inWindow ? m_windowWaitNs : 0));
+    followSwapWait(swapEnd, swapEnd - swapStartForPacing + (inWindow ? m_windowWaitNs : 0), inWindow);
     /* The single point where a frame actually reaches the screen, for both the
      * DirectDraw/2D menu path and the THRASH driver's (ThrashRenderer::swap()
      * ends up here too).  Every message-trace line carries this count, which is how
@@ -868,18 +850,20 @@ void Renderer::presentFrame(nfs::u32 width, nfs::u32 height)
  * than half a refresh a frame and the frames came slower than the refresh, 1 again when the wait is under a
  * sixth of one.  A phone that holds its rate never leaves 1.  At 0 nothing in the swap holds a light scene to
  * the display's rate, so Unlimited's frames are held to it by the clock (paceFrame). */
-void Renderer::followSwapWait(Uint64 now, Uint64 waited)
+void Renderer::followSwapWait(Uint64 now, Uint64 waited, bool inWindow)
 {
     if (m_glSwapInterval < 0)
         return;
+    bool follows = true;
 #ifdef __ANDROID__
     /* Before Android 12 a frame queued with interval 0 takes the place of the one that waits, and the display takes a
      * frame whose drawing is not done and stands still for it: with the GPU behind, half the frames drawn were never
      * shown.  From 12 on the newest finished one is taken, and interval 0 only frees a queue that is short. */
     static const bool s_newest = SDL_GetAndroidSDKVersion() >= 31;
-    if (!s_newest)
-        return;
+    follows = s_newest;
 #endif
+    if (!follows && m_windowAlways)
+        return;
     if (!m_swapWindowStart)
     {
         m_swapWindowStart = now;
@@ -905,7 +889,12 @@ void Renderer::followSwapWait(Uint64 now, Uint64 waited)
     const double period = double(span) / double(m_swapWindowFrames);
     const double wait = double(m_swapWindowWait) / double(m_swapWindowFrames);
     int interval = m_glSwapInterval;
-    if (interval == 1 && wait > refresh * 0.5 && period > refresh * 1.1)
+    const bool behind = wait > refresh * 0.5 && period > refresh * 1.1;
+    const bool freed = interval == 1 && behind && follows;
+    // Not by an interval that is about to be another: 0 may do more for the window's frames than the copy does.
+    if (!m_windowAlways && !freed)
+        judgeDirect(now, period, behind, inWindow);
+    if (freed)
         interval = 0;
     else if (interval == 0 && wait < refresh / 6.0)
         interval = 1;
@@ -920,6 +909,46 @@ void Renderer::followSwapWait(Uint64 now, Uint64 waited)
     m_swapWindowStart = now;
     m_swapWindowFrames = 0;
     m_swapWindowWait = 0;
+}
+
+/* Whether the race's frames are drawn in the window or copied to it, where they need not be drawn in it
+ * (m_windowAlways), by the two seconds just judged.  The copy is a pass over the whole screen, all of it written to
+ * memory and read back: at a phone's 2400 x 1080 about half of what a frame moves.  But the picture's texture is one
+ * buffer more between the GPU and the display: a GPU behind the display's rate draws ahead in it, where in the window it
+ * may have to wait for a buffer to come back.  Which is more hangs on the phone and its driver, so it is tried: behind in the window, the frames are
+ * copied for four seconds, and go on so only if they came closer together.  If not, the window has them again, and the
+ * copy is not tried for a while, each time a longer one.  And copied frames that have come to keep up with the display
+ * are given back to the window after as long, not at once: with a buffer too few they may keep up only copied, and
+ * would go to and fro every few seconds. */
+void Renderer::judgeDirect(Uint64 now, double period, bool behind, bool inWindow)
+{
+    switch (m_way)
+    {
+    case Way::Window:
+        if (!behind || !inWindow || now < m_tryNext)
+            return;
+        m_windowPeriod = period;
+        m_way = Way::Turning;
+        break;
+    case Way::Turning:
+        m_way = Way::Trying;
+        return;
+    case Way::Trying:
+        m_way = period < m_windowPeriod * 0.97 ? Way::Copy : Way::Window;
+        m_tryNext = now + m_tryAfter;
+        m_tryAfter = std::min<Uint64>(2 * m_tryAfter, 600 * SDL_NS_PER_SECOND);
+        break;
+    case Way::Copy:
+        if (behind || m_glSwapInterval != 1 || now < m_tryNext)
+            return;
+        m_way = Way::Window;
+        break;
+    }
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[GFX] the race is %s: frames %.1f ms apart, %.1f in the window",
+                m_way == Way::Window ? "drawn in the window"
+                : m_way == Way::Copy ? "copied to the window"
+                                     : "copied, to see",
+                period / 1e6, m_windowPeriod / 1e6);
 }
 
 void Renderer::setScreenKeyboardHeight(int pixels)
@@ -1004,14 +1033,20 @@ void Renderer::update()
         const rendertrace::CpuScope timed(rendertrace::Cpu::Frame2D);
         if (!m_convertBuffer)
             return;
-        if (deep && m_frame565)
+        if (deep)
         {
-            /* The arena's 5:6:5 frame uploaded as it is, and copied into the
-             * RGBA8 target by the GPU -- which widens five bits to eight as the
-             * conversion loop below did, to within a level, white staying
-             * white.  Menus
-             * and movies used to cost the GL thread that loop over every
-             * pixel of every frame. */
+            /* The 16-bit arena frame goes to the GPU as it is, into a texture of
+             * its own format, and the GPU copies it into the target, widening it
+             * to eight bits a channel on the way.  Made by the first such frame:
+             * the THRASH renderer, which draws the menus and the races, has none. */
+            if (!m_frame565)
+            {
+                glGenTextures(1, &m_frame565);
+                glBindTexture(GL_TEXTURE_2D, m_frame565);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, width, height, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            }
             glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
             glBindTexture(GL_TEXTURE_2D, m_frame565);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, frame.data());
@@ -1033,44 +1068,20 @@ void Renderer::update()
          * overhead, and glTexImage2D would additionally reallocate the storage
          * each time. */
         nfs::u8* screenData = m_convertBuffer;
-        if (deep)
+        /* Palette entries keep the layout the old GL_UNSIGNED_INT_8_8_8_8
+         * upload implied -- first component in the most significant byte
+         * -- so unpack them into R,G,B,A memory order and upload as
+         * GL_UNSIGNED_BYTE, which is both endian-independent and available
+         * in GLES.  The destination is a persistent buffer: this used to
+         * malloc and free ~1.9 MB every single frame. */
+        const nfs::u8* srcData = frame.data();
+        for (nfs::u32 i = 0; i < width*height; ++i)
         {
-            /* Expand the arena 5:6:5 buffer to the RGBA8 the target now uses.
-             * The low bits are replicated rather than zero-filled so white
-             * stays white instead of drifting to 248,252,248.  Only the
-             * DirectDraw path comes through here -- menus and the intro movie
-             * -- because the Glide renderer draws into this texture directly,
-             * so a race pays nothing for this loop. */
-            const nfs::u16* srcData = reinterpret_cast<const nfs::u16*>(frame.data());
-            for (nfs::u32 i = 0; i < width*height; ++i)
-            {
-                const nfs::u16 c = srcData[i];
-                const nfs::u8 r = nfs::u8((c >> 11) & 0x1f);
-                const nfs::u8 g = nfs::u8((c >> 5) & 0x3f);
-                const nfs::u8 b = nfs::u8(c & 0x1f);
-                screenData[i*4 + 0] = nfs::u8(r << 3 | r >> 2);
-                screenData[i*4 + 1] = nfs::u8(g << 2 | g >> 4);
-                screenData[i*4 + 2] = nfs::u8(b << 3 | b >> 2);
-                screenData[i*4 + 3] = 0xff;
-            }
-        }
-        else
-        {
-            /* Palette entries keep the layout the old GL_UNSIGNED_INT_8_8_8_8
-             * upload implied -- first component in the most significant byte
-             * -- so unpack them into R,G,B,A memory order and upload as
-             * GL_UNSIGNED_BYTE, which is both endian-independent and available
-             * in GLES.  The destination is a persistent buffer: this used to
-             * malloc and free ~1.9 MB every single frame. */
-            const nfs::u8* srcData = frame.data();
-            for (nfs::u32 i = 0; i < width*height; ++i)
-            {
-                const nfs::u32 c = palette[srcData[i]];
-                screenData[i*4 + 0] = nfs::u8(c >> 24);
-                screenData[i*4 + 1] = nfs::u8(c >> 16);
-                screenData[i*4 + 2] = nfs::u8(c >> 8);
-                screenData[i*4 + 3] = nfs::u8(c);
-            }
+            const nfs::u32 c = palette[srcData[i]];
+            screenData[i*4 + 0] = nfs::u8(c >> 24);
+            screenData[i*4 + 1] = nfs::u8(c >> 16);
+            screenData[i*4 + 2] = nfs::u8(c >> 8);
+            screenData[i*4 + 3] = nfs::u8(c);
         }
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height,
                         GL_RGBA, GL_UNSIGNED_BYTE, screenData);
@@ -1223,17 +1234,20 @@ void Renderer::paceFrame()
     // The [FRAMES] line's sums: the frames' work, and how long they waited for their time.
     static Uint64 s_workNs = 0;
     static Uint64 s_waitedNs = 0;
-    /* The work since the last frame went out, less the waiting in present(). */
+    /* The work since the last frame went out, less the waiting in present().  The log's is also less the wait for
+     * the race's next tick; the hint's is not, and in Normal on a display of over 64 Hz Android so keeps the cores'
+     * clocks up. */
     if (m_frameStartNs && now > m_frameStartNs)
     {
         const Uint64 spent = now - m_frameStartNs;
         const Uint64 work = spent > m_presentNs ? spent - m_presentNs : 0;
-        s_workNs += work;
+        s_workNs += work > s_idleNs ? work - s_idleNs : 0;
 #ifdef __ANDROID__
         s_performanceHint.report(framePeriod(), std::max(work, Uint64(glthread::frameWork())));
 #endif
     }
     m_presentNs = 0;
+    s_idleNs = 0;
     // Unlimited has a period only while the swap goes without the display: a frame more than it shows is lost work.
     const Uint64 period = m_frameNs ? m_frameNs : m_unsyncedRefreshNs.load(std::memory_order_relaxed);
     if (period)
@@ -1253,7 +1267,7 @@ void Renderer::paceFrame()
 
     // Now and then, for the logcat: the frames a second (every frame, the menus' and the THRASH driver's) and how
     // long each stood ready before its time came, 0 while the display paces them; with trace_render also a frame's
-    // work on this thread, waits for the race's next tick and all, and its CPU time.
+    // work on this thread, and its CPU time.
     static Uint64 s_countedFrom = 0;
     static Uint64 s_cpuFrom = 0, s_queuedFrom = 0;
     static unsigned s_frames = 0;

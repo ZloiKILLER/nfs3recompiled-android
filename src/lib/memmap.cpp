@@ -138,7 +138,13 @@ MemMap::~MemMap()
 {
     if (s_noted)
         s_noted(getBlockStart(), getBlockSize(), false);
-    protect(s_memory + s_sectionSize + s_blockSize + m_block * granularity(), m_blockCount * granularity(), false, false);
+    nfs::u8* const start = s_memory + s_sectionSize + s_blockSize + m_block * granularity();
+#ifndef _WIN32
+    // The pages go back to the kernel now, not when the next to have the block touches them: a file read as a race
+    // loads would stay in memory for all of it.
+    madvise(start, m_blockCount * granularity(), MADV_DONTNEED);
+#endif
+    protect(start, m_blockCount * granularity(), false, false);
     s_lock->lock();
     for (std::vector<MemMap*>::iterator it = s_memMaps.begin(); it != s_memMaps.end(); ++it)
     {

@@ -31,7 +31,11 @@
  * and of the pause menu: no Car Chrome and no Car Shading, which follow
  * Special Effects instead (GameSettings::carChromeAndShading), at the user's
  * word, 2026-12-16; the items under them close up, the front end's two rows
- * up, the pause menu's two buttons' heights.
+ * up, the pause menu's two buttons' heights.  No Horizon either, which follows
+ * Special Effects too (skyLevel); in its place the port's Shading, how the
+ * colours are worked out (GameSettings::portShading), and under it, in the
+ * front end's alone, Mipmaps, smaller copies of the textures for what is far
+ * off (portMipmaps), which are made as a race loads; 2026-12-30.
  *
  * MENUS/ADVGRPH.MNU and PSGRAPH.MNU, the graphics reached from the front end
  * and from the pause menu: no Perspective, which picks a rasteriser this port
@@ -312,6 +316,17 @@ bool carLooksItem(const Section& section)
     return list == "carchrome" || list == "carlight";
 }
 
+/* Horizon's, a button or its list, made Shading's (nfs3hp_main.cpp's list) where it stands; how many were. */
+int shadingForHorizon(std::vector<Section>& sections)
+{
+    int made = 0;
+    for (Section& section : sections)
+        if (valueOf(section, "listname") == "hrzlevel" && setValue(section, "listname", "shading")
+            && setValue(section, "text", "Shading"))
+            ++made;
+    return made;
+}
+
 /* How far an item moves up when the items at `removed` are taken out: a
  * place for each of them above it. */
 int placesAbove(const std::vector<int>& removed, int at)
@@ -328,14 +343,18 @@ int placesAbove(const std::vector<int>& removed, int at)
  * screen out differently (one has Wide Screen in row 1, one a mirror and the
  * view distance at its end); the port's Render Scale (screen_shapes.h) under
  * Screen Size, a button and its list as Screen Size's, in row 1, and what is
- * under it a row down; empty when it is not laid out as expected. */
+ * under it a row down; Shading in Horizon's place and Mipmaps, made from it
+ * the same way, under it: as many rows in all as the disc's; empty when it is
+ * not laid out as expected. */
 std::string fixGraphics(const std::string& original)
 {
     const std::vector<Section> sections = splitSections(splitLines(original));
     std::vector<int> removed;  // the rows taken out
-    int removedSections = 0;
+    int removedSections = 0, horizonRow = -1;
     for (const Section& section : sections)
-        if (carLooksItem(section))
+        if (valueOf(section, "listname") == "hrzlevel")
+            horizonRow = std::atoi(valueOf(section, "ypos").c_str());
+        else if (carLooksItem(section))
         {
             const std::string row = valueOf(section, "ypos");
             if (row.empty())
@@ -346,10 +365,10 @@ std::string fixGraphics(const std::string& original)
             ++removedSections;
         }
     // A button and its list for each of the two, in rows of their own.
-    if (removedSections != 4 || removed.size() != 2)
+    if (removedSections != 4 || removed.size() != 2 || horizonRow <= 0)
         return std::string();
     std::vector<Section> out;
-    int scale = 0;  // Render Scale's button and list made
+    int scale = 0, mipmaps = 0;  // Render Scale's button and list made, and Mipmaps'
     for (const Section& section : sections)
     {
         if (carLooksItem(section))
@@ -361,10 +380,20 @@ std::string fixGraphics(const std::string& original)
         const int at = std::atoi(row.c_str());
         if (std::find(removed.begin(), removed.end(), at) != removed.end())
             return std::string();
-        // Row 0 is Screen Size's and the title's and the bottom buttons' (each its own); the rest a row down.
+        // Row 0 is Screen Size's and the title's and the bottom buttons' (each its own); the rest a row down, two under
+        // Horizon's.
         const int place = at - placesAbove(removed, at);
-        if (place > 0 && !setValue(out.back(), "ypos", std::to_string(place + 1)))
+        if (place > 0 && !setValue(out.back(), "ypos", std::to_string(place + (at > horizonRow ? 2 : 1))))
             return std::string();
+        if (valueOf(section, "listname") == "hrzlevel")
+        {
+            Section made = section;
+            if (!setValue(made, "listname", "mipmaps") || !setValue(made, "text", "Mipmaps")
+                || !setValue(made, "ypos", std::to_string(place + 2)))
+                return std::string();
+            out.push_back(made);
+            ++mipmaps;
+        }
         if (valueOf(section, "listname") == "winsize")
         {
             Section made = section;
@@ -375,7 +404,7 @@ std::string fixGraphics(const std::string& original)
             ++scale;
         }
     }
-    if (scale != 2)
+    if (scale != 2 || mipmaps != 2 || shadingForHorizon(out) != 2)
         return std::string();
     return joinLines(joinSections(out), endOfLine(original));
 }
@@ -383,8 +412,8 @@ std::string fixGraphics(const std::string& original)
 /* The CD's PSGRAPH.MNU with Perspective out and Alpha Intensity, under its own
  * name, in its place, and without Car Chrome and Car Shading: the buttons
  * under each of the three taken out a button's height up, and Alpha Intensity
- * with them; View Angle named Field of View; empty when it is not laid out as
- * expected. */
+ * with them; Shading in Horizon's place; View Angle named Field of View; empty
+ * when it is not laid out as expected. */
 std::string fixPauseGraphics(const std::string& original)
 {
     constexpr int kStep = 20;  // the buttons' rows
@@ -431,7 +460,7 @@ std::string fixPauseGraphics(const std::string& original)
             if (!setValue(out.back(), "y", std::to_string(y - kStep * up)))
                 return std::string();
     }
-    if (!slider)
+    if (!slider || shadingForHorizon(out) != 1)
         return std::string();
     return joinLines(joinSections(out), endOfLine(original));
 }

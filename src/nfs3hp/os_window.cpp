@@ -5,6 +5,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -35,8 +36,8 @@ std::mutex s_windowsLock;
 std::unordered_map<Handle, std::unique_ptr<nfs::Window>> s_windows;
 Handle s_lastWindow = 0;
 
-/* The keys down, by virtual-key code, as the window's thread has taken them. */
-bool s_keyDown[256];
+/* The keys down, by virtual-key code, as the window's thread has taken them: the game's asks for them (keyDown). */
+std::atomic<bool> s_keyDown[256];
 
 /* The last key's scan code, for the character typed after it. */
 nfs::u32 s_lastScan = 0;
@@ -153,7 +154,7 @@ Event keyEvent(const SDL_KeyboardEvent& key, bool down)
     }
     event.key = key.key >= SDLK_A && key.key <= SDLK_Z ? (key.key & ~0x20u) : virtualKey;
     if (event.key < 256)
-        s_keyDown[event.key] = down;
+        s_keyDown[event.key].store(down, std::memory_order_relaxed);
     return event;
 }
 
@@ -373,7 +374,7 @@ bool keyDown(nfs::u32 virtualKey)
         NFS_MSG_TRACE("keyDown vKey=0x%02x down=%d (hit %u)", unsigned(virtualKey),
                       int(virtualKey < 256 && s_keyDown[virtualKey]), hits);
 #endif
-    return virtualKey < 256 && s_keyDown[virtualKey];
+    return virtualKey < 256 && s_keyDown[virtualKey].load(std::memory_order_relaxed);
 }
 
 bool phoneKeyboardUp()

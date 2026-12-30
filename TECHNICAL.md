@@ -22,8 +22,7 @@ you import in the launcher.
 Nothing else is needed. The original read its data paths from `install.win`,
 which its installer wrote, and refused to start without the disc in the drive.
 The port gives the paths itself (`installPathsSet`, the game's 0x4a6e10: the
-40-line table at 0x7a2634, the language the first of the six whose
-`gamedata/audio/speech/` folder the data has) and looks for no disc.
+40-line table at 0x7a2634) and looks for no disc.
 
 ## Playing on a phone
 
@@ -117,6 +116,20 @@ code in `localeFilters` of `android/app/build.gradle`: a folder not named there 
 left out of the APK. A language chosen in the launcher overrides the language only
 (`LocaleHelper`); display size, font size and DeX follow the phone.
 
+**Language** holds **Launcher language** and **Game language**, the game's own texts
+and voices, chosen apart. Each list shows what the active data set has
+(`GameLanguages`): the texts by `fedata/text/text.eng`, `.ger`, `.fre`, `.spa`,
+`.ita` and `.swe`, which a disc carries all six of; the voices by the race's countdown in
+`gamedata/audio/speech/<language>/` (`cnteng.bnk`, `cntger`, `cntfrn`, `cntspn`,
+`cntitl`), which a disc carries of its own edition alone. The choice goes to the game as it starts
+(`NFS_GAME_LANGUAGE`, `NFS_GAME_SPEECH`; `languageChosen`,
+`native_frontend_appfiles.cpp`), and one the data lacks is passed over. Nothing chosen, the texts
+are in the language of the first voices found, English before the others, and the voices
+in the texts' or the first there are; Swedish texts get English voices, as in the
+original. The game itself has one language for both: what asks for a speech file goes by
+`speechLanguage()` instead of the settings' `language`. A car's own speech
+(`ipspch?.viv`, `cardes?`, `mandes?` in its folder) that the data lacks in that language is not heard.
+
 The orientation is the launcher's as well as the game's: **Auto-rotate** is
 `USER_LANDSCAPE`, both landscape directions as long as the system's rotation
 lock lets apps turn, and the two fixed choices pin one direction each
@@ -144,8 +157,9 @@ modes. The picture runs a tick (1/64 s) behind the race for it. How far a frame
 stands between the two is counted from when the last tick was due, 1/64 s after
 the one before, to the start of the loop's pass, not from when the tick ran: a
 tick is found up to a refresh late and takes its own time (`Between`,
-`port_frames.cpp`). The ghost car and the particles are drawn as far behind the
-newest tick as the cars, and the streaks of sparks and rain are as long at any
+`port_frames.cpp`). Where a camera cuts, the frame shows the last tick as it is, cars and all.
+The ghost car, the particles and the track's objects that move along a path (a knocked over sign, say)
+are drawn as far behind the newest tick as the cars, and the streaks of sparks and rain are as long at any
 refresh rate as at 64 frames. On Android 11 and later the game asks the display
 for 64 Hz in Normal and for its fastest refresh in Unlimited. The rate the
 display then really runs at comes from Android (a display listener in
@@ -598,6 +612,35 @@ a ring round the view and the fog goes by the distance from the eye at every Vie
 polygons (trees, fences) into 2000 buckets of a quarter of a unit, which end some 490 away; at Full those from 440 on
 are 2 units deep and reach 840, past the 700 that Full draws (`depthBucketsOf`, `native_vertices.cpp`).
 
+Special Effects takes three other settings of the game's with it, whose items
+are gone from Graphics in the menus and in the pause menu: Car Chrome and Car
+Shading are on unless it is Off, and the sky follows its three levels, which
+Horizon had the same: whole at High, without the clouds and the lightning at
+Low, none at Off (`GameSettings::carChromeAndShading`, `skyLevel`). In Horizon's
+place stands Shading, the port's: how the colours are worked out. High is as the
+Voodoo had them; Low is the lighter way made for an Adreno 3xx: in half
+precision, a level of 255 off here and there, and the light on the road, the
+walls and the cars over their surface, not in straight lines over the screen, so
+that it lies still on the ground as the view moves and differs a little close to
+the camera (see `NFS_HALF` and `NFS_SURFACE` below). Auto, where it starts, is
+Low on an Adreno 3xx and High on every other GPU. It is taken as the next frame
+begins, in the pause menu at once; the programs of the way not used before are
+compiled then, a wait of a moment the first time.
+
+Mipmaps, under Shading in the front-end Graphics screen, makes smaller copies
+(levels) of the opaque textures and the track's cut-outs, for the game gives
+every texture one level: their far picture is calm, for a third more texture
+memory. Low takes the nearest level and filters twice anisotropic, or the road
+ahead would blur; High mixes two levels and filters 4 times, finer and dearer. A
+cut-out's level keeps the share of whole texels its texture has, or leaves would
+thin out (`addLevels`). The sky's pictures and the HUD's, which write no depth,
+are drawn without (`withLevels`). It is another picture than the game's, so it
+starts at Off; a `[GFX]` line says which there is. The levels are made as the
+textures load, so it is taken when a race opens, and the pause menu does not
+have it. Shading and Mipmaps are kept in `config.dat` where the game keeps
+nothing, with a mark (`portPictureMark`): a file without the mark is at Auto and
+Off.
+
 Alpha intensity in Advanced Graphics works here as well. The original applies it
 only on its Direct3D driver, so on this one the slider used to move and change
 nothing.
@@ -613,6 +656,31 @@ slider at once, as all three act on the finished frame, Cancel puts it back, and
 anything else writes the values to the launcher's preferences, which hand them to
 the game as it starts and carry them in its settings file. The three names are in
 English in every language.
+
+### The road beside the camera
+
+A corner of the track that comes to stand in the very plane the camera stands in has no
+place on the screen: its 1/z is infinite. The game puts a tiny z in place of a 0
+everywhere it projects a point but in one function, the one the whole road goes through
+(0x4bf4c0): there it asks for a z of 1 by mistake. The triangles that had such a corner
+were not drawn, so now and then a piece of the road between the camera and the car was gone
+for a single frame, and the more frames are drawn, the more often one of them meets such a
+corner. The port keeps these corners a millimetre off that plane (`offCameraPlane` in
+`native_vertices.cpp`). The game's own tiny z, a 65536th, would leave a gap some pixels wide
+along the edges such a triangle shares with others.
+
+### The ground under the cabin's and the bumper's view
+
+The game draws nothing nearer than a metre. These two cameras ride 0.6 m over the car's
+middle, and where a bump or a slope across brings them under some 0.7 m from the ground, the
+ground at the bottom of the picture is nearer than that: it was cut away, and the sky's
+colour stood in its place. The port draws what was cut (`nearPieceDrawn` in
+`native_vertices.cpp`), and the headlights' light on it, unless the view is within some
+3 cm of the ground or in it. The pieces have the thin slice of depth between the cabin with
+its instruments and the nearest of the world, and lie in it in their own order. Only ground
+under the view is drawn so: a wall or a hillside the car runs into is cut a metre off as
+before, for whole it would fill the picture for a frame. The mirror, whose depths begin at
+its near plane, and the cameras behind the car are as they were.
 
 ### Full colour
 
@@ -657,6 +725,40 @@ reflection's quads in `collide::quadsByZ` and `vertices::quadListOf`, the
 pool's triangles in `collide::trianglesByZ` and `vertices::triangleListOf`):
 two cars' lights overlap at the same depth, and with the step each could win
 the test in turn, which made the overlap and the pools' edges tremble.
+
+The step alone is not enough where the depth changes fast from one pixel to the
+next: on the road close by, and on a wall beside the car. The pool has the corners
+of what it lies on, but its own 1/oow, and the corners go to the GPU times w: divided
+by it again, two that were the same may differ in the last bit. The GPU puts a corner
+at the nearest place it tells apart, 16 to a pixel on an Adreno 3xx
+(`GL_SUBPIXEL_BITS` 4) and 256 on most others, so now and then such a pair comes out
+a 16th of a pixel apart, several steps of depth, and the whole triangle of light is
+under the wall for a frame. Mesa's software GPU made to place corners so lost it in 16
+to 25 frames of 100, and it is the likeliest reason why the light on a wall flickered
+at night on an Adreno 308.
+So the Finisher brings each triangle of light nearer by what its depth changes over
+such a move (`Nearer`), never by more than all of the triangle's, and where the cabin
+or the mirror is drawn first not before the main view's nearest depth. It is the same as
+moving the light a 16th of a pixel, so what stands before the wall is lit by it along
+its edge at most, a pixel here and there.
+
+The pool's oow is the light's depth over the camera's: above 1 where the light is behind
+the camera, as it always is from the bumper, and as the lights of a car behind the player
+are. The game held each corner's to 1 by itself. They all came out 1, the pool lay flat on
+each triangle, and where the near plane cuts one its brightness went by the corner the
+clipper's fan began at: now and then the road by the car flashed for a single frame. The
+port's driver takes an oow over 1 as it is and fogs it as it does 1, so it is left alone
+(`render::inverseWsHeld`), and the pool lies as the light throws it.
+
+A police car's turning beacon lights the track by its corners, those within its beam. The
+game's beam began 3.5 m from the car and turns 11 degrees a tick, so a corner little
+further off than that was past the beam's near end for a single tick of each turn, and the
+whole piece of wall or road that has it flashed for a frame: at an arrest by a wall, on
+every turn. For the track the beam begins at 1 m now, as the cars' headlights' does
+(`beaconDistances` in `native_track.cpp`), and the light on such a wall swells and fades as it
+does further off. For the cars it still begins at 3.5 m: the beam gives a car, and the cabin,
+its colour all at once, and one beside a police car would go bright and dark four times a
+second.
 
 ### Rear-view mirror
 
@@ -999,7 +1101,8 @@ pictures are checked by eye on a phone.
   shader is compiled in variants with only the blocks a batch needs (chroma key,
   alpha test, fog, the game's gamma, the hard edges of the track's cut-outs, and,
   for the smoke and the spray, a colour that is the triangle's own and not worked
-  out at each pixel; what is blended and writes no depth gives alpha 0 where the
+  out at each pixel, but on an Adreno 3xx, where Mesa's compiler has that dearer by
+  a third; what is blended and writes no depth gives alpha 0 where the
   alpha test cuts it, not a discard, which would cost the early depth test);
   opaque triangles under the normal blend are drawn with blending off, which
   gives the same colour and lets a tiled GPU drop what they hide; the track's
@@ -1012,19 +1115,31 @@ pictures are checked by eye on a phone.
   where every hidden texel is black the colour is divided by the alpha, or the
   edge would be dark; the fog's colour is the batch's own, so each half of a
   split screen has its own; an untextured triangle is drawn with a white texture
-  of one texel; the vertices go through a ring buffer written unsynchronised. A
+  of one texel, not looked up where a program without it will do (`NFS_WHITE`);
+  the vertices go through a ring buffer written unsynchronised. A
   frame is one pass: the clear and the draws, then the blit to the window, which
-  applies the picture sliders through a 256-point curve. With `NFS_WINDOW_DIRECT`
-  a race's frame that the blit would only copy (Render Scale 1.00, the picture as
-  large as the window, the sliders neutral) is drawn straight to the window,
+  applies the picture sliders through a 256-point curve. A race's frame that the
+  blit would only copy (Render Scale 1.00, the picture as large as the window or a
+  few columns wider, the sliders neutral) is drawn straight to the window,
   turned over by the vertex shader (`ThrashRenderer::clearFrame`,
   `Renderer::windowTakesPicture`): a pass less over all of the screen, and all of
   it once less written to memory and read back. The menus, the loading screens
   and a paused race, whose picture may be drawn over, are blitted all the same.
-  Not the default until measured on phones: the picture's texture is also one
-  buffer more between the GPU and the display, and without it a GPU that takes
-  longer than a refresh for a frame may wait for the window's next buffer instead
-  of drawing ahead. A picture made for the
+  An Adreno 3xx has no time to spare for the blit, by estimate 2.5 to 5 ms of a
+  60 Hz frame's 16.7 at 1280x800. Elsewhere the frames go so unless they come
+  slower for it: the picture's texture is also one buffer more between the GPU and
+  the display, and without it a GPU that takes longer than a refresh for a frame
+  may wait for the window's next buffer instead of drawing ahead. So a GPU that is
+  behind the display has its frames copied for four seconds, and for as long as it
+  is behind and half a minute at least if they came closer together
+  (`Renderer::judgeDirect`); else the window has them again. The window is asked
+  for with a depth buffer of 24 bits for it, and where there is none such, every
+  frame is copied. An Adreno 3xx, and any GPU at Shading Low (see Widescreen
+  races), works the colours out in half precision (`NFS_HALF` in the fragment
+  shader),
+  which Mesa's driver for it found faster to write than whole: a level of 255 off
+  here and there, seldom two; what the alpha test compares stays whole, so that the same
+  pixels are cut. A picture made for the
   window is shown pixel for pixel: its width is a multiple of 8, so on a
   2340x1080 screen two columns are cut at each side. Each corner's w is the
   game's own 1/oow, so the GPU interpolates the texture coordinates in
@@ -1032,27 +1147,37 @@ pictures are checked by eye on a phone.
   worked out in the shader is a dependent fetch, slow on an Adreno 3xx); the
   colour still steps across the screen as the Voodoo's did, sent out times w and
   taken back times `gl_FragCoord.w`; the fog is interpolated in perspective,
-  along the depth, as the Voodoo2 looked it up at each pixel by its w. The
+  along the depth, as the Voodoo2 looked it up at each pixel by its w. Shading
+  Low has the colour of all that does not go by an alpha in perspective too
+  (`NFS_SURFACE`), which costs it nothing, and has the fog's part mixed at the
+  corners: a third less for a pixel of the road in the fog. Within a polygon near
+  the camera the shading is then a few levels of 255 from the Voodoo's, more
+  where its corners differ much; along the sides that polygons share it is the
+  same. The clippers work out a new corner's colour by the surface for it
+  (`ThrashRenderer::surfaceColors`), or a polygon would change its shading as the
+  edge of the picture cuts it. The
   chroma key's four-texel filter takes level 0 straight away when a texture has
   no other level, which is every texture the game makes. From Android 12 on the
   swap interval drops to 0 while the GPU cannot keep to the display's refresh and
   returns to 1 when it can (`Renderer::followSwapWait`); the surface the window
   gets after a return from the background is given the one in force. The Android
   game is linked with ThinLTO, `-ffp-contract=off` kept through the link. The
-  Finisher works out a draw's fog in one go, four corners at a time in NEON, and
-  a fog table of no fog is skipped; the track's vertices, an object's corners
-  with their clip codes (0x4bf4c0), the test which facets of a car's part face
-  the eye and the vector turn (0x4e03b0) go four at a time too. Each is the same
-  IEEE operations in the same order, or gives the same numbers by another way;
-  `NFS_EXACT_CHECK` works most of them out the plain way as well and compares. A
-  polygon over the screen's edge is cut four numbers at a time
+  Finisher works out a draw's fog in one go, sixteen corners at a time in NEON
+  (eight on armeabi-v7a), and a fog table of no fog is skipped; the track's
+  vertices, an object's corners with their clip codes (0x4bf4c0) and the vector
+  turn (0x4e03b0) go four at a time, the test which facets of a car's part face
+  the eye eight at a time. Each is the same IEEE operations in the same order, or
+  gives the same numbers by another way; `NFS_EXACT_CHECK` works most of them out
+  the plain way as well and compares. A polygon over the screen's edge is cut
+  four numbers at a time
   (`clipPolygonNeon`). Leaving one of the game's locks hands the context over
   only when a thread waits for it. The Finisher also plans each draw
   (`DrawPlan`): of what compares its depth, nearly all of a race, the opaque
   batches go first, all of one state together, for the nearest is seen whichever
   is drawn first (a polygon laid on another, corner on corner, still comes after
-  it); then the sky, which the game draws first, only where the depth is still
-  the clear's (a split screen is planned a view at a time, for each has its
+  it, a quad on two triangles too), the cars before the track, so that the road
+  they hide is not coloured; then the sky, which the game draws first, only
+  where the depth is still the clear's (a split screen is planned a view at a time, for each has its
   sky); then what is blended, in the game's order, a batch with the last of its
   state when nothing blended drawn since lies on the same place. A race's frame
   with the mirror and the instruments is some 40 calls to the GPU for the game's
@@ -1070,12 +1195,20 @@ pictures are checked by eye on a phone.
   their pieces over them (`Trimmer`), all of a texture's in a view or none, or
   the sides they share would no longer meet; the new corners' colours are bytes
   again, so that a pixel may be 1 to 3 of 255 off, or, at the very edge of what
-  the test takes, up to its 16. A GPU that places corners by only 4 bits of a
-  pixel gets the light's new ones a little nearer, or it would dip under the
-  road (`comeNearer`). The track's cut-outs go nearest
-  first, the game's order turned round: a pixel of theirs is whole or nothing,
+  the test takes, up to its 16. What does leave its depth but faces the eye, the
+  sprites added to the picture above all, has one all over: round things on
+  squares, about half of them under the test, which an Adreno 3xx is given
+  without their corners (`Trimmer::round`). The smoke's and the spray's own
+  depth would cost them the early depth test, and half of a cloud can lie under
+  the road or behind a hill: they are drawn without it, and it is left after them
+  only on the few places where something drawn later lies behind them, a drop of
+  rain (`EarlyDepth`). The light comes a little nearer than
+  it lies, by what its depth changes over as much of a pixel as the GPU may move
+  a corner, or it would dip under the road or the wall it lies on (`Nearer`, see
+  Projected headlights). The track's cut-outs go nearest first, the game's order turned round: a pixel of theirs is whole or nothing,
   so the depth alone decides which is seen (where two lie at one depth, a pixel
-  here and there takes the other's colour). One drawn after the headlights'
+  here and there takes the other's colour; where one lies on another corner on
+  corner, all of them, and those keep their order). One drawn after the headlights'
   light on the road, on the same place, keeps its turn: that light is added a
   step nearer than it lies, and would light the foot of a post that stands in
   it. An Adreno 3xx tests no depth before a program that cuts pixels away, and
@@ -1308,7 +1441,14 @@ at night with the police and in the rain. The compiler inlines and lays out the
 code by it, which takes some 8 % off the processor's work; the arithmetic is the
 same, and the replays match to the bit. Code changed since is compiled as
 without a profile, so it need not be made anew for each change, but is worth it
-after one to what a race runs most, and before a release that changed much:
+after one to what a race runs most, and before a release that changed much.
+
+What was new or changed in 0.94 has its counts from four made-up races -- by day,
+at night with the police in the rain, split-screen, and from behind the car -- of
+the same code run on a PC under an emulated ARM processor, weighted to as many
+frames as the recorded races have; all other functions keep the recorded ones.
+On arm64 the code is also put in the order that suits a Cortex-A53, an old phone's
+core (`-mtune`, `CMakeLists.txt`). To record both ABIs anew:
 
 1. `build.bat -PrecordProfile`, sign and install it, on a phone of either ABI. It
    counts all it runs: not for playing.
@@ -1344,10 +1484,8 @@ that are on. The rest keep their defaults.
 | `NFS_TIME_SCALE` | `1` | The game's time runs this many times as fast (debug mode, Traces: `replay_fast`, 8). |
 | `NFS_REPLAY_TRACE` | off | `1` (debug mode, Traces: `replay_trace`) every car at every physics step to `logs/trace-*.bin` (see Comparing builds by a replay). |
 | `NFS_AUTO_REPLAY` | off | `1` (debug mode, launch extra `auto_replay`) no movies, and from the first menu straight into the replay in `replay.rp3`. |
-| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads, the 2D frame and the wait for the finisher's thread, then the thread's CPU time in all and of the scene, and how long it stood ready with no core free -- an Adreno 3xx or 5xx waits for the GPU inside the scene, and there the scene's time less its CPU time is the waiting; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`, taken in one frame of eleven so that the asking does not slow the rest, with how long a frame took with the GPU asked and without (far apart, the driver makes the asking dear); and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries and `GL_QCOM_binning_control` (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide. The `[FRAMES]` line, there in debug mode without this too, has the frames a second and how many milliseconds of each waited for the frame clock; with this on it also has the game thread's milliseconds a frame, less its waits for the GL thread and the frame clock, its CPU time and its own wait for a core. The `[RENDER]` line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut; "full page" is the part of "page" that went to another page of the same shape, the first being full. Each texture page made has a line of its own. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
-| `NFS_QCOM_BINNING` | unset | `gpu` (debug mode, Traces: `binning_gpu`) or `direct` (`binning_direct`) sets `GL_QCOM_binning_control` on an Adreno: GPU-optimised tiling, or none. Only how the GPU goes through the frame, never what it draws; a `[GFX]` line says what was set. |
-| `NFS_WINDOW_DIRECT` | off | `1` (debug mode, Traces: `window_direct`) draws a race's frames straight to the window where the picture needs no scaling and no sliders, not into a texture that is then copied there: a pass less a frame, the same picture. The window is asked for with a depth buffer of 24 bits for it, not 16. A `[GFX]` line says which way the frames go. |
-| `NFS_EXACT_CHECK` | unset | `1` (debug mode, Traces: `check_exact`) works out what the NEON paths do four at a time -- the Finisher's fog, the track's vertices, the vector turn (0x4e03b0), the object clip codes (0x4bf4c0), the sun's light on a car and the place of its shine -- the plain way too and logs `[EXACT]` lines: a count every 200000 and each power-of-two difference. For a check run only. |
+| `NFS_RENDER_TRACE` | off | `1` (debug mode, Traces: `trace_render`) a `[RENDER]` line every three seconds: the frames a second, the longest frame and how many took over 25 ms; the GL thread's milliseconds a frame for the scene, the present, the wait in the swap, texture uploads, the 2D frame and the wait for the finisher's thread, then the thread's CPU time in all and of the scene, and how long it stood ready with no core free, and how often the vertex or the index ring came round to what the GPU had not read yet and was given new storage, and how long that took -- an Adreno 3xx or 5xx waits for the GPU inside the scene, and there the scene's time less its CPU time is the waiting; the GPU's own milliseconds for the scene and the present by timer queries where the driver has `GL_EXT_disjoint_timer_query`, taken in one frame of eleven so that the asking does not slow the rest, with how long a frame took with the GPU asked and without (far apart, the driver makes the asking dear); and the passes, clears, draws and textures uploaded a frame. Once at the start, the GPU's name and whether it has timer queries (`src/lib/rendertrace.cpp`). Each line also has the GPU's clock and load where the kernel lets the app read them (a Samsung's Mali, an Adreno), and the share of triangles drawn solid -- opaque under the normal blend, drawn with blending off, which lets a tiled GPU drop what they hide. The `[FRAMES]` line, there in debug mode without this too, has the frames a second and how many milliseconds of each waited for the frame clock; with this on it also has the game thread's milliseconds a frame, less its waits for the GL thread, the frame clock and the race's next tick, its CPU time and its own wait for a core. The `[RENDER]` line ends with why the draws are cut: for each state a draw changes from the one before (page, format, wrap, depth, blend, solid, cull, chroma, scissor, gamma) or the first of a pass, how many draws a frame it cut; "full page" is the part of "page" that went to another page of the same shape, the first being full. Each texture page made has a line of its own. The GPU clock is read in the unit its file has (kHz on a Mali, MHz in a Qualcomm's `/sys/kernel/gpu/gpu_clock`, Hz in kgsl). |
+| `NFS_EXACT_CHECK` | unset | `1` (debug mode, Traces: `check_exact`) works out what the NEON paths do four at a time -- the Finisher's fog, the track's vertices, the vector turn (0x4e03b0), an object's vertices (0x4bf4c0), the corners of a car's parts, the sun's light on a car and the place of its shine -- the plain way too and logs `[EXACT]` lines: a count every 200000 and each power-of-two difference. For a check run only. |
 | `NFS_FUNC_LOG` | off | `1` (debug mode, switch `live_counter`) samples which functions run, to `functions.bin` (see Live functions log). |
 | `NFS_AUDIO_RATE` | unset | The output's own sample rate. The game mixes at 22050 Hz and SDL converts to this; a device opened at any other rate is resampled by Android, off its low-latency path. Unset, the device opens at SDL's default. Some phones' drivers say one rate and play another (48000 said, 44100 played), which puts every sound off pitch: the device's frames taken are measured against the clock as the port starts, where only this mix-up is believed and answered by its exact ratio (`finishProbe`), and in a race, where two 4-second windows in a row agreeing on any rate more than 2% off set the stream to it (`native_sound.cpp`, `rateCheck`). |
 | `NFS_AUDIO_FRAMES` | unset | For measuring only (debug mode, launch extra `--ei audio_frames 480`): the output's buffer in its own frames, 64 to 4096; 480 is 10 ms at 48000 Hz. The sound is then kept two of these buffers ahead, without the usual least of 20 ms. The log's `[SND] ... ran dry` lines show whether the phone keeps up. Unset, SDL takes 20 ms on Android. |
@@ -1365,6 +1503,9 @@ that are on. The rest keep their defaults.
 - [libsdl-org/SDL](https://github.com/libsdl-org/SDL) — SDL3, zlib licence.
 - [americusmaximus/AZHP](https://github.com/americusmaximus/AZHP) — AutoZone Hot
   Pursuit, MIT licence.
+- [melroy89/nfs3-re](https://github.com/melroy89/nfs3-re) — notes on the Modern
+  Patch's executable, Apache 2.0 licence: a reference for its x87 precision and
+  for a few function names.
 
 Need for Speed III: Hot Pursuit is the property of Electronic Arts. This
 repository contains no game content — no tracks, cars, audio or video. Those you

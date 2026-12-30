@@ -5,7 +5,11 @@
 
  <string name="language_label">Språk</string>
  <string name="language_system">Systemspråk</string>
- <string name="language_note">Endast startaren. Spelets egna menyer kommer från skivan och behåller dess språk.</string>
+ <string name="game_language_title">Spelets språk</string>
+ <string name="launcher_language_title">Startarens språk</string>
+ <string name="game_language_texts">Texter</string>
+ <string name="game_language_voices">Röster</string>
+ <string name="game_language_note">Det som finns i den importerade speldatan. En ändring gäller från nästa gång spelet startas.</string>
 
  <string name="checking_game_data">Kontrollerar speldata…</string>
  <string name="pick_data_folder">Välj NFS3:s datamapp…</string>

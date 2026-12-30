@@ -1,6 +1,7 @@
 #include "game_settings.h"
 #include "native_ea_memory.h"
 #include "native_ea_support.h"
+#include "native_frontend_appfiles.h"
 #include "crt.h"
 #include "port_snd_calls.h"
 #include "port_sound_slice.h"
@@ -67,7 +68,7 @@ void voiceBankLoaded(App* app, const char* archive, int32_t speaker, int32_t slo
     if (there == 0)
     {
         // No such archive: the units' bank file of the audio folder.
-        const u32 unit = nameAt(kSpeakers + u32(gameSettings(app).language));
+        const u32 unit = nameAt(kSpeakers + frontend::appfiles::speechLanguage());
         path = crt::host::format(app, 0x536a28, arena::Words{kAudioFolder, unit});
     }
     u32 stream = 0, offset = 0, size = 0, handle = 0;

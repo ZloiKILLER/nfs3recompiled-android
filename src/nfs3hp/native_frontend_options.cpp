@@ -1527,6 +1527,8 @@ nfs::u32 onExclusiveForceMoved(Arena& arena, nfs::u32 item, nfs::u32& setting, n
  * screen opens. */
 constexpr nfs::u32 kGraphicsKept = 0x6627b0;
 constexpr std::uint32_t kGraphicsSettingsDwords = 16;
+// port: Shading and Mipmaps, which stand apart from them (GameSettings::portShading).
+nfs::u32 s_shadingKept = 0, s_mipmapsKept = 0;
 // The screen modes the driver offers, listed by 0x4482c0: 0x114 bytes each.
 constexpr nfs::u32 kModes = 0x661220;
 constexpr nfs::u32 kModeSize = 0x114;
@@ -1575,6 +1577,8 @@ nfs::u32 frontend::options::onGraphicsEnter(App* app, u32 menu)
     if (std::int32_t(gameSettings(arena).screenMode) >= std::int32_t(arena.dword(kModeCount)))
         gameSettings(arena).screenMode = 0;
     copyDwords(arena, kGraphicsKept, SETTINGS_ADDRESS(configVersion), kGraphicsSettingsDwords);
+    s_shadingKept = gameSettings(arena).portShading;
+    s_mipmapsKept = gameSettings(arena).portMipmaps;
     if (Item shade = fe::findItem(arena, menu, kCarShade))
     {
         if (displayShading(arena))
@@ -1597,6 +1601,8 @@ nfs::u32 frontend::options::onGraphicsExit(App* app, u32 menu)
     if (leftBy(arena, menu, kGraphicsCancel))
     {
         copyDwords(arena, SETTINGS_ADDRESS(configVersion), kGraphicsKept, kGraphicsSettingsDwords);
+        gameSettings(arena).portShading = s_shadingKept;
+        gameSettings(arena).portMipmaps = s_mipmapsKept;
         return 0;
     }
     frontend::menulists::listModes(app);

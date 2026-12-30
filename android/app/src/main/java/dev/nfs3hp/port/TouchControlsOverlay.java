@@ -10,6 +10,7 @@ import android.os.SystemClock;
 import android.view.DisplayCutout;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import org.libsdl.app.SDLActivity;
 import java.util.ArrayList;
@@ -17,7 +18,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 /** Digital controls: movement changes held keys; touches starting outside controls pass to SDL. */
-public final class TouchControlsOverlay extends View {
+public final class TouchControlsOverlay extends ViewGroup {
     /* What the short presses of tap controls are released under, so releasing
      * everything drops those and nothing else.  It used to drop every pending
      * callback, the idle timer too, and a layout rebuilt for new window insets
@@ -51,7 +52,27 @@ public final class TouchControlsOverlay extends View {
         final String action,label; final RectF box; final boolean pulse;
         final RectF hitBox=new RectF(); float visualSize=1,layoutSize;
         float baseWidth,baseHeight;
+        Face face; boolean lit; // drawn as held
         Control(String a,String l,RectF b,boolean p,float s) { action=a;label=l;box=b;pulse=p;layoutSize=s;baseWidth=b.width();baseHeight=b.height(); }
+    }
+    /* One control as it is drawn, in a view of its own no larger than itself.  Android draws again the whole of a view
+     * that changes: one control lighting up was the whole window drawn again, on the GPU the game draws with.  And of
+     * the window it lays over the game's picture only the box round the views that draw: the keyboard's small button in
+     * the menus, nothing once the controls are faded out, though nearly all of it in a race. */
+    private final class Face extends View {
+        private final Control control;
+        Face(Context context,Control c) { super(context);control=c; }
+        /* Its outline's outer half and the smoothed edge lie outside the control's box. */
+        void place() {
+            float x=paddingX(),y=paddingY();
+            RectF b=control.box;
+            layout((int)Math.floor(x+(b.left-2)*scale)-1,(int)Math.floor(y+(b.top-2)*scale)-1,
+                (int)Math.ceil(x+(b.right+2)*scale)+1,(int)Math.ceil(y+(b.bottom+2)*scale)+1);
+        }
+        @Override protected void onDraw(Canvas canvas) {
+            canvas.translate(paddingX()-getLeft(),paddingY()-getTop());canvas.scale(scale,scale);
+            drawControl(canvas,control);
+        }
     }
     private static final class Contact {
         Control control; final ArrayList<Integer> held=new ArrayList<>(); boolean inside=true;
@@ -70,6 +91,8 @@ public final class TouchControlsOverlay extends View {
             else if(down) SDLActivity.onNativeKeyDown(key);
             else SDLActivity.onNativeKeyUp(key);
         });
+        // The game's has nothing of its own to draw; a preview has the screen's area.
+        setWillNotDraw(!preview);setClipToPadding(false);
         setFocusable(false);setContentDescription(c.getString(R.string.touch_preview_description));
         setOnApplyWindowInsetsListener((v,insets)->{
             if(!preview) {
@@ -129,7 +152,7 @@ public final class TouchControlsOverlay extends View {
     private boolean showGears=true,showSpikes=true;
     void setRaceControls(boolean gears,boolean spikes) {
         if(showGears==gears&&showSpikes==spikes)return;
-        showGears=gears;showSpikes=spikes;excludeBackGesture();invalidate();
+        showGears=gears;showSpikes=spikes;excludeBackGesture();showFaces();
     }
     private boolean shown(Control c) {
         if(preview)return true;
@@ -143,7 +166,7 @@ public final class TouchControlsOverlay extends View {
     void setEditing(boolean value,java.util.function.Consumer<String> listener) {
         editing=value;selectionChanged=listener;selected=null;releaseAll();
         if(editing)keepLegacyPositions();
-        invalidate();
+        redraw();
     }
     String selectedAction() { return selected==null?null:selected.action; }
     String selectedLabel() { return selected==null?getContext().getString(R.string.editor_select_control):selected.label; }
@@ -168,7 +191,7 @@ public final class TouchControlsOverlay extends View {
         float x=selected.box.centerX(),y=selected.box.centerY();
         float w=selected.baseWidth*selected.visualSize,h=selected.baseHeight*selected.visualSize;
         selected.box.set(x-w/2,y-h/2,x+w/2,y+h/2);
-        constrain(selected);savePosition(selected);invalidate();
+        constrain(selected);savePosition(selected);selected.face.place();selected.face.invalidate();
     }
     private float areaWidth() { return areaW; }
     private float areaHeight() { return areaH; }
@@ -265,8 +288,11 @@ public final class TouchControlsOverlay extends View {
             preferences.edit().putInt(GamePreferences.TOUCH_GAME_WIDTH,w).putInt(GamePreferences.TOUCH_GAME_HEIGHT,h).apply();
     }
     @Override protected void onSizeChanged(int w,int h,int ow,int oh) { rebuild(); }
+    @Override protected void onLayout(boolean changed,int l,int t,int r,int b) { for(Control c:controls) c.face.place(); }
+    // The controls take the finger here, one that slides off its button included.
+    @Override public boolean onInterceptTouchEvent(MotionEvent e) { return true; }
     private void rebuild() {
-        String selection=selectedAction();releaseAll();controls.clear();selected=null;
+        String selection=selectedAction();releaseAll();controls.clear();removeAllViews();selected=null;
         float width=getWidth()-getPaddingLeft()-getPaddingRight(),height=getHeight()-getPaddingTop()-getPaddingBottom();
         if(width<=0||height<=0) return;
         if(!preview) rememberGameArea(width,height);
@@ -304,6 +330,8 @@ public final class TouchControlsOverlay extends View {
             c.box.set(x-cw/2,y-ch/2,x+cw/2,y+ch/2);constrain(c);
             if(c.action.equals(selection))selected=c;
         }
+        for(Control c:controls) { c.face=new Face(getContext(),c);c.face.place();addView(c.face); }
+        showFaces();
         if(editing)keepLegacyPositions();
         AppLog.i("TouchOverlay",(preview?"preview":"game")+" area "+Math.round(width)+"x"+Math.round(height)
             +" px, "+Math.round(areaW)+"x"+Math.round(areaH)+" units, "+(menuMode?"menu":"race"));
@@ -322,7 +350,7 @@ public final class TouchControlsOverlay extends View {
         ArrayList<Rect> taken=new ArrayList<>();
         if(!menuMode&&!gamepadHidden) for(Control c:controls) {
             if(!shown(c)||(c.hitBox.left>=BACK_GESTURE_EDGE&&c.hitBox.right<=areaWidth()-BACK_GESTURE_EDGE)) continue;
-            float x=getPaddingLeft()+originX,y=getPaddingTop()+originY;
+            float x=paddingX(),y=paddingY();
             Rect pixels=new Rect();
             new RectF(x+c.hitBox.left*scale,y+c.hitBox.top*scale,x+c.hitBox.right*scale,y+c.hitBox.bottom*scale)
                 .roundOut(pixels);
@@ -358,8 +386,21 @@ public final class TouchControlsOverlay extends View {
         default: return true;
         }
     }
+    private float paddingX() { return getPaddingLeft()+originX; }
+    private float paddingY() { return getPaddingTop()+originY; }
+    /* The controls the player has a use for, unless all are faded out. */
+    private void showFaces() { for(Control c:controls) c.face.setVisibility(shown(c)&&!faded?VISIBLE:GONE); }
+    private void redraw() { invalidate();for(Control c:controls) c.face.invalidate(); }
+    /* The controls that light up or go out, drawn again. */
+    private void light() {
+        for(Control c:controls) {
+            boolean down=false;
+            for(Contact contact:contacts.values()) if(contact.control==c&&contact.inside) down=true;
+            if(c.lit!=down) { c.lit=down;c.face.invalidate(); }
+        }
+    }
     @Override protected void onDraw(Canvas canvas) {
-        super.onDraw(canvas);canvas.save();canvas.translate(getPaddingLeft()+originX,getPaddingTop()+originY);canvas.scale(scale,scale);
+        super.onDraw(canvas);canvas.save();canvas.translate(paddingX(),paddingY());canvas.scale(scale,scale);
         if(preview) {
             // Darker around the screen area, so the card shows where the game's edges are.
             canvas.drawColor(0xff06080c);
@@ -370,29 +411,27 @@ public final class TouchControlsOverlay extends View {
                 text(canvas,getContext().getString(R.string.editor_resize_hint),areaWidth()/2,124,20,0xff8491a4);
             } else text(canvas,getContext().getString(R.string.touch_preview_hint),areaWidth()/2,118,24,0xff8491a4);
         }
-        int opacity=preferences.getInt(GamePreferences.TOUCH_OPACITY,65);
-        for(Control c:controls) {
-            if(!shown(c))continue;
-            boolean down=false;
-            for(Contact contact:contacts.values()) if(contact.control==c&&contact.inside) down=true;
-            paint.setStyle(Paint.Style.FILL);paint.setColor(Color.argb(Math.round(opacity*2.1f),down?88:18,down?64:24,down?30:34));
-            float corner=16*c.layoutSize*c.visualSize;
-            canvas.drawRoundRect(c.box,corner,corner,paint);
-            paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(down?2.2f:1.4f);
-            paint.setColor(down?0xffffbf69:Color.argb(Math.round(opacity*2.55f),203,216,232));
-            canvas.drawRoundRect(c.box,corner,corner,paint);
-            drawControlGlyph(canvas,c);
-            if(editing&&c==selected) {
-                /* Which control the size slider works on.  Nothing else is
-                 * outlined: a control answers to what it covers, so the button
-                 * already drawn is the touch zone. */
-                paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(2);
-                paint.setColor(0xffffbf69);
-                paint.setPathEffect(new DashPathEffect(new float[]{4,4},0));
-                canvas.drawRoundRect(c.box,corner,corner,paint);paint.setPathEffect(null);
-            }
-        }
         canvas.restore();
+    }
+    private void drawControl(Canvas canvas,Control c) {
+        int opacity=preferences.getInt(GamePreferences.TOUCH_OPACITY,65);
+        boolean down=c.lit;
+        paint.setStyle(Paint.Style.FILL);paint.setColor(Color.argb(Math.round(opacity*2.1f),down?88:18,down?64:24,down?30:34));
+        float corner=16*c.layoutSize*c.visualSize;
+        canvas.drawRoundRect(c.box,corner,corner,paint);
+        paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(down?2.2f:1.4f);
+        paint.setColor(down?0xffffbf69:Color.argb(Math.round(opacity*2.55f),203,216,232));
+        canvas.drawRoundRect(c.box,corner,corner,paint);
+        drawControlGlyph(canvas,c);
+        if(editing&&c==selected) {
+            /* Which control the size slider works on.  Nothing else is
+             * outlined: a control answers to what it covers, so the button
+             * already drawn is the touch zone. */
+            paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(2);
+            paint.setColor(0xffffbf69);
+            paint.setPathEffect(new DashPathEffect(new float[]{4,4},0));
+            canvas.drawRoundRect(c.box,corner,corner,paint);paint.setPathEffect(null);
+        }
     }
     /* A control's box follows both the global button-size setting and its own
      * size in the editor, and so does everything drawn in it. */
@@ -492,7 +531,7 @@ public final class TouchControlsOverlay extends View {
             Contact contact=new Contact(hit);contacts.put(id,contact);
             if(hit.pulse) { int key=key(hit.action);keys.press(key);handler.postAtTime(()->keys.release(key),PULSES,SystemClock.uptimeMillis()+90); }
             else update(contact,x,y);
-            invalidate();return true;
+            light();return true;
         }
         if(action==MotionEvent.ACTION_MOVE) {
             // A held finger sends these all the time: drawn again only when a button lights up or goes out.
@@ -507,14 +546,14 @@ public final class TouchControlsOverlay extends View {
                     changed|=c.control!=before||c.inside!=inside;
                 }
             }
-            if(changed) invalidate();
+            if(changed) light();
             return true;
         }
         if(action==MotionEvent.ACTION_CANCEL) { releaseAll();scheduleHide();return true; }
         if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_POINTER_UP) {
             pointers.remove(id);
             Contact c=contacts.remove(id);if(c!=null) release(c);
-            scheduleHide();invalidate();return true;
+            scheduleHide();light();return true;
         }
         return !contacts.isEmpty();
     }
@@ -540,7 +579,7 @@ public final class TouchControlsOverlay extends View {
             selected=hitTest(x,y);editorPointer=e.getPointerId(0);
             if(selected!=null){dragX=x-selected.box.centerX();dragY=y-selected.box.centerY();}
             if(selectionChanged!=null)selectionChanged.accept(selected==null?getContext().getString(R.string.editor_select_control):selected.label);
-            if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(true);invalidate();
+            if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(true);redraw();
         } else if(action==MotionEvent.ACTION_MOVE&&selected!=null) {
             int i=e.findPointerIndex(editorPointer);
             if(i>=0){x=(e.getX(i)-getPaddingLeft()-originX)/scale;y=(e.getY(i)-getPaddingTop()-originY)/scale;
@@ -549,7 +588,7 @@ public final class TouchControlsOverlay extends View {
                 if(preferences.getBoolean(GamePreferences.TOUCH_SNAP,true))
                     selected.box.offset(TouchLayout.snap(selected.box.centerX())-selected.box.centerX(),
                                         TouchLayout.snap(selected.box.centerY())-selected.box.centerY());
-                constrain(selected);invalidate();}
+                constrain(selected);selected.face.place();selected.face.invalidate();}
         } else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL) {
             if(selected!=null)savePosition(selected);editorPointer=-1;
             if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(false);
@@ -573,12 +612,18 @@ public final class TouchControlsOverlay extends View {
         c.held.clear();c.held.addAll(wanted);
     }
     private void release(Contact c) { for(Integer k:c.held) keys.release(k);c.held.clear(); }
-    void releaseAll() { handler.removeCallbacksAndMessages(PULSES);keys.releaseAll();contacts.clear();pointers.clear();screenFingers=0;invalidate(); }
-    private void fadeIdle() { if(!gamepadHidden&&screenFingers==0&&pointers.isEmpty()&&contacts.isEmpty())animate().alpha(0f).setDuration(350).start(); }
+    void releaseAll() { handler.removeCallbacksAndMessages(PULSES);keys.releaseAll();contacts.clear();pointers.clear();screenFingers=0;light(); }
+    private void fadeIdle() { if(!gamepadHidden&&screenFingers==0&&pointers.isEmpty()&&contacts.isEmpty())fadeOut(350); }
+    /* Faded out, they are not drawn at all, and Android stops laying the window, clear by then, over the game's picture.
+     * This view still takes the finger, and keeps the back gesture off the controls. */
+    private boolean faded;
+    private void fadeOut(long ms) { animate().alpha(0f).setDuration(ms).withEndAction(()->{faded=true;showFaces();}).start(); }
     void resumeIdleTimer() { if(gamepadHidden)return;reveal();scheduleHide(); }
     private void reveal() {
         if(gamepadHidden) { gamepadHidden=false;excludeBackGesture(); }
-        handler.removeCallbacks(dim);animate().cancel();setAlpha(1);
+        handler.removeCallbacks(dim);animate().cancel();
+        if(faded) { faded=false;showFaces(); }
+        setAlpha(1);
     }
     private void scheduleHide() {
         handler.removeCallbacks(dim);
@@ -590,7 +635,7 @@ public final class TouchControlsOverlay extends View {
     void hideForGamepad() {
         if(preview||gamepadHidden||screenFingers>0||!contacts.isEmpty()||!pointers.isEmpty())return;
         gamepadHidden=true;excludeBackGesture();
-        handler.removeCallbacks(dim);animate().cancel();animate().alpha(0f).setDuration(120).start();
+        handler.removeCallbacks(dim);animate().cancel();fadeOut(120);
     }
     @Override public void onWindowFocusChanged(boolean focus) { super.onWindowFocusChanged(focus);if(!focus) releaseAll();else scheduleHide(); }
     @Override protected void onDetachedFromWindow() { releaseAll();handler.removeCallbacks(dim);super.onDetachedFromWindow(); }

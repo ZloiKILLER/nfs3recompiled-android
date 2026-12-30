@@ -5,6 +5,7 @@
 #include "native_ea_formats.h"
 #include "native_ea_memory.h"
 #include "native_frontend.h"
+#include "native_frontend_appfiles.h"
 #include "native_frontend_cars.h"
 #include "native_frontend_ealibrary.h"
 #include "port.h"
@@ -219,7 +220,7 @@ nfs::u32 frontend::tracks::speak(App* app, u32 language, u32 track)
     // The language's folder, for the six there are; for any other the code leaves its buffer as it
     // was: empty here.
     std::string folder;
-    const nfs::u32 shown = gameSettings(arena).language;
+    const nfs::u32 shown = frontend::appfiles::speechLanguage();
     if (shown < std::size(kLanguageFolders))
         folder = arena::text(app, kLanguageFolders[shown]);
     const nfs::u32 speaker = arena.dword(kLanguageSpeakers + 4 * language);
@@ -243,9 +244,9 @@ nfs::u32 frontend::tracks::infoFrame(App* app)
     if (arena.dword(kSpeakDescription) != 0)
     {
         arena.setDword(kSpeakDescription, 0);
-        speak(app, gameSettings(arena).language, gameSettings(arena).track);
+        speak(app, frontend::appfiles::speechLanguage(), gameSettings(arena).track);
         port::descriptionStarted(app, 0, kDescriptionVolume,
-                                                       gameSettings(arena).language);
+                                                       frontend::appfiles::speechLanguage());
     }
     return 0;
 }

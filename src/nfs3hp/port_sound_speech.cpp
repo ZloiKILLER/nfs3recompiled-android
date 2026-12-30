@@ -3,6 +3,7 @@
 #include "native_ea_support.h"
 #include "native_load_cardb.h"
 #include "crt.h"
+#include "native_frontend_appfiles.h"
 #include "native_frontend_hudlayout.h"
 #include "port_hud.h"
 #include "port_menus.h"
@@ -707,7 +708,7 @@ int32_t descriptionServed(App* app)
 void raceVoiceBankLoaded(App* app, u32 index)
 {
     std::string name;
-    const u32 units = u32(gameSettings(app).language);
+    const u32 units = frontend::appfiles::speechLanguage();
     if (units <= 5)
         name = arena::text(app, kSpeechUnitFolders[units]);
     name += arena::text(app, load<u32>(app, kCarNames.address(int32_t(index))));

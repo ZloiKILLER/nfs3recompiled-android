@@ -25,7 +25,7 @@ import java.util.Map;
  *  vibration, orientation and the frame cap.  What does not travel is anything
  *  that describes *this device*: the active data set and the names of the data
  *  sets installed on it would point a different phone at things it does not
- *  have.  The interface language is left out on purpose too.
+ *  have.  The languages, the launcher's and the game's, are left out on purpose too.
  *
  *  Control positions are stored as fractions of the play area rather than
  *  pixels, so a layout built on one screen lands correctly on another -- which
@@ -136,7 +136,7 @@ final class LauncherSettings {
         /* Replace rather than merge: what the device carries afterwards is
          * exactly what the file describes, so everything carried is cleared
          * first.  Keys outside the whitelist -- the active data set, the
-         * language -- are never touched either way. */
+         * languages -- are never touched either way. */
         for (String key : preferences.getAll().keySet())
             if (carried(key)) edit.remove(key);
 

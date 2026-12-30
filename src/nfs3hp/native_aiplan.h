@@ -99,14 +99,16 @@ nfs::u32 playAnimation(nfs::App* app, nfs::u32 path);
 void setAnimation(nfs::App* app, nfs::u32 slot, nfs::u32 mode, nfs::u32 flags, nfs::u32 third);
 // The game's 0x40f460: an animation slot stopped; 1, or -1 when it was not playing.
 nfs::u32 endAnimation(nfs::App* app, nfs::u32 slot);
-// The game's 0x40f4b0: path's pose at `time` in `mode` made a matrix at `matrix`; 1.
+// The game's 0x40f4b0: path's pose at `time` in `mode` made a matrix at `matrix`; 1.  port: `ticksBehind` ticks (0 to
+// 1) before it, for a frame drawn between two ticks (port::frames).
 nfs::u32 poseAt(nfs::App* app, nfs::u32 path, nfs::u32 mode,
-                                 std::int32_t time, nfs::u32 blendWord, nfs::u32 matrix);
+                                 std::int32_t time, nfs::u32 blendWord, nfs::u32 matrix, float ticksBehind = 0.0f);
 // The game's 0x40f800: an animation slot's frame and spans written out; the spans.
 nfs::u32 animationSpans(nfs::App* app, nfs::u32 slot, nfs::u32 frameOut, nfs::u32 spansOut);
 // The game's 0x40f940: an animation slot stepped, its pose to `pose`; 1, 0 when it ended, -1 when not playing.
+// port: the pose `ticksBehind` ticks before the clock's, as poseAt; the end stays the clock's.
 nfs::u32 stepAnimation(nfs::App* app, nfs::u32 slot,
-                                        nfs::u32 blendWord, nfs::u32 pose);
+                                        nfs::u32 blendWord, nfs::u32 pose, float ticksBehind = 0.0f);
 
 // The game's 0x40da30: car's lane votes added up and the lane taken; eax as the code leaves it is no one's to read.
 void takeLane(nfs::App* app, nfs::u32 car);
@@ -132,11 +134,12 @@ void restartLibrary(nfs::App* app, nfs::u32 setup, nfs::u32 callerEdx);
 namespace host
 {
 // poseAt with the blended place to `place` and the matrix to `matrix`; 1, 0 past a played-once end.
-nfs::u32 poseAt(nfs::App* app, nfs::u32 path, nfs::u32 mode, std::int32_t time, float* place, float* matrix);
+nfs::u32 poseAt(nfs::App* app, nfs::u32 path, nfs::u32 mode, std::int32_t time, float* place, float* matrix,
+                float ticksBehind = 0.0f);
 // animationSpans with the frame to [frameOut] and the spans to [spansOut]; the spans.
 nfs::u32 animationSpans(nfs::App* app, nfs::u32 slot, nfs::u32* frameOut, nfs::u32* spansOut);
 // stepAnimation with the place to `place` and the pose to `pose`; 1, 0 when it ended, -1 when not playing.
-nfs::u32 stepAnimation(nfs::App* app, nfs::u32 slot, float* place, float* pose);
+nfs::u32 stepAnimation(nfs::App* app, nfs::u32 slot, float* place, float* pose, float ticksBehind = 0.0f);
 // The game's 0x40f8d0: the end pose of path `index` by `flags`, its place to `placeOut` (three 16.16
 // words), its matrix to `pose` (nine words).
 void endPose(nfs::App* app, nfs::u32 index, nfs::u32 flags, nfs::u32* placeOut, nfs::u32* pose);

@@ -1,4 +1,5 @@
 #include "port_frames.h"
+#include "game_settings.h"
 
 #include <SDL3/SDL.h>
 #include <lib/renderer.h>
@@ -28,6 +29,13 @@ constexpr u32 kCarPlace = 0x98, kCarAxes = 0xc0;
 constexpr u32 kCameras = 0x552ec8, kCameraModes = 0x19;
 constexpr u32 kCameraInUse = 0x5e10b0, kCameraOverride = 0x5e10b8;
 constexpr u32 kCameraPlace = 0x14, kCameraAxes = 0x2c;
+// A camera's mode; the car it looks at; whether its head turns with the steering (carstate's turnHead); whether it turns
+// to its car only as it is drawn (carstate's lookAt).
+constexpr u32 kCameraMode = 0, kCameraTarget = 8, kCameraHead = 0x104, kCameraLooks = 0x108;
+// Mode 0x13 is no camera of its own but the way from one to another: its time (0 to 1), the mode it goes to.
+constexpr u32 kModeBlend = 0x13, kBlendTime = 0x110, kBlendTarget = 0x11c;
+// A blend's time at the end of its first tick, at the most (a tick is a hundredth), with room for its rounding.
+constexpr float kBlendBegun = 0.015f;
 
 // A tick of the race, in nanoseconds: 64 a second.
 constexpr Uint64 kTickNs = SDL_NS_PER_SECOND / 64;
@@ -48,12 +56,19 @@ struct Kept
     u32 record;
     u32 placeAt, axesAt;
     Pose pose;
+    int player;  // whose camera it is; -1 for a car
 };
 
 struct Tick
 {
+    u32 blendAt[2] = {};  // where the game keeps the time of each player's blend (below), if there is one
     std::vector<Kept> kept;
-    u32 cameraOf[2];  // each player's camera that counts: the one overriding, else the one in use
+    // Each player's camera that counts: the one overriding, else the one in use, for a blend the one it goes to; and
+    // the blend's time, -1 without one; and the car it looks at.
+    u32 cameraOf[2] = {};
+    u32 recordOf[2] = {};  // (the same, but for a blend its own record)
+    float blend[2] = {-1.0f, -1.0f};
+    u32 carOf[2] = {};
 };
 
 Tick s_previous, s_last;
@@ -89,14 +104,34 @@ void putPose(nfs::App* app, const Kept& k, const Pose& pose)
     std::memcpy(&app->getMemory<float>(k.axesAt), pose.axes, sizeof pose.axes);
 }
 
-void keep(nfs::App* app, Tick& tick, u32 record, u32 placeAt, u32 axesAt)
+void keep(nfs::App* app, Tick& tick, u32 record, u32 placeAt, u32 axesAt, int player = -1)
 {
     if (record == 0)
         return;
     for (const Kept& k : tick.kept)
         if (k.record == record && k.placeAt == record + placeAt)
             return;
-    tick.kept.push_back({record, record + placeAt, record + axesAt, poseAt(app, record + placeAt, record + axesAt)});
+    tick.kept.push_back({record, record + placeAt, record + axesAt,
+                         poseAt(app, record + placeAt, record + axesAt), player});
+}
+
+bool normalised(float* v);
+
+/* A player's camera kept.  One that turns to its car only as it is drawn has old axes in its record: its way to the
+ * car is kept as its forward, or each cut would be taken for two, and a look back from near the car for none. */
+void keepCamera(nfs::App* app, Tick& tick, u32 camera, int player)
+{
+    const std::size_t before = tick.kept.size();
+    keep(app, tick, camera, kCameraPlace, kCameraAxes, player);
+    if (tick.kept.size() == before || app->getMemory<u32>(camera + kCameraLooks) == 0)
+        return;
+    const u32 car = app->getMemory<u32>(camera + kCameraTarget);
+    if (car == 0)
+        return;
+    Pose& pose = tick.kept.back().pose;
+    for (u32 i = 0; i < 3; ++i)
+        pose.axes[6 + i] = app->getMemory<float>(car + kCarPlace + i * 4) - pose.place[i];
+    normalised(pose.axes + 6);
 }
 
 Tick take(nfs::App* app)
@@ -105,15 +140,24 @@ Tick take(nfs::App* app)
     const u32 cars = app->getMemory<u32>(kCarCount);
     for (u32 i = 0; i < cars && i < 64; ++i)
         keep(app, tick, app->getMemory<u32>(kCars + i * 4), kCarPlace, kCarAxes);
-    for (u32 player = 0; player < 2; ++player)
+    const u32 players = gameSettings(app).playMode == 1 ? 2 : 1;
+    for (u32 player = 0; player < players; ++player)
     {
         const u32 overriding = app->getMemory<u32>(kCameraOverride + player * 4);
         const u32 inUse = app->getMemory<u32>(kCameraInUse + player * 4);
-        tick.cameraOf[player] = overriding != 0 ? overriding : inUse;
-        keep(app, tick, overriding, kCameraPlace, kCameraAxes);
-        keep(app, tick, inUse, kCameraPlace, kCameraAxes);
+        const auto cameraOfMode = [&](u32 mode) { return app->getMemory<u32>(kCameras + mode * 8 + player * 4); };
+        u32& camera = tick.cameraOf[player] = tick.recordOf[player] = overriding != 0 ? overriding : inUse;
+        if (camera != 0 && app->getMemory<u32>(camera + kCameraMode) == kModeBlend)
+        {
+            tick.blendAt[player] = camera + kBlendTime;
+            tick.blend[player] = app->getMemory<float>(camera + kBlendTime);
+            camera = cameraOfMode(app->getMemory<u32>(camera + kBlendTarget));
+        }
+        tick.carOf[player] = camera != 0 ? u32(app->getMemory<u32>(camera + kCameraTarget)) : 0;
+        keepCamera(app, tick, overriding, int(player));
+        keepCamera(app, tick, inUse, int(player));
         for (u32 mode = 0; mode < kCameraModes; ++mode)
-            keep(app, tick, app->getMemory<u32>(kCameras + mode * 8 + player * 4), kCameraPlace, kCameraAxes);
+            keepCamera(app, tick, cameraOfMode(mode), int(player));
     }
     return tick;
 }
@@ -168,6 +212,49 @@ const Kept* findIn(const Tick& tick, const Kept& k)
     return nullptr;
 }
 
+/* Whether the player's camera is another than the tick before, or on another car, or stands or looks where it cannot have
+ * moved to.  A blend is no jump, neither as it begins, where the camera before stood, nor as it comes to its end: only
+ * one cut short is, and one come back to half way, when a camera that overrode it (an arrest's) is gone. */
+bool cameraJumped(int player)
+{
+    const u32 camera = s_last.cameraOf[player];
+    const float blendBefore = s_previous.blend[player], blendNow = s_last.blend[player];
+    if (camera != s_previous.cameraOf[player])
+        return blendBefore >= 0.0f || blendNow < 0.0f || blendNow > kBlendBegun;
+    if (s_last.carOf[player] != s_previous.carOf[player])
+        return true;
+    if (blendBefore >= 0.0f && blendBefore <= 1.0f && blendNow < 0.0f)
+        return true;
+    for (const Kept& last : s_last.kept)
+    {
+        if (last.record != camera || last.player != player)
+            continue;
+        const Kept* previous = findIn(s_previous, last);
+        Pose drawn;  // (a camera never set, all zeros, is no pose at all)
+        return previous != nullptr && between(last.pose, last.pose, 1.0f, drawn)
+               && !between(previous->pose, last.pose, 1.0f, drawn);
+    }
+    return false;
+}
+
+/* Whether a player's camera is another than the newest tick left, or its blend begun again: a camera key in a pass that runs
+ * no tick, as a network race's may, waiting for the other phone.  A camera just taken stands where it was last used until a
+ * tick moves it, hundreds of metres away maybe. */
+bool cameraTakenSince(nfs::App* app)
+{
+    const u32 players = gameSettings(app).playMode == 1 ? 2 : 1;
+    for (u32 player = 0; player < players; ++player)
+    {
+        const u32 overriding = app->getMemory<u32>(kCameraOverride + player * 4);
+        const u32 camera = overriding != 0 ? overriding : u32(app->getMemory<u32>(kCameraInUse + player * 4));
+        if (camera != s_last.recordOf[player])
+            return true;
+        if (s_last.blend[player] >= 0.0f && app->getMemory<float>(s_last.blendAt[player]) != s_last.blend[player])
+            return true;
+    }
+    return false;
+}
+
 // Whether the frames are drawn between the ticks: in Unlimited, and in Normal on a display slower than the ticks.
 bool betweenTicks()
 {
@@ -214,9 +301,9 @@ void forget()
     s_ticks = 0;
 }
 
-bool drawsBetweenTicks()
+bool drawsBetweenTicks(nfs::App* app)
 {
-    return betweenTicks() && s_ticks >= 2;
+    return betweenTicks() && s_ticks >= 2 && !cameraTakenSince(app);
 }
 
 bool drawing()
@@ -236,7 +323,7 @@ double stepsDrawn()
 
 Between::Between(nfs::App* app, bool paused) : m_app(app)
 {
-    if (paused || !drawsBetweenTicks())
+    if (paused || !drawsBetweenTicks(app))
         return;
     if (s_ran)
     {
@@ -252,23 +339,36 @@ Between::Between(nfs::App* app, bool paused) : m_app(app)
             s_dueNs += std::min<Uint64>(s_passNs - s_dueNs, kTickNs / 128);
     }
     const Uint64 since = s_passNs - s_dueNs;
-    const float f = since >= kTickNs ? 1.0f : float(double(since) / double(kTickNs));
+    /* A player's camera that changed or jumped from one tick to the other is drawn at the last tick's: the whole frame
+     * is, or the cars would stand up to a tick behind their place in the new view and jump into it with the next tick.
+     * In split screen the other player's half goes on between the ticks, and only that camera does not. */
+    const bool jumped = gameSettings(app).playMode != 1 && cameraJumped(0);
+    const float f = jumped || since >= kTickNs ? 1.0f : float(double(since) / double(kTickNs));
     s_along = f;
     s_drawing = true;
-    // A camera that changed from one tick to the other is drawn at the last tick's.
-    const bool cameraCut = s_previous.cameraOf[0] != s_last.cameraOf[0] || s_previous.cameraOf[1] != s_last.cameraOf[1];
+    const auto cut = [](int player) {
+        return player >= 0
+               && (s_previous.cameraOf[player] != s_last.cameraOf[player]
+                   || s_previous.carOf[player] != s_last.carOf[player]);
+    };
     s_own.clear();
     for (const Kept& last : s_last.kept)
     {
         const Kept* previous = findIn(s_previous, last);
-        if (previous == nullptr || (cameraCut && last.placeAt == last.record + kCameraPlace))
-            continue;
         Pose drawn;
-        if (!between(previous->pose, last.pose, f, drawn))
+        const bool goes = previous != nullptr && !cut(last.player) && between(previous->pose, last.pose, f, drawn);
+        // One that turns the head turns its own axes as it is drawn: put back too, or a tick's second frame turned again.
+        if (!goes && (last.player < 0 || app->getMemory<u32>(last.record + kCameraHead) == 0))
             continue;
-        s_own.push_back({last.record, last.placeAt, last.axesAt, poseAt(app, last.placeAt, last.axesAt)});
-        putPose(app, last, drawn);
+        s_own.push_back({last.record, last.placeAt, last.axesAt, poseAt(app, last.placeAt, last.axesAt), last.player});
+        if (goes)
+            putPose(app, last, drawn);
     }
+    // A blend's time too, or the view stood still between the ticks against the car and went twice as far with each.
+    for (int player = 0; player < 2; ++player)
+        if (!cut(player) && s_previous.blend[player] >= 0.0f && s_last.blend[player] >= s_previous.blend[player])
+            app->getMemory<float>(s_last.blendAt[player]) =
+                s_previous.blend[player] + (s_last.blend[player] - s_previous.blend[player]) * f;
     m_active = true;
 }
 
@@ -280,6 +380,9 @@ Between::~Between()
     for (const Kept& own : s_own)
         putPose(m_app, own, own.pose);
     s_own.clear();
+    for (int player = 0; player < 2; ++player)
+        if (s_last.blend[player] >= 0.0f)
+            m_app->getMemory<float>(s_last.blendAt[player]) = s_last.blend[player];
 }
 
 }  // namespace frames

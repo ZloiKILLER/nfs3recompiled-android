@@ -81,6 +81,7 @@ void pass();                       // a drawPending: one more go at the off-scre
 void clear(bool whole);
 void draws(std::uint32_t count);
 void upload(std::uint32_t bytes);  // a texture of the game's
+void renewed(std::uint64_t ns);    // the vertices' or the indices' ring given new storage, in so long
 // A draw's triangles: all of them, and those drawn as solid -- opaque, without blending (ThrashRenderer).
 void triangles(std::uint32_t all, std::uint32_t solid);
 /* Why a draw is a draw of its own, not part of the one before: each state it changes (ThrashRenderer's

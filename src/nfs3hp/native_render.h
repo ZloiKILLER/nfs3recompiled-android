@@ -2,12 +2,44 @@
 #define NFS3HP_NATIVE_RENDER_H
 
 #include "native_arena.h"
+#include <game_float.h>
+#include <cstring>
 
 /* native_render.cpp's typed functions that other files call as C++. */
 namespace nfs3hp
 {
 namespace render
 {
+
+/* The x87's single precision by a float's own arithmetic.  A sum or a difference of two floats, stored, is the x87's
+ * as it stands; a product or a quotient is wherever it stays clear of the ends of a float's range.
+ *
+ * Whether `value`, one of those worked out as a float, does.  A zero is not told from one too small here. */
+inline bool fitsFloat(float value)
+{
+    nfs::u32 bits;
+    std::memcpy(&bits, &value, sizeof bits);
+    return (bits << 1) - 0x02000000u < 0xfc000000u;
+}
+
+// The same of `product`, a * b: a zero is right where one of them is.
+inline bool fitsProduct(float product, float a, float b)
+{
+    return fitsFloat(product) || (product == 0.0f && (a == 0.0f || b == 0.0f));
+}
+
+// a * b and a / b as the x87 stores them.
+inline float times(float a, float b)
+{
+    const float product = a * b;
+    return fitsProduct(product, a, b) ? product : float(fp::mul(double(a), double(b)));
+}
+
+inline float over(float a, float b)
+{
+    const float quotient = a / b;
+    return fitsFloat(quotient) || (quotient == 0.0f && a == 0.0f) ? quotient : float(fp::div(double(a), double(b)));
+}
 
 // The game's 0x434870: the polygon lists' drawers chosen for the driver's abilities.
 void choosePolygonDrawers(nfs::App* app);
@@ -134,6 +166,8 @@ void barGaugesDrawn(nfs::App* app, nfs::u32 view);
 // 0x4bf790: the triangle of the three vertices at `corners` clipped by z, `codes` their three clip codes, `any` the
 // codes or-ed.
 void clippedByZ(nfs::App* app, const nfs::u32* corners, const nfs::u8* codes, nfs::u32 any);
+// 1/w (+0xc) of the `count` corners of a polygon THRASH is handed: under 0 made 0, over 1 left as it is (the port's change).
+void inverseWsHeld(nfs::App* app, const nfs::u32* corners, nfs::u32 count);
 // 0x41b9b0, 0x482b00 and 0x482620: the view pass, the HUD and the countdown of the race, `view` the pass (the
 // countdown takes none).
 void viewPassDrawn(nfs::App* app, nfs::u32 view);

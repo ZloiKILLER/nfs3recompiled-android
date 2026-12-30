@@ -63,6 +63,9 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 /* a * b + c fused into one fma rounds once where the x87 rounds twice. */
 #if defined(__clang__)
@@ -421,44 +424,110 @@ double modelDepthPart(App* app, u32 model, u32 part, const float* matrix0, const
  * (from 0x7d0db0); the vertices it makes are records at 0x7cf4b0, each field
  * a - (a - b) * t, the colour's channels as integers, t re-derived for the
  * colour at the near plane when it fell outside 0..1.  The polygon left gets
- * s, t divided by 1/w, its depth from 1/z, 1/w held to 0..1, and goes to
- * THRASH_drawtri ([0x9ef974]) as a fan from its first corner, last triangle
+ * s, t divided by 1/w, its depth from 1/z, a 1/w under 0 made 0 (inverseWsHeld), and
+ * goes to THRASH_drawtri ([0x9ef974]) as a fan from its first corner, last triangle
  * first, a triangle with an indefinite in a corner's x, y, depth, 1/w, s or t
  * skipped.  Returns the triangles tried, -1 when a pass leaves fewer than
  * three corners. */
 namespace
 {
 
+/* A field of a new vertex, a - (a - b) * t for each of `fields`, their t*(a - b) kept on the x87; and the last field,
+ * t, whose difference goes through a float on the stack. */
+[[gnu::noinline]] void cutFields(App* app, u32 a, u32 b, u32 vertex, const u32 (&fields)[4], float t)
+{
+    const Memory m{app};
+    for (const u32 field : { fields[0], fields[1], fields[2], fields[3], 0x1cu })
+    {
+        const float from = float(m.load(a + field)), to = float(m.load(b + field)), difference = from - to,
+                    part = difference * t;
+        if (fitsProduct(part, difference, t)) [[likely]]
+            m.store(vertex + field, from - part);
+        else
+            m.store(vertex + field, M::sub(from, M::mul(field == 0x1c ? double(difference) : M::sub(from, to), t)));
+    }
+}
+
+#if defined(__ARM_NEON)
+/* a - (a - b) * t of four floats side by side; `fits` stays all ones where each is the x87's: where the product is far
+ * from the ends of a float's range, or nothing as the two are the same. */
+inline float32x4_t cutFour(float32x4_t a, float32x4_t b, float t, uint32x4_t& fits)
+{
+    const auto twice = [](float32x4_t value) { return vshlq_n_u32(vreinterpretq_u32_f32(value), 1); };  // the sign gone
+    const float32x4_t part = vmulq_n_f32(vsubq_f32(a, b), t);
+    uint32x4_t same = vceqq_u32(vreinterpretq_u32_f32(a), vreinterpretq_u32_f32(b));
+#if !defined(__aarch64__)
+    // NEON has no denormals there and one NaN only: neither is left as it is.
+    same = vandq_u32(same, vorrq_u32(vceqq_u32(twice(a), vdupq_n_u32(0)),
+                                     vcltq_u32(vsubq_u32(twice(a), vdupq_n_u32(0x01000000)), vdupq_n_u32(0xfe000000))));
+#endif
+    const uint32x4_t inRange = vcltq_u32(vsubq_u32(twice(part), vdupq_n_u32(0x43000000)), vdupq_n_u32(0xbb000000));
+    fits = vandq_u32(fits, vorrq_u32(same, inRange));
+    return vsubq_f32(a, part);
+}
+
+/* The vertex `t` along the edge from `a` to `b` to `made`: its x, y, z, 1/w, s and t.  False, nothing written, where
+ * those are the x87's to work out. */
+inline bool cutByFours(const float* a, const float* b, float t, float* made)
+{
+#if !defined(__aarch64__)
+    // A denormal that NEON takes for 0 is lost in a difference that is not, but not in many times it.
+    if (!(std::fabs(t) <= 1.0f)) [[unlikely]]
+        return false;
+#endif
+    uint32x4_t fits = vdupq_n_u32(~0u);
+    const float32x2_t aST = vld1_f32(a + 6), bST = vld1_f32(b + 6);
+    const float32x4_t place = cutFour(vld1q_f32(a), vld1q_f32(b), t, fits);
+    const float32x4_t texture = cutFour(vcombine_f32(aST, aST), vcombine_f32(bST, bST), t, fits);
+    const uint32x2_t both = vand_u32(vget_low_u32(fits), vget_high_u32(fits));
+    if ((vget_lane_u32(both, 0) & vget_lane_u32(both, 1)) != ~0u) [[unlikely]]
+        return false;
+    vst1q_f32(made, place);
+    vst1_f32(made + 6, vget_low_f32(texture));
+    return true;
+}
+
+/* Two colours' channels each a - (a - b) * t, `t` from 0 to 1, the part taken off to the nearest whole number and
+ * even, as fistp has it. */
+inline u32 blendByFour(u32 a, u32 b, float t)
+{
+    const auto channels = [](u32 colour) {
+        return vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(colour)))));
+    };
+    const int32x4_t from = channels(a);
+    const float32x4_t part = vmulq_n_f32(vcvtq_f32_s32(vsubq_s32(from, channels(b))), t);
+    const int32x4_t whole = vreinterpretq_s32_f32(vaddq_f32(part, vdupq_n_f32(12582912.0f)));  // in its low bits
+    const uint16x4_t made = vmovn_u32(vreinterpretq_u32_s32(vsubq_s32(from, whole)));
+    return vget_lane_u32(vreinterpret_u32_u8(vmovn_u16(vcombine_u16(made, made))), 0);
+}
+#endif
+
 u32 clipByZOf(App* app, const u32* corners, u8 clipCodes, const u8* codes)
 {
     const Memory m{app};
+    // A sum or a difference of two floats, stored, is the x87's as it stands; `times` and `over` see to the rest.
+    auto at = [app](nfs::u32 address) -> float& { return *vertices::vec::floats(app, address); };
 
     // The corners copied (rep movsd), each pointer read as its copy starts.
     for (nfs::u32 i = 0; i < 3; ++i)
-    {
-        const nfs::u32 from = corners[i];
-        const nfs::u32 to = 0x7d3510 + 0x20 * i;
-        for (nfs::u32 k = 0; k < 0x20; k += 4)
-            m.word(to + k, m.word(from + k));
-    }
+        std::memmove(&at(0x7d3510 + 0x20 * i), &at(corners[i]), 0x20);
     for (const nfs::u32 slot : { 0x5600c8u, 0x5600ccu, 0x5600d0u })
     {
         const nfs::u32 p = m.word(slot);
-        const double s = M::mul(m.load(p + 0xc), m.load(p + 0x18));
-        const double t = M::mul(m.load(p + 0xc), m.load(p + 0x1c));
-        m.store(p + 0x18, s);
-        m.store(p + 0x1c, t);
+        const float w = at(p + 0xc), s = times(w, at(p + 0x18)), t = times(w, at(p + 0x1c));
+        at(p + 0x18) = s;
+        at(p + 0x1c) = t;
     }
     {
         const nfs::u32 p0 = m.word(0x5600c8);
-        m.store(p0 + 8, M::div(1.0, m.load(p0 + 8)));
+        at(p0 + 8) = over(1.0f, at(p0 + 8));
         const nfs::u32 p1 = m.word(0x5600cc);
-        m.store(p1 + 8, M::div(1.0, m.load(p1 + 8)));
+        at(p1 + 8) = over(1.0f, at(p1 + 8));
         const nfs::u32 p2 = m.word(0x5600d0);
-        const double z = M::div(1.0, m.load(p2 + 8));
+        const float z = over(1.0f, at(p2 + 8));
         m.word(0x7d3524, 0);
         m.word(0x7d3544, 0);
-        m.store(p2 + 8, z);
+        at(p2 + 8) = z;
         m.word(0x7d3564, 0);
     }
 
@@ -468,40 +537,54 @@ u32 clipByZOf(App* app, const u32* corners, u8 clipCodes, const u8* codes)
     nfs::u32 count = 3;
     nfs::u32 made = 0;           // [frameBase+0x4e]
 
-    auto codeX = [&](nfs::u32 vertex, nfs::u32 code) {
-        const double x = m.load(vertex);
-        const double left = m.load(0x7d34f4);
+    auto codeX = [m, at](nfs::u32 vertex, nfs::u32 code) {
+        const float x = at(vertex);
+        const float left = at(0x7d34f4);
         if (!(x >= left))
             m.byte(code, m.byte(code) | 1);
         else
         {
-            const double right = m.load(0x7d34ec);
+            const float right = at(0x7d34ec);
             if (x > right)
                 m.byte(code, m.byte(code) | 2);
         }
     };
-    // a - (a - b) * t; t*(a - b) is kept on the x87 for all but the last field
-    auto between = [&](nfs::u32 a, nfs::u32 b, nfs::u32 vertex, nfs::u32 field, double t) {
-        const double from = m.load(a + field);
-        m.store(vertex + field, M::sub(from, M::mul(M::sub(from, m.load(b + field)), t)));
+    // How far along from `from` to `to` the `edge` is.
+    auto along = [](float from, float edge, float to) {
+        const float gone = from - edge, whole = from - to, t = gone / whole;
+        if (fitsFloat(t) || (t == 0.0f && gone == 0.0f)) [[likely]]
+            return t;
+        return float(M::div(M::sub(from, edge), M::sub(from, to)));
     };
-    // ... and the last, t, whose difference goes through a float on the stack
-    auto betweenStored = [&](nfs::u32 a, nfs::u32 b, nfs::u32 vertex, nfs::u32 field, double t) {
-        const double difference = double(float(M::sub(m.load(a + field), m.load(b + field))));
-        m.store(vertex + field, M::sub(m.load(a + field), M::mul(difference, t)));
+    /* A new vertex's place and texture, `fields` and the last: the field of the edge it is on, which the caller
+     * writes after, may be written too. */
+    auto cut = [=](nfs::u32 a, nfs::u32 b, nfs::u32 vertex, const nfs::u32 (&fields)[4], float t) {
+#if defined(__ARM_NEON)
+        if (cutByFours(&at(a), &at(b), t, &at(vertex))) [[likely]]
+            return;
+#endif
+        cutFields(app, a, b, vertex, fields, t);
     };
     // The colour's channels, each a - fistp((a - b) * t), packed again.
-    auto blend = [&](nfs::u32 a, nfs::u32 b, double t) {
+    auto blend = [m](nfs::u32 a, nfs::u32 b, float t) {
         const nfs::u32 ca = m.word(a + 0x10);
         const nfs::u32 cb = m.word(b + 0x10);
+#if defined(__ARM_NEON)
+        if (t >= 0.0f && t <= 1.0f) [[likely]]
+            return blendByFour(ca, cb, t);
+#endif
         nfs::u32 channels[4];
         for (int i = 0; i < 4; ++i)
         {
             const unsigned shift = 24 - 8 * i;
             const nfs::u32 from = (ca >> shift) & 0xff;
             const nfs::u32 to = (cb >> shift) & 0xff;
-            const double product = M::mul(double(nfs::s32(from - to)), t);
-            channels[i] = from - nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(product)));
+            const float product = float(nfs::s32(from - to)) * t;
+            // To nearest and even, as fistp does; one too small for a float is 0 either way.
+            if (std::fabs(product) < 4194304.0f)
+                channels[i] = from - (asBits(product + 12582912.0f) - 0x4b400000u);
+            else
+                channels[i] = from - nfs::u32(fp::toInteger<nfs::s32>(nfs::Float(M::mul(double(nfs::s32(from - to)), t))));
         }
         return (channels[0] << 24) | (channels[1] << 16) | (channels[2] << 8) | channels[3];
     };
@@ -550,26 +633,23 @@ u32 clipByZOf(App* app, const u32* corners, u8 clipCodes, const u8* codes)
     {
         const bool kept = pass(0x10, [&](nfs::u32 a, nfs::u32 b, nfs::u32 vertex, nfs::u32 code,
                                          nfs::u8) {
-            const double aZ = m.load(a + 8);
-            double t = double(float(M::div(M::sub(aZ, m.load(0x7d34f0)), M::sub(aZ, m.load(b + 8)))));
-            for (const nfs::u32 field : { 0u, 4u, 0xcu, 0x18u })
-                between(a, b, vertex, field, t);
-            betweenStored(a, b, vertex, 0x1c, t);
-            bool again = nfs::s32(asBits(float(t))) > 0x3f800000;
+            float t = along(at(a + 8), at(0x7d34f0), at(b + 8));
+            cut(a, b, vertex, { 0u, 4u, 0xcu, 0x18u }, t);
+            bool again = nfs::s32(asBits(t)) > 0x3f800000;
             if (!again)
-                again = 0.0 > t;
+                again = 0.0f > t;
             if (again)
-                t = double(float(M::div(m.load(a + 8), M::sub(m.load(a + 8), m.load(b + 8)))));
+                t = along(at(a + 8), 0.0f, at(b + 8));
             m.word(vertex + 0x10, blend(a, b, t));
             m.word(vertex + 8, m.word(0x7d34f0));
             m.byte(code, 0x10);
-            const double y = m.load(vertex + 4);
-            const double bottom = m.load(0x7d34e0);
+            const float y = at(vertex + 4);
+            const float bottom = at(0x7d34e0);
             if (!(y >= bottom))
                 m.byte(code, m.byte(code) | 8);
             else
             {
-                const double top = m.load(0x7d34dc);
+                const float top = at(0x7d34dc);
                 if (y > top)
                     m.byte(code, m.byte(code) | 4);
             }
@@ -590,11 +670,8 @@ u32 clipByZOf(App* app, const u32* corners, u8 clipCodes, const u8* codes)
             const nfs::u32 edge = bit == 4 ? 0x7d34dc : 0x7d34e0;
             const bool kept = pass(bit, [&](nfs::u32 a, nfs::u32 b, nfs::u32 vertex, nfs::u32 code,
                                             nfs::u8 previousCode) {
-                const double aY = m.load(a + 4);
-                const double t = double(float(M::div(M::sub(aY, m.load(edge)), M::sub(aY, m.load(b + 4)))));
-                for (const nfs::u32 field : { 0u, 8u, 0xcu, 0x18u })
-                    between(a, b, vertex, field, t);
-                betweenStored(a, b, vertex, 0x1c, t);
+                const float t = along(at(a + 4), at(edge), at(b + 4));
+                cut(a, b, vertex, { 0u, 8u, 0xcu, 0x18u }, t);
                 m.word(vertex + 0x10, blend(a, b, t));
                 m.word(vertex + 4, m.word(edge));
                 m.byte(code, nfs::u8((previousCode & 0xf0) | bit));
@@ -616,11 +693,8 @@ u32 clipByZOf(App* app, const u32* corners, u8 clipCodes, const u8* codes)
             const nfs::u32 edge = bit == 1 ? 0x7d34f4 : 0x7d34ec;
             const bool kept = pass(bit, [&](nfs::u32 a, nfs::u32 b, nfs::u32 vertex, nfs::u32 code,
                                             nfs::u8 previousCode) {
-                const double aX = m.load(a);
-                const double t = double(float(M::div(M::sub(aX, m.load(edge)), M::sub(aX, m.load(b)))));
-                for (const nfs::u32 field : { 4u, 8u, 0xcu, 0x18u })
-                    between(a, b, vertex, field, t);
-                betweenStored(a, b, vertex, 0x1c, t);
+                const float t = along(at(a), at(edge), at(b));
+                cut(a, b, vertex, { 4u, 8u, 0xcu, 0x18u }, t);
                 m.word(vertex + 0x10, blend(a, b, t));
                 m.word(vertex, m.word(edge));
                 m.byte(code, nfs::u8((previousCode & 0xfc) | bit));
@@ -634,26 +708,24 @@ u32 clipByZOf(App* app, const u32* corners, u8 clipCodes, const u8* codes)
     for (nfs::u32 i = 0; i < count; ++i)
     {
         const nfs::u32 v = m.word(list + 4 * i);
-        const double s = m.load(v + 0x18);
-        const double inverse = M::div(1.0, m.load(v + 0xc));
-        m.store(v + 0x18, M::mul(s, inverse));
-        m.store(v + 0x1c, M::mul(inverse, m.load(v + 0x1c)));
+        if (const float inverse = 1.0f / at(v + 0xc); fitsFloat(inverse)) [[likely]]
+        {
+            at(v + 0x18) = times(at(v + 0x18), inverse);
+            at(v + 0x1c) = times(inverse, at(v + 0x1c));
+        }
+        else
+        {
+            const double wide = M::div(1.0, m.load(v + 0xc));
+            m.store(v + 0x18, M::mul(m.load(v + 0x18), wide));
+            m.store(v + 0x1c, M::mul(wide, m.load(v + 0x1c)));
+        }
         m.word(v + 0x14, 0);
         nfs::u32 depth = 0;
         if (!(m.byte(v + 0xf) & 0x80) && nfs::s32(m.word(v + 8)) <= 0x3f800000)
-            depth = asBits(float(M::sub(1.0, m.load(v + 8))));
-        m.word(v + 8, depth);
-        m.store(v + 8, M::mul(m.load(0x560094), m.load(v + 8)));
-        m.store(v + 8, M::add(m.load(0x560098), m.load(v + 8)));
-        const double w = m.load(v + 0xc);
-        if (0.0 > w)
-            m.word(v + 0xc, 0);
-        else
-        {
-            const nfs::u32 bits = m.word(v + 0xc);
-            m.word(v + 0xc, nfs::s32(bits) > 0x3f800000 ? 0x3f800000 : bits);
-        }
+            depth = asBits(1.0f - at(v + 8));
+        at(v + 8) = at(0x560098) + times(at(0x560094), asFloat(depth));
     }
+    render::inverseWsHeld(app, &app->getMemory<u32>(list), count);
 
     // The fan, last triangle first.
     const nfs::u32 first = m.word(list);
@@ -889,7 +961,7 @@ void skyOf(App* app, u32 view)
     if (m.word(0x55d2a4) == 0)
         wordCall<frontend::rendersky::sun>(app, view);
     // port (apply_mirror_detail): clouds and lightning in the mirror too
-    if (gameSettings(app).skyDetail == 1 || mirrorAsMain(m.word(view)) == 1)
+    if (gameSettings(app).skyLevel() == 1 || mirrorAsMain(m.word(view)) == 1)
         m.word(0x55d154, m.word(0x7d3684));
     else
     {
@@ -909,7 +981,7 @@ void skyOf(App* app, u32 view)
  * 0x478dc0 (two outputs on the stack), 0x479080, 0x478e10, 0x470b70,
  * and unless 0x47a4c0 says the view has none: for a view of kind 1 (the
  * mirror's as the main view's where the port draws it in full) the dome by
- * 0x47a1f0 or else 0x4790d0, and unless [0x6fbc2c] is 2 the rest --
+ * 0x47a1f0 or else 0x4790d0, and unless [0x6fbc2c] is 2 (the port's skyLevel) the rest --
  * 0x479680, 0x4790d0 at that level, 0x470b20, the sky's parts
  * (0x47a190), 0x4799d0, 0x479b90 with [0x55d160], 0x4790d0,
  * 0x470ad0.  Everything goes through those calls; esi is left past the 8
@@ -939,7 +1011,7 @@ void viewSkyOf(App* app, u32 view, u32* to)
         if (!done)
             wordCall<frontend::rendersky::skyListKeep>(app, view);
     }
-    done = done || gameSettings(app).skyDetail == 2;
+    done = done || gameSettings(app).skyLevel() == 2;
     if (!done)
     {
         wordCall<frontend::rendersky::skyGradientRing>(app, view);
@@ -6866,6 +6938,24 @@ void needlesDrawn(nfs::App* app, u32 view)
 void barGaugesDrawn(nfs::App* app, u32 view)
 {
     barGaugesOf(app, view);
+}
+
+/* 1/w of a polygon's corners as the driver takes it: under 0 it is 0, and no number 1.  The game held it to 1 as well.
+ * Only the headlights' pool goes over that (projectedTriangleOf): its 1/w is the light's depth over the camera's, and
+ * from the bumper the light is behind the camera.  Held, all its corners came out 1, the pool lay flat on every
+ * triangle, and it jumped for a frame when the clipper's fan began at another corner.  The port's driver draws a 1/w
+ * over 1 as it is, and fogs it as it does 1. */
+void inverseWsHeld(nfs::App* app, const u32* corners, u32 count)
+{
+    for (u32 i = 0; i < count; ++i)
+    {
+        const u32 at = corners[i] + 0xc;
+        const float w = app->getMemory<float>(at);
+        if (0.0f > w)
+            app->getMemory<float>(at) = 0.0f;
+        else if (i32(asBits(w)) >= 0x7f800000)
+            app->getMemory<float>(at) = 1.0f;
+    }
 }
 
 void clippedByZ(nfs::App* app, const u32* corners, const u8* codes, u32 any)

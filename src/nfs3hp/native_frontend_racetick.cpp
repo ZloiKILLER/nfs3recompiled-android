@@ -907,20 +907,8 @@ void frontend::racetick::weatherDropsStep(App* app, u32 view, u32 wanted)
 
     const auto width = [&] { return floatFrom(arena, kWeatherHalfWidth); };
     const auto compared = [&](const Float& a, const Float& b) { return fp::compare(a, b); };
-    // Off to a side by the size of `value`, as the original takes it: fldz; fcomp, its sign
-    // changed only below 0, so that -0 stays -0 and a NaN as it is.
-    const auto farOff = [&](float value) {
-        float size;
-        if (jumpsAbove(compared(0.0, Float(value))))
-        {
-            size = float(-Float(value));
-        }
-        else
-        {
-            size = value;
-        }
-        return jumpsAbove(compared(Float(size), width()));
-    };
+    // Off to a side by its size; a NaN is not.
+    const auto farOff = [&](float value) { return std::fabs(value) > arena.floatAt(kWeatherHalfWidth); };
 
     for (u32 i = 0;; ++i)
     {
@@ -934,19 +922,18 @@ void frontend::racetick::weatherDropsStep(App* app, u32 view, u32 wanted)
         {
             const u32 angle = (i << 8) + (arena.dword(kClock) << 8);
             const s32 sideways = s32(load::sineOf(app, angle)) >> 4;
-            const Float x = fp::mul(Float(sideways), Float(kFixedToFloatB));
-            arena.setFloat(place, float(fp::add(x, floatFrom(arena, place))));
+            // A whole number of a few bits times 2^-16 is exact, and a float's sum the x87's.
+            arena.setFloat(place, float(sideways) * float(kFixedToFloatB) + arena.floatAt(place));
             const s32 onwards = s32(load::cosineOf(app, angle)) >> 4;
-            const Float z = fp::mul(Float(onwards), Float(kFixedToFloatB));
-            arena.setFloat(place + 8, float(fp::add(z, floatFrom(arena, place + 8))));
+            arena.setFloat(place + 8, float(onwards) * float(kFixedToFloatB) + arena.floatAt(place + 8));
         }
 
-        float offX = float(fp::sub(floatFrom(arena, place), floatFrom(arena, view + kViewPosition)));
-        float offY = float(fp::sub(floatFrom(arena, place + 4), floatFrom(arena, view + kViewPosition + 4)));
-        float offZ = float(fp::sub(floatFrom(arena, place + 8), floatFrom(arena, view + kViewPosition + 8)));
+        float offX = arena.floatAt(place) - arena.floatAt(view + kViewPosition);
+        float offY = arena.floatAt(place + 4) - arena.floatAt(view + kViewPosition + 4);
+        float offZ = arena.floatAt(place + 8) - arena.floatAt(view + kViewPosition + 8);
 
-        bool outside = jumpsBelow(compared(Float(offY), floatFrom(arena, kWeatherLow)));
-        outside = outside || jumpsAbove(compared(Float(offY), floatFrom(arena, kWeatherHigh)));
+        bool outside = !(offY >= arena.floatAt(kWeatherLow));  // a NaN too
+        outside = outside || offY > arena.floatAt(kWeatherHigh);
         outside = outside || farOff(offX);
         outside = outside || farOff(offZ);
         if (!outside)

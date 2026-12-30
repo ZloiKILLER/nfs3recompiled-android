@@ -135,6 +135,8 @@ private fun Screen(a: LauncherActivity, screen: LauncherActivity.Screen) {
     when (screen) {
         LauncherActivity.Screen.Main -> MainScreen(a)
         LauncherActivity.Screen.Language -> LanguageScreen(a)
+        LauncherActivity.Screen.GameLanguage -> GameLanguageScreen(a)
+        LauncherActivity.Screen.LauncherLanguage -> LauncherLanguageScreen(a)
         LauncherActivity.Screen.Data -> DataScreen(a)
         LauncherActivity.Screen.GameData -> GameDataScreen(a)
         LauncherActivity.Screen.DataSets -> DataSetsScreen(a)
@@ -436,16 +438,65 @@ private fun GameTitle() {
 
 // ---- Language ----
 
-/** Language of the launcher only: the game's own menus come from FEDATA and
- *  stay in the language of the disc. */
+/** The Language menu: the game's own languages, and the launcher's. */
 @Composable
 private fun LanguageScreen(a: LauncherActivity) {
+    ScreenFrame(stringResource(R.string.language_label), onBack = { a.go(LauncherActivity.Screen.Main) }) {
+        Column(Modifier.widthIn(max = MENU_WIDTH), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            MainMenuButton(stringResource(R.string.game_language_title)) { a.go(LauncherActivity.Screen.GameLanguage) }
+            MainMenuButton(stringResource(R.string.launcher_language_title)) { a.go(LauncherActivity.Screen.LauncherLanguage) }
+        }
+    }
+}
+
+/** The languages of the game's texts and voices, each by what the active data
+ *  set has of it (GameLanguages).  Until a voice is chosen, the voices go with
+ *  the texts where the data has them. */
+@Composable
+private fun GameLanguageScreen(a: LauncherActivity) {
+    val preferences = remember { GamePreferences.get(a) }
+    val active = a.activeSet
+    val texts = remember(active) { if (active == null) emptyList() else GameLanguages.texts(a.dataRoot()) }
+    val voices = remember(active) { if (active == null) emptyList() else GameLanguages.voices(a.dataRoot()) }
+    var written by remember(active) { mutableStateOf(GameLanguages.chosenTexts(preferences, texts, voices)) }
+    var spoken by remember(active) { mutableStateOf(GameLanguages.chosenVoices(preferences, texts, voices)) }
+    ScreenFrame(stringResource(R.string.game_language_title), onBack = { a.go(LauncherActivity.Screen.Language) }) {
+        if (active == null) {
+            Hint(stringResource(R.string.no_active_data_set))
+            return@ScreenFrame
+        }
+        Hint(stringResource(R.string.game_language_note))
+        val choose = { key: String, language: GameLanguages.Language ->
+            preferences.edit().putString(key, language.id).commit()
+            written = GameLanguages.chosenTexts(preferences, texts, voices)
+            spoken = GameLanguages.chosenVoices(preferences, texts, voices)
+        }
+        TwoPanes(
+            scrollNarrow = false,
+            first = { modifier, _ ->
+                Panel(modifier) {
+                    Label(stringResource(R.string.game_language_texts))
+                    ChoiceList(texts.map { it.title }, texts.indexOf(written)) { choose(GamePreferences.GAME_LANGUAGE, texts[it]) }
+                }
+            },
+            second = { modifier, _ ->
+                if (voices.isNotEmpty()) Panel(modifier) {
+                    Label(stringResource(R.string.game_language_voices))
+                    ChoiceList(voices.map { it.title }, voices.indexOf(spoken)) { choose(GamePreferences.GAME_SPEECH, voices[it]) }
+                }
+            },
+        )
+    }
+}
+
+/** Language of the launcher only. */
+@Composable
+private fun LauncherLanguageScreen(a: LauncherActivity) {
     val preferences = remember { GamePreferences.get(a) }
     val tags = remember { a.resources.getStringArray(R.array.language_tags) }
     val names = remember { a.resources.getStringArray(R.array.language_names) }
     val current = preferences.getString(GamePreferences.UI_LANGUAGE, GamePreferences.UI_LANGUAGE_SYSTEM)
-    ScreenFrame(stringResource(R.string.language_label), onBack = { a.go(LauncherActivity.Screen.Main) }) {
-        Hint(stringResource(R.string.language_note))
+    ScreenFrame(stringResource(R.string.launcher_language_title), onBack = { a.go(LauncherActivity.Screen.Language) }) {
         Panel(Modifier.widthIn(max = MENU_WIDTH)) {
             ChoiceList(names.toList(), tags.indexOf(current).coerceAtLeast(0)) { index ->
                 if (tags[index] != current) {

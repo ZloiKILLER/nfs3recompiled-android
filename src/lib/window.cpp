@@ -59,7 +59,8 @@ SDL_WindowFlags requestGlContext()
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, drawsInWindow() ? 24 : 16);
+    // As fine as the picture's, for the frames drawn straight to the window (Renderer::windowTakesPicture).
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     /* Android owns the whole screen; a resizable window means nothing there. */
     return SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN;
 #else
@@ -69,20 +70,12 @@ SDL_WindowFlags requestGlContext()
 
 }
 
-bool drawsInWindow()
-{
-    static const bool s_asked = [] {
-        const char* value = SDL_getenv("NFS_WINDOW_DIRECT");
-        return value && *value == '1';
-    }();
-    return s_asked;
-}
-
 Window::Window(const char *title, int /*x*/, int /*y*/, int w, int h)
     :   m_window(SDL_CreateWindow(title, w, h, requestGlContext()))
 {
 #if NFS_GLES
-    if (!m_window && drawsInWindow())  // no such depth to be had: every frame is copied to the window then
+    // No such depth to be had: every frame is copied to the window then.
+    if (!m_window)
     {
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
         m_window = SDL_CreateWindow(title, w, h, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);

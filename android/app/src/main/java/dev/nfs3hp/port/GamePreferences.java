@@ -34,6 +34,11 @@ final class GamePreferences
      * tag applied by LocaleHelper, written by the launcher's language picker. */
     static final String UI_LANGUAGE = "ui_language";
     static final String UI_LANGUAGE_SYSTEM = "system";
+    /* The game's own languages, its texts' and its voices', by the game's names
+     * for them (GameLanguages); unset, the data's own.  Read as the game starts
+     * (NFS_GAME_LANGUAGE, NFS_GAME_SPEECH). */
+    static final String GAME_LANGUAGE = "game_language";
+    static final String GAME_SPEECH = "game_speech";
     static final String DATA_SET_NAMES = "data_set_names";
     /* The name of what the first start imported -- the folder, the ZIP, the
      * image -- left by SplashActivity for DataSetManager to name that set by. */

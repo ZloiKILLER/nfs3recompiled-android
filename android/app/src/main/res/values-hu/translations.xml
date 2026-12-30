@@ -5,7 +5,11 @@
 
  <string name="language_label">Nyelv</string>
  <string name="language_system">Rendszernyelv</string>
- <string name="language_note">Csak az indító. A játék saját menüi a lemezről jönnek, és annak nyelvén maradnak.</string>
+ <string name="game_language_title">A játék nyelve</string>
+ <string name="launcher_language_title">Az indító nyelve</string>
+ <string name="game_language_texts">Szövegek</string>
+ <string name="game_language_voices">Hangok</string>
+ <string name="game_language_note">Amit az importált játékadatok tartalmaznak. A változás a játék következő indításakor lép életbe.</string>
 
  <string name="checking_game_data">Játékadatok ellenőrzése…</string>
  <string name="pick_data_folder">Válaszd ki az NFS3 adatmappáját…</string>

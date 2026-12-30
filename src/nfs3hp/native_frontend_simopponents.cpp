@@ -1004,7 +1004,7 @@ void frontend::simopponents::forcedMode(App* app, u32 view)
 void frontend::simopponents::camerasStep(App* app)
 {
     Arena arena(app);
-    constexpr u32 kPathMode = 0x10, kEndMode = 0x11;
+    constexpr u32 kPathMode = 0x10, kEndMode = 0x11, kBlendMode = 0x13;
     constexpr u32 kCarRaceState = 0x2c4, kRaceOver = 3;
     constexpr std::uint8_t kCarRacing = 0x01;
     constexpr u32 kWonPath = 6, kLostPath = 1;
@@ -1021,6 +1021,10 @@ void frontend::simopponents::camerasStep(App* app)
         if ((arena.byte(car + kCarFlags) & kCarRacing) && arena.dword(car + kCarRaceState) == kRaceOver && onPath == 0)
         {
             carstate::cameraSwitched(arena.app(), kEndMode, view);
+            /* port: at once where the switch would be a blend.  What follows wrote the path's words over the blend's own,
+             * and for the finish's first tick the view was mode 1's, from wherever that camera had last stood. */
+            if (arena.dword(arena.dword(kCameraNow + view * 4)) == kBlendMode)
+                carstate::cameraModePut(arena.app(), view, kEndMode);
             const u32 ending = arena.dword(kCameraNow + view * 4);
             arena.setDword(ending + kCameraOwn11c, 1);
             const u32 animation = arena.dword(ending + kCameraOwn118);

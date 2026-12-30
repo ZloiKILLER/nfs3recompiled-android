@@ -8,6 +8,9 @@
 
 #include <cmath>
 #include <cstring>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 /* The game's vertices as the driver reads them, for the driver itself (port_thrash.cpp) and for the models' parts,
  * which go to the renderer without it (vertices::submitPartsOf). */
@@ -31,6 +34,15 @@ inline u32 coloured(u32 bgra)
     return (bgra & 0xff00ff00) | (bgra >> 16 & 0xff) | (bgra & 0xff) << 16;
 #endif
 }
+
+#if defined(__ARM_NEON)
+// Four at once.
+inline uint32x4_t colouredFour(uint32x4_t bgra)
+{
+    const uint32x4_t argb = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(bgra)));
+    return vsliq_n_u32(vshrq_n_u32(argb, 8), argb, 24);
+}
+#endif
 
 /* One of the game's vertices as voodoo2a reads it, into a slot of the renderer's batch: x and y,
  * Glide's 1/z (z times kDepthScale), s/w and t/w (u and v times w times kTexelScale), 1/w as it is,

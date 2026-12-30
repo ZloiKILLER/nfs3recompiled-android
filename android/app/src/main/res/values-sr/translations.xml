@@ -5,7 +5,11 @@
 
  <string name="language_label">Језик</string>
  <string name="language_system">Језик система</string>
- <string name="language_note">Само покретач. Менији саме игре долазе са диска и остају на његовом језику.</string>
+ <string name="game_language_title">Језик игре</string>
+ <string name="launcher_language_title">Језик покретача</string>
+ <string name="game_language_texts">Текстови</string>
+ <string name="game_language_voices">Гласови</string>
+ <string name="game_language_note">Оно што садрже увезени подаци игре. Промена важи од следећег покретања игре.</string>
 
  <string name="checking_game_data">Провера података игре…</string>
  <string name="pick_data_folder">Изабери фасциклу са подацима NFS3…</string>

@@ -448,14 +448,19 @@ void shapeEntrySized(nfs::App* app, nfs::u32 shape, nfs::u32 width, nfs::u32 hei
     app->getMemory<nfs::u32>(mode + 4) = height;
 }
 
-/* The Render Scale list, a row of the menus' lists of the port's own
- * (menu_records.h's ListRow: its name, its lines' numbers to a 0, which may be
- * chosen and their colours -- none --, where its line chosen is kept), its
- * lines' texts after it, in an arena block of the port's own. */
+/* The Render Scale list, Shading's and Mipmaps', rows of the menus' lists of the
+ * port's own (menu_records.h's ListRow: its name, its lines' numbers to a 0, which may
+ * be chosen and their colours -- none --, where its line chosen is kept), their
+ * lines' texts after them, in an arena block of the port's own.  Shading's
+ * lines are Auto, the port's, and High and Low as the language has them for
+ * Special Effects, Mipmaps' its Off, Low and High; the line chosen is the
+ * setting itself for both. */
 constexpr nfs::u32 kScaleLineFirst = 0x880;  // past every number the game names (port_text.cpp)
-nfs::u32 s_scaleRow = 0, s_scaleChosen = 0, s_scaleTexts[kScaleCount] = {};
+constexpr nfs::u32 kAutoLine = kScaleLineFirst + kScaleCount;
+constexpr nfs::u16 kHighText = 0xbb, kLowText = 0xb9, kOffText = 0xe5;
+nfs::u32 s_listRows = 0, s_scaleChosen = 0, s_scaleTexts[kScaleCount] = {}, s_autoText = 0;
 
-void renderScaleListMade(nfs::App* app)
+void portListsMade(nfs::App* app)
 {
     static nfs::MemMap* const block = new nfs::MemMap(nfs::MemMap::granularity());
     const nfs::u32 at = block->getBlockStart();
@@ -478,11 +483,25 @@ void renderScaleListMade(nfs::App* app)
     next += 4;
     for (nfs::u32 i = 0; i < kScaleCount; ++i)
         s_scaleTexts[i] = text(kScaleNames[i]);
-    s_scaleRow = at;
-    const nfs::u32 row[5] = {name, lines, 0, 0, s_scaleChosen};
-    for (nfs::u32 i = 0; i < 5; ++i)
-        app->getMemory<nfs::u32>(at + i * 4) = row[i];
-    app->getMemory<nfs::u32>(at + 0x14) = 0;  // the rows end
+    s_autoText = text("Auto");
+    const auto threeLines = [&](nfs::u16 first, nfs::u16 second, nfs::u16 third) {
+        const nfs::u32 here = next;
+        const nfs::u16 numbers[] = {first, second, third, 0};
+        for (nfs::u32 i = 0; i < 4; ++i)
+            app->getMemory<nfs::u16>(here + i * 2) = numbers[i];
+        next += sizeof numbers;
+        return here;
+    };
+    const nfs::u32 shading = text("shading"), shadingLines = threeLines(nfs::u16(kAutoLine), kHighText, kLowText);
+    const nfs::u32 mipmaps = text("mipmaps"), mipmapsLines = threeLines(kOffText, kLowText, kHighText);
+    s_listRows = at;
+    const nfs::u32 rows[] = {name, lines, 0, 0, s_scaleChosen,
+                             shading, shadingLines, 0, 0, SETTINGS_ADDRESS(portShading),
+                             mipmaps, mipmapsLines, 0, 0, SETTINGS_ADDRESS(portMipmaps),
+                             0};  // the rows end
+    static_assert(sizeof rows <= 0x40, "the rows' room, before the texts");
+    for (nfs::u32 i = 0; i < sizeof rows / sizeof rows[0]; ++i)
+        app->getMemory<nfs::u32>(at + i * 4) = rows[i];
 }
 
 }  // namespace
@@ -557,17 +576,19 @@ void renderScaleTaken(nfs::App* app)
     s_renderScale = chosen < kScaleCount ? chosen : kFullScale;
 }
 
-nfs::u32 renderScaleLine(nfs::App* app, nfs::u32 number)
+nfs::u32 portListLine(nfs::App* app, nfs::u32 number)
 {
     static_cast<void>(app);
+    if (number == kAutoLine)
+        return s_autoText;
     if (number < kScaleLineFirst || number >= kScaleLineFirst + kScaleCount)
         return 0;
     return s_scaleTexts[number - kScaleLineFirst];
 }
 
-nfs::u32 renderScaleListRow()
+nfs::u32 portListRows()
 {
-    return s_scaleRow;
+    return s_listRows;
 }
 
 /* View Angle ([0x6fbc40]) in the Graphics menu: Normal, 0 -- the game's Wide,
@@ -595,7 +616,7 @@ void viewAngleStart(nfs::App* app)
 
 /* The shapes put in the driver's table at start (main), sized for the
  * display at 1.00, Auto's size handed to the driver for the window it opens
- * first; the Render Scale list made. */
+ * first; the port's lists made. */
 void screenShapesStart(nfs::App* app)
 {
     for (nfs::u32 shape = 0; shape < kShapeCount; ++shape)
@@ -609,7 +630,7 @@ void screenShapesStart(nfs::App* app)
             nfs3hp::port::driver::kResolutionDynamic;
     }
     nfs3hp::port::driver::setDynamicResolution(s_shapeWidth[0], s_shapeHeight[0]);
-    renderScaleListMade(app);
+    portListsMade(app);
     SDL_Log("[SCREEN] Auto %ux%u", unsigned(s_shapeWidth[0]), unsigned(s_shapeHeight[0]));
 }
 
@@ -1991,6 +2012,7 @@ const int kPointerQueue = 32;
 SDL_Mutex*   s_touchMutex;
 PointerInput s_pointerQueue[kPointerQueue];
 int          s_pointerCount;
+int          s_pointerHanded;  // of them, the first ones the game's thread is at now (pointerTick)
 bool         s_touchHeld;
 int          s_mouseButtons;
 
@@ -2324,12 +2346,9 @@ void pointerTick(nfs::App* app)
     }
     flingTick(driving);
     SDL_LockMutex(s_touchMutex);
-    const int count = s_pointerCount;
-    PointerInput inputs[kPointerQueue];
-    if (count)
-        SDL_memcpy(inputs, s_pointerQueue, count * sizeof(PointerInput));
+    const bool none = s_pointerCount == 0;
     SDL_UnlockMutex(s_touchMutex);
-    if (!count)
+    if (none)
         return;
 
     int rectX, rectY, rectW, rectH, pictureW, pictureH;
@@ -2359,6 +2378,15 @@ void pointerTick(nfs::App* app)
     }
     if (highX <= lowX || bottomY <= topY)
         return;
+
+    SDL_LockMutex(s_touchMutex);
+    // Never the last place: a lift that comes meanwhile takes it when all are full (queuePointer).
+    const int count = std::min(s_pointerCount, kPointerQueue - 1);
+    PointerInput inputs[kPointerQueue];
+    SDL_memcpy(inputs, s_pointerQueue, count * sizeof(PointerInput));
+    s_pointerHanded = count;
+    SDL_UnlockMutex(s_touchMutex);
+
     /* Where the game has the cursor now; from here on it is followed in step
      * with what it is told, since it only catches up when the game next reads
      * the queue -- once for everything handed over this frame. */
@@ -2659,6 +2687,7 @@ void pointerTick(nfs::App* app)
     }
 
     SDL_LockMutex(s_touchMutex);
+    s_pointerHanded = 0;
     s_pointerCount -= taken;
     if (s_pointerCount > 0)
         SDL_memmove(s_pointerQueue, s_pointerQueue + taken, s_pointerCount * sizeof(PointerInput));
@@ -2668,14 +2697,15 @@ void pointerTick(nfs::App* app)
 /* One step of a pointer, from the Android UI thread.  A move that follows
  * another move of the same pointer, with nothing in between, replaces it: only
  * the last place reached matters, and a queue that filled up would drop the
- * release at the end of it.  In a full queue a finger's lift takes the last
+ * release at the end of it.  Not one the game's thread is at: what replaced it
+ * would go with it, unseen.  In a full queue a finger's lift takes the last
  * place all the same: one lost would leave the button held. */
 void queuePointer(const PointerInput& input)
 {
     if (!s_touchMutex)
         return;
     SDL_LockMutex(s_touchMutex);
-    if (input.source == kSourceTouchpad && s_pointerCount > 0)
+    if (input.source == kSourceTouchpad && s_pointerCount > s_pointerHanded)
     {
         /* The touchpad counts how far, so its moves add up instead. */
         PointerInput& last = s_pointerQueue[s_pointerCount - 1];
@@ -2687,7 +2717,7 @@ void queuePointer(const PointerInput& input)
             return;
         }
     }
-    else if (s_pointerCount > 0)
+    else if (s_pointerCount > s_pointerHanded)
     {
         const PointerInput& last = s_pointerQueue[s_pointerCount - 1];
         const bool move = input.source == kSourceTouch ? input.action == kTouchMove || input.action == kFingerMove : true;

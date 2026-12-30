@@ -49,6 +49,8 @@ public:
     Uint64 framePeriod() const;
     // How long the last frame's present kept the game thread waiting for the GL thread, in nanoseconds.
     Uint64 presentWait() const { return m_presentNs; }
+    // The race's loop slept so long for its next tick, having nothing to do: none of it a frame's work (paceFrame).
+    static void idled(Uint64 ns) { s_idleNs += ns; }
     void setVideoMode(nfs::u32 w, nfs::u32 h, nfs::u32 bpp);
     void updatePalette(nfs::u32 colorCount, const nfs::u32* colors);
     nfs::u32 getVideoMemorySize() const { return m_videoMemory->getBlockSize(); }
@@ -111,12 +113,14 @@ private: // friend class ThrashRenderer
     void present(bool movie = false);
     /* present()'s GL work: the letterboxed blit of the frame, unless it was drawn in the window, and the swap. */
     void presentFrame(nfs::u32 width, nfs::u32 height);
-    /* Whether a frame drawn straight to the window would look as the blit would have it: the window there to draw to,
-     * the picture as large as it, pixel for pixel, and shown as it was drawn. */
-    bool windowTakesPicture() const;
+    /* Whether a frame is to be drawn straight to the window: the window there to draw to, the picture as large as it,
+     * pixel for pixel, and shown as it was drawn, so that it looks as the blit would have it; and not found slower so
+     * than copied (judgeDirect).  `x`, `y`: where in the window it begins, 0 or less. */
+    bool windowTakesPicture(int& x, int& y) const;
     // The frame rate's plate over the frame just blitted, the blit's program and quad still bound (NFS_SHOW_FPS).
     void drawFps(int windowWidth, int windowHeight);
-    void followSwapWait(Uint64 now, Uint64 waited);
+    void followSwapWait(Uint64 now, Uint64 waited, bool inWindow);
+    void judgeDirect(Uint64 now, double period, bool behind, bool inWindow);
     /* Sets vsync and works out the frame period from NFS_FPS_CAP, once.  Every
      * path that presents goes through here rather than calling
      * SDL_GL_SetSwapInterval itself. */
@@ -148,14 +152,23 @@ private:
     /* The window's depth buffer's bits; whether the window was taken anew since a frame last began in it; whether that
      * frame's depth is to be given up; and how long its first commands took, the driver's wait for a buffer. */
     int             m_windowDepthBits = 0;
+    // An Adreno 3xx, which has no time to spare for the copy: never tried (ThrashRenderer::initGl).
+    bool            m_windowAlways = false;
     bool            m_windowNew = true;
     bool            m_windowDepthDone = false;
     Uint64          m_windowWaitNs = 0;
+    /* judgeDirect's: the race's frames drawn in the window; copied to it to see whether they come faster so, for the
+     * first two seconds and the next, which count; or copied because they did.  How far apart they were in the window,
+     * when the other way may be tried again, and how long after the next time. */
+    enum class Way { Window, Turning, Trying, Copy };
+    Way             m_way = Way::Window;
+    double          m_windowPeriod = 0.0;
+    Uint64          m_tryNext = 0;
+    Uint64          m_tryAfter = 30 * SDL_NS_PER_SECOND;
     unsigned int    m_blitProgram;
-    // u_adjust, whether the blit looks the sliders' curve up; and the curve's texture (texture unit 1).
-    int             m_blitAdjustUniform;
+    // The blit's that looks the sliders' curve up, and the curve's texture (texture unit 1).
+    unsigned int    m_adjustProgram;
     unsigned int    m_blitCurveTexture;
-    bool            m_blitAdjusting = false;
     // The sliders the curve's texture was made for; NaN at first, which equals nothing.
     DisplayAdjustment m_curveOf{NAN, NAN, NAN};
     unsigned int    m_blitVertexArray;
@@ -187,6 +200,7 @@ private:
      * waiting on the GPU and the display in present(). */
     Uint64          m_frameStartNs;
     Uint64          m_presentNs;
+    static inline Uint64 s_idleNs = 0;  // and waiting for the race's next tick (idled); the game thread's
     /* Destination of the conversion to RGBA of a DirectDraw frame, sized in
      * setVideoMode().  The GL side's own: the conversion runs there, on the
      * copy of the arena's frame update() hands it. */

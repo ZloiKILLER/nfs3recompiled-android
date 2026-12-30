@@ -390,7 +390,7 @@ nfs::u32 frontend::showcase::showcaseEnter(App* app, u32 menu)
     if (folder != 0)
         loadBackdrop(arena, menu, folder, false);
     port::descriptionStarted(app, arena.dword(kShownCar), kShowcaseVolume,
-                                                   gameSettings(arena).language);
+                                                   frontend::appfiles::speechLanguage());
     return 0;
 }
 
@@ -691,7 +691,7 @@ nfs::u32 frontend::showcase::historyEnter(App* app, u32 menu)
         showHistoryPage(arena, menu, art, back, mask, false);
     arena.setDword(kPageSince, arena.dword(kClock));
     port::descriptionStarted(app, arena.dword(kShownCar), kHistoryVolume,
-                                                   gameSettings(arena).language);
+                                                   frontend::appfiles::speechLanguage());
     return 0;
 }
 

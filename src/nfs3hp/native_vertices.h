@@ -273,9 +273,10 @@ void objectVerticesListCore(nfs::App* app, const float* matrix, const float* mov
 nfs::u32 objectRecordsCore(nfs::App* app, nfs::s32 count, nfs::u32 polygon,
                              nfs::u32 record, nfs::u32 base);
 nfs::u32 trackRecordsCore(nfs::App* app, nfs::u32 records, nfs::u32 pieceRow,
-                            nfs::u32 pieceColumn, nfs::u32 tail, nfs::u32 head);
+                            nfs::u32 pieceColumn, nfs::u32 tail, nfs::u32 head, bool fromInside);
 nfs::u32 trackPolygonsCore(nfs::App* app, nfs::u32 view, nfs::u32 pieceRow,
-                             nfs::u32 pieceColumn, nfs::u32 records, nfs::u32 tail, nfs::u32 head);
+                             nfs::u32 pieceColumn, nfs::u32 records, nfs::u32 tail, nfs::u32 head,
+                             bool fromInside);
 nfs::u32 boxOutsideCore(nfs::App* app, nfs::u32 view, nfs::u32 corners, nfs::u32 matrix,
                           nfs::u32 move);
 void depthBucketsCore(nfs::App* app, nfs::u32 list, nfs::u32 start);

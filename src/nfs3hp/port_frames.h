@@ -20,8 +20,8 @@
  *
  * How far the time has gone is counted from when the tick was due, a 64th of a second after the one before,
  * not from when it ran: a pass finds a tick up to a refresh late, and the tick's own work takes its time.
- * The ghost and the particles, which are not among those records, are drawn ticksBehind() before their
- * newest place, and the streaks of sparks and rain get their length by stepsDrawn(); the rain's and the
+ * The ghost, the particles and the track's objects that move along a path (a knocked over sign, say), which are
+ * not among those records, are drawn ticksBehind() before their newest place, and the streaks of sparks and rain get their length by stepsDrawn(); the rain's and the
  * snow's own fall stays at the ticks' places. */
 namespace nfs3hp
 {
@@ -41,8 +41,8 @@ void ticked(nfs::App* app, int ticks = 1);
 void forget();
 
 // Whether the race draws on a pass of its loop that runs no tick: in Unlimited, and in Normal on a display slower than
-// the ticks, once two ticks are kept.
-bool drawsBetweenTicks();
+// the ticks, once two ticks are kept; not where a key has just taken another camera, which the next tick moves to its car.
+bool drawsBetweenTicks(nfs::App* app);
 
 // Whether the frame being drawn stands between two steps: a Between lives and is in use.
 bool drawing();

@@ -37,6 +37,7 @@
 #include "port_sound_effects.h"
 #include "native_graphics.h"
 #include <game_extended.h>
+#include <lib/renderer.h>
 #include <SDL3/SDL.h>
 #include <nfs3hp.h>
 #include <lib/app.h>
@@ -373,7 +374,7 @@ void replayFrame(Arena& arena)
 void runFrames(nfs::App* app, Arena& arena)
 {
     // No tick due: no frame either, unless the frames between ticks are drawn (port::frames).
-    if (s32(arena.dword(kHalfFramesDue)) < s32(arena.dword(kHalfFrame)) && !port::frames::drawsBetweenTicks())
+    if (s32(arena.dword(kHalfFramesDue)) < s32(arena.dword(kHalfFrame)) && !port::frames::drawsBetweenTicks(app))
         arena.setDword(kSkipDraw, 1);
 
     for (;;)
@@ -578,7 +579,10 @@ void frontend::racemain::runRaceLoop(App* app)
     for (;;)
     {
         app->unlockContext();
+        const Uint64 slept = idle ? SDL_GetTicksNS() : 0;
         SDL_Delay(nfs::timeSuspended() ? 50 : idle ? 1 : 0);
+        if (idle)
+            nfs::Renderer::idled(SDL_GetTicksNS() - slept);
         app->lockContext();
         safepoint(app);
         port::frames::passBegins();

@@ -30,6 +30,17 @@ void Arena::copyString(nfs::u32 to, nfs::u32 from)
 
 void Arena::copyDwords(nfs::u32 to, nfs::u32 from, nfs::u32 count)
 {
+    /* In one go where a dword at a time comes to the same: both stretches clear of the settings' block, which is kept
+     * elsewhere, and the one written not begun within the one read. */
+    const nfs::u32 bytes = 4 * count;
+    const auto clear = [bytes](nfs::u32 at) {
+        return at + bytes <= kGameSettingsAddress || at >= kGameSettingsAddress + nfs::u32(sizeof(GameSettings));
+    };
+    if (clear(to) && clear(from) && to - from >= bytes) [[likely]]
+    {
+        std::memmove(&m_app->getMemory<char>(to), &m_app->getMemory<char>(from), bytes);
+        return;
+    }
     for (nfs::u32 i = 0; i < count; ++i)
     {
         nfs::u32 word;

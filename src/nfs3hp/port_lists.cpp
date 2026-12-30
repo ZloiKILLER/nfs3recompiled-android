@@ -50,9 +50,10 @@ std::atomic<std::thread::id> s_drawer{};
  * has nothing else to do and, a phone's cores being what they are, as a rule the faster one. */
 std::atomic<bool> s_wanted{false};
 
-std::mutex s_lock;
-std::condition_variable s_wake;   // the lists' thread called
-std::condition_variable s_drawn;  // the thread that was drawing has stopped
+/* Never destroyed: the lists' thread waits on them for good, and main's return would wait for it. */
+std::mutex& s_lock = *new std::mutex;
+std::condition_variable& s_wake = *new std::condition_variable;   // the lists' thread called
+std::condition_variable& s_drawn = *new std::condition_variable;  // the thread that was drawing has stopped
 bool s_called = false;
 std::atomic<bool> s_awake{false};   // the lists' thread was called, or is not asleep yet
 std::atomic<bool> s_waiting{false}; // a thread sleeps till the drawing stops
@@ -188,10 +189,12 @@ const u32* copied(u32 at)
     return s_copies + at % kCopies;
 }
 
-void finishPending()
+namespace
 {
-    if (drawing())
-        return;
+
+// finishPending for a thread that is not the one drawing.
+[[gnu::noinline]] void waitForPending()
+{
     const Uint64 from = SDL_GetTicksNS();
     // The arena's context stays with this thread: another that got it in between could come to wait here too.
     const App::KeepContext keep;
@@ -212,6 +215,14 @@ void finishPending()
     }
     s_wanted.store(false, std::memory_order_seq_cst);
     s_waitedNs.fetch_add(SDL_GetTicksNS() - from, std::memory_order_relaxed);
+}
+
+}  // namespace
+
+void finishPending()
+{
+    if (!drawing())
+        waitForPending();
 }
 
 void frameDone(std::uint64_t periodNs, std::uint64_t waitedNs)

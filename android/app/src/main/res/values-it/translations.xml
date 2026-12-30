@@ -5,7 +5,11 @@
 
  <string name="language_label">Lingua</string>
  <string name="language_system">Lingua di sistema</string>
- <string name="language_note">Solo l\'avvio. I menu del gioco vengono dal disco e restano nella sua lingua.</string>
+ <string name="game_language_title">Lingua del gioco</string>
+ <string name="launcher_language_title">Lingua dell\'avvio</string>
+ <string name="game_language_texts">Testi</string>
+ <string name="game_language_voices">Voci</string>
+ <string name="game_language_note">Ciò che contengono i dati di gioco importati. La modifica vale dal prossimo avvio del gioco.</string>
 
  <string name="checking_game_data">Controllo dei dati di gioco…</string>
  <string name="pick_data_folder">Scegli la cartella dei dati di NFS3…</string>

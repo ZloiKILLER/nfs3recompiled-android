@@ -3,6 +3,7 @@
 
 #include <game_types.h>
 #include <game_float.h>
+#include <atomic>
 #include <type_traits>
 
 namespace nfs
@@ -22,9 +23,9 @@ struct ThreadState
     }
 
     FloatEnv fenv;
-    /* Set by whoever stops the thread (the game's end, the thread's stop); read only where the
-     * thread waits (stopIfAsked). */
-    bool stopAsked = false;
+    /* Set by whoever stops the thread (the game's end, the thread's stop), on a thread of its own; read only
+     * where the thread waits (stopIfAsked).  Atomic: a plain one, the compiler might read once for a whole loop. */
+    std::atomic<bool> stopAsked{false};
 };
 
 /* The state of the game thread this host thread runs, while it runs one: bound where a thread starts
@@ -68,7 +69,7 @@ struct Stopped
 
 inline void stopIfAsked()
 {
-    if (thisThread().stopAsked)
+    if (thisThread().stopAsked.load(std::memory_order_relaxed))
         throwStopped();
 }
 

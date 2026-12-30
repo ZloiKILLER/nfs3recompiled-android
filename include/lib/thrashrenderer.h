@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -75,7 +76,17 @@ struct ThrashDraw;
 class ThrashRenderer
 {
 public:
-    explicit ThrashRenderer(Renderer* renderer);
+    /* How the colours are worked out: High as the Voodoo did, or Low, the lighter way -- in half precision
+     * (g_fragmentShader's NFS_HALF), the world's over its surface (g_vertexShader's NFS_SURFACE).  Auto is Low on an
+     * Adreno 3xx, which gains by it, and High on the others. */
+    enum class Shading { Auto, High, Low };
+    /* Levels made for the opaque textures and the track's cut-outs, the game having none for them (addLevels): what is
+     * far off is calm then, and the GPU reads less memory for it.  One sample a pixel would blur what is seen from the
+     * side, the road ahead first: Low takes up to two along it, of the nearest level, High up to four, of the two levels
+     * next to each other, for a finer picture and more of the GPU's time.  Another picture either way.  A renderer has
+     * one of them for good, for a texture has its levels from when it is loaded. */
+    enum class Mipmaps { Off, Low, High };
+    ThrashRenderer(Renderer* renderer, Shading shading, Mipmaps mipmaps);
     ~ThrashRenderer();
 
     /* `toWindow`: the frame that a clear of all of the target begins may be drawn straight to the window
@@ -155,12 +166,44 @@ public:
         return m_vertices + m_vertexCount;
     }
     void finishQuad(ThrashVertex* corners);
+    // reserveQuad's room where there is some without a draw handed over first, else none.
+    ThrashVertex* roomForQuad() { return hasRoom() ? m_vertices + m_vertexCount : nullptr; }
+    /* finishQuad of the quad just filled in reserveQuad's room, for one of the many drawn as the quad before it was:
+     * its corners' alphas are all 255, none of its texture coordinates isFar, and the caller put quadLayerFog in each
+     * corner's layerFog.  False, and nothing done, where there is more to it: finishQuad is to do it. */
+    [[gnu::always_inline]] inline bool finishQuadAlike()
+    {
+        if (m_alike == 0 || m_quads.size() == m_quads.capacity())
+            return false;
+        m_quads.push_back(m_vertexCount);
+        m_vertexCount += 4;
+        m_cornerCount += 6;
+        s_counters.triangles += 2;
+        if (m_alike == kAlikeFogged)
+        {
+            m_fogs.back().end = m_vertexCount;
+            s_counters.fogged += 2;
+        }
+        return true;
+    }
+    // A corner's layerFog as finishQuad puts it down, as one word.
+    nfs::u32 quadLayerFog() const { return m_textureLayer & 0xff; }
+    /* finishQuad of `quads` such quads, filled one after another from roomForQuads on, which has room for quadsRoom of
+     * them: what they have in common is settled and counted once. */
+    void finishQuadsAlike(nfs::u32 quads);
+    ThrashVertex* roomForQuads() { return m_vertices + m_vertexCount; }
+    nfs::u32 quadsRoom() const
+    {
+        // One more as long as hasRoom, as one by one: the draws end where they did.
+        return hasRoom() ? std::min((s_maxVertices - 6 - m_vertexCount) / 4, (s_maxCorners - 6 - m_cornerCount) / 6) + 1
+                         : 0;
+    }
 
     /* Triangles of a model's part, whose corners have numbers and stand in several of them each: a corner is put
      * down once and the triangles name it, nothing else being drawn while the run is open.  openRun begins one of
      * `triangles` at most, `full` whether all their corners are opaque -- another way of drawing, and another run;
-     * each triangle then adds its corners' places to `index`, `vertex` counting up for each corner put down
-     * (corner), and closeRun has the renderer take them.
+     * each triangle then adds its corners' places to `index`, `vertex` counting up for each corner put down, and
+     * closeRun has the renderer take them.
      * A corner's place is known by its number (Known) while `stamp` is that of the run: a corner put down in the
      * batch that is open, with the texture and the state it is drawn with.  A part begins with forgetCorners, for
      * its numbers are its own. */
@@ -176,16 +219,7 @@ public:
         nfs::u32* begun;   // where `index` began
         Known* known;
         nfs::u32 stamp;
-        nfs::u8 layerFog[4];
-
-        /* The corner `number` put down, filled as reserveTriangle's are but for what this adds. */
-        ThrashVertex& corner(nfs::u32 number)
-        {
-            known[number] = { stamp, vertex };
-            ThrashVertex& out = vertices[vertex++];
-            std::memcpy(out.layerFog, layerFog, sizeof layerFog);
-            return out;
-        }
+        nfs::u8 layerFog[4];  // each corner's
     };
     /* None of the corners put down so far is to be found again; numbers under `corners` come next. */
     void forgetCorners(nfs::u32 corners);
@@ -207,6 +241,11 @@ public:
 
     /* The counters since the last look, and those counted into. */
     static DrawCounters takeCounters();
+    // From the next frame on.
+    void setShading(Shading shading) { m_shading = shading; }
+    /* Whether a triangle with opaque corners put down now will have its colours run over its surface and not over the
+     * screen (program): then a corner made where one is cut must have its colour so. */
+    bool surfaceColors() const;
     static DrawCounters& counters() { return s_counters; }
 
     /* One batch: the state it is drawn with, and the triangles up to `end`. */
@@ -216,31 +255,35 @@ public:
         nfs::u32 quadEnd;     // the quads of the draw (ThrashDraw::quads) up to its end
         nfs::u32 runEnd;      // and the runs (ThrashDraw::runs)
         nfs::u32 cornerEnd;   // the corners of the draw's triangles up to its end, three each
+        // The state, from `page` to `gamma` with no byte between that is none's: compared as so many bytes (sameState).
         nfs::u32 page;        // the texture's page: index into m_glPages on the GL thread
-        nfs::u32 shape;       // the first page of that page's shape (Page::shape), for trace_render
         nfs::u32 levels;      // its mipmap levels, for the hand-filtered chroma key
         int format;             // 0 RGBA8, 1 565, 2 1555, 3 4444: how the chroma key compares
-        bool wrapS, wrapT;
-        bool zTest, zTestAlways, zBuffer, alphaBlend, cull, chromaKey;
         nfs::u32 cullMode;
         nfs::u32 clipMinX, clipMinY, clipMaxX, clipMaxY;
-        float gamma;
-        int fogTable;
-        // Of its triangles, not of the state: one may be cut by the alpha test; one is fogged; each blended one has
-        // the same colour at its three corners (program).
-        bool mayKill = true, fogged = true, oneColour = false;
-        // The colour of the fogged ones' fog, 0xrrggbb: each view of a split screen may have its own.
-        nfs::u32 fogColor = 0;
+        bool wrapS, wrapT;
+        bool zTest, zTestAlways, zBuffer, alphaBlend, cull, chromaKey;
         /* Opaque, drawn without blending, which gives each pixel the colour blending gave it (finishTriangle):
          * a state of its own, as it turns blending off. */
         bool solid = false;
+        Cabin cabin = kNoCabin;  // setCabin's, a cover only when solid: a state of its own
         /* Cut-outs of the track's (leaves, fences, lattices: finishCorners), each pixel drawn whole or not at all:
          * the program's part for them, kCut or kCut | kLift, and no blending; 0 for the rest.  A state as well.
          * Without zBuffer, as only a step has them: hidden ones, drawn last (DrawPlan), blended by an alpha of 1 or
          * 0. */
-        int cutOut = 0;
-        Cabin cabin = kNoCabin;  // setCabin's, a cover only when solid: a state of its own
+        nfs::u16 cutOut = 0;
+        float gamma;
+        // Of its triangles, not of the state: one may be cut by the alpha test; one is fogged; each blended one has
+        // the same colour at its three corners (program); there was nothing but white on the page (Page::white).
+        bool mayKill = true, fogged = true, oneColour = false, white = false;
+        // The colour of the fogged ones' fog, 0xrrggbb: each view of a split screen may have its own.
+        nfs::u32 fogColor = 0;
+        nfs::u32 shape;       // the first page of that page's shape (Page::shape), for trace_render
+        int fogTable;
     };
+    static constexpr std::size_t kStateBytes = 48;
+    static_assert(offsetof(Batch, gamma) + sizeof(float) - offsetof(Batch, page) == kStateBytes && sizeof(bool) == 1,
+                  "no gap in a batch's state");
 
     /* A part of the target in its pixels, up to `maxX` and `maxY`; empty when they are not past the others. */
     struct Area
@@ -260,6 +303,9 @@ public:
          * instruments' too, where the rear-view mirror is drawn before them, and its sky's nearer still.
          * 0: the vertices' own. */
         float depth;
+        bool held = false;        // the main view's light, held behind what is drawn before that view (Nearer)
+        // Smoke's and the like, whose state had them leave their depth; and what leaves it for them, alone (EarlyDepth).
+        bool freed = false, depthOnly = false;
     };
 
     /* A triangle's work left to the finisher's thread (finishDraw): its far wrapped texture coordinates, of the
@@ -337,6 +383,7 @@ private:
         nfs::u32 width, height, levels;
         TextureFormat format;
         bool picture;
+        bool white;          // each texture there has been on it one white texel: what is untextured has it
         nfs::u32 shape;      // the first page of this size, level count and format: its own index, or an earlier one
         nfs::u32 capacity;
         std::vector<nfs::u32> free;  // layers to hand out, the lowest last
@@ -364,27 +411,42 @@ private:
         nfs::u32 fogColorSet = 0xffffffffu;  // no colour
     };
     static constexpr int kKill = 1, kFog = 2, kGamma = 4, kChroma = 8, kCut = 16, kLift = 32,
-                         kFlat = 64, kFade = 128, kVariants = 256;
+                         kFlat = 64, kFade = 128, kWhite = 256, kVariants = 512;
+    /* The programs of one way of the colours, and the vertex shaders they share: the second for kFlat, the third, Low's
+     * alone, for what does not go by an alpha (surfaceColors). */
+    struct Programs
+    {
+        unsigned int vertex = 0, flatVertex = 0, surfaceVertex = 0;
+        Program variants[kVariants];
+    };
     Program& program(int variant);
 
     void initGl();
     void compileShaders();
+    bool lowShading() const { return m_shading == Shading::Auto ? m_adreno3xx : m_shading == Shading::Low; }
+    void takeShading();
     void bindTarget();
     void clearFrame(nfs::u32 color, nfs::u32 clipMinX, nfs::u32 clipMinY,
                     nfs::u32 clipMaxX, nfs::u32 clipMaxY, bool toWindow);
     void setScissor(nfs::u32 minX, nfs::u32 minY, nfs::u32 maxX, nfs::u32 maxY) const;
     void flush();
+    bool hasRoom() const { return m_vertexCount <= s_maxVertices - 6 && m_cornerCount <= s_maxCorners - 6; }
     void makeRoom()
     {
-        if (m_vertexCount + 6 > s_maxVertices || m_cornerCount + 6 > s_maxCorners)
+        if (!hasRoom())
             renderPending();
     }
+    void selectTexture(Texture& texture);
     bool cutWhole(const ThrashVertex* corners, nfs::u32 count) const;
+    void finishApart(ThrashVertex* corners);
     bool settle(bool full);
     void finishCorners(ThrashVertex* corners, nfs::u32 count, bool full);
     void fogTo(nfs::u32 end);
     void renderPending(bool last = false);  // `last`: nothing more is drawn in the frame
     void drawPending(const ThrashDraw& draw);
+    struct Ring;
+    void markRings();
+    std::size_t ringRoom(Ring& ring, unsigned int target, std::size_t bytes);
     std::size_t placeIndices(const ThrashDraw& draw);
     void upload(Slot slot, nfs::u32 capacity, nfs::u32 width, nfs::u32 height, nfs::u32 levels,
                 TextureFormat format, const std::vector<nfs::u8>& texels);
@@ -399,16 +461,25 @@ private:
     unsigned int            m_framebuffer;
     unsigned int            m_vertexBuffer;
     unsigned int            m_vertexArray;
-    /* The vertex buffer as a ring (drawPending): each draw's vertices written after the last's, unsynchronised,
-     * and the buffer's storage given up for a new one when the ring is full -- the GPU may still be reading
-     * the old, and the driver keeps it for that. */
-    std::size_t             m_ringBytes = 0;
-    std::size_t             m_ringAt = 0;
-    // The indices of the batches with quads or runs in them, a ring as the vertices' is.
+    // The indices of the batches with quads or runs in them.
     unsigned int            m_indexBuffer = 0;
-    std::size_t             m_indexRingAt = 0;
-    unsigned int            m_vertexShader = 0, m_flatVertexShader = 0;  // the second for kFlat
-    Program                 m_programs[kVariants];
+    /* A buffer as a ring (ringRoom): each draw's vertices, or indices, written after the last's, unsynchronised, and
+     * at the start again over what the GPU has read.  Counted in bytes, on and on, round 32 bits as well: what was
+     * put there, up to where the GPU is known to have read, and what the last mark had. */
+    struct Ring
+    {
+        nfs::u32 size = 0, written = 0, read = 0, marked = 0;
+    };
+    Ring                    m_vertexRing, m_indexRing;
+    // Marks in the GPU's work, GLsync's, the oldest first, and what had been put into the rings before each (markRings).
+    struct Mark
+    {
+        void* sync;
+        nfs::u32 vertices, indices;
+    };
+    std::deque<Mark>        m_marks;
+    bool                    m_frameBegins = false;  // nothing of the frame has gone to OpenGL yet
+    Programs                m_programs[2];  // High's and Low's (m_low), each made when first asked for
     unsigned                m_drawSerial = 0;
     unsigned int            m_samplers[8];  // [wrapS + 2 * wrapT + 4 for a texture of one level]
     // What the target has attached (bindTarget): the picture's texture, and its size then.
@@ -420,17 +491,32 @@ private:
     /* The frame under way goes to the window, upside down for OpenGL, whose window has its first row at the bottom;
      * and the picture's texture has not had the last frames, which went there. */
     bool                    m_inWindow = false;
+    int                     m_windowX = 0, m_windowY = 0;  // where the picture begins there, and 0 in its texture
     bool                    m_pictureOld = false;
     int                     m_toldInWindow = -1;  // which way the log was told last
     bool                    m_invalidateDepth = true;  // whether the driver may be told so (initGl)
+    bool                    m_low = false;  // Shading Low, as the frame under way is drawn
+    bool                    m_adreno3xx = false;  // written once, before the game's thread asks (initGl)
     std::size_t             m_pageBytes = 0;  // of all the pages made (upload)
 
+    const Mipmaps           m_mipmaps;  // any thread's
+
     // The game thread's.
+    Shading                 m_shading;
+    bool                    m_lowColors = false;  // m_low of the frame it puts down
     Area                    m_cleared;  // of the target, since anything was last drawn (ThrashDraw::cleared)
     ThrashVertex*           m_vertices;
     nfs::u32              m_vertexCount;
     std::vector<Batch>      m_batches;
     std::unordered_map<nfs::u32, Texture> m_textures;  // by the address the game downloaded to
+    // Those selected lately, by the low bits of their addresses, 8 bytes to a texture (setTexture).
+    struct Lately
+    {
+        nfs::u32 address = 0;
+        Texture* texture = nullptr;
+    };
+    static constexpr nfs::u32 kLately = 256;
+    Lately                  m_lately[kLately];
     nfs::u32              m_nextTexture;
     nfs::u32              m_texture;
     nfs::u32              m_textureLevels;
@@ -452,6 +538,12 @@ private:
     bool                    m_solid = false;
     int                     m_cutOut = 0;
     Cabin                   m_cabin = kNoCabin;
+    /* Whether a quad whose corners are all opaque would find nothing to settle, the quad before it having been put
+     * down with the state of now (finishQuadAlike): 0, or kAlike, or kAlikeFogged where its corners are fogged too, on
+     * from the last of m_fogs.  A flush ends it, and what is changed without one: the texture's opaqueness and cut,
+     * the alpha's factor, the fog's mode, table and projection. */
+    static constexpr nfs::u8 kAlike = 1, kAlikeFogged = 2;
+    nfs::u8               m_alike = 0;
     nfs::u32              m_renderStamp;
     std::vector<std::array<float, 64>> m_fogTables;
     std::vector<Finish>     m_finishes;
@@ -521,7 +613,7 @@ struct ThrashDraw
     bool                                last;  // of its frame
     // What the GPU is asked for, in order, and the vertices of all its triangles (DrawPlan).
     std::vector<ThrashRenderer::Step>   steps;
-    std::vector<nfs::u32>             order;
+    std::vector<nfs::u16>             order;
     // Set by the finisher's thread once the triangles are done; the GL thread waits for it.
     std::mutex                          finishing;
     std::condition_variable             finished;

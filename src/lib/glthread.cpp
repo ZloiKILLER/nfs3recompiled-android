@@ -23,10 +23,11 @@ struct Job
     std::function<void()> work;
 };
 
-std::mutex              s_mutex;
-std::condition_variable s_wake;     // work posted, or a release asked for
-std::condition_variable s_idle;     // the queue ran dry, a release done, a present done
-std::deque<Job>         s_jobs;
+/* These four are never destroyed: the GL thread waits on them for good, and main's return would wait for it. */
+std::mutex&              s_mutex = *new std::mutex;
+std::condition_variable& s_wake = *new std::condition_variable;  // work posted, or a release asked for
+std::condition_variable& s_idle = *new std::condition_variable;  // the queue ran dry, a release done, a present done
+std::deque<Job>&         s_jobs = *new std::deque<Job>;
 bool                    s_busy = false;
 bool                    s_releasing = false;
 int                     s_presents = 0;

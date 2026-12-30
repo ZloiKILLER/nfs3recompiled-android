@@ -157,6 +157,14 @@ if(ANDROID)
     endif()
 endif()
 target_compile_options(nfs_core PRIVATE ${NFS_PROFILE_COMPILE})
+# The instructions put in the order a Cortex-A53 takes them best, two at a time and none ahead of its turn: a slow
+# phone's or tablet's cores; the quick ones find an order of their own.  It takes no instruction that an arm64 phone
+# may lack.  On 32 bits it changes nothing.
+set(NFS_TUNE_COMPILE "")
+if(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a")
+    set(NFS_TUNE_COMPILE "-mtune=cortex-a53")
+endif()
+target_compile_options(nfs_core PRIVATE ${NFS_TUNE_COMPILE})
 if(NFS_TRACE_MSG)
     target_compile_definitions(nfs_core PRIVATE NFS_TRACE_MSG)
 endif()
@@ -211,7 +219,7 @@ function(add_game_exe name)
         # of them might have been replaced by another library's.  Nothing is
         # ever interposed on it; SDL_main is still exported for SDL to find.
         target_link_options(${name} PRIVATE "-Wl,-Bsymbolic-functions")
-        target_compile_options(${name} PRIVATE ${NFS_LTO_COMPILE} ${NFS_PROFILE_COMPILE})
+        target_compile_options(${name} PRIVATE ${NFS_LTO_COMPILE} ${NFS_PROFILE_COMPILE} ${NFS_TUNE_COMPILE})
         target_link_options(${name} PRIVATE ${NFS_LTO_LINK} ${NFS_PROFILE_LINK})
     else()
         add_executable(${name} ${GAME_SOURCES} ${DISASM_SOURCES} ${DISASM_HEADERS})

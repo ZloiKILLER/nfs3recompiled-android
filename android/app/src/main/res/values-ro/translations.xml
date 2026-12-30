@@ -5,7 +5,11 @@
 
  <string name="language_label">Limbă</string>
  <string name="language_system">Limba sistemului</string>
- <string name="language_note">Doar lansatorul. Meniurile jocului vin de pe disc și rămân în limba lui.</string>
+ <string name="game_language_title">Limba jocului</string>
+ <string name="launcher_language_title">Limba lansatorului</string>
+ <string name="game_language_texts">Texte</string>
+ <string name="game_language_voices">Voci</string>
+ <string name="game_language_note">Ce conțin datele importate ale jocului. Schimbarea se aplică la următoarea pornire a jocului.</string>
 
  <string name="checking_game_data">Se verifică datele jocului…</string>
  <string name="pick_data_folder">Alege folderul cu datele NFS3…</string>

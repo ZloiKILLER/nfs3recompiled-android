@@ -47,7 +47,6 @@
 #include <utility>
 #include <cstddef>
 #include <cstdio>
-#include <vector>
 
 /* What sat among the C runtime in the rough map, decompiled, most of it the game's
  * and EA's own libraries:
@@ -675,41 +674,84 @@ u32 frontend::appfiles::npsEnsureDll(App* app, u32 type)
 namespace
 {
 
-/* The game's language: the first of its six (English first) whose speech folder,
- * gamedata\audio\speech\<language>\, the imported data has -- a disc carries the texts of all six
- * but the speech of its own edition only.  English when there is none. */
-u32 speechLanguage(nfs::App* app)
+// The game's six languages, English first: their names, and their texts' files (text.eng ...).
+constexpr u32 kLanguageNames = 0x55fd24, kLanguageFiles = 0x563a68, kLanguageCount = 6;
+// Swedish has no voices of its own on a disc: the game speaks English to it.
+constexpr u32 kEnglish = 0, kSwedish = 5;
+
+// Whose voices are heard (speechLanguage).
+u32 s_speechLanguage = kEnglish;
+
+std::string languageName(nfs::App* app, u32 language)
 {
-    Arena arena(app);
-    constexpr u32 kLanguageNames = 0x55fd24, kLanguageCount = 6;
-    std::vector<std::string> folders;
-    os::files::Found found;
-    if (const auto search = os::files::findFirst(app, "gamedata\\audio\\speech\\*", found))
-    {
-        do
-        {
-            if (found.directory)
-                folders.push_back(found.name);
-        } while (os::files::findNext(app, *search, found));
-        os::files::findClose(*search);
-    }
-    for (u32 language = 0; language < kLanguageCount; ++language)
-    {
-        const char* name = arena::text(app, arena.dword(kLanguageNames + 4 * language));
-        for (const std::string& folder : folders)
-            if (SDL_strcasecmp(folder.c_str(), name) == 0)
-                return language;
-    }
-    return 0;
+    return arena::text(app, Arena(app).dword(kLanguageNames + 4 * language));
 }
 
+/* Whether the data has the texts of `language`: a disc carries those of all six. */
+bool written(nfs::App* app, u32 language)
+{
+    const std::string path = std::string("fedata\\text\\") + arena::text(app, Arena(app).dword(kLanguageFiles + 4 * language));
+    return os::files::isFile(path.c_str());
+}
+
+/* Whether the data has the voices of `language`, which a disc carries of its own edition alone: the race's
+ * countdown in gamedata\audio\speech\<language>\, by the name the game asks it by.  The launcher's list goes
+ * by the same file (GameLanguages). */
+bool spoken(nfs::App* app, u32 language)
+{
+    static const char* const kCountdowns[kLanguageCount] = {"cnteng", "cntger", "cntfrn", "cntspn", "cntitl", "cnteng"};
+    const std::string path =
+        "gamedata\\audio\\speech\\" + languageName(app, language) + "\\" + kCountdowns[language] + ".bnk";
+    return os::files::isFile(path.c_str());
+}
+
+/* The language named in the environment's `variable`, where the data has it (`there`); kLanguageCount for
+ * none, or one it has not got. */
+u32 languageAsked(nfs::App* app, const char* variable, bool (*there)(nfs::App*, u32))
+{
+    const char* const asked = SDL_getenv(variable);
+    for (u32 language = 0; asked != nullptr && language < kLanguageCount; ++language)
+        if (SDL_strcasecmp(asked, languageName(app, language).c_str()) == 0 && there(app, language))
+            return language;
+    return kLanguageCount;
+}
+
+/* The language of the texts, and whose voices go with them: what the player chose in the launcher
+ * (NFS_GAME_LANGUAGE, NFS_GAME_SPEECH), where the data has it.  Nothing chosen, the texts are in the language of
+ * the data's own voices (the first of the six it has; English with none), and the voices in the texts', or the
+ * data's own where it has not got those. */
+u32 languageChosen(nfs::App* app)
+{
+    u32 own = 0;
+    while (own < kLanguageCount && !spoken(app, own))
+        ++own;
+    if (own == kLanguageCount)
+        own = kEnglish;
+    u32 language = languageAsked(app, "NFS_GAME_LANGUAGE", written);
+    if (language == kLanguageCount)
+        language = own;
+    u32 speech = languageAsked(app, "NFS_GAME_SPEECH", spoken);
+    if (speech == kLanguageCount)
+        speech = spoken(app, language) ? language : language == kSwedish && spoken(app, kEnglish) ? kEnglish : own;
+    s_speechLanguage = speech;
+    SDL_Log("[LANGUAGE] texts %s, voices %s", languageName(app, language).c_str(), languageName(app, speech).c_str());
+    return language;
+}
+
+}
+
+// Whose voices the game's speech is in (installPathsSet's).
+u32 frontend::appfiles::speechLanguage()
+{
+    return s_speechLanguage;
 }
 
 /* 0x4a6e10: the install's paths, the table at 0x7a2634 its 40 lines of 128 bytes, and its
  * language.  The original read them from install.win, which its installer wrote; the port has
  * the one install there is -- fedata\ and gamedata\ in the data's root -- and gives them itself.
  * Line 0 is the language; the others the folders the game puts a file's name after, as found by
- * watching every file the game opens.  A line the game never takes holds its own marker,
+ * watching every file the game opens.  The speech has a line for each language with voices of its
+ * own, 10 to 14, English's Swedish's too.  A line the game never takes holds its own marker,
  * SLOTnn\, so a use of it shows in the log as a file not found in that folder.  The original's
  * reader stored its last line once more, as line 40 just past the table (fgets at the file's
  * end left it in place): so does this. */
@@ -717,13 +759,12 @@ void frontend::appfiles::installPathsSet(App* app)
 {
     Arena arena(app);
     constexpr u32 kLines = 0x7a2634, kLinesBytes = 0x1400, kLineStride = 7, kLineCount = 40;
-    constexpr u32 kLanguageNames = 0x55fd24, kLanguage = 0x7a3a50;
-    const u32 language = speechLanguage(app);
-    const std::string languageName = arena::text(app, arena.dword(kLanguageNames + 4 * language));
+    constexpr u32 kLanguage = 0x7a3a50;
+    const u32 language = languageChosen(app);
     const auto line = [&](u32 slot) -> std::string {
         switch (slot)
         {
-        case 0: return languageName;
+        case 0: return languageName(app, language);
         case 2: return ".\\";
         case 3: return "gamedata\\tracks\\";
         case 5: return "gamedata\\carmodel\\";
@@ -731,7 +772,15 @@ void frontend::appfiles::installPathsSet(App* app)
         case 7: return "gamedata\\dashhud\\";
         case 8: return "gamedata\\audio\\pc\\";
         case 9: return "gamedata\\audio\\sfx\\";
-        case 10: return "gamedata\\audio\\speech\\" + languageName + "\\";
+        case 10:
+        case 11:
+        case 12:
+        case 13:
+        case 14:
+        {
+            const u32 speech = slot == 10 && speechLanguage() == kSwedish ? kSwedish : slot - 10;
+            return "gamedata\\audio\\speech\\" + languageName(app, speech) + "\\";
+        }
         case 15: return "fedata\\art\\";
         case 16: return "fedata\\text\\";
         case 17: return "fedata\\text\\";

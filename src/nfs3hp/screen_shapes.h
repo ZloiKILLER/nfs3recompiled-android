@@ -20,7 +20,7 @@ constexpr nfs::u32 kScreenShapeMark = 0xfe00;
 constexpr nfs::u32 kAutoFullMark = 0xffff;
 
 /* The shapes put in the Voodoo2 driver's mode table, and the Render Scale
- * list made (main). */
+ * and Shading lists made (main). */
 void screenShapesStart(nfs::App* app);
 
 /* The shape's mode for the saved width `width` (0x4bee80, the port's): for
@@ -59,13 +59,15 @@ void screenShapeLabel(nfs::App* app, nfs::u32 entry);
 void renderScaleOffered(nfs::App* app);
 void renderScaleTaken(nfs::App* app);
 
-/* The text of a Render Scale line's number (port_text.cpp's names past the
- * language's), or 0 for a number that is not one. */
-nfs::u32 renderScaleLine(nfs::App* app, nfs::u32 number);
+/* The text of a line of the port's own lists -- Render Scale's, Shading's Auto
+ * -- by its number (port_text.cpp's names past the language's), or 0 for a
+ * number that is not one. */
+nfs::u32 portListLine(nfs::App* app, nfs::u32 number);
 
-/* The Render Scale list's row of the menus' lists (menu_records.h's ListRow),
- * for port_buttons.cpp's lookup by name. */
-nfs::u32 renderScaleListRow();
+/* The first of the port's own rows of the menus' lists (menu_records.h's
+ * ListRow), Render Scale's and Shading's, a row of no name after them, for
+ * port_buttons.cpp's lookup by name. */
+nfs::u32 portListRows();
 
 }
 

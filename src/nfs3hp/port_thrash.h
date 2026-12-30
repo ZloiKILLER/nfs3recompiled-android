@@ -202,9 +202,14 @@ void pageFlip(App* app);
 u32 restore(App* app);
 u32 selectDisplay(App* app, u32 board);
 u32 setState(App* app, u32 state, u32 value);
+/* setState of the texture drawn with, for the drawing of the polygon lists alone: what was left before a list is
+ * done when it is drawn (lists::finish). */
+void listTexture(App* app, u32 record);
 /* Whether the renderer writes depth just now (thrash::kStateDepthWrite, or the depth state's
  * own); true with no renderer. */
 bool depthWriting();
+// Whether what is drawn just now, if its corners are opaque, has its colours run over its surface (ThrashRenderer).
+bool surfaceColors();
 u32 setTexture(App* app, u32 texture);
 u32 setVideoMode(App* app, u32 mode, u32 buffers, u32 auxiliary);
 u32 sync(App* app, u32 what);

@@ -12,6 +12,7 @@ import android.system.ErrnoException;
 import android.system.OsConstants;
 import android.text.format.Formatter;
 
+import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -358,7 +359,7 @@ final class DataImporter
         return missing;
     }
 
-    private static File childIgnoringCase(File parent, String name)
+    static File childIgnoringCase(File parent, String name)
     {
         File exact = new File(parent, name);
         if (exact.exists())
@@ -471,7 +472,8 @@ final class DataImporter
         {
             if (opened == null)
                 throw new IOException(strings.getString(R.string.importer_open_zip_failed));
-            final CountingInputStream raw = new CountingInputStream(opened);
+            // The ZIP reader asks for 512 bytes at a time, each a call to the system or to the app the file comes from.
+            final CountingInputStream raw = new CountingInputStream(new BufferedInputStream(opened, 64 * 1024));
             try (ZipInputStream zip = new ZipInputStream(raw, StandardCharsets.ISO_8859_1))
             {
                 ZipEntry entry;

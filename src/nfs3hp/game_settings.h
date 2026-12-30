@@ -170,7 +170,7 @@ struct GameSettings
     nfs::u32 useSpecular;
     nfs::u32 useLights;
     nfs::u32 viewDistance;  // 0 Full .. 3 Close
-    nfs::u32 skyDetail;  // 1 no sky dome pieces, 2 no sky's rest
+    nfs::u32 skyDetail;  // Horizon's: kept in the file, not read (skyLevel)
     nfs::u32 effectsLevel;  // 0 all, 1 the major ones, 2 none; 0x4dece0 reads it
     nfs::u32 projectedText;  // 0x4483a0/0x448330's choice; the projected text item
     union
@@ -189,7 +189,13 @@ struct GameSettings
      * its own from a player's (ControlProfile.java). */
     nfs::u32 portDrivingMark;
     nfs::u32 portDriving[3][4];
-    std::uint8_t unknownCc0[0x170];
+    /* The port's too: Shading in both Graphics menus, 0 Auto, 1 High, 2 Low (ThrashRenderer::Shading), Mipmaps in the
+     * front end's, 0 Off, 1 Low, 2 High (ThrashRenderer::Mipmaps), and the mark without which a file has neither
+     * (loadSettings). */
+    nfs::u32 portPictureMark;
+    nfs::u32 portShading;
+    nfs::u32 portMipmaps;
+    std::uint8_t unknownCcc[0x164];
     DeviceRecord devices[0x10];
     nfs::u32 forceCollision;  // force feedback strengths, 0 off to 100; the jolts
     nfs::u32 forceRoad;
@@ -274,6 +280,20 @@ struct GameSettings
      * (menu_data.cpp), at the user's word, 2026-12-16; what config.dat keeps
      * for them is not read, so a player's old choice cannot go against it. */
     bool carChromeAndShading() const { return effectsLevel != 2; }
+    /* Horizon as the port has it: Special Effects' level, whose three it has the same -- 0 High, 1 Low, no pieces of the
+     * sky's dome (the clouds, the lightning), 2 Off, none of the sky's rest.  Its item is gone from both Graphics menus
+     * too, at the user's word, 2026-12-30, and what config.dat keeps for it is not read. */
+    nfs::u32 skyLevel() const { return effectsLevel; }
+    // portShading and portMipmaps with no mark, or none of their three: Auto and Off.
+    static constexpr nfs::u32 kPictureMark = 0x44414853;  // "SHAD"
+    void pictureChecked()
+    {
+        if (portPictureMark != kPictureMark || portShading > 2)
+            portShading = 0;
+        if (portPictureMark != kPictureMark || portMipmaps > 2)
+            portMipmaps = 0;
+        portPictureMark = kPictureMark;
+    }
     /* A table's record by the byte offset a native has in a register: what
      * index * size computes, wrapped as the game's address arithmetic wraps. */
     HudRecord& hudAt(nfs::u32 byteOffset) { return *reinterpret_cast<HudRecord*>(reinterpret_cast<char*>(hud) + nfs::s32(byteOffset)); }
@@ -391,7 +411,10 @@ static_assert(offsetof(GameSettings, wideScreen) == 0x10c);
 static_assert(offsetof(GameSettings, hud) == 0x110);
 static_assert(offsetof(GameSettings, portDrivingMark) == 0xc8c);
 static_assert(offsetof(GameSettings, portDriving) == 0xc90);
-static_assert(offsetof(GameSettings, unknownCc0) == 0xcc0);
+static_assert(offsetof(GameSettings, portPictureMark) == 0xcc0);
+static_assert(offsetof(GameSettings, portShading) == 0xcc4);
+static_assert(offsetof(GameSettings, portMipmaps) == 0xcc8);
+static_assert(offsetof(GameSettings, unknownCcc) == 0xccc);
 static_assert(offsetof(GameSettings, devices) == 0xe30);
 static_assert(offsetof(GameSettings, forceCollision) == 0x16b0);
 static_assert(offsetof(GameSettings, forceRoad) == 0x16b4);

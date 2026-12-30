@@ -414,7 +414,7 @@ void bouncersDrawn(Caller& call)
 ListRow listRow(App* app, int32_t i)
 {
     if (i >= kPortListFirst)
-        return record<ListRow>(app, renderScaleListRow() + u32(i - kPortListFirst) * sizeof(ListRow));
+        return record<ListRow>(app, portListRows() + u32(i - kPortListFirst) * sizeof(ListRow));
     return kLists(app, i);
 }
 
@@ -436,7 +436,7 @@ int32_t listNumber(App* app, u32 name)
         if (compared == 0)
             return i;
     }
-    if (renderScaleListRow() != 0)
+    if (portListRows() != 0)
         for (int32_t j = 0;; ++j)
         {
             const u32 entry = listRow(app, kPortListFirst + j).name;
@@ -1224,7 +1224,7 @@ int32_t glowDrawn(App* app)
         const int32_t lines = int32_t(word(app, u32(gameSettings(app).track) * 4 + 0x5597f4));
         if (kMapLine(app) <= lines)
             call.plain<descriptionStarted>(u32(kMapLine(app)), 0x33u,
-                                                                   u32(gameSettings(app).language));
+                                                                   frontend::appfiles::speechLanguage());
     }
     const int32_t line = kMapLine(app);
     const u32 colour = (alpha << 24) + 0xffffff;

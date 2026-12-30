@@ -57,6 +57,9 @@ u32 npsDllPath(App* app, u32 type);
 u32 npsEnsureDll(App* app, u32 type);
 // The game's 0x4a6e10: the install's paths and language into the table at 0x7a2634, given by the port.
 void installPathsSet(App* app);
+// Whose voices the game's speech is in, 0 to 5 as GameSettings::language (installPathsSet's): the player's choice
+// apart from the texts' language.
+u32 speechLanguage();
 // The game's 0x4f0330: findfirst: the first file, not a folder, a pattern finds, its path at 0x9f0ac9.
 u32 findFirstFile(App* app, u32 pattern);
 // The text's whole state (the game's 0x2e words at 0x5671f4), kept in host memory.

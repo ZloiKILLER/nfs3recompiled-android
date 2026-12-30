@@ -5,7 +5,11 @@
 
  <string name="language_label">Taal</string>
  <string name="language_system">Systeemtaal</string>
- <string name="language_note">Alleen de launcher. De menu\'s van het spel komen van de schijf en blijven in die taal.</string>
+ <string name="game_language_title">Taal van het spel</string>
+ <string name="launcher_language_title">Taal van de launcher</string>
+ <string name="game_language_texts">Teksten</string>
+ <string name="game_language_voices">Stemmen</string>
+ <string name="game_language_note">Wat de geïmporteerde spelgegevens bevatten. Een wijziging geldt vanaf de volgende start van het spel.</string>
 
  <string name="checking_game_data">Spelgegevens controleren…</string>
  <string name="pick_data_folder">Kies de NFS3-gegevensmap…</string>

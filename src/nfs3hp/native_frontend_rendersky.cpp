@@ -628,30 +628,42 @@ void rendersky::curvePoints(u32 howMany, const float* in, float* out)
         vertices::vec::offset<true>(1, out + (i - 1) * 3, step, out + i * 3);
 }
 
+/* The point at `point` turned by the matrix at `matrix` and on the screen as the vertex at `vertex`, its clip code
+ * too. */
+static void bandVertex(Arena& arena, u32 point, u32 matrix, u32 vertex)
+{
+    const Vector turned = rotated(arena, point, matrix);
+    u32 zBits = bitsOf(turned.z);
+    if ((zBits & kNoSign) == 0)
+        zBits = kFloatTiny;
+    const float inverse = float(fp::div(Float(1.0), Float(floatOf(zBits))));
+    const Float scaleX = fp::mul(fld(arena, kScreenScaleX), Float(inverse));
+    const Float scaleY = fp::mul(fld(arena, kScreenScaleY), Float(inverse));
+    const Float y = fp::mul(scaleY, Float(turned.y));
+    arena.setFloat(vertex + kVertexW, inverse);
+    const Float x = fp::mul(scaleX, Float(turned.x));
+    arena.setFloat(vertex, float(fp::add(x, fld(arena, kScreenCentreX))));
+    arena.setDword(vertex + 8, zBits);
+    arena.setFloat(vertex + 4, float(fp::add(y, fld(arena, kScreenCentreY))));
+    const Clip clip = clipOf(arena, vertex);
+    arena.setByte(vertex + kVertexClip, std::uint8_t(clip.code));
+}
+
 /* 0x479370: eax points at ebx as vertices at ecx, by the view edx's camera matrix,
  * their clip codes to the first of the stack's arguments, the colour the second. */
 nfs::u32 rendersky::bandVertices(App* app, u32 count, u32 view, u32 points, u32 vertices, u32 codes, u32 colour)
 {
     Arena arena(app);
     const u32 matrix = view + kViewCameraMatrix;
+    /* By fours with the objects' vertices, the same sums in the same order: -0 added leaves every number as it is.
+     * Only a point about the camera's plane goes by itself, for an object's is moved off it. */
+    static constexpr float kStill[3] = { -0.0f, -0.0f, -0.0f };
+    vertices::objectVerticesBy(app, s32(count), points, vertices::vec::floats(app, matrix), kStill, vertices);
     u32 vertex = vertices, result = count;
     while (--count != 0xffffffff)
     {
-        const Vector turned = rotated(arena, points, matrix);
-        u32 zBits = bitsOf(turned.z);
-        if ((zBits & kNoSign) == 0)
-            zBits = kFloatTiny;
-        const float inverse = float(fp::div(Float(1.0), Float(floatOf(zBits))));
-        const Float scaleX = fp::mul(fld(arena, kScreenScaleX), Float(inverse));
-        const Float scaleY = fp::mul(fld(arena, kScreenScaleY), Float(inverse));
-        const Float y = fp::mul(scaleY, Float(turned.y));
-        arena.setFloat(vertex + kVertexW, inverse);
-        const Float x = fp::mul(scaleX, Float(turned.x));
-        arena.setFloat(vertex, float(fp::add(x, fld(arena, kScreenCentreX))));
-        arena.setDword(vertex + 8, zBits);
-        arena.setFloat(vertex + 4, float(fp::add(y, fld(arena, kScreenCentreY))));
-        const Clip clip = clipOf(arena, vertex);
-        arena.setByte(vertex + kVertexClip, std::uint8_t(clip.code));
+        if (std::fabs(floatOf(arena.dword(vertex + 8))) < 0x1p-8f) [[unlikely]]
+            bandVertex(arena, points, matrix, vertex);
         arena.setDword(codes, arena.byte(vertex + kVertexClip));
         arena.setDword(vertex + kVertexColour, colour);
         vertex += kVertexBytes;
@@ -1336,7 +1348,7 @@ nfs::u32 rendersky::domeVertices(App* app, u32 view, u32 count, u32 points, u32 
     shift[0] = turned.x;
     shift[1] = turned.y;
     shift[2] = turned.z;
-    const Float moveU = Float(floatOf(moveUBits)), moveV = Float(floatOf(moveVBits));
+    const float moveU = floatOf(moveUBits), moveV = floatOf(moveVBits);  // a float's sum is the x87's
     vertices::objectVerticesBy(app, std::int32_t(count), points, vertices::vec::floats(app, matrix), shift, vertex);
     // The eax 0x4bf4c0 leaves is this function's answer for no points: the count it was handed.  For any, the
     // loop's answer below replaces it.
@@ -1344,8 +1356,8 @@ nfs::u32 rendersky::domeVertices(App* app, u32 view, u32 count, u32 points, u32 
     while (--count != 0xffffffff)
     {
         arena.setDword(vertex + kVertexColour, arena.dword(corners + 8));
-        arena.setFloat(vertex + kVertexU, float(fp::add(fld(arena, corners), moveU)));
-        arena.setFloat(vertex + kVertexV, float(fp::add(fld(arena, corners + 4), moveV)));
+        arena.setFloat(vertex + kVertexU, arena.floatAt(corners) + moveU);
+        arena.setFloat(vertex + kVertexV, arena.floatAt(corners + 4) + moveV);
         corners += kPointBytes;
         points += kPointBytes;
         vertex += kVertexBytes;

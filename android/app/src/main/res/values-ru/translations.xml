@@ -5,7 +5,11 @@
 
  <string name="language_label">Язык</string>
  <string name="language_system">Язык системы</string>
- <string name="language_note">Только лаунчер. Меню самой игры берётся с диска и остаётся на его языке.</string>
+ <string name="game_language_title">Язык игры</string>
+ <string name="launcher_language_title">Язык лаунчера</string>
+ <string name="game_language_texts">Тексты</string>
+ <string name="game_language_voices">Озвучка</string>
+ <string name="game_language_note">То, что есть в импортированных данных игры. Изменение действует со следующего запуска игры.</string>
 
  <string name="checking_game_data">Проверка игровых данных…</string>
  <string name="pick_data_folder">Выберите папку с данными NFS3…</string>

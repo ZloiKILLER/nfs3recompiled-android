@@ -16,6 +16,7 @@
 #include "native_track.h"
 #include "native_trackdata.h"
 #include "native_vertices.h"
+#include "port_frames.h"
 #include "port_snd.h"
 #include "port_sound_effects.h"
 #include "port_thrash.h"
@@ -725,6 +726,14 @@ void viewTurnedVertices(App* app, u32 camera, u32 turn, u32 point, u32 count, u3
 // The view's distances the track's model gets coarser at: the middle one's (+0x40) and the coarsest's (+0x44).
 constexpr u32 kViewMiddleFrom = 0x40, kViewCoarsestFrom = 0x44;
 
+/* Whether the square of a distance is within `reach`'s own, an x87 compare: false for a NaN.  At a race's 64 bits
+ * the square of a float is whole, as it is in a double. */
+bool within(float squared, float reach)
+{
+    return (nfs::ExtendedMode::s_on ? double(reach) * double(reach) : double(render::times(reach, reach)))
+           >= double(squared);
+}
+
 /* 0x41aa60's: which of the track's models (0 the coarsest, 2 the detailed
  * one) to draw at the square `squared` of a distance for the camera at
  * `camera`: past the view's coarsest distance, 0; past its middle one, 1;
@@ -737,13 +746,9 @@ u32 modelAt(App* app, u32 camera, float squared)
     if (mirrorAsMain(at(app, camera + kCameraKind)) == kMirrorPass)
         return 0;
     const u32 view = at(app, kView);
-    const Float coarsest = f32(app, view + kViewCoarsestFrom);
-    if (!(fp::mul(coarsest, coarsest) >= Float(squared)))
+    if (!within(squared, app->getMemory<float>(view + kViewCoarsestFrom)))
         return 0;
-    const Float middle = f32(app, view + kViewMiddleFrom);
-    if (!(fp::mul(middle, middle) >= Float(squared)))
-        return 1;
-    return 2;
+    return within(squared, app->getMemory<float>(view + kViewMiddleFrom)) ? 2 : 1;
 }
 
 // A view's groups of 8 blocks: +0xc the one its block is in, +0x10 the same of +4 once moved there; +0x14
@@ -1150,6 +1155,18 @@ void lightVertices(App* app, u32 light, u32 count, u32 vertices, u32 records, u3
     vertices::trackVerticesCore(app, light, count, vertices, records, screen);
 }
 
+/* port: the shading's distances for a police car's beacon, its reach 1 for what stands by the road and the road, 3.5
+ * in the game.  A wall's corner little further from the beacon than that is within the turning beam's sides for a
+ * quarter of a turn, but past its near end for a tick only: the whole piece flashed where the car stopped by a wall.
+ * With 1 the light swells and fades there as it does farther off.  The beacon's own number stays the game's: the cars
+ * next to it are coloured by it, all at once and by a jump (render::nightColourOf), so with 1 each car a police car
+ * stood beside, and the cabin, went bright and dark again four times a second. */
+void beaconDistances(App* app, u32 light)
+{
+    shadeDistances(app, light, 1.0f);
+    putF32(app, kShadeReach, Float(1.0));
+}
+
 /* An object's points headlightsOnObjects lights: `count` of them at `points`
  * (12 bytes each), taken into view by the matrix at `matrix` and the point at
  * `point`, their screen's records at `vertices` (0x20 bytes each). */
@@ -1252,7 +1269,7 @@ u32 headlightsOnPoints(App* app, LitPoints points, u32 camera, u32 block)
                 const bool unlit = boxUnlit(app, camera, block + kBlockBox, firstLight);
                 if (!unlit)
                 {
-                    shadeDistances(app, firstLight, 1.0f);
+                    beaconDistances(app, firstLight);
                     lightPoints(app, points, firstLight, true);
                 }
             }
@@ -1276,10 +1293,11 @@ u32 headlightsOnPoints(App* app, LitPoints points, u32 camera, u32 block)
  * `index` for the camera by the light, its corners the lit records at `lit`,
  * into the ordered list (of `tails` and `heads`); the polygons drawn. */
 u32 drawLitGroup(App* app, u32 camera, u32 light, u32 index, u32 group, u32 lit,
-                                  u32 tails, u32 heads)
+                                  u32 tails, u32 heads, bool fromInside)
 {
     const u32 drawn = vertices::trackPolygonsCore(app, camera, index, group, lit,
-                                                                            tails + kOrderedList, heads + kOrderedList);
+                                                                            tails + kOrderedList, heads + kOrderedList,
+                                                                            fromInside);
     return drawn;
 }
 
@@ -1296,7 +1314,7 @@ u32 drawLitGroup(App* app, u32 camera, u32 light, u32 index, u32 group, u32 lit,
  * nor in the mirror's pass -- the port's change: asked through
  * nfs3hp::mirrorAsMain, as the main view would have it.  The polygons drawn. */
 u32 headlightsOnRoad(App* app, u32 camera, u32 count, u32 index, u32 screen,
-                                      u32 tails, u32 heads, u32 block, u32 model)
+                                      u32 tails, u32 heads, u32 block, u32 model, bool fromInside)
 {
     u32 drawn = 0;
     if (mirrorAsMain(at(app, camera + kCameraKind)) == kMirrorPass || gameSettings(app).night == 0)
@@ -1327,7 +1345,7 @@ u32 headlightsOnRoad(App* app, u32 camera, u32 count, u32 index, u32 screen,
                 unlit = boxUnlit(app, camera, block + kBlockBox, firstLight);
             if (!unlit)
             {
-                shadeDistances(app, firstLight, 1.0f);
+                beaconDistances(app, firstLight);
                 lightVertices(app, firstLight, count, at(app, block + kBlockVertices), lit, screen);
                 for (const u32 group : {model, model + 1, 7u, 8u, 9u})
                     lightPolygons(app, index, group, lit);
@@ -1348,12 +1366,13 @@ u32 headlightsOnRoad(App* app, u32 camera, u32 count, u32 index, u32 screen,
         lightVertices(app, secondLight, count, at(app, block + kBlockVertices), lit, screen);
         for (const u32 group : {model, model + 1, 7u, 8u, 9u})
         {
-            const u32 groupDrawn = drawLitGroup(app, camera, secondLight, index, group, lit, tails, heads);
+            const u32 groupDrawn = drawLitGroup(app, camera, secondLight, index, group, lit, tails, heads,
+                                                fromInside);
             drawn += groupDrawn;
         }
         if (model == 4)
         {
-            const u32 groupDrawn = drawLitGroup(app, camera, secondLight, index, 6, lit, tails, heads);
+            const u32 groupDrawn = drawLitGroup(app, camera, secondLight, index, 6, lit, tails, heads, fromInside);
             drawn += groupDrawn;
         }
         ++lightsLit;
@@ -1415,7 +1434,8 @@ u32 quotient(u32 n, u32 by)
  * where `cars`) posed as the car is and drawn only where its block is in view
  * (but for a list with the world's end of a block's, -1), any other where it
  * stands: its vertices into view and lit (headlightsOnPoints), its polygons
- * as records (objectRecords) appended to the list.  The polygons drawn. */
+ * as records (objectRecords) appended to the list.  The polygons drawn.
+ * port: in a frame between two ticks (port::frames) a path's object stands as far behind the newest as the cars do. */
 u32 drawObjects(App* app, u32 camera, u32 tail, u32 head, u32 index,
                                  u32 worldEnd, u32 list, u32 cars)
 {
@@ -1472,12 +1492,13 @@ u32 drawObjects(App* app, u32 camera, u32 tail, u32 head, u32 index,
             else
             {
                 const u32 stepped =
-                    aiplan::stepAnimation(app, signedByte(now), place, turn);
+                    aiplan::stepAnimation(app, signedByte(now), place, turn, port::frames::ticksBehind());
                 if (stepped != 1)
                 {
                     aiplan::endAnimation(app, signedByte(byte(app, state)));
                     putByte(app, state, kStateTurning);
-                    continue;  // the same object again: the code does not move on
+                    ++remaining;  // port: not counted twice, or the list's last object was missing from this frame
+                    continue;     // the same object again: the code does not move on
                 }
                 putByte(app, state + 2, byte(app, object + kObjectAngle));
                 vertices::offsetVectorList<true>(app, 1, place, objectPlace, place);
@@ -1497,7 +1518,7 @@ u32 drawObjects(App* app, u32 camera, u32 tail, u32 head, u32 index,
                 continue;
             }
             aiplan::poseAt(app, field(kObjectCarAt), 1, i32(at(app, kPoseTime)), place,
-                                                         turn);
+                                                         turn, port::frames::ticksBehind());
             room(&vertices, field(kObjectVertexCount) << 5);
             turnedIntoView(turn, place);
             lit(turn, place);
@@ -1554,14 +1575,16 @@ constexpr u32 kBlockModelVertices = 0x5c, kBlockObjectLists = 0x564, kModelSize 
                 kModelMostPolygons = 8;
 constexpr u32 kNoBlock = 0xffffffff, kNoModel = 0xffffffff;
 constexpr u32 kMinusOne = 0xbf800000;  // -1 as a float: the world's end a block's lists are drawn to
+constexpr float kBlockUnder = 100.0f;   // the port's: no block under the view has its centre further off, in metres
 
 /* The port's: whether all the road of block `index` (its record at `block`) is off the screen on one side for the
  * camera, so that none of its polygons would be drawn (trackRecords leaves out one whose corners are): its box's
  * eight corners go the way its vertices would (`room` kBoxRoom bytes for them) and share a clip code.  The box is a
  * tenth of a metre wider than the vertices, for each of those is rounded its own way.  The game's own look at the
- * block (boxOutside) goes by four corners, and lets by many a block with no road in view. */
+ * block (boxOutside) goes by four corners, and lets by many a block with no road in view.
+ * `fromInside`, for a view from inside the car: nearer than the near plane is off the screen only behind the view. */
 constexpr u32 kBoxCorners = 8, kBoxRoom = kBoxCorners * (12 + 0x20);
-bool blockOffScreen(App* app, u32 camera, u32 index, u32 block, u32 room)
+bool blockOffScreen(App* app, u32 camera, u32 index, u32 block, u32 room, bool fromInside)
 {
     if (index >= s_blockBoxes.size())
         s_blockBoxes.resize(index + 1);
@@ -1591,7 +1614,27 @@ bool blockOffScreen(App* app, u32 camera, u32 index, u32 block, u32 room)
     u32 shared = 0xff;
     for (u32 corner = 0; corner < kBoxCorners; ++corner)
         shared &= byte(app, room + corner * 0x20 + kVertexOutcode);
+    if (fromInside && (shared & 0x10))
+        for (u32 corner = 0; corner < kBoxCorners; ++corner)
+            if (app->getMemory<float>(room + corner * 0x20 + 8) > 0.0f)
+                return false;
     return shared != 0;
+}
+
+/* The square of how far the camera is from the block at `block`, over the ground, stored as a float: by floats where
+ * those are the x87's. */
+float squaredAway(App* app, u32 camera, u32 block)
+{
+    if (!nfs::ExtendedMode::s_on) [[likely]]
+    {
+        const float* const from = vertices::vec::floats(app, camera + kCameraPlace);
+        const float* const centre = vertices::vec::floats(app, block + kBlockCentre);
+        const float z = from[2] - centre[2], x = from[0] - centre[0];
+        return render::times(z, z) + render::times(x, x);
+    }
+    const Float dz = fp::sub(f32(app, camera + kCameraPlace + 8), f32(app, block + kBlockCentre + 8));
+    const Float dx = fp::sub(f32(app, camera + kCameraPlace), f32(app, block + kBlockCentre));
+    return float(fp::add(fp::mul(dz, dz), fp::mul(dx, dx)));
 }
 
 /* 0x41cdc0's: the track drawn for the camera, its polygons into the buckets
@@ -1599,8 +1642,8 @@ bool blockOffScreen(App* app, u32 camera, u32 index, u32 block, u32 room)
  * block: a word of the block, -1 none, and a word of its model, -1 by its
  * distance) within the view's reach (an x87 compare, a NaN out of it) and in
  * view -- its model (the mirror's always the coarsest, the port's change
- * through nfs3hp::mirrorAsMain; the next block's asked for too and not
- * taken), its vertices into view (objectVerticesColoured), its polygon groups
+ * through nfs3hp::mirrorAsMain; the game asked for the next block's too and
+ * did not take it), its vertices into view (colouredVerticesOf), its polygon groups
  * (trackRecords, models as the model's record at 0x552e20 says, a tenth
  * outside split screen and network races), the headlights on it
  * (headlightsOnRoad), its lights (glowBlockLights) and its object lists
@@ -1615,10 +1658,14 @@ void drawTrackBlocks(App* app, u32 camera, u32 list, u32 buckets)
     // no host version.
     const arena::Locals frame(app, 0x18 + 0x18 + kBoxRoom);
     const u32 heads = frame.address(), tails = heads + 0x18, boxRoom = tails + 0x18;
+    // The port's: from the cabin or the bumper, the cameras that come so low, the ground nearer than the near plane is
+    // drawn too (vertices::nearPieceDrawn).
+    const u32 mode = carstate::modeOfCamera(app, at(app, camera + kCameraPlayer));
+    const bool fromInside = at(app, camera + kCameraKind) != kMirrorPass && (mode == 1 || mode == 2);
     // A block's group of polygons into the lists `k` bytes in.
     const auto groupInto = [&](u32 index, u32 group, u32 screen, u32 k) {
         const u32 made = vertices::trackRecordsCore(app, screen, index, group, tails + k,
-                                                                              heads + k);
+                                                                              heads + k, fromInside);
         return made;
     };
     // A list of objects into the lists `k` bytes in; the polygons drawn.
@@ -1643,18 +1690,17 @@ void drawTrackBlocks(App* app, u32 camera, u32 list, u32 buckets)
             continue;
         // Within the view's reach (the square stored as a float).
         const u32 block = kBlocks + blockOffset(index);
-        const Float dz = fp::sub(f32(app, camera + kCameraPlace + 8), f32(app, block + kBlockCentre + 8));
-        const Float dx = fp::sub(f32(app, camera + kCameraPlace), f32(app, block + kBlockCentre));
-        const u32 view = at(app, kView);
-        const Float squared = fp::add(fp::mul(dz, dz), fp::mul(dx, dx));
-        const Float reach = fp::mul(f32(app, view + kViewReach), f32(app, view + kViewReach));
-        const float distance = float(squared);
-        if (!(reach >= Float(distance)))
+        const float distance = squaredAway(app, camera, block);
+        if (!within(distance, app->getMemory<float>(at(app, kView) + kViewReach)))
             continue;
         // In view.
         const u32 outside = vertices::boxOutsideCore(
             app, camera, block + kBlockBox, camera + kCameraMatrix, camera + kCameraBox);
-        if (outside != 0)
+        // The port's: one that ends right under the view, its last piece nearer than the near plane, is outside to the
+        // game.
+        const bool under = outside != 0 && fromInside && distance < kBlockUnder * kBlockUnder
+                           && !blockOffScreen(app, camera, index, block, boxRoom, true);
+        if (outside != 0 && !under)
             continue;
         // Its model: by its own distance where the list has none.
         u32 level = u32(s32(at(app, slotAt)) >> 16);
@@ -1663,17 +1709,10 @@ void drawTrackBlocks(App* app, u32 camera, u32 list, u32 buckets)
         if (mirrorAsMain(at(app, camera + kCameraKind)) == kMirrorPass)
             level = 0;
         const u32 record = kModels + level * kModelSize, model = at(app, record + kModelOf);
-        u32 nextIndex = index + 1;
-        if (s32(nextIndex) > s32(at(app, kLastBlock)))
-            nextIndex = 0;
-        const u32 next = kBlocks + blockOffset(nextIndex) + kBlockCentre;
-        const Float nz = fp::sub(f32(app, camera + kCameraPlace + 8), f32(app, next + 8));
-        const Float nx = fp::sub(f32(app, camera + kCameraPlace), f32(app, next));
-        modelAt(app, camera, float(fp::add(fp::mul(nz, nz), fp::mul(nx, nx))));  // asked for, not taken
         const u32 count = at(app, block + kBlockModelVertices + at(app, record) * 4);
         // The port's: a road all off the screen gives no polygon (the headlights, where they are, have their own way).
         const bool unlit = gameSettings(app).night == 0 || mirrorAsMain(at(app, camera + kCameraKind)) == kMirrorPass;
-        if (!(unlit && blockOffScreen(app, camera, index, block, boxRoom)))
+        if (!(unlit && !under && blockOffScreen(app, camera, index, block, boxRoom, fromInside)))
         {
             // Its vertices into view.
             u32 screen = 0;
@@ -1700,9 +1739,13 @@ void drawTrackBlocks(App* app, u32 camera, u32 list, u32 buckets)
                 drawn += added;
             }
             // The headlights on it, its lights.
-            const u32 lit = headlightsOnRoad(app, camera, count, index, screen, tails, heads, block, model);
+            const u32 lit = headlightsOnRoad(app, camera, count, index, screen, tails, heads, block, model,
+                                              fromInside);
             drawn += lit;
         }
+        // The port's: none of the rest of such a block is in view.
+        if (under)
+            continue;
         if (at(app, block + kBlockLightCount) != 0)
             glowBlockLights(app, camera, index);
         // Its object lists: three into the lists 1, 3, 2; a fourth into 0 outside split screen and

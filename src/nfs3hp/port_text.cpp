@@ -270,7 +270,7 @@ int32_t onMenuY(App* app, int32_t y)
 /* 0x4d17b0's: the text of a number past the language's lines: a display
  * mode's name (0x7a8 to 0x7bc), a car's (0x7bd to 0x7ee: its name, or "police
  * car" or "car" for one the game knows only so), a controller's (0x855 to
- * 0x865), a Render Scale line's (the port's, from 0x880), else "". */
+ * 0x865), a line's of the port's lists (from 0x880), else "". */
 int32_t nameText(App* app, int32_t number, u32 handed)
 {
     u32 r;
@@ -296,9 +296,9 @@ int32_t nameText(App* app, int32_t number, u32 handed)
         r = frontend::text::controllerName(app, u32(number - 0x855));
         return int32_t(r);
     }
-    // The port's: Render Scale's lines (screen_shapes.h).
-    if (const u32 scale = renderScaleLine(app, u32(number)))
-        return int32_t(scale);
+    // The port's: the lines of its own lists (screen_shapes.h).
+    if (const u32 line = portListLine(app, u32(number)))
+        return int32_t(line);
     return int32_t(kNoText);
 }
 

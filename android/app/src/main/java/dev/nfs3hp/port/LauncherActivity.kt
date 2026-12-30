@@ -11,6 +11,9 @@ import android.content.res.Configuration
 import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.format.Formatter
@@ -46,7 +49,7 @@ import java.util.Locale
 class LauncherActivity : ComponentActivity() {
 
     enum class Screen {
-        Main, Language, Data, GameData, DataSets, Saves, LauncherSettings,
+        Main, Language, GameLanguage, LauncherLanguage, Data, GameData, DataSets, Saves, LauncherSettings,
         Controls, Touch, TouchKeys, Editor, Gamepads, GamepadButtons, ControlsHelp,
         ForceFeedback, Faq, Display, Advanced, Logs,
     }
@@ -830,9 +833,27 @@ class LauncherActivity : ComponentActivity() {
 
     /* tools/replay_run.py's launch: Play pressed for it, once the data set is known. */
     private var autoReplayPending = false
+    /* The game asked for, until the launcher is in front again.  While its process starts the launcher still takes
+     * the finger, and a second tap on Play put a second game on top of the first, into one process that can run
+     * SDL once. */
+    private var gameAsked = false
+    /* Play right after a race: the launcher is up again before the last game's process has ended, and a game started
+     * into that one ended with it.  So Play waits for it, three seconds at most by the clock, however often it is
+     * pressed.  Forgotten once the player is on another screen, at a question or in another app: no game opens
+     * over those. */
+    private var playUntil = 0L
+    private val playLater = Handler(Looper.getMainLooper())
+    private val playAgain = Runnable { if (screen == Screen.Main && dialog == null) startGame() else playUntil = 0 }
+
+    override fun onPause() {
+        playLater.removeCallbacks(playAgain)
+        playUntil = 0
+        super.onPause()
+    }
 
     override fun onResume() {
         super.onResume()
+        gameAsked = false
         val waiting = updateFile
         if (awaitingInstallLeave && waiting != null && updateWorker == null && AppUpdater.mayInstall(this)) {
             awaitingInstallLeave = false
@@ -853,7 +874,7 @@ class LauncherActivity : ComponentActivity() {
             finish()
             return
         }
-        if (dataSetManager?.active() == null || dataSetWorking != null)
+        if (gameAsked || dataSetManager?.active() == null || dataSetWorking != null)
             return
         // An APK installed by hand is not held to the manifest's OpenGL ES 3.0.  0: the device does not say.
         val gles = getSystemService(ActivityManager::class.java).deviceConfigurationInfo.reqGlEsVersion
@@ -862,6 +883,14 @@ class LauncherActivity : ComponentActivity() {
                 getString(android.R.string.ok), null)
             return
         }
+        val now = SystemClock.uptimeMillis()
+        if (playUntil == 0L) playUntil = now + 3000
+        if (now < playUntil && GameProcess.running(this)) {
+            playLater.removeCallbacks(playAgain)
+            playLater.postDelayed(playAgain, 100)
+            return
+        }
+        playUntil = 0
         /* Game data imported before the cop's map came as a minimap gets it
          * now, once -- while the game is not running to save over it. */
         if (!GameProcess.running(this)) {
@@ -873,6 +902,7 @@ class LauncherActivity : ComponentActivity() {
         }
         val intent = Intent(this, NFS3Activity::class.java)
         getIntent()?.extras?.let { intent.putExtras(it) }
+        gameAsked = true
         startActivity(intent)
     }
 
@@ -920,6 +950,7 @@ class LauncherActivity : ComponentActivity() {
             Screen.ForceFeedback -> go(Screen.Controls)
             // Split screen help and a pad's buttons both open from the Gamepads screen.
             Screen.GamepadButtons, Screen.ControlsHelp -> go(Screen.Gamepads)
+            Screen.GameLanguage, Screen.LauncherLanguage -> go(Screen.Language)
             // The Data screens are a level deeper than the rest.
             Screen.GameData, Screen.Saves, Screen.LauncherSettings, Screen.Logs -> go(Screen.Data)
             Screen.DataSets -> go(dataSetsFrom)

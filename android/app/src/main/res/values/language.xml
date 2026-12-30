@@ -1,7 +1,11 @@
 <resources>
  <string name="language_label">Language</string>
  <string name="language_system">System language</string>
- <string name="language_note">Launcher only. The game\'s own menus come from the disc and stay in its language.</string>
+ <string name="game_language_title">Game language</string>
+ <string name="launcher_language_title">Launcher language</string>
+ <string name="game_language_texts">Texts</string>
+ <string name="game_language_voices">Voices</string>
+ <string name="game_language_note">What the imported game data has. A change takes effect the next time the game starts.</string>
 
  <!-- Each language names itself, so the list reads the same whatever the
       launcher is currently set to. Index-parallel to language_tags. -->

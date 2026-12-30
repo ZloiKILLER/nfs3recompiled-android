@@ -12,10 +12,12 @@
 namespace nfs
 {
 
+static void wakeTimers();
+
 /* suspendTime(): whether the game's time stands still, since when, and how long
  * it has stood still before, all told -- which the clock leaves out. */
 static std::atomic<bool> s_suspended{false};
-static std::atomic<Uint64> s_suspendedAt{0};
+static std::atomic<Uint64> s_standsAt{0};  // the clock then: what it shows until the time goes on
 static std::atomic<Uint64> s_suspendedFor{0};
 
 void suspendTime(bool suspended)
@@ -24,15 +26,16 @@ void suspendTime(bool suspended)
         return;
     if (suspended)
     {
-        s_suspendedAt.store(SDL_GetTicks());
+        s_standsAt.store(SDL_GetTicks() - s_suspendedFor.load());
         s_suspended.store(true);
     }
     else
     {
-        const Uint64 stood = SDL_GetTicks() - s_suspendedAt.load();
+        const Uint64 stood = SDL_GetTicks() - s_suspendedFor.load() - s_standsAt.load();
         s_suspendedFor.fetch_add(stood);
         s_suspended.store(false);
         SDL_Log("[TIME] the game's time stood still for %.1f s in the background", double(stood) / 1000.0);
+        wakeTimers();
     }
 }
 
@@ -56,8 +59,10 @@ static Uint32 timeScale()
 
 nfs::u32 gameClockMs()
 {
-    const Uint64 now = s_suspended.load() ? s_suspendedAt.load() : SDL_GetTicks();
-    nfs::u32 result = (nfs::u32)((now - s_suspendedFor.load()) * timeScale());
+    // While it stands, of one word: the time stood is added up before the clock goes on, and read with it, it would
+    // set the clock back by all of it.
+    const Uint64 now = s_suspended.load() ? s_standsAt.load() : SDL_GetTicks() - s_suspendedFor.load();
+    nfs::u32 result = (nfs::u32)(now * timeScale());
     return result;
 }
 
@@ -110,6 +115,8 @@ public:
         return true;
     }
 
+    void wake() { SDL_SignalSemaphore(m_wake); }
+
     void stopAll()
     {
         // One may be going off, and set the next: its turn first, which with the game's end is a short one.
@@ -157,9 +164,9 @@ private:
     }
 
     /* The first that is due taken out into `timer`, and 0; or how many milliseconds until there is one, below 0
-     * for as long as none is set.  In the background (suspendTime) they wait, looked at again in 10 ms, and go off once the app is
-     * back: they are set again by what they call, so one that never went off would stop them for good; one that goes
-     * off late only runs late. */
+     * for as long as none is set.  In the background (suspendTime) they wait, and go off once the app is back
+     * (wakeTimers): they are set again by what they call, so one that never went off would stop them for good; one
+     * that goes off late only runs late. */
     int next(GameTimer& timer)
     {
         const std::lock_guard<std::mutex> guard(m_lock);
@@ -171,7 +178,7 @@ private:
         if (first->due > now)
             return int((first->due - now + SDL_NS_PER_MS - 1) / SDL_NS_PER_MS);
         if (s_suspended.load())
-            return 10;
+            return -1;
         timer = *first;
         m_timers.erase(first);
         m_goingOff = true;
@@ -186,6 +193,11 @@ private:
     std::thread::id m_thread;
 };
 
+}
+
+static void wakeTimers()
+{
+    GameTimers::get().wake();
 }
 
 nfs::u32 startTimer(App* app, nfs::u32 delay, EntryFunction callback, nfs::u32 param)

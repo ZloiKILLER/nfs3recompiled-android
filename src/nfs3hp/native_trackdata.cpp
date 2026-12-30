@@ -10,7 +10,13 @@
 #include "native_vertices.h"
 #include "crt.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <optional>
@@ -453,12 +459,34 @@ void stepQuadBack(App* app, Place place)
  * leaves in eax. */
 u32 fixQuad(App* app, Place place)
 {
+    // A float's product with a power of two is exact at either precision, in a double and (or not a number an integer
+    // holds) in a float.
+#if defined(__aarch64__)
+    int32x4_t whole[4];
+    uint32x4_t fits = vdupq_n_u32(~0u);
+    for (u32 k = 0; k < 4; ++k)
+    {
+        const float* const vertex = &app->getMemory<float>(place.at(kPlaceCorners + 4 * k));
+        const float32x4_t value =
+            vmulq_n_f32(vcombine_f32(vld1_f32(vertex), vld1_dup_f32(vertex + 2)), float(kFixed));
+        fits = vandq_u32(fits, vcaltq_f32(value, vdupq_n_f32(0x1p31f)));
+        whole[k] = vcvtnq_s32_f32(value);
+    }
+    if (vminvq_u32(fits) != 0) [[likely]]
+    {
+        s32* const to = reinterpret_cast<s32*>(place.words) + kPlaceFixed / 4;
+        for (u32 k = 0; k < 3; ++k)
+            vst1q_s32(to + 3 * k, whole[k]);  // the fourth lane written over by the next
+        vst1_s32(to + 9, vget_low_s32(whole[3]));
+        vst1q_lane_s32(to + 11, whole[3], 2);
+        return u32(to[11]);
+    }
+#endif
     u32 last = 0;
     for (u32 k = 0; k < 12; ++k)
     {
-        const u32 vertex = place.at(kPlaceCorners + 4 * (k / 3));
-        const Float value = fp::mul(f32(app, vertex + 4 * (k % 3)), Float(kFixed));
-        last = u32(fp::toInteger<s32>(value));
+        const float value = app->getMemory<float>(place.at(kPlaceCorners + 4 * (k / 3)) + 4 * (k % 3));
+        last = u32(::fp::toInteger<s32>(double(value) * kFixed));
         place.put(kPlaceFixed + 4 * k, last);
     }
     return last;
@@ -595,23 +623,49 @@ void walkPlaceBack(App* app, Place place, u32 sum)
     walkPlace(app, place, s(negated) > 0, s(negated) > 0 ? negated : sum);
 }
 
-/* Whether the point (px and pz, floats) is on the inner side of the quad's side from the vertex at
- * a to the one at b: (a.x - b.x) * (z - b.z) not below (a.z - b.z) * (x - b.x), a NaN below -- the
- * code's fcom and jb. */
-bool innerSide(App* app, u32 a, u32 b, const Float& px, const Float& pz)
+/* The searches' point on the ground, floats. */
+struct Spot
 {
-    const Float first = fp::mul(fp::sub(f32(app, a), f32(app, b)), fp::sub(pz, f32(app, b + 8)));
-    const Float second = fp::mul(fp::sub(f32(app, a + 8), f32(app, b + 8)), fp::sub(px, f32(app, b)));
+    float x, z;
+};
+
+/* Whether a float's product of two floats is the x87's at 24 bits: a normal float well inside the range (its
+ * exponent's field 2 to 253), where the x87's wider one changes nothing. */
+bool productFits(float product)
+{
+    u32 bits;
+    std::memcpy(&bits, &product, sizeof bits);
+    return (bits >> 23 & 0xff) - 2 < 252;
+}
+
+/* innerSide's rare case, and all of it in a race at 64 bits. */
+[[gnu::noinline]] bool innerSideWide(float ax, float az, float bx, float bz, Spot p)
+{
+    const Float first = fp::mul(fp::sub(Float(ax), Float(bx)), fp::sub(Float(p.z), Float(bz)));
+    const Float second = fp::mul(fp::sub(Float(az), Float(bz)), fp::sub(Float(p.x), Float(bx)));
     return (fp::compare(second, first) & kBelow) == 0;
+}
+
+/* Whether the point is on the inner side of the quad's side from the vertex at a to the one at b:
+ * (a.x - b.x) * (z - b.z) not below (a.z - b.z) * (x - b.x), a NaN below -- the code's fcom and jb.
+ * At 24 bits a difference of two floats and a product in range come out of floats as the x87 has them. */
+inline bool innerSide(App* app, u32 a, u32 b, Spot p)
+{
+    const float ax = app->getMemory<float>(a), az = app->getMemory<float>(a + 8);
+    const float bx = app->getMemory<float>(b), bz = app->getMemory<float>(b + 8);
+    const float first = (ax - bx) * (p.z - bz), second = (az - bz) * (p.x - bx);
+    if (!nfs::ExtendedMode::s_on && productFits(first) && productFits(second)) [[likely]]
+        return first <= second;
+    return innerSideWide(ax, az, bx, bz, p);
 }
 
 /* Whether the point is in the place on the track's quad: on the inner side of its four sides in
  * turn -- the corners at +0x58 to +0x5c, +0x54 to +0x58, +0x5c to +0x60, +0x60 to +0x54. */
-bool insideQuad(App* app, Place place, const Float& px, const Float& pz)
+bool insideQuad(App* app, Place place, Spot p)
 {
     const auto corner = [&](u32 k) { return place.at(kPlaceCorners + 4 * k); };
-    return innerSide(app, corner(1), corner(2), px, pz) && innerSide(app, corner(0), corner(1), px, pz)
-           && innerSide(app, corner(2), corner(3), px, pz) && innerSide(app, corner(3), corner(0), px, pz);
+    return innerSide(app, corner(1), corner(2), p) && innerSide(app, corner(0), corner(1), p)
+           && innerSide(app, corner(2), corner(3), p) && innerSide(app, corner(3), corner(0), p);
 }
 
 /* The x87's fabs in the code's two steps on a float: only a value below 0 negated, so a NaN and
@@ -629,9 +683,20 @@ u32 chopped(const Float& value)
 
 /* How far the point is from the quad's corners at +0x54 and +0x5c, along x and z: each
  * difference's size a float, as the code stores them, summed as it does, truncated (chopped). */
-u32 cornersAway(App* app, Place place, const Float& px, const Float& pz)
+u32 cornersAway(App* app, Place place, Spot p)
 {
     const u32 first = place.at(kPlaceCorners), third = place.at(kPlaceCorners + 8);
+    if (!nfs::ExtendedMode::s_on) [[likely]]
+    {
+        // Differences and sums of floats: the x87's but where they are past a float, and then no integer.
+        const auto away = [&](u32 corner) {
+            return std::fabs(p.x - app->getMemory<float>(corner)) + std::fabs(p.z - app->getMemory<float>(corner + 8));
+        };
+        const float sum = away(third) + away(first);
+        if (sum < 0x1p31f) [[likely]]
+            return u32(s32(sum));
+    }
+    const Float px(p.x), pz(p.z);
     const float firstZ = sizeOf(float(fp::sub(pz, f32(app, first + 8))));
     const float firstX = sizeOf(float(fp::sub(px, f32(app, first))));
     const float firstSum = float(fp::add(Float(firstX), Float(firstZ)));
@@ -641,11 +706,10 @@ u32 cornersAway(App* app, Place place, const Float& px, const Float& pz)
 }
 
 /* The searches' point: its x and z (16.16) times a double, as floats. */
-void pointFloats(App* app, u32 x, u32 z, u32 scale, Float& px, Float& pz)
+Spot pointFloats(App* app, u32 x, u32 z, u32 scale)
 {
     const Float k = f64(app, scale);
-    px = Float(float(fp::mul(Float(s(x)), k)));
-    pz = Float(float(fp::mul(k, Float(s(z)))));
+    return {float(fp::mul(Float(s(x)), k)), float(fp::mul(k, Float(s(z))))};
 }
 
 }  // namespace
@@ -662,8 +726,7 @@ namespace host
  * strip or polygon, 0, edx as the steps walked back leave it. */
 Searched searchQuad(App* app, const u32* point, Place place)
 {
-    Float px, pz;
-    pointFloats(app, point[0], point[2], kUnfixed, px, pz);
+    const Spot p = pointFloats(app, point[0], point[2], kUnfixed);
     place.put(kPlaceStrip, 0);
     place.put(kPlacePolygon, 0);
     takeNodeEntry(app, place);
@@ -691,7 +754,7 @@ Searched searchQuad(App* app, const u32* point, Place place)
         // Outwards.
         while (s(stripsAcross(app, place) - 1) >= s(place.at(kPlaceAcross)))
         {
-            if (insideQuad(app, place, px, pz) && onRoadPolygon(app, place))
+            if (insideQuad(app, place, p) && onRoadPolygon(app, place))
             {
                 takeFoundNormal(app, place);
                 return Searched{1};
@@ -699,11 +762,11 @@ Searched searchQuad(App* app, const u32* point, Place place)
             if (stripsAcross(app, place) - 1 == place.at(kPlaceAcross))
             {
                 if (place.at(kPlaceEnd) == 0
-                    && innerSide(app, place.at(kPlaceCorners + 4), place.at(kPlaceCorners + 8), px, pz))
+                    && innerSide(app, place.at(kPlaceCorners + 4), place.at(kPlaceCorners + 8), p))
                     place.put(kPlaceEnd, 2);
                 break;
             }
-            const u32 away = cornersAway(app, place, px, pz);
+            const u32 away = cornersAway(app, place, p);
 
             if (s(nearest) < s(away) && onRoadPolygon(app, place))
                 break;
@@ -718,7 +781,7 @@ Searched searchQuad(App* app, const u32* point, Place place)
         takeStripAcross(app, place);
         while (s(place.at(kPlaceAcross)) >= 0)
         {
-            if (insideQuad(app, place, px, pz) && onRoadPolygon(app, place))
+            if (insideQuad(app, place, p) && onRoadPolygon(app, place))
             {
                 takeFoundNormal(app, place);
                 return Searched{1};
@@ -726,11 +789,11 @@ Searched searchQuad(App* app, const u32* point, Place place)
             if (place.at(kPlaceAcross) == 0)
             {
                 if (place.at(kPlaceEnd) == 0
-                    && innerSide(app, place.at(kPlaceCorners + 12), place.at(kPlaceCorners), px, pz))
+                    && innerSide(app, place.at(kPlaceCorners + 12), place.at(kPlaceCorners), p))
                     place.put(kPlaceEnd, 1);
                 break;
             }
-            const u32 away = cornersAway(app, place, px, pz);
+            const u32 away = cornersAway(app, place, p);
 
             if (s(nearest) < s(away) && onRoadPolygon(app, place))
                 break;
@@ -769,8 +832,7 @@ namespace host
  * and the quad in 16.16, 1; else the node as it was, no strip or polygon, 0. */
 u32 searchNearby(App* app, u32 x, u32 z, Place place)
 {
-    Float px, pz;
-    pointFloats(app, x, z, kUnfixedToo, px, pz);
+    const Spot p = pointFloats(app, x, z, kUnfixedToo);
     place.put(kPlaceStrip, 0);
     place.put(kPlacePolygon, 0);
     place.put(kPlaceEnd, 0);
@@ -782,7 +844,7 @@ u32 searchNearby(App* app, u32 x, u32 z, Place place)
         takeStripAcross(app, place);
         while (s(stripsAcross(app, place) - 1) >= s(place.at(kPlaceAcross)))
         {
-            if (insideQuad(app, place, px, pz) && onRoadPolygon(app, place))
+            if (insideQuad(app, place, p) && onRoadPolygon(app, place))
             {
                 takeFoundNormal(app, place);
                 return 1;

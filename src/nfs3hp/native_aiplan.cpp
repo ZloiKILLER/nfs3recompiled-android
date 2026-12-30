@@ -1749,13 +1749,18 @@ i32 orientationPart(App* app, u32 point, u32 part)
  * (looping over the points, unless played once and past the end -- then 0) give two orientations
  * (four shorts, << 2, as 1/65536) and two places (16.16, as 1/65536), blended at the fraction of the
  * frame (0x4b70f0, the place to `place`) and made a matrix at `matrix` (0x4b7590), both where the
- * caller holds them.  1. */
-u32 host::poseAt(App* app, u32 path, u32 mode, i32 time, float* place, float* matrix)
+ * caller holds them.  1.
+ * port: `ticksBehind` ticks before `time`, but not before the path's start, for a frame drawn between two ticks
+ * (port::frames); whether the path is past its end goes by `time`. */
+u32 host::poseAt(App* app, u32 path, u32 mode, i32 time, float* place, float* matrix, float ticksBehind)
 {
     const i32 frames = pathFrames(app, path);
-    const i32 step = quotient(time, frames);
-    if (mode == 2 && step >= i32(u32(app->getMemory<u16>(path + kPathPoints)) - 1))
+    if (mode == 2 && quotient(time, frames) >= i32(u32(app->getMemory<u16>(path + kPathPoints)) - 1))
         return 0;
+    const bool between = ticksBehind > 0.0f && time > 0;
+    if (between)
+        --time;
+    const i32 step = quotient(time, frames);
     const i32 index = remainder(step, pathSpans(app, path));
     const i32 rest = remainder(time, frames);
     const u32 point = path + kPathPointList + u32(index) * kPointSize;
@@ -1770,7 +1775,8 @@ u32 host::poseAt(App* app, u32 path, u32 mode, i32 time, float* place, float* ma
         first[i] = float(parts[i]);
     // The second; the fraction of the frame between.
     const Float part0 = fp::mul(Float(orientationPart(app, nextPoint, 0)), scale);
-    const Float fraction = fp::div(Float(rest), Float(frames));
+    const Float fraction = between ? Float((double(rest) + 1.0 - double(ticksBehind)) / double(frames))
+                                   : fp::div(Float(rest), Float(frames));
     for (u32 i = 1; i < 4; ++i)
         parts[i] = fp::mul(Float(orientationPart(app, nextPoint, i)), scale);
     second[0] = float(part0);
@@ -1793,10 +1799,10 @@ u32 host::poseAt(App* app, u32 path, u32 mode, i32 time, float* place, float* ma
 }
 
 /* poseAt with the place and the matrix at those addresses in the arena. */
-u32 poseAt(App* app, u32 path, u32 mode, i32 time, u32 blendWord, u32 matrix)
+u32 poseAt(App* app, u32 path, u32 mode, i32 time, u32 blendWord, u32 matrix, float ticksBehind)
 {
     return host::poseAt(app, path, mode, time, vertices::vec::floats(app, blendWord),
-                        vertices::vec::floats(app, matrix));
+                        vertices::vec::floats(app, matrix), ticksBehind);
 }
 
 /* Path's place at `time` (`mode` bit 1: played once -- 0 past the end): the two points' places blended
@@ -1881,14 +1887,15 @@ void host::endPose(App* app, u32 index, u32 flags, u32* placeOut, u32* pose)
 /* Slot stepped: -1 when it is not playing; its path's pose at the clock since it started (poseAt with
  * its mode, the place to `place`, the pose to `pose`, both where the caller holds them) -- when that
  * is past the end the slot stops (0); mirrored by its flags' bit 0 (the pose's first two rows
- * swapped, the second's negated, as floats).  1. */
-u32 host::stepAnimation(App* app, u32 slot, float* place, float* pose)
+ * swapped, the second's negated, as floats).  1.  port: `ticksBehind` as poseAt's. */
+u32 host::stepAnimation(App* app, u32 slot, float* place, float* pose, float ticksBehind)
 {
     if (!animationOn(app, slot))
         return 0xffffffff;
     const u32 record = slot * kAnimSize;
     const i32 time = i32(at(app, kClock) - at(app, record + kAnimStart));
-    const u32 posed = poseAt(app, at(app, record + kAnims), at(app, record + kAnimMode), time, place, pose);
+    const u32 posed =
+        poseAt(app, at(app, record + kAnims), at(app, record + kAnimMode), time, place, pose, ticksBehind);
     if (posed == 0)
     {
         put(app, record + kAnims, 0);
@@ -1919,9 +1926,10 @@ u32 host::stepAnimation(App* app, u32 slot, float* place, float* pose)
 }
 
 /* stepAnimation with the place and the pose at those addresses in the arena. */
-u32 stepAnimation(App* app, u32 slot, u32 blendWord, u32 pose)
+u32 stepAnimation(App* app, u32 slot, u32 blendWord, u32 pose, float ticksBehind)
 {
-    return host::stepAnimation(app, slot, vertices::vec::floats(app, blendWord), vertices::vec::floats(app, pose));
+    return host::stepAnimation(app, slot, vertices::vec::floats(app, blendWord), vertices::vec::floats(app, pose),
+                               ticksBehind);
 }
 
 /* Whether slot is playing (its path +0 set). */

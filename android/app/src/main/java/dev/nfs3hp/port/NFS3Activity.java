@@ -133,6 +133,10 @@ public class NFS3Activity extends SDLActivity
         fpsCap = GamePreferences.frameRate(preferences);
         setEnv("NFS_ORIENTATION", orientation);
         setEnv("NFS_FPS_CAP", Integer.toString(fpsCap));
+        /* The languages of the game's texts and voices (GameLanguages); empty,
+         * the data's own.  The game takes them once, as it starts. */
+        setEnv("NFS_GAME_LANGUAGE", preferences.getString(GamePreferences.GAME_LANGUAGE, ""));
+        setEnv("NFS_GAME_SPEECH", preferences.getString(GamePreferences.GAME_SPEECH, ""));
         // --ez show_fps true|false from adb wins for that one start, as the Advanced screen's switches do.
         setEnv("NFS_SHOW_FPS", getIntent().getBooleanExtra("show_fps",
             preferences.getBoolean(GamePreferences.SHOW_FPS, false)) ? "1" : "0");
@@ -1004,6 +1008,7 @@ public class NFS3Activity extends SDLActivity
      *  the pads are driven natively. */
     public void onForceFeedback(int slot, float level, float impact, float road, float roadHz,
                                 float engine, float engineHz) {
+        if(!phoneListens())return;
         long sent=android.os.SystemClock.uptimeMillis();
         /* `level` is everything mixed; the rest splits it into jolts and the
          * game's two textures with their rates (nfs::Gamepad::RumbleDetail),
@@ -1014,10 +1019,17 @@ public class NFS3Activity extends SDLActivity
             haptics.setEffects(slot,level,impact,road,roadHz,engine,engineHz);});
     }
 
+    /* Whether what the phone's motor could play is for the UI thread at all: not while the effects are felt nowhere or
+     * on the pad, or it was woken up to a hundred times a second for nothing.  The log's lines want them all. */
+    private boolean phoneListens() {
+        return haptics!=null&&(haptics.phoneOn()||AppLog.enabled());
+    }
+
     /** JNI entry point, about every 40 ms while a race is drawn: how hard player
      *  one's car corners, 0 to 1, for the phone's own vibration.  A tick that
      *  waited too long for the UI thread is dropped; the next is on its way. */
     public void onPhoneTick(float turn) {
+        if(!phoneListens())return;
         long sent=android.os.SystemClock.uptimeMillis();
         runOnUiThread(()->{if(haptics!=null&&android.os.SystemClock.uptimeMillis()-sent<100)haptics.setTurn(turn);});
     }

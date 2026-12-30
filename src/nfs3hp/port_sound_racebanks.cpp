@@ -1,4 +1,5 @@
 #include "game_settings.h"
+#include "native_frontend_appfiles.h"
 #include "native_frontend_raceloading.h"
 #include "native_load_cardb.h"
 #include "crt.h"
@@ -114,7 +115,7 @@ void raceBanksLoaded(App* app)
     // The units' names, the folder of the units in use.
     for (u32 i = 0; i < 7; ++i)
         unitNames[i] = kUnitNamesAt[i];
-    const u32 unit = u32(gameSettings(app).language);
+    const u32 unit = frontend::appfiles::speechLanguage();
     if (unit <= 5)
         units = arena::text(app, kSpeechUnitFolders[unit]);
     int32_t other;
@@ -182,15 +183,14 @@ void raceBanksLoaded(App* app)
     append(kSurround(app) != 0 ? 0x536b00 : 0x536b08);
     loadBank(2);
     bar();
-    const u32 voiceUnit = u32(gameSettings(app).language);
     copyString(units);
     append(0x536b0c);
-    append(unitName(voiceUnit));
+    append(unitName(unit));
     loadBank(6);
     bar();
     copyString(units);
     append(0x536b10);
-    append(unitName(u32(gameSettings(app).language)));
+    append(unitName(unit));
     loadBank(7);
     bar();
     // The track's ambience: by its number, its weather and night.
@@ -251,7 +251,7 @@ void raceBanksLoaded(App* app)
         // The co-driver's.
         copyString(units);
         append(0x536b84);
-        append(unitName(u32(gameSettings(app).language)));
+        append(unitName(unit));
         loadBank(9);
         bar();
     }

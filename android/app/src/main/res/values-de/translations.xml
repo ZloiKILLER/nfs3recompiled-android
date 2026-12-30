@@ -7,7 +7,11 @@
 
  <string name="language_label">Sprache</string>
  <string name="language_system">Systemsprache</string>
- <string name="language_note">Nur der Launcher. Die Menüs des Spiels kommen von der Disc und bleiben in deren Sprache.</string>
+ <string name="game_language_title">Sprache des Spiels</string>
+ <string name="launcher_language_title">Sprache des Launchers</string>
+ <string name="game_language_texts">Texte</string>
+ <string name="game_language_voices">Stimmen</string>
+ <string name="game_language_note">Was in den importierten Spieldaten vorhanden ist. Eine Änderung gilt ab dem nächsten Start des Spiels.</string>
 
  <string name="checking_game_data">Spieldaten werden geprüft…</string>
  <string name="pick_data_folder">NFS3-Datenordner wählen…</string>

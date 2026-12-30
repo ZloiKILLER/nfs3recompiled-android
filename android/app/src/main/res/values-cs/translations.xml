@@ -5,7 +5,11 @@
 
  <string name="language_label">Jazyk</string>
  <string name="language_system">Jazyk systému</string>
- <string name="language_note">Jen spouštěč. Nabídky samotné hry pocházejí z disku a zůstávají v jeho jazyce.</string>
+ <string name="game_language_title">Jazyk hry</string>
+ <string name="launcher_language_title">Jazyk spouštěče</string>
+ <string name="game_language_texts">Texty</string>
+ <string name="game_language_voices">Hlasy</string>
+ <string name="game_language_note">Co obsahují importovaná data hry. Změna se projeví při příštím spuštění hry.</string>
 
  <string name="checking_game_data">Kontrola herních dat…</string>
  <string name="pick_data_folder">Vyber složku s daty NFS3…</string>

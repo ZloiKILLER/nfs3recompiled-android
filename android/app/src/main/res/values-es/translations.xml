@@ -5,7 +5,11 @@
 
  <string name="language_label">Idioma</string>
  <string name="language_system">Idioma del sistema</string>
- <string name="language_note">Solo el lanzador. Los menús del juego vienen del disco y siguen en su idioma.</string>
+ <string name="game_language_title">Idioma del juego</string>
+ <string name="launcher_language_title">Idioma del lanzador</string>
+ <string name="game_language_texts">Textos</string>
+ <string name="game_language_voices">Voces</string>
+ <string name="game_language_note">Lo que contienen los datos importados del juego. El cambio se aplica la próxima vez que se inicie el juego.</string>
 
  <string name="checking_game_data">Comprobando los datos del juego…</string>
  <string name="pick_data_folder">Elige la carpeta de datos de NFS3…</string>

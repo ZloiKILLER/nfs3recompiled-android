@@ -54,17 +54,6 @@ final class DebugOptions
          * wait in the swap, the uploads, and the GPU's own times where the driver has timer queries. */
         new Option("trace_render", false, "What a frame costs the GL thread and the GPU [RENDER]",
             "NFS_RENDER_TRACE", "1"),
-        /* How an Adreno tiles the frame (GL_QCOM_binning_control, thrashrenderer.cpp qcomBinningHint):
-         * only the GPU's way through it, never the picture.  Both on: direct. */
-        new Option("binning_gpu", false, "Adreno: GPU-optimised tiling of the frame [GFX]",
-            "NFS_QCOM_BINNING", "gpu"),
-        new Option("binning_direct", false, "Adreno: no tiles, drawn straight to memory [GFX]",
-            "NFS_QCOM_BINNING", "direct"),
-        /* A race's frames drawn in the window itself, not into a picture that is then copied there
-         * (thrashrenderer.cpp clearFrame): the same picture for less of the GPU's time, but with a buffer less
-         * between the GPU and the display.  To be compared on phones by [FRAMES] and [RENDER]. */
-        new Option("window_direct", false, "Race drawn straight to the screen, without the copy, at Render Scale 1.00 [GFX]",
-            "NFS_WINDOW_DIRECT", "1"),
         /* The NEON fog, vertex turn and clip codes (thrashrenderer.cpp finishDraw, native_vertices.cpp)
          * worked out the plain way as well and compared; a difference is logged. */
         new Option("check_exact", false, "Check the fast vertex and fog paths against the plain ones [EXACT]",
@@ -101,12 +90,16 @@ final class DebugOptions
      * Performance page and the cars' memory, both settled; the picture's and the renderer's own,
      * which only turned the port's proven changes off; the depth in 16-bit steps, the renderer's
      * own choice now; the vertices finished on the game's thread, and the bench for the sound's rate
-     * check, both settled. */
+     * check, both settled; an Adreno 3xx's lighter colours and the mipmaps, Shading and Mipmaps in the
+     * game's Graphics now; an Adreno's tiles, the driver's own choice, and where a race's frames are
+     * drawn, the renderer's (Renderer::judgeDirect). */
     static final String[] RETIRED = {
         "debug_natives", "debug_native_check", "debug_perf_trace", "debug_trace_cars",
         "debug_mirror_full", "debug_car_detail_full", "debug_textures32", "debug_widescreen",
         "debug_track_neighbours", "debug_texcoord_rebase", "debug_gl_thread", "debug_perf_hint",
         "debug_depth16", "debug_finish_inline", "debug_audio_fault", "debug_solid_ab",
+        "debug_whole_colors", "debug_screen_colors", "debug_mipmaps", "debug_mipmaps_fine",
+        "debug_binning_gpu", "debug_binning_direct", "debug_window_direct", "debug_window_copy",
     };
 
     /** Debug mode as the player left it, or as this launch asks. */

@@ -5,7 +5,11 @@
 
  <string name="language_label">Γλώσσα</string>
  <string name="language_system">Γλώσσα συστήματος</string>
- <string name="language_note">Μόνο ο εκκινητής. Τα μενού του παιχνιδιού έρχονται από τον δίσκο και μένουν στη γλώσσα του.</string>
+ <string name="game_language_title">Γλώσσα παιχνιδιού</string>
+ <string name="launcher_language_title">Γλώσσα εκκινητή</string>
+ <string name="game_language_texts">Κείμενα</string>
+ <string name="game_language_voices">Φωνές</string>
+ <string name="game_language_note">Όσες υπάρχουν στα εισαγμένα δεδομένα του παιχνιδιού. Η αλλαγή ισχύει από την επόμενη εκκίνηση του παιχνιδιού.</string>
 
  <string name="checking_game_data">Έλεγχος δεδομένων παιχνιδιού…</string>
  <string name="pick_data_folder">Επίλεξε τον φάκελο δεδομένων του NFS3…</string>

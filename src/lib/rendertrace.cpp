@@ -35,6 +35,7 @@ constexpr int kSpans = 2;
  * falls in half the timed ones too. */
 constexpr unsigned kTimedEvery = 11;
 constexpr std::uint64_t kPauseNs = 1000000000ull;  // a frame longer than this is a load or the game away
+constexpr std::uint64_t kLateNs = 25000000ull;     // one that missed a refresh of a 60 Hz display, and some more
 
 struct Timer
 {
@@ -70,6 +71,10 @@ struct State
     unsigned disjoint = 0, skipped = 0;
     // The frames by the clock, [1] those the GPU was asked in: what the asking costs shows between the two.
     std::uint64_t frameNs[2] = {};
+    std::uint64_t worstNs = 0;   // the longest frame, and how many were over kLateNs
+    unsigned late = 0;
+    unsigned renewals = 0;       // of the vertices' and the indices' rings (renewed), and how long all took
+    std::uint64_t renewalNs = 0;
     unsigned frameCount[2] = {};
     std::uint64_t triangles = 0, solidTriangles = 0;
     std::uint64_t cuts[kCutKinds] = {};  // draws cut by each state (cut): one draw may count under several
@@ -153,17 +158,16 @@ void check()
         return;
     s.checked = true;
     const bool timerQuery = hasExtension("GL_EXT_disjoint_timer_query");
-    const bool binning = hasExtension("GL_QCOM_binning_control");
 #if NFS_GLES
     if (timerQuery)
         s.resultOf = reinterpret_cast<GetQueryObjectui64v>(SDL_GL_GetProcAddress("glGetQueryObjectui64vEXT"));
     s.timers = s.resultOf != nullptr;
 #endif
-    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[RENDER] %s, %s, %s; GPU timer queries %s, QCOM binning control %s",
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[RENDER] %s, %s, %s; GPU timer queries %s",
                 reinterpret_cast<const char*>(glGetString(GL_VENDOR)),
                 reinterpret_cast<const char*>(glGetString(GL_RENDERER)),
                 reinterpret_cast<const char*>(glGetString(GL_VERSION)),
-                s.timers ? "yes" : (timerQuery ? "listed, no entry point" : "no"), binning ? "yes" : "no");
+                s.timers ? "yes" : (timerQuery ? "listed, no entry point" : "no"));
     for (int i = 0; i < int(sizeof kClockFiles / sizeof kClockFiles[0]); ++i)
     {
         double clock = 0;
@@ -404,6 +408,14 @@ void upload(std::uint32_t bytes)
     state().uploadBytes += bytes;
 }
 
+void renewed(std::uint64_t ns)
+{
+    if (!on())
+        return;
+    ++state().renewals;
+    state().renewalNs += ns;
+}
+
 void triangles(std::uint32_t all, std::uint32_t solid)
 {
     if (!on())
@@ -435,6 +447,9 @@ void frameDone()
     {
         s.frameNs[s.timed] += now - s.lastFrame;
         ++s.frameCount[s.timed];
+        s.worstNs = std::max(s.worstNs, now - s.lastFrame);
+        if (now - s.lastFrame > kLateNs)
+            ++s.late;
     }
     s.lastFrame = now;
     s.timed = s.timers && ++s.sinceTimed >= kTimedEvery;
@@ -493,15 +508,16 @@ void frameDone()
                          kCutNames[order[i]], f ? double(s.cuts[order[i]]) / f : 0.0);
     }
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
-                "[RENDER] %.1f frames a second; a frame: GL thread scene %.2f ms (CPU %.2f), present %.2f ms, "
+                "[RENDER] %.1f frames a second, the longest %.1f ms, %u over %.0f ms; a frame: GL thread scene %.2f ms (CPU %.2f), present %.2f ms, "
                 "swap wait %.2f ms, uploads %.2f ms, 2D frame %.2f ms, finisher wait %.2f ms, "
-                "GL thread CPU %.2f ms, no core free %.2f ms; "
+                "GL thread CPU %.2f ms, no core free %.2f ms; vertex and index buffers renewed %u times, %.2f ms each; "
                 "%s; %.2f passes, %.2f clears (%.2f whole), %.1f draws, %.2f textures (%.1f KB)%s%s%s%s",
-                double(f) * 1e9 / double(span), perFrame(s.cpu[int(Cpu::Scene)], f), perFrame(s.sceneOnCpu, f),
+                double(f) * 1e9 / double(span), double(s.worstNs) / 1e6, s.late, double(kLateNs) / 1e6,
+                perFrame(s.cpu[int(Cpu::Scene)], f), perFrame(s.sceneOnCpu, f),
                 perFrame(s.cpu[int(Cpu::Present)], f), perFrame(s.cpu[int(Cpu::SwapWait)], f),
                 perFrame(s.cpu[int(Cpu::Upload)], f), perFrame(s.cpu[int(Cpu::Frame2D)], f),
                 perFrame(s.cpu[int(Cpu::FinishWait)], f), perFrame(threadCpu - s.windowCpu, f),
-                perFrame(threadQueued - s.windowQueued, f), gpu,
+                perFrame(threadQueued - s.windowQueued, f), s.renewals, perFrame(s.renewalNs, s.renewals), gpu,
                 f ? double(s.passes) / f : 0.0, f ? double(s.clears) / f : 0.0, f ? double(s.wholeClears) / f : 0.0,
                 f ? double(s.draws) / f : 0.0, f ? double(s.uploads) / f : 0.0,
                 f ? double(s.uploadBytes) / 1024.0 / f : 0.0, s.skipped ? ", some frames untimed" : "", clock,
@@ -516,6 +532,8 @@ void frameDone()
     s.frames = s.passes = s.clears = s.wholeClears = s.draws = s.uploads = 0;
     s.uploadBytes = 0;
     s.disjoint = s.skipped = 0;
+    s.worstNs = s.renewalNs = 0;
+    s.late = s.renewals = 0;
     std::memset(s.frameNs, 0, sizeof s.frameNs);
     std::memset(s.frameCount, 0, sizeof s.frameCount);
     s.triangles = s.solidTriangles = 0;

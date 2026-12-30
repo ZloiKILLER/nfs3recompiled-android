@@ -764,6 +764,9 @@ void makeDefaultSettings(App* app)
     settings.useLights = 1;
     settings.skyDetail = 0;
     settings.effectsLevel = 0;
+    settings.portPictureMark = GameSettings::kPictureMark;  // port: Shading at Auto, Mipmaps off
+    settings.portShading = 0;
+    settings.portMipmaps = 0;
     settings.projectedText = 1;
     settings.detailFlagFc = 1;
     settings.comPort = 0;
@@ -989,6 +992,7 @@ void loadSettings(App* app)
         controls::loadDevices(app);
         put(app, kControllersKnown, 0);
     }
+    settings.pictureChecked();  // port: a file of the disc's, or of an earlier build, has none
     s_savedSettings = comparedSettings(app);
 }
 

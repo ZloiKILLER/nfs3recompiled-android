@@ -4,6 +4,7 @@
 #include "native_aiplan.h"
 #include "native_collide.h"
 #include "native_ea_support.h"
+#include "native_frontend_appfiles.h"
 #include "native_frontend_raceloading.h"
 #include "native_frontend_netsession.h"
 #include "native_frontend_simopponents.h"
@@ -1015,7 +1016,7 @@ constexpr i32 kLastSpeakingModel = 0x31;
 }  // namespace
 
 /* In a Hot Pursuit race (type 3), each racer's speech bank "<folder>\<car's folder>\IPspch<language
- * letter>.viv" (the letters of the table at 0x409ff0 by the language) loaded as bank 15 on (0x413750) for
+ * letter>.viv" (the letters of the table at 0x409ff0 by the speech's language) loaded as bank 15 on (0x413750) for
  * the cars of models 0 to 49 that are not police cars, its colour's nearest (0x431280, from the racer's
  * colours) handed on -- 99 where the car's colour is the model's custom one (the split screen's players,
  * or the player's: traces) or, for the others, the model's name has "Pace" in it; each racer's bank noted
@@ -1053,7 +1054,7 @@ void loadRacerBanksOf(App* app)
         path += arena::text(app, folder);
         backslashed();
         path += arena::text(app, kBankName);
-        path += arena::text(app, kLanguageLetters[gameSettings(app).language]);
+        path += arena::text(app, kLanguageLetters[frontend::appfiles::speechLanguage()]);
         path += arena::text(app, kBankSuffix);
         const u32 playMode = gameSettings(app).playMode;
         if ((index == 0 || index == 1) && playMode == 1)

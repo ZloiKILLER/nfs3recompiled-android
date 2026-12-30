@@ -258,8 +258,8 @@ final class GameHaptics {
         active.remove(vibrator);
     }
 
-    /** Whether the phone is where the game's effects are felt. */
-    private boolean phoneOn() {
+    /** Whether the phone is where the game's effects are felt.  Any thread. */
+    boolean phoneOn() {
         return GamePreferences.FORCE_FEEDBACK_PHONE.equals(GamePreferences.forceFeedback(preferences));
     }
 

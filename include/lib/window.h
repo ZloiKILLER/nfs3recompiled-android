@@ -49,10 +49,6 @@ bool eventTraceRateLimit(unsigned& hits);
 # define NFS_MSG_FRAME()        ((void)0)
 #endif
 
-/* Whether a race's frames may be drawn straight to the window, which has a depth buffer as fine as the picture's for
- * it then (Renderer::windowTakesPicture): asked for by NFS_WINDOW_DIRECT. */
-bool drawsInWindow();
-
 /* The game's window: SDL's, with a GL context's pixel format.  What reaches it is the port's
  * events (src/nfs3hp/os_window.cpp), on the user events above. */
 class Window

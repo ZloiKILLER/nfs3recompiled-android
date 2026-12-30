@@ -5,7 +5,11 @@
 
  <string name="language_label">Dil</string>
  <string name="language_system">Sistem dili</string>
- <string name="language_note">Yalnızca başlatıcı. Oyunun kendi menüleri diskten gelir ve o dilde kalır.</string>
+ <string name="game_language_title">Oyun dili</string>
+ <string name="launcher_language_title">Başlatıcı dili</string>
+ <string name="game_language_texts">Metinler</string>
+ <string name="game_language_voices">Sesler</string>
+ <string name="game_language_note">İçe aktarılan oyun verilerinde bulunanlar. Değişiklik oyunun bir sonraki başlatılışında geçerli olur.</string>
 
  <string name="checking_game_data">Oyun verileri denetleniyor…</string>
  <string name="pick_data_folder">NFS3 veri klasörünü seç…</string>

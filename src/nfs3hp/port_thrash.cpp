@@ -1,6 +1,7 @@
 #include "port_thrash.h"
 #include "port_lists.h"
 #include "port_vertex.h"
+#include "game_settings.h"
 #include "native_frontend_appwindow.h"
 #include "native_game.h"
 #include "native_thrash.h"
@@ -169,6 +170,22 @@ float s_squeezeScale = 1.0f, s_squeezeScaleY = 1.0f;
 u32 s_clipWindow[4];
 bool s_clipWindowSet = false;
 
+// Shading as the Graphics menus have it.
+nfs::ThrashRenderer::Shading shadingChosen(App* app)
+{
+    using Shading = nfs::ThrashRenderer::Shading;
+    const u32 chosen = gameSettings(app).portShading;
+    return chosen == 1 ? Shading::High : chosen == 2 ? Shading::Low : Shading::Auto;
+}
+
+// Mipmaps as the Graphics menu has them, for the textures of the picture opened now.
+nfs::ThrashRenderer::Mipmaps mipmapsChosen(App* app)
+{
+    using Mipmaps = nfs::ThrashRenderer::Mipmaps;
+    const u32 chosen = gameSettings(app).portMipmaps;
+    return chosen == 1 ? Mipmaps::Low : chosen == 2 ? Mipmaps::High : Mipmaps::Off;
+}
+
 /* The window, opened: grSstWinOpen as the port's Glide had it -- the
  * resolution's size (Glide's, the port's own ids, or 640x480 for one it does
  * not know), a Renderer on the game's window at it, ThrashRenderer on that,
@@ -205,9 +222,10 @@ void openPicture(App* app, u32 window, u32 resolution)
         ea::error(app, kOutOfMemory, arena::Words{width * height * 4});
         throw;
     }
-    s_renderer = new nfs::ThrashRenderer(s_screen);
-    const uint16_t clear = 0xff, white = 0xffff;
-    s_renderer->setTextureData(0, kClearTexture, &clear, 8, 8, nfs::TF_ARGB_4444);
+    s_renderer = new nfs::ThrashRenderer(s_screen, shadingChosen(app), mipmapsChosen(app));
+    // Of two formats, so that the white one's page has nothing but white on it (ThrashRenderer::Page::white).
+    const uint16_t clear = 0x3ff, white = 0xffff;
+    s_renderer->setTextureData(0, kClearTexture, &clear, 8, 8, nfs::TF_ARGB_1555);
     s_renderer->setTextureData(0, kWhiteTexture, &white, 8, 8, nfs::TF_ARGB_4444);
 }
 
@@ -914,11 +932,31 @@ void fogTable(float density, uint8_t (&table)[64])
     }
 }
 
+/* The table for the density 1 / `value`, `value` not 0: the last few kept, for a frame sets the same two or three
+ * by turns.  By itself, so that setState needs no room for one. */
+[[gnu::noinline]] const uint8_t* fogTableOf(u32 value)
+{
+    static struct
+    {
+        u32 value;
+        uint8_t table[64];
+    } s_kept[4];
+    static u32 s_next = 0;
+    for (const auto& kept : s_kept)
+        if (kept.value == value)
+            return kept.table;
+    auto& kept = s_kept[s_next++ % 4];
+    fogTable(float(1.0 / double(int32_t(value))), kept.table);
+    kept.value = value;
+    return kept.table;
+}
+
 /* NFS_CULL=0/1/2 overrides the game's culling, for A/B tests on a GPU that
  * takes the other winding as the front; read once. */
 u32 culling(u32 mode)
 {
-    static const int overrideMode = []() {
+    // Not inlined: the address of `end` would put a stack guard on every state set.
+    static const int overrideMode = []() __attribute__((noinline)) {
         const char* value = std::getenv("NFS_CULL");
         if (!value)
             return -1;
@@ -951,6 +989,17 @@ bool depthWriting()
 {
     lists::finish();
     return s_renderer ? s_renderer->zWrite() : true;
+}
+
+bool surfaceColors()
+{
+    lists::finish();
+    return s_renderer && s_renderer->surfaceColors();
+}
+
+void listTexture(App* app, u32 record)
+{
+    selectTexture(app, record);
 }
 
 u32 setState(App* app, u32 state, u32 value)
@@ -1073,8 +1122,7 @@ u32 setState(App* app, u32 state, u32 value)
         {
             if (r)
                 r->setFogMode(2);  // GR_FOG_WITH_TABLE
-            uint8_t table[64];
-            fogTable(float(1.0 / double(int32_t(value))), table);
+            const uint8_t* const table = fogTableOf(value);
             if (r)
                 r->setFogTable(table);
             result = 0;  // what voodoo2a gives back here
@@ -1854,6 +1902,7 @@ u32 clearWindow(App* app, bool toWindow)
     const u32 depth = kClearDepth(app);
     if (s_renderer)
     {
+        s_renderer->setShading(shadingChosen(app));
         app->unlockContext();
         s_renderer->clear(kClearColour(app), toWindow);
         app->lockContext();

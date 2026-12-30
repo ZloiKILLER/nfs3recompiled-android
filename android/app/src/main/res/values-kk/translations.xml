@@ -5,7 +5,11 @@
 
  <string name="language_label">Тіл</string>
  <string name="language_system">Жүйе тілі</string>
- <string name="language_note">Тек іске қосқыш. Ойынның өз мәзірі дискіден алынады және сол тілде қалады.</string>
+ <string name="game_language_title">Ойын тілі</string>
+ <string name="launcher_language_title">Іске қосқыш тілі</string>
+ <string name="game_language_texts">Мәтіндер</string>
+ <string name="game_language_voices">Дауыстар</string>
+ <string name="game_language_note">Импортталған ойын деректерінде барлары. Өзгеріс ойын келесі рет іске қосылғанда күшіне енеді.</string>
 
  <string name="checking_game_data">Ойын деректері тексерілуде…</string>
  <string name="pick_data_folder">NFS3 деректер қалтасын таңда…</string>
